@@ -1,0 +1,8 @@
+(global i int)
+(func main (result f64)
+  (local result float)
+  (local i_next int)
+  (set result (float i))
+  (set i_next (watch 1 (watch 0 (+ i 1))))
+  (set i i_next)
+  (return result))

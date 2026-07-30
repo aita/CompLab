@@ -1,0 +1,66 @@
+{
+  "name": "breakpoints",
+  "nodes": [
+    {
+      "id": "i",
+      "type": "feedback",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "name": "i",
+        "holds": "number",
+        "start": 0,
+        "breakpoint": true
+      }
+    },
+    {
+      "id": "next",
+      "type": "binop",
+      "position": {
+        "x": 300,
+        "y": 240
+      },
+      "data": {
+        "op": "add",
+        "values": {
+          "b": 1
+        },
+        "breakpoint": true
+      }
+    },
+    {
+      "id": "out",
+      "type": "out",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "i",
+      "sourceHandle": "out",
+      "target": "next",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e2",
+      "source": "next",
+      "sourceHandle": "out",
+      "target": "i",
+      "targetHandle": "value"
+    },
+    {
+      "id": "e3",
+      "source": "i",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "value"
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+// Why the type variables the parser attaches to binders are written and never
+// unified against.  See doc/typing.md.
+// Render with ./render.sh (needs graphviz).
+digraph levels {
+  rankdir = TB;
+  bgcolor = "transparent";
+  ranksep = 0.35;
+  node [shape = box, style = "rounded,filled", fillcolor = "#f6f8fa",
+        color = "#57606a", fontcolor = "#1f2328",
+        fontname = "Helvetica", fontsize = 10, margin = "0.16,0.08"];
+  edge [color = "#57606a", fontcolor = "#57606a",
+        fontname = "Helvetica", fontsize = 9];
+
+  start [label = "let rec id x = x in ...\lパース時に束縛子へスロットが付く。\l推論の前なのでレベルは 0\l",
+         fillcolor = "#ffffff"];
+  enter [label = "enter_level\l右辺を検査中。レベル 1"];
+  fresh [label = "ここで 'a ができる\lレベル 1"];
+
+  subgraph cluster_bad {
+    label = "スロットと単一化した場合";
+    fontname = "Helvetica"; fontsize = 9; fontcolor = "#cf222e";
+    color = "#cf222e"; style = "rounded,dashed";
+    lower [label = "レベル 0 の変数は、繋いだ先を\l道連れに引き下げる\l'a : レベル 1 → 0", color = "#cf222e"];
+    nothing [label = "レベル 0 で一般化\l0 より深い変数だけを量化する\l'a は深くないので何も量化されない\l\lid : 'a → 'a（'a は1つに固定）",
+             fillcolor = "#ffebe9", color = "#cf222e"];
+    lower -> nothing;
+  }
+
+  subgraph cluster_good {
+    label = "あとからスロットへ書き込む場合";
+    fontname = "Helvetica"; fontsize = 9; fontcolor = "#0969da";
+    color = "#0969da"; style = "rounded,dashed";
+    keep [label = "スロットは書き込むだけで単一化しない\lどのレベルも動かない\l'a : レベル 1", color = "#0969da"];
+    quant [label = "レベル 0 で一般化\l'a は 0 より深いので量化される\l\lid : ∀a. a → a",
+           fillcolor = "#ddf4ff", color = "#0969da"];
+    keep -> quant;
+  }
+
+  start -> enter -> fresh;
+  fresh -> lower;
+  fresh -> keep;
+}

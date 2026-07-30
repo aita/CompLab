@@ -1,0 +1,119 @@
+{
+  "name": "random",
+  "nodes": [
+    {
+      "id": "r",
+      "type": "random",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "values": {
+          "min": 0,
+          "max": 1
+        }
+      }
+    },
+    {
+      "id": "t",
+      "type": "random",
+      "position": {
+        "x": 0,
+        "y": 240
+      },
+      "data": {
+        "values": {
+          "min": 0,
+          "max": 10
+        }
+      }
+    },
+    {
+      "id": "sum",
+      "type": "binop",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "data": {
+        "op": "add"
+      }
+    },
+    {
+      "id": "sq",
+      "type": "expr",
+      "position": {
+        "x": 300,
+        "y": 240
+      },
+      "data": {
+        "text": "t * t"
+      }
+    },
+    {
+      "id": "all",
+      "type": "binop",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "data": {
+        "op": "add"
+      }
+    },
+    {
+      "id": "out",
+      "type": "out",
+      "position": {
+        "x": 900,
+        "y": 0
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "r",
+      "sourceHandle": "out",
+      "target": "sum",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e2",
+      "source": "r",
+      "sourceHandle": "out",
+      "target": "sum",
+      "targetHandle": "b"
+    },
+    {
+      "id": "e3",
+      "source": "sum",
+      "sourceHandle": "out",
+      "target": "all",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e4",
+      "source": "t",
+      "sourceHandle": "out",
+      "target": "sq",
+      "targetHandle": "t"
+    },
+    {
+      "id": "e5",
+      "source": "sq",
+      "sourceHandle": "out",
+      "target": "all",
+      "targetHandle": "b"
+    },
+    {
+      "id": "e6",
+      "source": "all",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "value"
+    }
+  ]
+}

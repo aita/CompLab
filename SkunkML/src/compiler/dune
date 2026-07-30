@@ -1,0 +1,41 @@
+; The compiler is a library so that a test can drive one pass, and an
+; executable so that a program can be compiled.  It depends on the shared front
+; end and not on the interpreter: the two back ends have nothing to say to each
+; other, and this one starts where closure conversion left off.
+
+(library
+ (name skunkc_lib)
+ (wrapped false)
+ (libraries skunk_front unix)
+ (modules
+  (:standard \ skunkc))
+ (flags
+  (:standard -w +a-4-9-40-41-42-44-45-70 -warn-error -a)))
+
+; The runtime is C, compiled freestanding -- no libc, no start files, and no
+; undefined symbols except the ones the compiler itself emits -- and then carried
+; inside the compiler as a string, so that `skunkc` needs nothing on disk beside
+; itself.  `obj.ml` reads it back and links it.
+
+(rule
+ (targets runtime.o)
+ (deps ../runtime/runtime.c)
+ (action
+  (run cc -c -O1 -nostdlib -ffreestanding -fno-pic -fno-pie -mcmodel=small
+    -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin -o runtime.o
+    ../runtime/runtime.c)))
+
+(rule
+ (targets runtime_obj.ml)
+ (deps runtime.o ../../tools/embed.ml)
+ (action
+  (with-stdout-to
+   runtime_obj.ml
+   (run ocaml ../../tools/embed.ml runtime.o))))
+
+(executable
+ (name skunkc)
+ (modules skunkc)
+ (libraries skunkc_lib)
+ (flags
+  (:standard -w +a-4-9-40-41-42-44-45-70 -warn-error -a)))

@@ -1,0 +1,54 @@
+// The two fates of the copy instruction selection emits for a callee-saved
+// register, and why neither of them needed any code in the allocator.
+// See doc/regalloc.md §6.
+// Render with ./render.sh (needs graphviz).
+digraph calleesaved {
+  rankdir = TB;
+  bgcolor = "transparent";
+  nodesep = 0.55;
+  ranksep = 0.34;
+  node [shape = box, style = "rounded,filled", fillcolor = "#f6f8fa",
+        color = "#57606a", fontcolor = "#1f2328",
+        fontname = "Helvetica", fontsize = 10, margin = "0.16,0.09"];
+  edge [color = "#57606a", fontcolor = "#57606a", fontname = "Helvetica",
+        fontsize = 9];
+
+  // A table, so that the two instructions line up: the labels beside them are
+  // Japanese and Latin mixed, which no amount of spacing will align.
+  emitted [shape = plaintext, style = "",
+           label = <<TABLE BORDER="1" CELLBORDER="0" CELLSPACING="0" CELLPADDING="4"
+                            COLOR="#57606a" BGCOLOR="#ffffff" STYLE="ROUNDED">
+    <TR><TD COLSPAN="2" ALIGN="LEFT">selection.ml が s0..s11 のそれぞれに出すもの</TD></TR>
+    <TR><TD ALIGN="LEFT">入口</TD>
+        <TD ALIGN="LEFT"><FONT FACE="Courier" POINT-SIZE="11">mv v<SUB>i</SUB>, s<SUB>i</SUB></FONT></TD></TR>
+    <TR><TD ALIGN="LEFT">ret の直前</TD>
+        <TD ALIGN="LEFT"><FONT FACE="Courier" POINT-SIZE="11">mv s<SUB>i</SUB>, v<SUB>i</SUB></FONT></TD></TR>
+  </TABLE>>];
+  ask [shape = diamond, fillcolor = "#ffffff", margin = "0.02,0.01",
+       label = "その関数はこのレジスタを\n他のことに使う？"];
+
+  no [label = <<B>使わない</B> — 融合で v<SUB>i</SUB> と s<SUB>i</SUB> が1つになり<BR ALIGN="LEFT"/><FONT FACE="Courier" POINT-SIZE="11">mv s<SUB>i</SUB>, s<SUB>i</SUB></FONT> になって apply_colours が消す<BR ALIGN="LEFT"/>>,
+       fillcolor = "#ddf4ff", color = "#0969da"];
+  yes [label = <<B>使う</B> — v<SUB>i</SUB> は色を取れずスピルされる<BR ALIGN="LEFT"/><FONT FACE="Courier" POINT-SIZE="11">sd s<SUB>i</SUB>, N(sp)</FONT> が入口、<FONT FACE="Courier" POINT-SIZE="11">ld s<SUB>i</SUB>, N(sp)</FONT> が ret 直前<BR ALIGN="LEFT"/>>,
+        fillcolor = "#fff8c5", color = "#9a6700"];
+
+  none [label = "何も出ない。\n葉関数は何も払わない",
+        fillcolor = "#ffffff", color = "#0969da", penwidth = 2];
+  save [label = "これが ABI の求める\n退避と復元そのもの",
+        fillcolor = "#ffffff", color = "#9a6700", penwidth = 2];
+
+  emitted -> ask;
+  ask -> no [label = "  使わない  "];
+  ask -> yes [label = "  使う  "];
+  no -> none;
+  yes -> save;
+
+  note [shape = plaintext, style = "", fillcolor = "transparent",
+        fontcolor = "#57606a", fontsize = 9,
+        label = "5本使う関数はちょうど5本ぶん払う。アロケータの中に\l\
+callee-saved を名指しした規則は1行もない。どちらに転ぶかを\l\
+決めているのは辺1本で、`ret` が s0..s11 を読むために書き戻しの\l\
+mv が最後まで生き、値が残らざるをえなくなる。\l"];
+  { rank = same; none; save; }
+  save -> note [style = dotted, arrowhead = none, color = "#8c959f"];
+}
