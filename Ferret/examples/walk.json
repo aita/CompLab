@@ -1,0 +1,82 @@
+{
+  "name": "Random walk",
+  "nodes": [
+    {
+      "id": "here",
+      "type": "feedback",
+      "position": {
+        "x": 380,
+        "y": 0
+      },
+      "data": {
+        "name": "here",
+        "holds": "number",
+        "start": 0
+      }
+    },
+    {
+      "id": "step",
+      "type": "random",
+      "position": {
+        "x": 380,
+        "y": 240
+      },
+      "data": {
+        "values": {
+          "min": -1,
+          "max": 1
+        }
+      }
+    },
+    {
+      "id": "moved",
+      "type": "binop",
+      "position": {
+        "x": 760,
+        "y": 120
+      },
+      "data": {
+        "op": "add"
+      }
+    },
+    {
+      "id": "out",
+      "type": "out",
+      "position": {
+        "x": 1100,
+        "y": 0
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "here",
+      "sourceHandle": "out",
+      "target": "moved",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e2",
+      "source": "step",
+      "sourceHandle": "out",
+      "target": "moved",
+      "targetHandle": "b"
+    },
+    {
+      "id": "e3",
+      "source": "moved",
+      "sourceHandle": "out",
+      "target": "here",
+      "targetHandle": "value"
+    },
+    {
+      "id": "e4",
+      "source": "here",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "value"
+    }
+  ]
+}

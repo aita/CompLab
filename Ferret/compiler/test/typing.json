@@ -1,0 +1,122 @@
+{
+  "name": "typing",
+  "nodes": [
+    {
+      "id": "i",
+      "type": "feedback",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {
+        "name": "i",
+        "holds": "number",
+        "start": 0
+      }
+    },
+    {
+      "id": "next",
+      "type": "binop",
+      "position": {
+        "x": 300,
+        "y": 240
+      },
+      "data": {
+        "op": "add",
+        "values": {
+          "b": 1
+        }
+      }
+    },
+    {
+      "id": "rem",
+      "type": "binop",
+      "position": {
+        "x": 300,
+        "y": 0
+      },
+      "data": {
+        "op": "mod",
+        "values": {
+          "b": 3
+        }
+      }
+    },
+    {
+      "id": "half",
+      "type": "binop",
+      "position": {
+        "x": 600,
+        "y": 120
+      },
+      "data": {
+        "op": "div",
+        "values": {
+          "b": 2
+        }
+      }
+    },
+    {
+      "id": "show",
+      "type": "log",
+      "position": {
+        "x": 900,
+        "y": 0
+      },
+      "data": {}
+    },
+    {
+      "id": "out",
+      "type": "out",
+      "position": {
+        "x": 900,
+        "y": 240
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "i",
+      "sourceHandle": "out",
+      "target": "next",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e2",
+      "source": "next",
+      "sourceHandle": "out",
+      "target": "i",
+      "targetHandle": "value"
+    },
+    {
+      "id": "e3",
+      "source": "i",
+      "sourceHandle": "out",
+      "target": "rem",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e4",
+      "source": "rem",
+      "sourceHandle": "out",
+      "target": "show",
+      "targetHandle": "value"
+    },
+    {
+      "id": "e5",
+      "source": "i",
+      "sourceHandle": "out",
+      "target": "half",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e6",
+      "source": "half",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "value"
+    }
+  ]
+}

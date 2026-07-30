@@ -1,0 +1,107 @@
+{
+  "name": "formula",
+  "nodes": [
+    {
+      "id": "n",
+      "type": "const",
+      "position": {
+        "x": 0,
+        "y": 160
+      },
+      "data": {
+        "value": 5
+      }
+    },
+    {
+      "id": "size",
+      "type": "expr",
+      "position": {
+        "x": 280,
+        "y": 160
+      },
+      "data": {
+        "text": "min(n * n + 1, 100) / 2"
+      }
+    },
+    {
+      "id": "band",
+      "type": "expr",
+      "position": {
+        "x": 280,
+        "y": 320
+      },
+      "data": {
+        "text": "n > 3 && n < 10"
+      }
+    },
+    {
+      "id": "pick",
+      "type": "select",
+      "position": {
+        "x": 560,
+        "y": 320
+      },
+      "data": {
+        "values": {
+          "a": 1,
+          "b": 0
+        }
+      }
+    },
+    {
+      "id": "say",
+      "type": "log",
+      "position": {
+        "x": 560,
+        "y": 0
+      },
+      "data": {}
+    },
+    {
+      "id": "out",
+      "type": "out",
+      "position": {
+        "x": 840,
+        "y": 0
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "n",
+      "sourceHandle": "out",
+      "target": "size",
+      "targetHandle": "n"
+    },
+    {
+      "id": "e2",
+      "source": "n",
+      "sourceHandle": "out",
+      "target": "band",
+      "targetHandle": "n"
+    },
+    {
+      "id": "e3",
+      "source": "size",
+      "sourceHandle": "out",
+      "target": "say",
+      "targetHandle": "value"
+    },
+    {
+      "id": "e4",
+      "source": "band",
+      "sourceHandle": "out",
+      "target": "pick",
+      "targetHandle": "cond"
+    },
+    {
+      "id": "e5",
+      "source": "pick",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "value"
+    }
+  ]
+}

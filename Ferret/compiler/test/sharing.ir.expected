@@ -1,0 +1,6 @@
+(func main (result f64)
+  (local b0_value int)
+  (local result float)
+  (set b0_value (+ 2 2))
+  (set result (float (+ b0_value b0_value)))
+  (return result))

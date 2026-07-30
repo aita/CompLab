@@ -1,0 +1,39 @@
+# a graph with nothing in it
+  the graph has nothing to work out: there is no Out, Log or Say
+
+# two out nodes
+  b: there can only be one out node
+
+# an unconnected input
+  o: the value input is not connected
+
+# a number where a condition belongs
+  p: the cond input wants a true or false but is given a whole number
+
+# a condition where a number belongs
+  sum: the a input wants a number but is given a true or false
+
+# a cycle with no feedback in it
+  add: this node's value depends on itself
+
+# a flag fed a number
+  f: the value input wants a true or false but is given a whole number
+
+# a number said
+  n: a const node does not make text
+
+# an expression that does not parse
+  f: * needs something before it
+
+# an expression naming something that is not there
+  f: wobble is not one of the functions this understands
+
+# a graph from the control-flow days
+  s: there is no start node in this language
+  e: there is no end node in this language
+  the graph has nothing to work out: there is no Out, Log or Say
+
+# not JSON at all
+  the graph is not valid JSON: Line 1, bytes 12-13:
+Unexpected end of input
+

@@ -1,0 +1,155 @@
+(* Functors.
+
+   There is no separate compilation here and every application is visible, so
+   `F (Arg)` is elaborated: the functor's body is re-resolved with its parameter
+   bound to that argument, giving the application its own copy of the
+   definitions.  This is defunctorization, the same thing MLton does to a whole
+   program.  Functors therefore need no runtime representation, and nothing
+   after name resolution knows they existed.
+
+   The argument is checked against the signature first, with the signature's own
+   `'a` held rigid: a value has to be at least as general as the signature asks
+   for, never less.
+
+   Functions are uncurried, and so are their types: a two-argument function is
+   `int * int -> bool`, not `int -> int -> bool`, which would be a function
+   returning a function. *)
+
+module type Ordered = sig
+  val below : int * int -> bool
+  val name : string
+end in
+
+(* `<=` compiles to one machine comparison, so it fixes the type of what it
+   compares; an ordering in this language is over `int`, not over `'a`. *)
+module Ascending = struct
+  let name = "ascending"
+  let rec below a b = a <= b
+end in
+
+module Descending = struct
+  let name = "descending"
+  let rec below a b = b <= a
+end in
+
+module Sorting (Order : Ordered) = struct
+  let label = Order.name
+
+  let rec insert x l =
+    match l with
+    | [] -> [ x ]
+    | y :: rest -> if Order.below x y then x :: l else y :: insert x rest
+
+  let rec sort l = match l with [] -> [] | x :: rest -> insert x (sort rest)
+
+  let rec sorted l =
+    match l with
+    | [] -> true
+    | _ :: [] -> true
+    | a :: b :: rest -> if Order.below a b then sorted (b :: rest) else false
+end in
+
+module Up = Sorting (Ascending) in
+module Down = Sorting (Descending) in
+
+let rec show l =
+  match l with
+  | [] -> print_newline ()
+  | x :: rest -> (print_int x; print_char 32; show rest)
+in
+let rec flag b = print_int (if b then 1 else 0); print_char 32 in
+
+let numbers = [ 5; 3; 9; 1; 7 ] in
+print_string Up.label; print_char 32; print_string Down.label; print_newline ();
+show (Up.sort numbers);
+show (Down.sort numbers);
+flag (Up.sorted (Up.sort numbers));
+flag (Down.sorted (Up.sort numbers));
+flag (Down.sorted (Down.sort numbers));
+print_newline ();
+
+(* An argument written on the spot. *)
+module Reversed = Sorting (struct
+  let name = "reversed"
+  let rec below a b = b <= a
+end) in
+show (Reversed.sort numbers);
+
+(* A signature that really is polymorphic.  The argument's `wrap` has to work
+   for every type -- `let rec wrap x = x + 0` would be rejected here -- and the
+   body may then use it at more than one. *)
+module type Wrapper = sig
+  val wrap : 'a -> 'a list
+end in
+
+module Singleton = struct
+  let rec wrap x = [ x ]
+end in
+
+module Pairing (W : Wrapper) = struct
+  let rec two x y = (W.wrap x, W.wrap y)
+end in
+
+module P = Pairing (Singleton) in
+let (texts, more_numbers) = P.two "text" 7 in
+let rec show_strings l =
+  match l with
+  | [] -> print_newline ()
+  | s :: rest -> (print_string s; print_char 32; show_strings rest)
+in
+show_strings texts;
+show more_numbers;
+
+(* An abstract type.  The signature says `type t` without saying what it is, so
+   outside the module `Counter.t` is a type with no constructors: it can be
+   passed around and handed back, and nothing else.  Every user type here is
+   nominal, so making one abstract is exactly a matter of not exporting its
+   constructors -- there is no type equation to hide. *)
+module Counter : sig
+  type t
+  val start : t
+  val bump : t -> t
+  val value : t -> int
+end = struct
+  type t = Count of int
+  let start = Count 0
+  let rec bump c = match c with Count n -> Count (n + 1)
+  let rec value c = match c with Count n -> n
+end in
+print_int (Counter.value (Counter.bump (Counter.bump Counter.start)));
+print_newline ();
+
+(* A functor over an abstract type: one body, two representations.  Inside
+   `Fold`, `E.t` has no constructors, so the body cannot depend on how either
+   argument represents its values. *)
+module type Element = sig
+  type t
+  val zero : t
+  val combine : t * t -> t
+  val render : t -> string
+end in
+
+module Counting = struct
+  type t = Total of int
+  let zero = Total 0
+  let rec combine a b = match (a, b) with Total x, Total y -> Total (x + y)
+  let rec render v = match v with Total x -> "total " ^ (if x = 0 then "0" else "n")
+end in
+
+module Joining = struct
+  type t = Text of string
+  let zero = Text ""
+  let rec combine a b = match (a, b) with Text x, Text y -> Text (x ^ y)
+  let rec render v = match v with Text s -> s
+end in
+
+module Fold (E : Element) = struct
+  let rec total l = match l with [] -> E.zero | x :: rest -> E.combine x (total rest)
+  let rec show l = E.render (total l)
+end in
+
+module Numbers = Fold (Counting) in
+module Strings = Fold (Joining) in
+print_string (Numbers.show [ Counting.Total 1; Counting.Total 2 ]); print_char 32;
+print_string (Strings.show [ Joining.Text "ab"; Joining.Text "cd" ]);
+print_newline ()

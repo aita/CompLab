@@ -1,0 +1,73 @@
+{
+  "name": "time",
+  "nodes": [
+    {
+      "id": "t",
+      "type": "time",
+      "position": {
+        "x": 0,
+        "y": 0
+      },
+      "data": {}
+    },
+    {
+      "id": "drift",
+      "type": "binop",
+      "position": {
+        "x": 300,
+        "y": 120
+      },
+      "data": {
+        "op": "sub"
+      }
+    },
+    {
+      "id": "show",
+      "type": "log",
+      "position": {
+        "x": 600,
+        "y": 120
+      },
+      "data": {}
+    },
+    {
+      "id": "out",
+      "type": "out",
+      "position": {
+        "x": 600,
+        "y": 0
+      },
+      "data": {}
+    }
+  ],
+  "edges": [
+    {
+      "id": "e1",
+      "source": "t",
+      "sourceHandle": "out",
+      "target": "drift",
+      "targetHandle": "a"
+    },
+    {
+      "id": "e2",
+      "source": "t",
+      "sourceHandle": "out",
+      "target": "drift",
+      "targetHandle": "b"
+    },
+    {
+      "id": "e3",
+      "source": "drift",
+      "sourceHandle": "out",
+      "target": "show",
+      "targetHandle": "value"
+    },
+    {
+      "id": "e4",
+      "source": "t",
+      "sourceHandle": "out",
+      "target": "out",
+      "targetHandle": "value"
+    }
+  ]
+}

@@ -1,0 +1,186 @@
+(executables
+ (names errors describe)
+ (modules errors describe)
+ (libraries ferret yojson))
+
+; Each fixture is dumped as IR and compiled to a module; the IR pins down what
+; a cook does, and running the module is what checks it means it.
+
+(rule
+ (targets sharing.ir sharing.wasm)
+ (deps sharing.json)
+ (action
+  (progn
+   (with-stdout-to
+    sharing.ir
+    (run ../bin/ferretc.exe --emit ir sharing.json))
+   (run ../bin/ferretc.exe sharing.json -o sharing.wasm))))
+
+(rule
+ (targets random.ir random.wasm)
+ (deps random.json)
+ (action
+  (progn
+   (with-stdout-to
+    random.ir
+    (run ../bin/ferretc.exe --emit ir random.json))
+   (run ../bin/ferretc.exe random.json -o random.wasm))))
+
+(rule
+ (targets typing.ir typing.wat typing.wasm)
+ (deps typing.json)
+ (action
+  (progn
+   (with-stdout-to
+    typing.ir
+    (run ../bin/ferretc.exe --emit ir typing.json))
+   (with-stdout-to
+    typing.wat
+    (run ../bin/ferretc.exe --emit wat typing.json))
+   (run ../bin/ferretc.exe typing.json -o typing.wasm))))
+
+(rule
+ (targets breakpoints.ir breakpoints.wasm)
+ (deps breakpoints.json)
+ (action
+  (progn
+   (with-stdout-to
+    breakpoints.ir
+    (run ../bin/ferretc.exe --emit ir breakpoints.json))
+   (run ../bin/ferretc.exe breakpoints.json -o breakpoints.wasm))))
+
+(rule
+ (targets formula.ir formula.wasm)
+ (deps formula.json)
+ (action
+  (progn
+   (with-stdout-to
+    formula.ir
+    (run ../bin/ferretc.exe --emit ir formula.json))
+   (run ../bin/ferretc.exe formula.json -o formula.wasm))))
+
+(rule
+ (targets time.ir time.wasm)
+ (deps time.json)
+ (action
+  (progn
+   (with-stdout-to
+    time.ir
+    (run ../bin/ferretc.exe --emit ir time.json))
+   (run ../bin/ferretc.exe time.json -o time.wasm))))
+
+(rule
+ (targets count.ir count.wasm)
+ (deps ../../examples/count.json)
+ (action
+  (progn
+   (with-stdout-to
+    count.ir
+    (run ../bin/ferretc.exe --emit ir ../../examples/count.json))
+   (run ../bin/ferretc.exe ../../examples/count.json -o count.wasm))))
+
+(rule
+ (targets wave.ir wave.wasm)
+ (deps ../../examples/wave.json)
+ (action
+  (progn
+   (with-stdout-to
+    wave.ir
+    (run ../bin/ferretc.exe --emit ir ../../examples/wave.json))
+   (run ../bin/ferretc.exe ../../examples/wave.json -o wave.wasm))))
+
+(rule
+ (targets blink.ir blink.wasm)
+ (deps ../../examples/blink.json)
+ (action
+  (progn
+   (with-stdout-to
+    blink.ir
+    (run ../bin/ferretc.exe --emit ir ../../examples/blink.json))
+   (run ../bin/ferretc.exe ../../examples/blink.json -o blink.wasm))))
+
+(rule
+ (targets bounce.ir bounce.wasm)
+ (deps ../../examples/bounce.json)
+ (action
+  (progn
+   (with-stdout-to
+    bounce.ir
+    (run ../bin/ferretc.exe --emit ir ../../examples/bounce.json))
+   (run ../bin/ferretc.exe ../../examples/bounce.json -o bounce.wasm))))
+
+(rule
+ (targets pi.wasm)
+ (deps ../../examples/pi.json)
+ (action
+  (run ../bin/ferretc.exe ../../examples/pi.json -o pi.wasm)))
+
+(rule
+ (targets walk.wasm)
+ (deps ../../examples/walk.json)
+ (action
+  (run ../bin/ferretc.exe ../../examples/walk.json -o walk.wasm)))
+
+; The node catalogue the editor draws from: what the palette offers, what
+; ports each kind has, and what the inspector puts in its form.
+(rule
+ (target spec.json)
+ (action
+  (with-stdout-to
+   spec.json
+   (run ../bin/ferretc.exe --emit spec))))
+
+(rule
+ (target describe.out)
+ (action
+  (with-stdout-to
+   describe.out
+   (run ./describe.exe))))
+
+(rule
+ (target errors.out)
+ (action
+  (with-stdout-to
+   errors.out
+   (run ./errors.exe))))
+
+(rule
+ (alias runtest)
+ (action
+  (progn
+   (diff sharing.ir.expected sharing.ir)
+   (diff random.ir.expected random.ir)
+   (diff typing.ir.expected typing.ir)
+   (diff typing.wat.expected typing.wat)
+   (diff breakpoints.ir.expected breakpoints.ir)
+   (diff formula.ir.expected formula.ir)
+   (diff time.ir.expected time.ir)
+   (diff count.ir.expected count.ir)
+   (diff wave.ir.expected wave.ir)
+   (diff blink.ir.expected blink.ir)
+   (diff bounce.ir.expected bounce.ir)
+   (diff spec.json.expected spec.json)
+   (diff describe.expected describe.out)
+   (diff errors.expected errors.out))))
+
+; The modules are only really checked by running them, which needs a
+; WebAssembly engine; node is the one every machine with the editor already
+; has.
+(rule
+ (alias runtest)
+ (deps
+  run_wasm.mjs
+  sharing.wasm
+  random.wasm
+  typing.wasm
+  breakpoints.wasm
+  formula.wasm
+  time.wasm
+  count.wasm
+  wave.wasm
+  blink.wasm
+  bounce.wasm
+  pi.wasm
+  walk.wasm)
+ (action
+  (run node run_wasm.mjs)))
