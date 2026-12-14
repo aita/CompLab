@@ -189,7 +189,7 @@ class Selector:
         ins = "sltu" if unsigned else "slt"
         target = d if op in (Op.LT, Op.LTU) else self.tmp()
         if isinstance(b, Imm) and fits12(b.value):
-            self.op(f"{ins}i `d0, `s0, {b.value}", [target], [self.reg(a)])
+            self.op(f"{'sltiu' if unsigned else 'slti'} `d0, `s0, {b.value}", [target], [self.reg(a)])
         else:
             self.op(f"{ins} `d0, `s0, `s1", [target], [self.reg(a), self.reg(b)])
         if target != d:                                   # GE: not LT

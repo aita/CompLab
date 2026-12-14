@@ -61,6 +61,29 @@ The rewriting of ``F``, for each promotable slot ``s`` with its temp ``v``:
 
 Nothing is needed at the exits: the frame dies. A slot that no other
 routine names and that needs no store or load any more leaves the frame.
+
+In a nested routine ``G`` (``Promotion.rewrite_outer``), after the above:
+
+  * every base temp gets a *key*, the link slots followed from ``G``'s
+    static link to reach it (``()`` for the link itself, which must have no
+    other definition; ``k + (l,)`` for a single-definition ``load8 [A]``
+    with ``A := frameaddr B slot l``, ``B`` keyed ``k``, and ``l`` *stable*:
+    promotable and stored through a base by no routine, so only its owner's
+    running activation writes it, never the suspended one whose frame ``G``
+    reads — lowering stores a link slot once, in its owner's entry block);
+  * the keyed chains are computed once, at the entry, and the chain loads
+    become copies;
+  * a promotable slot of another routine whose every ``FrameAddr`` in ``G``
+    has a base with one same key (and that is not itself a chain step) gets
+    a temp ``v``: a must analysis of "v holds the value" (empty at the
+    entry; a load, a store or a reload makes it hold; a call that may write
+    the slot ends it) puts ``v := load [s]`` before a use only where ``v``
+    does not hold it, and at the end of the blocks outside a loop that jump
+    into it when the loop uses or assigns the slot and calls nothing that
+    may write it; ``store [s] := v`` goes before a call that may read or
+    write the slot, before ``ret`` (if ``G`` assigns it) and at the end of a
+    block where ``v`` holds the value but a successor's entry does not, and
+    the same "v changed" analysis as above drops the stores not needed.
 """
 
 from __future__ import annotations

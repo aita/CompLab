@@ -99,7 +99,7 @@ def compare (d : Temp) (op0 : Op) (a0 b0 : Operand) : M Unit := do
   | .imm v =>
     if fits12 v then
       let ra ← reg a
-      op s!"{ins}i `d0, `s0, {v}" [target] [ra]
+      op s!"{if unsigned then "sltiu" else "slti"} `d0, `s0, {v}" [target] [ra]
     else
       let ra ← reg a
       let rb ← reg b
