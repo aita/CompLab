@@ -12,7 +12,7 @@ if [ $# -eq 0 ]; then
 fi
 (cd "$ROOT" && dune build ./test/back/backc.exe)
 BACKC="$ROOT/_build/default/test/back/backc.exe"
-OUT=$(mktemp -d)
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/sable-compare.XXXXXX")
 ok=0; bad=0
 for DIR in "$@"; do for json in "$DIR"/*.json; do
   name=$(basename "$json" .json)

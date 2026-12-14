@@ -1,0 +1,11 @@
+unqualified: beta 5 202
+Alpha: alpha 3 101 1
+Beta:  beta 5 202 2
+program Count: 7
+unqualified: beta 5 232
+Alpha: alpha 3 400 300
+Beta:  beta 5 232 32
+program Count: 7
+record Alpha: 42 5
+sizes has 5 elements
+Ord(Hi) = 2, Ord(Alpha.Mid) = 1

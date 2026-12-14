@@ -1,0 +1,202 @@
+"""Iterated register coalescing on random machine code.
+
+The random code is in the shape instruction selection gives the allocator:
+virtual temps, machine registers where the calling convention puts them,
+moves, calls that clobber the caller-saved registers, forward branches and
+one counted loop. Properties, at K = 25, 16 and 9:
+
+* the colouring is valid: the certificate passes the Python checks of
+  tests/certcheck.py and the Lean checker (two temps that interfere never
+  share a register; liveness is a post-fixpoint; every temp is coloured);
+* the allocated code computes the same thing: an interpreter of this little
+  instruction set runs the code before allocation (temps as unbounded
+  registers) and after (registers, and spill slots in memory) and sees the
+  same calls with the same arguments and the same result;
+* it terminates, also at K = 9 with far more live temps than registers.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from sable import assem as R
+from sable import quad as Q
+from sable.assem import Instr, LabelI, MoveI, Oper
+from sable.regalloc import allocate, apply_colour
+from tests.certcheck import check_regalloc
+from tests.props import examples
+from tests.props.certs import check_lean
+
+OPS = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
+       "xor": lambda a, b: a ^ b, "and": lambda a, b: a & b, "or": lambda a, b: a | b,
+       "slt": lambda a, b: int(a < b)}
+MASK = (1 << 64) - 1
+
+
+def s64(v: int) -> int:
+    v &= MASK
+    return v - (1 << 64) if v >> 63 else v
+
+
+@st.composite
+def programs(draw: st.DrawFn) -> list[Instr]:
+    """A function of 4 parameters (a0..a3) returning a0."""
+    nv = draw(st.integers(1, 30))
+    temps = list(range(100, 100 + nv))
+    code: list[Instr] = [LabelI("f:", "f")]
+    params = [200, 201, 202, 203]
+    for p, a in zip(params, R.ARGS):
+        code.append(MoveI("mv `d0, `s0", p, a))
+    for t in temps:                    # every temp defined before any branch: no use is undefined
+        if draw(st.booleans()):
+            code.append(Oper(f"li `d0, {draw(st.integers(-9, 9))}", [t], []))
+        else:
+            code.append(MoveI("mv `d0, `s0", t, draw(st.sampled_from(params))))
+    pool = temps + params
+    labels = 0
+    pending: list[tuple[int, str]] = []          # (instructions to go, label) of forward branches
+    loop = draw(st.booleans())
+    counter = 300
+    if loop:
+        code.append(Oper(f"li `d0, {draw(st.integers(1, 3))}", [counter], []))
+        code.append(LabelI(".Ltop:", ".Ltop"))
+    n = draw(st.integers(1, 40))
+    for k in range(n):
+        while pending and pending[0][0] <= k:
+            code.append(LabelI(pending[0][1] + ":", pending.pop(0)[1]))
+        c = draw(st.integers(0, 9))
+        d, a, b = draw(st.sampled_from(pool)), draw(st.sampled_from(pool)), draw(st.sampled_from(pool))
+        if c <= 3:
+            code.append(Oper(f"{draw(st.sampled_from(sorted(OPS)))} `d0, `s0, `s1", [d], [a, b]))
+        elif c == 4:
+            code.append(Oper(f"addi `d0, `s0, {draw(st.integers(-5, 5))}", [d], [a]))
+        elif c <= 6:
+            code.append(MoveI("mv `d0, `s0", d, a))
+        elif c == 7:
+            nargs = draw(st.integers(0, 3))
+            for i in range(nargs):
+                code.append(MoveI("mv `d0, `s0", R.ARGS[i], draw(st.sampled_from(pool))))
+            code.append(Oper("call g", list(R.CALLER), R.ARGS[:nargs]))
+            code.append(MoveI("mv `d0, `s0", d, R.ARGS[0]))
+        else:
+            labels += 1
+            lab, nxt = f".Lf{labels}", f".Ln{labels}"
+            code.append(Oper(f"blt `s0, `s1, {lab}", [], [a, b], [lab, nxt]))
+            code.append(LabelI(nxt + ":", nxt))
+            pending.append((draw(st.integers(k + 1, n)), lab))
+            pending.sort()
+    for _, lab in pending:
+        code.append(LabelI(lab + ":", lab))
+    if loop:
+        code.append(Oper("addi `d0, `s0, -1", [counter], [counter]))
+        code.append(Oper("blt `s0, `s1, .Ltop", [], [R.ZERO, counter], [".Ltop", ".Lout"]))
+        code.append(LabelI(".Lout:", ".Lout"))
+    code.append(MoveI("mv `d0, `s0", R.ARGS[0], draw(st.sampled_from(pool))))
+    code.append(Oper("ret", [], [R.ARGS[0]], []))
+    return code
+
+
+def interpret(code: list[Instr], colour: dict[int, int] | None) -> tuple[list[tuple[int, ...]], int]:
+    """Run the code; with ``colour``, on machine registers (and spill slots)."""
+    if colour is not None:
+        code = apply_colour(code, colour)
+    where = {i.label: k for k, i in enumerate(code) if isinstance(i, LabelI)}
+    reg: dict[int, int] = {r: 1000 + r for r in range(32)}       # junk in every register
+    reg[R.ZERO] = 0
+    for k, a in enumerate(R.ARGS[:4]):
+        reg[a] = 7 * k - 5
+    mem: dict[int, int] = {}
+    calls: list[tuple[int, ...]] = []
+
+    def get(t: int) -> int:
+        return reg.get(t, 0)
+
+    pc, steps = 0, 0
+    while True:
+        steps += 1
+        assert steps < 100_000
+        i = code[pc]
+        pc += 1
+        if isinstance(i, LabelI):
+            continue
+        if isinstance(i, MoveI):
+            reg[i.dst] = get(i.src)
+            continue
+        op = i.asm.split()[0]
+        s = [get(t) for t in i.src]
+        if op in OPS:
+            reg[i.dst[0]] = s64(OPS[op](s[0], s[1]))
+        elif op == "addi":
+            reg[i.dst[0]] = s64(s[0] + int(i.asm.split()[-1]))
+        elif op == "li":
+            reg[i.dst[0]] = int(i.asm.split()[-1])
+        elif op == "ld":
+            assert i.slot is not None
+            reg[i.dst[0]] = mem[i.slot]
+        elif op == "sd":
+            assert i.slot is not None
+            mem[i.slot] = s[0]
+        elif op == "call":
+            calls.append(tuple(s))
+            for r in R.CALLER:
+                reg[r] = 5000 + r + len(calls)                     # clobbered
+            reg[R.ARGS[0]] = s64(sum((k + 3) * v for k, v in enumerate(s)) + 1)
+        elif op == "blt":
+            pc = where[i.jumps[0]] if s[0] < s[1] else where[i.jumps[1]]   # type: ignore[index]
+        elif op == "ret":
+            return calls, s[0]
+        else:
+            raise AssertionError(i.asm)
+
+
+def dummy() -> Q.Function:
+    return Q.Function("f", [], None, 0, {}, {}, 1000, 0)
+
+
+def run_allocator(code: list[Instr], k: int) -> Any:
+    res = allocate(dummy(), list(code), k, snapshots=False)
+    check_regalloc(res.cert)
+    return res
+
+
+@settings(max_examples=examples(150))
+@given(programs(), st.sampled_from([25, 16, 9]))
+def test_colouring_is_valid_and_keeps_meaning(code: list[Instr], k: int) -> None:
+    want = interpret(code, None)
+    res = run_allocator(code, k)
+    assert all(r in R.colours(k) for r in res.colour.values())
+    assert interpret(res.code, res.colour) == want, "\n".join(R.format_instr(i, res.colour) for i in res.code)
+
+
+@settings(max_examples=examples(20))
+@given(programs())
+def test_lean_accepts_the_colouring(code: list[Instr]) -> None:
+    for k in (25, 9):
+        res = run_allocator(code, k)
+        failed = check_lean({"version": 1, "functions": [{"name": "f", "regalloc": res.cert}]})
+        assert failed is None, failed
+
+
+@settings(max_examples=examples(30))
+@given(st.integers(20, 60), st.randoms(use_true_random=False))
+def test_k9_terminates_under_pressure(n: int, rnd: Any) -> None:
+    """n temps all live at once, then summed pairwise: far more than 9 registers."""
+    temps = list(range(100, 100 + n))
+    code: list[Instr] = [LabelI("f:", "f")]
+    code += [Oper(f"li `d0, {k}", [t], []) for k, t in enumerate(temps)]
+    order = list(temps)
+    rnd.shuffle(order)
+    acc = 500
+    code.append(Oper("li `d0, 0", [acc], []))
+    for t in order:
+        code.append(Oper("add `d0, `s0, `s1", [acc], [acc, t]))
+        if rnd.random() < 0.2:
+            code.append(Oper("call g", list(R.CALLER), []))
+    code.append(MoveI("mv `d0, `s0", R.ARGS[0], acc))
+    code.append(Oper("ret", [], [R.ARGS[0]], []))
+    res = run_allocator(code, 9)
+    assert res.rounds <= 20
+    assert interpret(res.code, res.colour)[1] == n * (n - 1) // 2

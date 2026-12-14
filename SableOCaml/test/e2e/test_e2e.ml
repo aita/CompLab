@@ -126,10 +126,12 @@ let example_job ~dir ~name ~expect (cname, opts, dynamic) =
   in
   { name = Printf.sprintf "%s/%s [%s]" (Filename.basename dir) name cname; work }
 
-let programs_in dir =
+(* the programs of [dir]: those with an expected output in [outs] *)
+let programs_in ?outs dir =
+  let outs = Option.value outs ~default:dir in
   if not (Sys.file_exists dir) then []
   else
-    Sys.readdir dir |> Array.to_list |> List.sort compare
+    Sys.readdir outs |> Array.to_list |> List.sort compare
     |> List.filter_map (fun f ->
         if Filename.check_suffix f ".out" then Some (Filename.chop_suffix f ".out") else None)
     |> List.filter (fun n -> Sys.file_exists (Filename.concat dir (n ^ ".pas")))
@@ -203,15 +205,17 @@ let () =
   let wanted name = match only with None -> true | Some o ->
       let n = String.length o in
       let rec go i = i + n <= String.length name && (String.sub name i n = o || go (i + 1)) in go 0 in
-  let set dir cfgs =
+  let set ?outs dir cfgs =
+    let outs = Option.value outs ~default:dir in
     List.concat_map (fun name ->
-        let expect = expected dir name in
-        List.map (example_job ~dir ~name ~expect) cfgs) (programs_in dir) in
+        let expect = expected outs name in
+        List.map (example_job ~dir ~name ~expect) cfgs) (programs_in ~outs dir) in
   let units = Filename.concat !examples "units" in
   let jobs =
     set !examples configs
     @ set units configs
-    @ set (Filename.concat units "flat") (List.filter (fun (n, _, _) -> n = "O" || n = "interp") configs)
+    (* the same programs written into one file each print the same *)
+    @ set ~outs:units (Filename.concat units "flat") (List.filter (fun (n, _, _) -> n = "O" || n = "interp" || n = "dyn-O") configs)
     @ [ rebuild_job ] @ (if have readelf then [ readelf_job ] else []) in
   let jobs = List.filter (fun j -> wanted j.name) jobs in
   let ncpu = try int_of_string (String.trim (let o, _, _ = run "nproc" in o)) with _ -> 2 in
