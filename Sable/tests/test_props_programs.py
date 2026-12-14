@@ -113,3 +113,12 @@ def test_parser_round_trip_examples(name: str) -> None:
     a = parse((EX / f"{name}.pas").read_text())
     s = show(a)
     assert same(a, parse(s))
+
+
+@pytest.mark.xfail(strict=True, raises=LinkError,
+                   reason="select() decides on long branches before allocation (naive-long-branch)")
+def test_far_branch_with_own_linker() -> None:
+    # tests/test_examples.py links with GNU ld, which relaxes the branch; our own
+    # linker does not, so this is where examples/farbranch.pas shows the bug.
+    _, m = front((EX / "farbranch.pas").read_text())
+    link_own(compile_module(m, CONFIGS["O0-naive"]).program)

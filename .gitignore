@@ -29,6 +29,7 @@ htmlcov/
 
 # Rust
 target/
+!Sable/sable/target/
 
 # OCaml
 _build/

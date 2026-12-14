@@ -634,7 +634,7 @@ class Printer:
     def __init__(self, hoist: bool) -> None:
         self.hoist = hoist
         self.hoisted_vars: list[tuple[str, Lit]] = []
-        self.names: dict[tuple[str, int], str] = {}
+        self.names: dict[tuple[str, str], str] = {}
 
     def at(self, e: Expr, level: int) -> str:
         """``e`` printed where an expression of precedence ``level`` is wanted."""
@@ -642,7 +642,7 @@ class Printer:
         return s if k >= level else f"({s})"
 
     def hoisted(self, lit: Lit) -> str:
-        key = (lit.ty.kind, lit.value)
+        key = (lit.ty.decl(), lit.text())  # te1m0 and te2m0 are both 0
         if key not in self.names:
             self.names[key] = f"k{len(self.names) + 1}"
             self.hoisted_vars.append((self.names[key], lit))
