@@ -155,10 +155,41 @@ let number64 s : int64 * bool =
   if Int64.compare !v 0L < 0 || Int64.compare !v 0x1FFF_FFFF_FFFF_FFFFL > 0 then exact := false;
   ((if neg then Int64.neg !v else !v), !exact)
 
+(* Python's str(int(s, 0)) of a number literal of any size *)
+let big_decimal s =
+  let s = strip s in
+  let neg = s.[0] = '-' in
+  let i = if s.[0] = '+' || s.[0] = '-' then 1 else 0 in
+  let hex = String.length s - i > 2 && s.[i + 1] = 'x' in
+  let base = if hex then 16 else 10 in
+  let limbs = ref [] in          (* little-endian, base 10^4 *)
+  String.iteri (fun k c ->
+      if k >= (if hex then i + 2 else i) then begin
+        let d = if is_digit c then Char.code c - 48 else Char.code (Char.lowercase_ascii c) - 87 in
+        let carry = ref d in
+        limbs := List.map (fun l -> let x = l * base + !carry in carry := x / 10000; x mod 10000) !limbs;
+        while !carry > 0 do limbs := !limbs @ [ !carry mod 10000 ]; carry := !carry / 10000 done
+      end) s;
+  match List.rev !limbs with
+  | [] -> "0"
+  | top :: rest -> (if neg then "-" else "") ^ string_of_int top ^ String.concat "" (List.map (Printf.sprintf "%04d") rest)
+
+(* A number that does not fit is clamped; Isa's messages print it as Python would. *)
 let number s : int =
   let v, exact = number64 s in
   if exact then Int64.to_int v
-  else if String.length (strip s) > 0 && (strip s).[0] = '-' then min_int else max_int
+  else begin
+    let c = if String.length (strip s) > 0 && (strip s).[0] = '-' then min_int else max_int in
+    Isa.big_shown := Some (c, big_decimal s);
+    c
+  end
+
+(* Limits that keep absurd directives from exhausting memory (as Python's
+   assembler.py): .p2align up to 2^16, .zero up to 1 TiB in .bss (only a
+   size) and 256 MiB elsewhere (bytes). *)
+let max_p2align = 16
+let max_bss = 1 lsl 40
+let max_zero = 1 lsl 28
 
 type line = { no : int; lsec : int; loff : int; op : string; args : string array }
 
@@ -198,12 +229,13 @@ let encode (ln : line) (relocs : reloc list ref) : int list =
   let reloc kind sym rd =
     relocs := { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: !relocs in
   match List.assoc_opt op Isa.r_ops with
-  | Some (o, f3, f7) -> [ Isa.r_type o f3 f7 (reg a.(0)) (reg a.(1)) (reg a.(2)) ]
+  | Some (o, f3, f7) -> let r0 = reg a.(0) in let r1 = reg a.(1) in [ Isa.r_type o f3 f7 r0 r1 (reg a.(2)) ]
   | None ->
   match List.assoc_opt op Isa.i_ops with
-  | Some (o, f3) -> [ Isa.i_type o f3 (reg a.(0)) (reg a.(1)) (number a.(2)) ]
+  | Some (o, f3) -> let r0 = reg a.(0) in let r1 = reg a.(1) in [ Isa.i_type o f3 r0 r1 (number a.(2)) ]
   | None ->
-  if List.mem_assoc op Isa.shifts then [ Isa.shift op (reg a.(0)) (reg a.(1)) (number a.(2)) ]
+  if List.mem_assoc op Isa.shifts then
+    let r0 = reg a.(0) in let r1 = reg a.(1) in [ Isa.shift op r0 r1 (number a.(2)) ]
   else match List.assoc_opt op Isa.loads with
   | Some f3 -> let off, base = mem a.(1) in [ Isa.i_type 0x03 f3 (reg a.(0)) base off ]
   | None ->
@@ -214,20 +246,20 @@ let encode (ln : line) (relocs : reloc list ref) : int list =
   then begin
     let op, r1, r2, target =
       match List.assoc_opt op swapped, List.assoc_opt op zero_branch with
-      | Some op', _ -> (op', reg a.(1), reg a.(0), a.(2))
+      | Some op', _ -> let r1 = reg a.(1) in let r2 = reg a.(0) in (op', r1, r2, a.(2))
       | None, Some (op', swap) ->
           let r1, r2 = if swap then (0, reg a.(0)) else (reg a.(0), 0) in
           (op', r1, r2, a.(1))
-      | None, None -> (op, reg a.(0), reg a.(1), a.(2))
+      | None, None -> let r1 = reg a.(0) in let r2 = reg a.(1) in (op, r1, r2, a.(2))
     in
     reloc BRANCH target 0;
     [ Isa.b_type 0x63 (List.assoc op Isa.branches) r1 r2 0 ]
   end else
     match op with
-    | "lui" -> [ Isa.u_type 0x37 (reg a.(0)) (number a.(1)) ]
-    | "auipc" -> [ Isa.u_type 0x17 (reg a.(0)) (number a.(1)) ]
+    | "lui" -> let r0 = reg a.(0) in [ Isa.u_type 0x37 r0 (number a.(1)) ]
+    | "auipc" -> let r0 = reg a.(0) in [ Isa.u_type 0x17 r0 (number a.(1)) ]
     | "jal" ->
-        let rd, target = if Array.length a = 1 then (1, a.(0)) else (reg a.(0), a.(1)) in
+        let rd, target = if Array.length a = 1 then (1, a.(0)) else let r = reg a.(0) in (r, a.(1)) in
         reloc JAL target 0;
         [ Isa.j_type 0x6F rd 0 ]
     | "jalr" ->
@@ -236,14 +268,14 @@ let encode (ln : line) (relocs : reloc list ref) : int list =
     | "ecall" -> [ 0x00000073 ]
     | "ebreak" -> [ 0x00100073 ]
     | "nop" -> [ Isa.i_type 0x13 0 0 0 0 ]
-    | "li" -> Isa.li_sequence (reg a.(0)) (fst (number64 a.(1)))
-    | "mv" -> [ Isa.i_type 0x13 0 (reg a.(0)) (reg a.(1)) 0 ]
-    | "not" -> [ Isa.i_type 0x13 4 (reg a.(0)) (reg a.(1)) (-1) ]
-    | "neg" -> [ Isa.r_type 0x33 0 0x20 (reg a.(0)) 0 (reg a.(1)) ]
-    | "seqz" -> [ Isa.i_type 0x13 3 (reg a.(0)) (reg a.(1)) 1 ]
-    | "snez" -> [ Isa.r_type 0x33 3 0 (reg a.(0)) 0 (reg a.(1)) ]
-    | "sltz" -> [ Isa.r_type 0x33 2 0 (reg a.(0)) (reg a.(1)) 0 ]
-    | "sgtz" -> [ Isa.r_type 0x33 2 0 (reg a.(0)) 0 (reg a.(1)) ]
+    | "li" -> let r0 = reg a.(0) in Isa.li_sequence r0 (fst (number64 a.(1)))
+    | "mv" -> let r0 = reg a.(0) in [ Isa.i_type 0x13 0 r0 (reg a.(1)) 0 ]
+    | "not" -> let r0 = reg a.(0) in [ Isa.i_type 0x13 4 r0 (reg a.(1)) (-1) ]
+    | "neg" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 0 0x20 r0 0 (reg a.(1)) ]
+    | "seqz" -> let r0 = reg a.(0) in [ Isa.i_type 0x13 3 r0 (reg a.(1)) 1 ]
+    | "snez" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 3 0 r0 0 (reg a.(1)) ]
+    | "sltz" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 2 0 r0 (reg a.(1)) 0 ]
+    | "sgtz" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 2 0 r0 0 (reg a.(1)) ]
     | "j" -> reloc JAL a.(0) 0; [ Isa.j_type 0x6F 0 0 ]
     | "ret" -> [ Isa.i_type 0x67 0 0 1 0 ]
     | "la" | "lla" ->
@@ -278,13 +310,22 @@ let is_numeric_ref a =
   n >= 2 && (a.[n - 1] = 'f' || a.[n - 1] = 'b')
   && String.for_all is_digit (String.sub a 0 (n - 1))
 
+(* Python's str.splitlines: lines end at \n, \r, \r\n, \v, \f, \x1c-\x1e,
+   U+0085, U+2028 and U+2029 (UTF-8); no empty line after the last end. *)
 let split_lines text =
-  let ls = String.split_on_char '\n' text in
-  let ls = List.map (fun l ->
-      let n = String.length l in
-      if n > 0 && l.[n - 1] = '\r' then String.sub l 0 (n - 1) else l) ls in
-  (* splitlines drops the empty string after a final newline *)
-  match List.rev ls with "" :: rest -> List.rev rest | _ -> ls
+  let n = String.length text in
+  let lines = ref [] and start = ref 0 and i = ref 0 in
+  let cut len = lines := String.sub text !start (!i - !start) :: !lines; i := !i + len; start := !i in
+  while !i < n do
+    match text.[!i] with
+    | '\r' when !i + 1 < n && text.[!i + 1] = '\n' -> cut 2
+    | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' -> cut 1
+    | '\xc2' when !i + 1 < n && text.[!i + 1] = '\x85' -> cut 2
+    | '\xe2' when !i + 2 < n && text.[!i + 1] = '\x80' && (text.[!i + 2] = '\xa8' || text.[!i + 2] = '\xa9') -> cut 3
+    | _ -> incr i
+  done;
+  if !start < n then lines := String.sub text !start (n - !start) :: !lines;
+  List.rev !lines
 
 let assemble (src : string) : obj =
   let bufs = Array.init 4 (fun _ -> Buffer.create 256) in
@@ -344,6 +385,9 @@ let assemble (src : string) : obj =
               List.iter (fun g -> if not (List.mem g !globals) then globals := !globals @ [ g ]) args
           | ".p2align" | ".align" | ".balign" ->
               let a = number (arg 0) in
+              if not (if op = ".balign" then a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
+                      else a >= 0 && a <= max_p2align) then
+                invalid_arg (Printf.sprintf "bad alignment: %s (a power of two up to %d)" (arg 0) (1 lsl max_p2align));
               let n = if op = ".balign" then a else 1 lsl a in
               align.(!sec) <- max align.(!sec) n;
               let pad = ((- here ()) mod n + n) mod n in
@@ -353,6 +397,8 @@ let assemble (src : string) : obj =
               else Buffer.add_string bufs.(!sec) (String.make pad '\000')
           | ".zero" | ".space" ->
               let n = number (arg 0) in
+              if n < 0 || n > (if !sec = bss then max_bss else max_zero) then
+                invalid_arg (Printf.sprintf "bad size: %s (0 to %d in .bss, to %d elsewhere)" (arg 0) max_bss max_zero);
               if !sec = bss then bss_size := !bss_size + n
               else Buffer.add_string bufs.(!sec) (String.make n '\000')
           | ".byte" | ".half" | ".word" | ".dword" | ".quad" ->
@@ -384,7 +430,8 @@ let assemble (src : string) : obj =
               incr nlines;
               Buffer.add_string bufs.(!sec) (String.make sz '\000')
         with
-        | Invalid_argument m | Failure m -> raise (Asm_error (no, m))
+        | Invalid_argument m | Failure m ->
+            raise (Asm_error (no, if m = "index out of bounds" then "list index out of range" else m))
         | Isa.Encode_error m -> raise (Asm_error (no, m))
       end) (split_lines src);
   let lines = Array.of_list (List.rev !lines) in
@@ -405,6 +452,7 @@ let assemble (src : string) : obj =
       let words =
         try encode ln relocs with
         | Invalid_argument m | Failure m | Isa.Encode_error m ->
+            let m = if m = "index out of bounds" then "list index out of range" else m in
             raise (Asm_error (ln.no, Printf.sprintf "%s %s: %s" ln.op
                                  (String.concat ", " (Array.to_list ln.args)) m))
         | Not_found ->

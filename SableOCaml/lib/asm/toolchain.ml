@@ -109,6 +109,40 @@ let os_error_class (e : Unix.error) =
 exception Os_error of Unix.error * string
 exception Called_process_error of string
 
+(* Python's UnicodeDecodeError text for bytes that are not UTF-8, or None *)
+let utf8_error (t : string) : string option =
+  let n = String.length t in
+  let rec go i =
+    if i >= n then None
+    else
+      let d = String.get_utf_8_uchar t i in
+      if Uchar.utf_decode_is_valid d then go (i + Uchar.utf_decode_length d)
+      else begin
+        let b = Char.code t.[i] in
+        let need = if b >= 0xc2 && b <= 0xdf then 2 else if b >= 0xe0 && b <= 0xef then 3
+          else if b >= 0xf0 && b <= 0xf4 then 4 else 0 in
+        let why =
+          if need = 0 then Printf.sprintf "can't decode byte 0x%02x in position %d: invalid start byte" b i
+          else
+            (* the bytes present that could still continue the sequence *)
+            let cont k c =
+              let c = Char.code c in
+              if k = 1 then
+                (match b with
+                 | 0xe0 -> c >= 0xa0 && c <= 0xbf | 0xed -> c >= 0x80 && c <= 0x9f
+                 | 0xf0 -> c >= 0x90 && c <= 0xbf | 0xf4 -> c >= 0x80 && c <= 0x8f
+                 | _ -> c >= 0x80 && c <= 0xbf)
+              else c >= 0x80 && c <= 0xbf in
+            let rec ok k = if k < need && i + k < n && cont k t.[i + k] then ok (k + 1) else k in
+            let k = ok 1 in
+            if k < need && i + k >= n then
+              (if k = 1 then Printf.sprintf "can't decode byte 0x%02x in position %d: unexpected end of data" b i
+               else Printf.sprintf "can't decode bytes in position %d-%d: unexpected end of data" i (i + k - 1))
+            else Printf.sprintf "can't decode byte 0x%02x in position %d: invalid continuation byte" b i in
+        Some ("UnicodeDecodeError: 'utf-8' codec " ^ why)
+      end in
+  go 0
+
 (* A failing system call on [path], as Python raises it *)
 let os_call path f = try f () with Unix.Unix_error (e, _, _) -> raise (Os_error (e, os_error_text e path))
 
@@ -124,6 +158,17 @@ let write_file ?(exec = false) path data =
   if exec then chmod path 0o755
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all
+
+(* Path.read_bytes: Os_error as FileNotFoundError, IsADirectoryError, ... *)
+let read_bytes path =
+  let fd = os_call path (fun () -> Unix.openfile path [ O_RDONLY; O_CLOEXEC ] 0) in
+  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+      let b = Buffer.create 65536 and chunk = Bytes.create 65536 in
+      let rec go () =
+        match os_call path (fun () -> Unix.read fd chunk 0 65536) with
+        | 0 -> Buffer.contents b
+        | k -> Buffer.add_subbytes b chunk 0 k; go () in
+      go ())
 
 let realpath p =
   let p = if Filename.is_relative p then Filename.concat (Sys.getcwd ()) p else p in

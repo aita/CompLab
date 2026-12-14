@@ -29,13 +29,18 @@ let reg_table : (string, int) Hashtbl.t =
 
 let reg_of_name s = Hashtbl.find_opt reg_table s
 
+(* A number too large for an OCaml int, clamped by the assembler, and how
+   Python prints it (Assembler.number sets it). *)
+let big_shown : (int * string) option ref = ref None
+
 let check v bits signed what =
   let lo, hi =
     if signed then (-(1 lsl (bits - 1)), (1 lsl (bits - 1)) - 1)
     else (0, (1 lsl bits) - 1)
   in
   if v < lo || v > hi then
-    raise (Encode_error (Printf.sprintf "%s %d does not fit in %d bits" what v bits))
+    let shown = match !big_shown with Some (c, t) when c = v -> t | _ -> string_of_int v in
+    raise (Encode_error (Printf.sprintf "%s %s does not fit in %d bits" what shown bits))
 
 let r_type op f3 f7 rd rs1 rs2 =
   (f7 lsl 25) lor (rs2 lsl 20) lor (rs1 lsl 15) lor (f3 lsl 12) lor (rd lsl 7) lor op

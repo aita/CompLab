@@ -16,6 +16,11 @@
 # and the executable that GNU as and ld make of it.
 #
 #   IDENTITY_TARGETS="aarch64 x86_64" test/identity/compare.sh   (default: all three)
+#
+# Then it runs driver.sh (IDENTITY_NO_DRIVER=1 skips it): the command line,
+# --interp, --emit-quad, -c, a unit as the source, --toolchain gnu, RISC-V
+# dumps, running the programs, error messages and exit codes, and sableas
+# on malformed assembly.
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 sable=${1:-$here/../Sable}
@@ -97,4 +102,9 @@ for target in $targets; do
   done
 done
 echo "identity: $ok identical, $bad different"
-[ $bad -eq 0 ]
+# the driver, --interp, --run, the toolchains and sableas on bad input (driver.sh)
+drv=0
+if [ -z "${IDENTITY_NO_DRIVER:-}" ]; then
+  bash "$(dirname "$0")/driver.sh" "$sable" || drv=1
+fi
+[ $bad -eq 0 ] && [ $drv -eq 0 ]

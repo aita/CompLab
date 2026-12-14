@@ -205,7 +205,7 @@ INT_DIGITS = 4300
 def decimal_int(digits: str) -> int:
     """The value of a run of decimal digits; past 4300 significant digits,
     a value above every range (the 64-bit integers included)."""
-    sig = digits.lstrip("0")
+    sig = digits.lstrip("0") or "0"
     return int(sig) if len(sig) <= INT_DIGITS else 1 << 64
 
 
