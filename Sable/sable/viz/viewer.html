@@ -132,7 +132,7 @@ kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px;
   </section>
 
   <section id="t-live">
-    <p class="lead">命令選択後の機械命令と、各命令の直後に生きている temp（live-out）。temp を選ぶと、それが生きている命令が光る：その範囲で同時に生きている temp どうしが干渉する。</p>
+    <p class="lead">レジスタ割付の最後のラウンドが見た機械命令（スピルがあれば、その load/store を書き足した後のコード）と、各命令の直後に生きている temp（live-out）。temp を選ぶと、それが生きている命令が光る：その範囲で同時に生きている temp どうしが干渉する。</p>
     <div class="pane"><table class="live" id="live"></table></div>
   </section>
 

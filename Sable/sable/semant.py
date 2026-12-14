@@ -216,7 +216,10 @@ class Checker:
 
     def const_decl(self, d: A.ConstDecl, r: RoutineSym) -> None:
         if d.type is None:
-            assert not isinstance(d.value, A.InitList)
+            if isinstance(d.value, A.InitList):
+                self.err(d.value.pos, "a parenthesised list needs a type: write 'const name: T = (...)'")
+                self.declare(d.name, ConstSym(d.name.id, T.ERROR, 0))
+                return
             t = self.expr(d.value)
             if isinstance(d.value, A.SetCons) and isinstance(t, T.SetT):
                 if not all(x in self.info.consts and (y is None or y in self.info.consts)
@@ -497,6 +500,8 @@ class Checker:
                 return sym.result_var.type
             if isinstance(sym, ConstSym) or isinstance(sym, RoutineSym):
                 return self.err(e.pos, f"cannot assign to '{e.text}'")
+            if isinstance(sym, VarSym) and sym.kind == "param" and sym.mode == "const":
+                return self.err(e.pos, f"cannot assign to the const parameter '{e.text}'")
         t = self.expr(e)
         if not self.is_designator(e):
             return self.err(e.pos, "cannot assign to this expression")

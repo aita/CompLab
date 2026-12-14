@@ -175,7 +175,9 @@ class Lexer:
                     self.advance()
                     while self.peek() and self.peek() in "0123456789abcdefABCDEF":
                         self.advance()
-                    code = int(self.s[d + 1:self.i] or "x", 16)
+                    if d + 1 == self.i:
+                        raise self.fail(p, "hexadecimal digits expected after '#$'")
+                    code = int(self.s[d + 1:self.i], 16)
                 else:
                     while self.peek().isdigit():
                         self.advance()

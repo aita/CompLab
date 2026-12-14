@@ -12,7 +12,7 @@ from typing import Any
 from . import assem as R
 from . import quad as Q
 from .liveness import liveness
-from .regalloc import Result
+from .regalloc import Result, apply_colour
 from .ssa.dom import DomInfo
 
 
@@ -52,6 +52,6 @@ def regalloc_trace(selected: list[R.Instr], res: Result) -> dict[str, Any]:
         "code": [R.format_instr(i) for i in res.code],
         "live_out": [sorted(s) for s in live],
         "colour": {str(t): c for t, c in res.colour.items()},
-        "final": [R.format_instr(i, res.colour) for i in res.code],
+        "final": [R.format_instr(i) for i in apply_colour(res.code, res.colour)],
         "spilled": res.spilled,
     }

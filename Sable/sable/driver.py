@@ -36,6 +36,6 @@ def back_irc(m: Q.Module, k: int = 25) -> str:
     code, colours = {}, {}
     for f in m.functions:
         tidy(f)
-        r = allocate(f, select(f, list(R.CALLEE)), k)
+        r = allocate(f, select(f, [r for r in R.CALLEE if r in R.colours(k)]), k)
         code[f.name], colours[f.name] = r.code, r.colour
     return emit_module(m, code, colours)

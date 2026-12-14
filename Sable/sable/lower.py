@@ -412,7 +412,11 @@ class FnLower:
         """Assign a scalar value to a designator."""
         r = self.is_reg(target)
         if r is not None:
-            self.emit(Q.Copy(r, v))
+            # A one-byte variable kept in a register wraps like the byte in memory would.
+            if width(t) == 1 and not isinstance(v, Imm):
+                self.emit(Q.Bin(r, Op.AND, v, Imm(255)))
+            else:
+                self.emit(Q.Copy(r, v))
             return
         b, o = self.place(target)
         self.emit(Q.Store(b, o, v, width(t)))
@@ -846,7 +850,7 @@ class FnLower:
                 op = Op.ADD if name == "inc" else Op.SUB
                 r = self.is_reg(x)
                 if r is not None:
-                    self.emit(Q.Bin(r, op, r, step))
+                    self.store(x, self.bin(op, r, step), t)
                 else:
                     b, o = self.place(x)
                     old = self.tmp()
