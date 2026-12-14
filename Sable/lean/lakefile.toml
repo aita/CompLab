@@ -1,0 +1,9 @@
+name = "sable-proof"
+defaultTargets = ["SableProof", "sable-check"]
+
+[[lean_lib]]
+name = "SableProof"
+
+[[lean_exe]]
+name = "sable-check"
+root = "Main"

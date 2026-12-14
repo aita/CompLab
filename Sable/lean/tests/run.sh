@@ -1,0 +1,31 @@
+#!/bin/sh
+# sable-check を tests/ の証明書に走らせ、期待どおりに受理・拒否するかを見る。
+# 使い方: lean/ で `sh tests/run.sh`（先に `lake build`）
+cd "$(dirname "$0")/.." || exit 2
+BIN=.lake/build/bin/sable-check
+[ -x "$BIN" ] || { echo "build first: lake build"; exit 2; }
+pass=0; fail=0
+# expect <file> <exit code> <pattern that must appear in the output>
+expect() {
+  out=$("$BIN" "tests/$1" 2>&1); code=$?
+  if [ "$code" = "$2" ] && printf '%s\n' "$out" | grep -q -- "$3"; then
+    pass=$((pass+1)); echo "PASS $1"
+  else
+    fail=$((fail+1)); echo "FAIL $1 (exit $code, want $2 and /$3/)"; printf '%s\n' "$out" | sed 's/^/    /'
+  fi
+}
+expect gcd_ok.json              0 "Gcd regalloc ok"
+expect bad_interference.json    1 "regalloc FAIL: interference violated"
+expect bad_liveness.json        1 "regalloc FAIL: live_out is not a post-fixpoint"
+expect bad_result.json          1 "regalloc FAIL: result differs"
+expect bad_uncolored.json       1 "regalloc FAIL: some virtual temp has no color"
+expect bad_label.json           1 "regalloc FAIL: undefined jump label"
+expect bad_dom.json             1 "dom FAIL: edge"
+expect bad_ssa_use.json         1 "ssa FAIL: use not dominated"
+expect bad_ssa_double_def.json  1 "ssa FAIL: some temp is defined more than once"
+expect bad_ssa_phi_pred.json    1 "ssa FAIL: phi argument"
+expect bad_pcopy.json           1 "pcopy FAIL: #1: sequentialization differs"
+expect mixed.json               1 "Gcd2 regalloc FAIL"
+expect mixed.json               1 "Gcd regalloc ok"
+echo "$pass passed, $fail failed"
+[ "$fail" = 0 ]

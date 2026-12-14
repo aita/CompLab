@@ -1,0 +1,94 @@
+"""python -m sable prog.pas [-o prog.s] [options]"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .compiler import STAGES, Options, checker, compile_source, link, run_exe
+from .source import CompileError
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="sable", description="A Turbo-Pascal-like language to RISC-V (RV64IM).")
+    ap.add_argument("source")
+    ap.add_argument("-o", dest="output", help="write assembly here (default: next to the source, .s)")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("-O", dest="optimize", action="store_true", default=True, help="SSA optimisations (default)")
+    g.add_argument("-O0", dest="optimize", action="store_false", help="no SSA, no optimisation")
+    ap.add_argument("--regalloc", choices=["irc", "naive"], default="irc")
+    ap.add_argument("--k", type=int, default=25, help="number of registers the allocator may use (9..25)")
+    ap.add_argument("--dump", default="", help="comma-separated stages to print: " + ",".join(STAGES))
+    ap.add_argument("--stats", action="store_true", help="print what the passes did")
+    ap.add_argument("--viz", metavar="HTML", help="write a self-contained page that replays the algorithms")
+    ap.add_argument("--cert", metavar="JSON", help="write the certificate for the Lean checker")
+    ap.add_argument("--verify", action="store_true", help="check the certificate with the Lean checker")
+    ap.add_argument("--run", action="store_true", help="assemble, link and run under qemu-riscv64")
+    ap.add_argument("--interp", action="store_true", help="run the Quad IR in the interpreter instead")
+    a = ap.parse_args(argv)
+
+    src = Path(a.source)
+    text = src.read_text()
+    dumps = {s for s in a.dump.split(",") if s}
+    bad = dumps - set(STAGES)
+    if bad:
+        ap.error(f"unknown stage(s) {', '.join(sorted(bad))}")
+    try:
+        if a.interp:
+            from .driver import front
+            from .quadinterp import run
+            _, m = front(text)
+            r = run(m, sys.stdin.buffer.read())
+            sys.stdout.buffer.write(r.output)
+            return r.code
+        out = compile_source(text, Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None))
+    except CompileError as e:
+        for p, msg in e.diags:
+            print(f"{src}:{p}: {msg}", file=sys.stderr)
+        return 1
+    for s in STAGES:
+        if s in dumps and s in out.dumps:
+            print(f"==== {s} ====\n{out.dumps[s]}\n")
+    if a.stats:
+        for name, st in out.stats.items():
+            print(name, " ".join(f"{k}={v}" for k, v in st.items()), file=sys.stderr)
+    asm_path = Path(a.output) if a.output else src.with_suffix(".s")
+    asm_path.write_text(out.asm)
+    if a.viz:
+        from .viz.page import write_page
+        assert out.trace is not None
+        write_page(Path(a.viz), src.name, text, out.trace)
+    cert_path = Path(a.cert) if a.cert else None
+    if a.verify and cert_path is None:
+        cert_path = Path(tempfile.mkdtemp()) / "cert.json"
+    if cert_path is not None:
+        cert_path.write_text(json.dumps(out.cert))
+    if a.verify:
+        assert cert_path is not None
+        chk = checker()
+        if chk is None:
+            print("sable-check not found: build it with 'lake build' in lean/, or set SABLE_CHECK", file=sys.stderr)
+            return 2
+        p = subprocess.run([str(chk), str(cert_path)], capture_output=True, text=True)
+        sys.stderr.write(p.stdout + p.stderr)
+        if p.returncode != 0:
+            print("certificate REJECTED", file=sys.stderr)
+            return 3
+        print("certificate accepted", file=sys.stderr)
+    if a.run:
+        exe = asm_path.with_suffix("")
+        if exe == asm_path:
+            exe = asm_path.with_suffix(".exe")
+        link(out.asm, exe)
+        stdout, code = run_exe(exe, sys.stdin.buffer.read() if not sys.stdin.isatty() else b"")
+        sys.stdout.buffer.write(stdout)
+        return code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
