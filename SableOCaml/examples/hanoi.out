@@ -1,0 +1,4 @@
+disk 4: A -> B
+disk 5: A -> C
+disk 4: B -> C
+31 moves

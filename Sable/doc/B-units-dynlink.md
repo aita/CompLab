@@ -1,0 +1,249 @@
+# 付録 B. ユニット（ソースの分割）と動的リンクの仕様
+
+Sable（Python）と SableOCaml（OCaml）は、どちらもこの付録のとおりに実装します。2 つの実装が
+**同じファイルを読み書きできる**ことも目標にします。片方が作った `.so` を、もう片方が作った実行形式から
+読み込めます。名前の付け方、ELF の形、ローダの探し方は、ここに書いたものが全てです。
+
+---
+
+## 1. ユニット
+
+### 1.1 構文
+
+Turbo Pascal のユニットに合わせます。
+
+```pascal
+unit Stack;                       { ファイル名は stack.pas（ユニット名を小文字にしたもの） }
+
+interface
+uses Common;                      { 任意。interface の直後に 1 つだけ }
+
+const Max = 100;
+type  Item = Integer;
+var   Depth: Integer;             { 公開する変数 }
+procedure Push(x: Item);
+function  Pop: Item;
+
+implementation
+
+var store: array[1..Max] of Item; { 非公開 }
+
+procedure Push(x: Item);          { 見出しは interface と字句まで同じ引数・結果型で繰り返す }
+begin
+  Depth := Depth + 1; store[Depth] := x
+end;
+
+function Pop: Item;
+begin
+  Pop := store[Depth]; Depth := Depth - 1
+end;
+
+begin                             { 任意：初期化部 }
+  Depth := 0
+end.
+```
+
+```pascal
+program Main;
+uses Stack;                       { program 見出しの直後に 1 つだけ }
+begin
+  Push(3); WriteLn(Pop, ' ', Stack.Depth)
+end.
+```
+
+文法の追加（付録 A の文法に対して）：
+
+```
+compUnit    = program | unit .
+program     = "program" ident ";" [ usesClause ] block "." .
+unit        = "unit" ident ";"
+              "interface" [ usesClause ] { constDecl | typeDecl | varDecl | heading ";" }
+              "implementation" { decl }
+              ( "begin" stmtSeq "end" | "end" ) "." .
+usesClause  = "uses" ident { "," ident } ";" .
+heading     = ( "procedure" ident [ params ] | "function" ident [ params ] ":" typeRef ) .
+```
+
+`unit`、`interface`、`implementation`、`uses` は予約語になります。
+
+### 1.2 名前の解決
+
+- `uses A, B` は、A と B の **interface** の名前を、その順に、組み込みの名前の内側・自分の宣言の外側の
+  有効範囲として見せます。後に書いたユニットの名前が先のものを隠します（TP と同じ）。
+- `A.x` のように**ユニット名で修飾**しても書けます。ユニット名は、その有効範囲で他の名前に隠されて
+  いなければ修飾子として読みます（`designator` の先頭の名前がユニット名なら、`.ident` までを 1 つの
+  名前として扱う）。
+- ユニットの interface から見えるのは、そのユニットの interface の宣言と、interface の `uses` で
+  見えるものだけです。implementation の宣言は外から見えません。
+- interface の手続き・関数は、implementation に本体がなければ誤りです
+  （`'Push' is declared in the interface but not implemented`）。
+- 型の同一性は名前によるので、ユニット `A` の型 `T` は、どのユニットから見ても同じ 1 つの型です
+  （1 回のコンパイルの中で、同じユニットの interface は 1 回だけ読む）。
+- 循環する `uses`（A が B を、B が A を使う。間接も含む）は誤りです
+  （`circular unit reference: A -> B -> A`）。
+
+### 1.3 ユニットの探し方
+
+`uses Stack` は `stack.pas` を、(1) 使う側のソースと同じディレクトリ、(2) `-I DIR` で与えた順の
+ディレクトリ、の順に探します。見つからなければ `unit 'Stack' not found`。ファイルの中の `unit` の名前が
+違えば `stack.pas declares unit 'Foo', not 'Stack'`。
+
+### 1.4 分割コンパイル
+
+ユニットごとに**別のアセンブリ（.s）**を作ります。使う側をコンパイルするときは、使われるユニットの
+ソースの interface 部だけを構文解析・意味解析します（.tpu のような中間ファイルは作らない。interface の
+意味解析だけで、使う側に必要な情報——型、定数の値、変数とルーチンのラベル、引数の型と渡し方——が
+全て決まります）。
+
+```
+sable -c stack.pas -o stack.s     # ユニット 1 つだけ
+sable main.pas --exe main         # main と、使う全てのユニットをコンパイルして静的リンク
+sable main.pas --exe main --dynamic   # ユニットごとの共有ライブラリにして動的リンク（§2）
+```
+
+### 1.5 ラベルと公開
+
+ユニット `U`（宣言どおりの綴り）の中のラベルは全て `U$` で始めます。主プログラムのラベルは今のまま
+（`P.`、`G.`、`C.`、`S.`、`sable_main`）です。`$` は Pascal の識別子に現れないので衝突しません。
+
+| もの | 主プログラム | ユニット `U` |
+|---|---|---|
+| 最上位のルーチン `R` | `P.R` | `U$R` |
+| 入れ子のルーチン `R` の中の `Q` | `P.R.Q` | `U$R.Q` |
+| 大域変数 `x` | `G.x` | `U$x` |
+| 型付き定数 `k`（最上位 / ルーチン `R` の中） | `C.k` / `C.R.k` | `U$C.k` / `U$C.R.k` |
+| 文字列定数 | `S.n` | `U$S.n` |
+| 初期化 | — | `U$init` |
+| 初期化済みの印（1 バイト） | — | `U$inited` |
+
+- `.globl` で公開するのは、interface のルーチン・interface の変数・`U$init` だけです。それ以外は
+  オブジェクトに局所で、別のオブジェクトに同じ名前があっても衝突しません。
+- ユニットの大域変数は常にメモリ（`.data`/`.bss`）に置きます（他のオブジェクトから番地で読まれる
+  かもしれないので、レジスタには載せません）。
+- ユニットの最上位ルーチンは、主プログラムの最上位ルーチンと同じく静的リンクを取りません。
+
+### 1.6 初期化の順序
+
+`U$init` はこう動きます（コンパイラが Quad で生成する）：
+
+```
+if U$inited <> 0 then return;  U$inited := 1;
+U が uses する各ユニット V について、書いた順に V$init を呼ぶ;
+U の初期化部（なければ何もしない）
+```
+
+`sable_main` は、主プログラムが `uses` する各ユニットの `init` を書いた順に呼んでから本体を始めます。
+こうすると、全体を知らなくても、各ユニットは自分が使うものを先に初期化でき、ダイヤモンド型の依存でも
+1 回しか走りません（TP と同じ「深さ優先、使う側より先」の順になる）。
+
+---
+
+## 2. 動的リンク
+
+`--dynamic` を付けると、ランタイムと各ユニットが共有ライブラリになり、実行形式は起動時に自前の動的
+ローダ `ld-sable.so` で読み込まれます。glibc は使いません。
+
+### 2.1 ファイル
+
+| ファイル | 中身 |
+|---|---|
+| `crt0.s` | `_start` だけ。`__rt_init` を呼び、`sable_main` を呼び、`__rt_exit(0)` に飛ぶ |
+| `rt.s` | ランタイムの本体。ヒープの初期化は `__rt_init`（`brk(0)` で始点を決める）に移す |
+| `libsablert.so` | `rt.s` から作る共有ライブラリ |
+| `lib<unit>.so` | ユニット 1 つ（`<unit>` はユニット名を小文字にしたもの）。例：`libstack.so` |
+| `ld-sable.so` | 動的ローダ（§2.5）。手書きのアセンブリ `ldsable.s` から作る |
+
+静的リンクも同じ分け方で、`crt0.s`＋プログラム＋ユニット＋`rt.s` を 1 つの実行形式にします
+（今の「`rt.s` の末尾に `_start`」は `crt0.s` に分かれるだけで、出力の命令は変わりません）。
+
+### 2.2 実行形式（`ET_EXEC`）
+
+- 番地は今の静的リンクと同じく `0x10000` から。プログラムヘッダは順に
+  `PT_PHDR`、`PT_INTERP`、`PT_LOAD`（RX：ヘッダ、`.interp`、`.dynsym`、`.dynstr`、`.hash`、`.rela.dyn`、
+  `.rela.plt`、`.plt`、`.text`、`.rodata`）、`PT_LOAD`（RW、次のページから：`.dynamic`、`.got`、`.data`、
+  `.bss`）、`PT_DYNAMIC`。
+- `PT_INTERP` はローダの絶対パス。既定は `/usr/lib/sable/ld-sable.so`、`--dynamic-linker PATH` で
+  変えます（テストは作ったローダの絶対パスを渡す）。
+- `DT_NEEDED`：使う各ユニットの `lib<unit>.so`（`uses` に書いた順）、最後に `libsablert.so`。
+- `DT_RUNPATH`：`:` 区切りのディレクトリの並び。`$ORIGIN` は実行形式のあるディレクトリに置き換えます。
+  既定は `$ORIGIN`（共有ライブラリは実行形式と同じディレクトリに置く）。`-rpath DIR` で足せます。
+- 実行形式自身は位置独立でなくてよく、自分の中への参照は今と同じく PC 相対で解決済みです。
+
+### 2.3 共有ライブラリ（`ET_DYN`）
+
+- 番地 0 を基準にリンクし、ローダが任意のページ境界に置きます。セグメントの並びは実行形式と同じで
+  `PT_INTERP` と `PT_PHDR` がないだけです。
+- `.dynsym` に載せるのは `.globl` の記号（定義したもの）と、未定義の参照先です。
+- 共有ライブラリの中の、自分の中で定義した記号への参照は、公開記号でも**リンク時に自分自身に**
+  解決します（`-Bsymbolic` と同じ。外から差し替えられない）。
+
+### 2.4 リンカの変換と動的再配置
+
+コンパイラの出力（.s）は動的リンクでも**変えません**。リンカが、他のファイルにある記号への参照を
+次のように直します。
+
+| 参照の種類（付録の `Reloc`） | 相手が別のファイル | 結果 |
+|---|---|---|
+| `CALL`（`auipc ra`+`jalr`）、`JAL` | ルーチン | 自分の `.plt` のスタブへ。スタブは GOT の欄から飛ぶ |
+| `PCREL`（`auipc rd`+`addi rd, rd, lo`） | 変数・ルーチンの番地 | `auipc rd`+**`ld rd, lo(rd)`** に書き換え、GOT の欄を読む |
+| `ABS64`（`.dword sym`） | どれでも | `R_RISCV_64` 動的再配置 |
+| `ABS64` | 自分の中（共有ライブラリのとき） | `R_RISCV_RELATIVE` 動的再配置 |
+| `BRANCH` | — | 誤り（`branch to symbol in another object: x`） |
+
+`PCREL` の 2 つめの命令が `addi` でないもの（`ld rd, %lo(x)(rd)` のように直接読み書きするもの）が
+別ファイルの記号を指していたら誤りです。Sable のコンパイラは `la` しか出さないので起きません。
+
+PLT のスタブ（16 バイト、GNU と同じ形。`t2` は静的リンクに使うので触らない）：
+
+```
+auipc t3, %pcrel_hi(GOT の欄)
+ld    t3, %pcrel_lo(GOT の欄)(t3)
+jalr  t1, t3, 0
+nop
+```
+
+GOT の欄は 8 バイトで、関数の欄は `.rela.plt` の `R_RISCV_JUMP_SLOT`、番地の欄は `.rela.dyn` の
+`R_RISCV_64`（相手の記号、加数 0）で埋めます。**遅延束縛はしません**（`DT_FLAGS` に `DF_BIND_NOW`、
+`DT_FLAGS_1` に `DF_1_NOW`）。
+
+`.dynamic` に置く項目：`DT_NEEDED`…、`DT_RUNPATH`、`DT_HASH`、`DT_STRTAB`、`DT_SYMTAB`、`DT_STRSZ`、
+`DT_SYMENT`（24）、`DT_RELA`、`DT_RELASZ`、`DT_RELAENT`（24）、`DT_JMPREL`、`DT_PLTRELSZ`、
+`DT_PLTREL`（`DT_RELA`）、`DT_FLAGS`、`DT_FLAGS_1`、`DT_NULL`。共有ライブラリにはさらに
+`DT_SONAME`（ファイル名）。ハッシュ表は SysV の `DT_HASH`（`nbucket` は記号数以上の最小の素数）。
+`readelf -d -r --dyn-syms` が読めて、GNU の `objdump -d` が逆アセンブルできる形にします。
+
+### 2.5 ローダ `ld-sable.so`
+
+手書きの RISC-V アセンブリで、自分自身は位置独立かつ**再配置を持たない**（全て PC 相対）ので、
+自分を再配置する段はありません。カーネル（qemu）が実行形式を置き、ローダを置き、ローダの入口に
+飛んだところから：
+
+1. スタックから `argc`、`argv`、`envp`、補助ベクトルを読み、`AT_PHDR`、`AT_PHNUM`、`AT_ENTRY`、
+   `AT_EXECFN` を得る。
+2. 実行形式の `PT_DYNAMIC` から動的セクションを読む。読み込んだもののリストの先頭に実行形式を置く
+   （基準 0）。
+3. リストを先頭から順に（幅優先）たどり、各 `DT_NEEDED` を、まだ読んでいなければ、その**要求した側の**
+   `DT_RUNPATH` のディレクトリで順に探して `openat` し、ELF ヘッダとプログラムヘッダを読み、
+   全 `PT_LOAD` を覆う大きさを `mmap`（`PROT_NONE`、匿名）で確保してから、各 `PT_LOAD` を
+   `MAP_FIXED` でファイルから割り当て、`.bss` の部分を 0 にし、リストの末尾に足す。
+4. 全てのオブジェクトの `DT_RELA` と `DT_JMPREL` を処理する：
+   - `R_RISCV_RELATIVE`：`*(base+off) = base + addend`
+   - `R_RISCV_64`、`R_RISCV_JUMP_SLOT`：`*(base+off) = S + addend`
+   - 記号 `S` は、リストの順に各オブジェクトの `DT_HASH` を引いて最初に**定義**しているものの番地
+     （基準＋値）。
+5. 書き込み不要になった部分の保護は変えません（RX は最初から RX、RW は RW のまま）。
+6. スタックポインタを入口のときの値に戻し、`AT_ENTRY` に飛ぶ。
+
+誤りは標準エラーに `ld-sable: ` で始まる 1 行を書き、終了コード 127 で終わります：
+`ld-sable: cannot open libstack.so`、`ld-sable: undefined symbol: Stack$Push`、
+`ld-sable: libstack.so: not a RISC-V shared object`。
+
+### 2.6 試験で確かめること
+
+- 全ての例題が、静的リンクと動的リンク（`libsablert.so` を使う）で同じ出力・同じ終了コードになる。
+- ユニットを使う例題（`examples/units/`）が、1 つのファイルに展開した版、静的リンク、動的リンクで
+  同じ出力になる。
+- 共有ライブラリを作り直しても（中身を変えても、interface が同じなら）、実行形式をリンクし直さずに
+  新しい動作になる。
+- `readelf -h -l -d -r --dyn-syms` が警告なしに読める。
+- ローダの誤り（ライブラリがない、記号がない）が、決まった 1 行と終了コード 127 になる。
