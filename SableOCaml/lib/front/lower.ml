@@ -330,9 +330,10 @@ and store fl (target : expr) (v : Q.operand) (t : ty) =
   match is_reg fl target with
   | Some r ->
       (* a one-byte variable kept in a register wraps like the byte in memory would *)
-      if width t = 1 && (match v with Q.Imm _ -> false | _ -> true) then
-        emit fl (Q.Bin { dst = r; op = Q.AND; a = v; b = imm 255L })
-      else emit fl (Q.Copy { dst = r; src = v })
+      (match v with
+       | Q.Imm n when width t = 1 -> emit fl (Q.Copy { dst = r; src = imm (Int64.logand n 255L) })
+       | _ when width t = 1 -> emit fl (Q.Bin { dst = r; op = Q.AND; a = v; b = imm 255L })
+       | _ -> emit fl (Q.Copy { dst = r; src = v }))
   | None ->
       let b, o = place fl target in
       emit fl (Q.Store { base = b; off = o; src = v; width = width t })

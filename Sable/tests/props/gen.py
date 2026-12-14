@@ -551,11 +551,13 @@ class Routine:
     nested: list["Routine"] = field(default_factory=list)
     body: list[Stmt] = field(default_factory=list)
 
-    def lines(self, p: "Printer", ind: str) -> list[str]:
+    def heading(self) -> str:
         kw = "function" if self.result is not None else "procedure"
         ps = "; ".join(f"{(m.mode + ' ') if m.mode else ''}{m.name}: {m.ty.name}" for m in self.params)
-        head = f"{ind}{kw} {self.name}({ps})" + (f": {self.result.name}" if self.result else "") + ";"
-        out = [head]
+        return f"{kw} {self.name}({ps})" + (f": {self.result.name}" if self.result else "") + ";"
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        out = [ind + self.heading()]
         if self.locals:
             out.append(ind + "var " + " ".join(f"{n}: {t.name};" for n, t in self.locals))
         for r in self.nested:
@@ -597,6 +599,35 @@ class Program:
         if p.hoisted_vars:
             body = ["begin"] + [f"  {n} := {lit.text()};" for n, lit in p.hoisted_vars] + body[1:]
         return "\n".join(out + body) + ".\n"
+
+    def split(self, cuts: list[int]) -> dict[str, str]:
+        """The same program in units (appendix B): the types and the global variables
+        in unit ``Ub0``, the routines cut into consecutive groups at ``cuts``, a
+        unit ``Ub1``, ``Ub2``... each, every unit using all the units before it
+        (a routine may call the routines declared before it), and the main
+        program using them all. File name -> text; the program is ``main.pas``."""
+        p = Printer(False)
+        rc = "{$R+}" if self.rcheck else "{$R-}"
+        bounds = [0] + sorted(set(c for c in cuts if 0 < c < len(self.routines))) + [len(self.routines)]
+        groups = [self.routines[a:b] for a, b in zip(bounds, bounds[1:]) if b > a]
+        files: dict[str, str] = {}
+        base = [rc, "unit Ub0;", "interface"]
+        if self.types:
+            base += ["type"] + [f"  {t.name} = {t.decl()};" for t in self.types]
+        if self.globals:
+            base += ["var"] + [f"  {n}: {t.name};" for n, t in self.globals]
+        files["ub0.pas"] = "\n".join(base + ["implementation", "end."]) + "\n"
+        names = ["Ub0"]
+        for k, g in enumerate(groups, 1):
+            text = [rc, f"unit Ub{k};", "interface", "uses " + ", ".join(names) + ";"]
+            text += [r.heading() for r in g]
+            text.append("implementation")
+            text += [ln for r in g for ln in r.lines(p, "")]
+            files[f"ub{k}.pas"] = "\n".join(text + ["end."]) + "\n"
+            names.append(f"Ub{k}")
+        main = ["program Gen;", rc, "uses " + ", ".join(names) + ";"] + block_lines(self.body, p, "")
+        files["main.pas"] = "\n".join(main) + ".\n"
+        return files
 
 
 class Printer:

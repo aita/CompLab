@@ -173,7 +173,7 @@ def test_labels_and_exports() -> None:
     [(_, o)] = compile_program(EX / "geometry.pas", Options(), full=False)
     globl = sorted(re.findall(r"\.globl (\S+)", o.program))
     assert globl == sorted(["Geometry$.init", "Geometry$Move", "Geometry$Manhattan", "Geometry$Show",
-                            "Geometry$origin", "Geometry$moves", "Geometry$C.dx", "Geometry$C.dy"])
+                            "Geometry$origin", "Geometry$moves", "Geometry$.C.dx", "Geometry$.C.dy"])
     labels = set(re.findall(r"^([^\s.][^\s:]*):", o.program, re.M))
     assert {"Geometry$.inited", "Geometry$S.0"} <= labels
     assert all(lab.startswith("Geometry$") for lab in labels)
@@ -207,46 +207,53 @@ begin x := 1; y := 2 end.""",
     assert run(merge([p.module for p in parts])).output == b"23 1\n"
     [(_, o)] = compile_program(tmp_path / "u.pas", Options(), full=False)
     labels = set(re.findall(r"^([^\s.][^\s:]*):", o.program, re.M))
-    assert {"U$.init", "U$F", "U$F.G", "U$x", "U$y", "U$C.j", "U$C.F.k", "U$.inited"} <= labels
+    assert {"U$.init", "U$F", "U$F.G", "U$x", "U$y", "U$.C.j", "U$.C.F.k", "U$.inited"} <= labels
     # x and y are in memory even though only the unit's own routines use them
     assert {d.label for d in parts[1].module.data} >= {"U$x", "U$y"}
 
 
 def test_no_label_collisions(tmp_path: Path) -> None:
-    """Names that would clash under the first draft of §1.5: variables init
-    and inited, routine C's typed constant k and the
-    top-level k, and typed constants in nested routines."""
+    """Names that clashed under the first draft of §1.5: variables init and
+    inited (U$init, U$inited against U$.init, U$.inited), and routine C's
+    nested routine k (U$C.k) against the top-level typed constant k (U$.C.k);
+    typed constants in routines and nested routines too."""
     write(tmp_path, {
         "u.pas": """unit U;
 interface
 var init, inited: Integer;
 procedure Setup;
 procedure C;
+procedure D;
 implementation
 const k: Integer = 1;
 procedure Setup; begin init := 5; inited := 6 end;
 procedure C;
-  const k: Integer = 2;
   procedure Q;
     const k: Integer = 3;
   begin WriteLn(k) end;
-begin WriteLn(k); Q end;
+  procedure k;
+  begin WriteLn('k') end;
+begin Q; k end;
+procedure D;
+  const k: Integer = 2;
+begin WriteLn(k) end;
 begin WriteLn(k) end.""",
-        "main.pas": "program M; uses U; begin Setup; C; WriteLn(init, inited) end.",
+        "main.pas": "program M; uses U; begin Setup; C; D; WriteLn(init, inited) end.",
     })
+    want = b"1\n3\nk\n2\n56\n"
     parts = front_file(tmp_path / "main.pas")
-    assert run(merge([p.module for p in parts])).output == b"1\n2\n3\n56\n"
+    assert run(merge([p.module for p in parts])).output == want
     res = compile_program(tmp_path / "main.pas", Options())
     [(_, o)] = compile_program(tmp_path / "u.pas", Options(), full=False)
     labels = re.findall(r"^([^\s.][^\s:]*):", o.program, re.M)
     assert len(labels) == len(set(labels))
-    assert {"U$.init", "U$.inited", "U$init", "U$inited", "U$Setup", "U$C", "U$C.Q",
-            "U$C.k", "U$C.C.k", "U$C.C.Q.k"} <= set(labels)
+    assert {"U$.init", "U$.inited", "U$init", "U$inited", "U$Setup", "U$C", "U$C.Q", "U$C.k", "U$D",
+            "U$.C.k", "U$.C.C.Q.k", "U$.C.D.k"} <= set(labels)
     if HAVE_QEMU:
         exe = tmp_path / "prog"
         exe.write_bytes(link_units([x.program for _, x in res]))
         exe.chmod(0o755)
-        assert run_exe(exe, b"") == (b"1\n2\n3\n56\n", 0)
+        assert run_exe(exe, b"") == (want, 0)
 
 
 def test_qualified_name_in_own_unit_is_not_declared(tmp_path: Path) -> None:
