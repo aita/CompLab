@@ -9,6 +9,13 @@
 # executable with every shared library written beside it (libsablert.so,
 # lib<unit>.so, ld-sable.so). It also runs the assembler alone on each
 # Python .s (sableas against python3 -m sable.asm), static and --shared.
+#
+# For AArch64 and x86-64 (--target) it compares, at -O and -O0, with IRC at
+# K max and K min (--k 9) and with the naive allocator: the assembly (the
+# program's with the runtime, and each unit's), every --dump with --stats,
+# and the executable that GNU as and ld make of it.
+#
+#   IDENTITY_TARGETS="aarch64 x86_64" test/identity/compare.sh   (default: all three)
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
 sable=${1:-$here/../Sable}
@@ -21,7 +28,9 @@ same() {  # label file1 file2
   if cmp -s "$2" "$3"; then ok=$((ok+1)); else bad=$((bad+1)); echo "DIFFER $1: $2 $3"; fi
 }
 py() { (cd "$sable" && python3 -m sable "$@"); }
-for dir in "$here/examples" "$here/examples/units"; do
+targets=${IDENTITY_TARGETS:-riscv64 aarch64 x86_64}
+case " $targets " in *" riscv64 "*) riscv=1 ;; *) riscv=0 ;; esac
+[ $riscv = 1 ] && for dir in "$here/examples" "$here/examples/units"; do
   for out in "$dir"/*.out; do
     [ -e "$out" ] || continue
     name=$(basename "$out" .out)
@@ -52,10 +61,40 @@ for dir in "$here/examples" "$here/examples/units"; do
     (cd "$sable" && python3 -m sable.asm "$s" -o "$d/py") && "$sableas" "$s" -o "$d/ml" && same "sableas $name" "$d/py" "$d/ml"
   done
 done
-for rt in rt.s ldsable.s; do
+[ $riscv = 1 ] && for rt in rt.s ldsable.s; do
   (cd "$sable" && python3 -m sable.asm --shared "$here/runtime/$rt" -o "$tmp/py_$rt.so") &&
   "$sableas" --shared "$here/runtime/$rt" -o "$tmp/ml_$rt.so" --soname "py_$rt.so" && same "sableas --shared $rt" "$tmp/py_$rt.so" "$tmp/ml_$rt.so"
   cmp -s "$here/runtime/$rt" "$sable/sable/runtime/$rt" || echo "NOTE runtime/$rt differs from Sable's copy"
+done
+all=quad,ssa,opt,dessa,asm,alloc
+for target in $targets; do
+  [ "$target" = riscv64 ] && continue
+  for dir in "$here/examples" "$here/examples/units"; do
+    for out in "$dir"/*.out; do
+      [ -e "$out" ] || continue
+      name=$(basename "$out" .out)
+      for cfg in "-O" "-O0" "-O --k 9" "-O0 --k 9" "-O --regalloc naive" "-O0 --regalloc naive"; do
+        tag=$(echo "$target$name$cfg" | tr -c 'a-zA-Z0-9\n' '_')
+        for who in py ml; do
+          d="$tmp/$tag/$who"; mkdir -p "$d"
+          cp "$dir"/*.pas "$d/"
+          if [ $who = py ]; then c=py; else c="$sablec"; fi
+          # shellcheck disable=SC2086
+          $c "$d/$name.pas" --target $target $cfg -o "$d/$name.s" --exe "$d/$name" --dump $all --stats \
+              >"$d/dump" 2>"$d/stats" || echo "$who failed: $name --target $target $cfg: $(cat "$d/stats")"
+        done
+        for f in "$tmp/$tag/py/"*.s "$tmp/$tag/py/$name" "$tmp/$tag/py/dump" "$tmp/$tag/py/stats"; do
+          [ -e "$f" ] || continue
+          rel=${f#"$tmp/$tag/py/"}
+          same "$name --target $target $cfg $rel" "$f" "$tmp/$tag/ml/$rel"
+        done
+        rm -rf "${tmp:?}/$tag"
+      done
+    done
+  done
+  for rt in crt0.s rt.s; do
+    cmp -s "$here/runtime/$target/$rt" "$sable/sable/runtime/$target/$rt" || echo "NOTE runtime/$target/$rt differs from Sable's copy"
+  done
 done
 echo "identity: $ok identical, $bad different"
 [ $bad -eq 0 ]

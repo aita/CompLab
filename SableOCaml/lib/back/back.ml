@@ -1,5 +1,6 @@
 (* The back end's entry point: a port of the per-function loop of
-   Sable/sable/compiler.py (compile_module), without the runtime. *)
+   Sable/sable/compiler.py (compile_module), without the runtime, for any
+   target (RISC-V by default). *)
 
 open Sable_ir
 
@@ -34,7 +35,7 @@ let show_dumps o (wanted : string list) =
 let count_quads (f : Quad.function_) =
   List.fold_left (fun n (b : Quad.block) -> n + List.length b.body + List.length b.phis) 0 (Quad.blocks f)
 
-let compile ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : output =
+let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : output =
   let dumps = Hashtbl.create 8 in
   let dump s text = Hashtbl.replace dumps s (text :: (try Hashtbl.find dumps s with Not_found -> [])) in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
@@ -58,24 +59,41 @@ let compile ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : ou
           Cfg.tidy f;
           dump "dessa" (Quad.show_function f)
         end;
-        let callee = match regalloc with `Irc -> List.filter (fun r -> List.mem r (Assem.colours k)) Assem.callee | `Naive -> [] in
-        let instrs = Select.select f callee in
-        dump "asm" (String.concat "\n" (List.map (fun i -> Assem.format_instr i) instrs));
-        let final, colour =
-          match regalloc with
-          | `Naive -> (Naive.allocate f instrs, Hashtbl.create 1)
-          | `Irc ->
-            let r = Regalloc.allocate f instrs k in
-            st := !st @ [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ];
-            (r.code, r.colour)
+        let colours_k = Target.colours target k in
+        let callee = match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> [] in
+        let saved = Odict.bindings f.slots in
+        (* Short conditional branches unless the code, allocated, is too long
+           for them (RISC-V's reach ±4 KiB): then select again with long ones,
+           and allocate again, without the spill slots of the first try. *)
+        let rec attempt long =
+          let instrs = target.select f callee long in
+          let final, colour, irc =
+            match regalloc with
+            | `Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
+            | `Irc ->
+              let r = Regalloc.allocate ~target f instrs k in
+              (r.code, r.colour, Some r)
+          in
+          if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
+          else begin
+            Odict.clear f.slots;
+            List.iter (fun (s, v) -> Odict.replace f.slots s v) saved;
+            attempt true
+          end
         in
+        let instrs, final, colour, irc = attempt false in
+        Option.iter
+          (fun (r : Regalloc.result) ->
+            st := !st @ [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ])
+          irc;
+        dump "asm" (String.concat "\n" (List.map (fun i -> Target.format_instr target i) instrs));
         Hashtbl.replace code f.name final;
         Hashtbl.replace colours f.name colour;
-        dump "alloc" (String.concat "\n" (List.map (fun i -> Assem.format_instr ~colour i) final));
+        dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
         (f.name, !st))
       m.functions
   in
-  let program = Emit.emit_module m code colours in
+  let program = Emit.emit_module ~target m code colours in
   let dumps =
     List.filter_map
       (fun s -> Option.map (fun l -> (s, String.concat "\n\n" (List.rev l))) (Hashtbl.find_opt dumps s))
@@ -84,4 +102,4 @@ let compile ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : ou
   { program; dumps; stats }
 
 (** The assembly of a module, without the runtime. *)
-let compile_module ~optimize ~regalloc ~k m = (compile ~optimize ~regalloc ~k m).program
+let compile_module ?target ~optimize ~regalloc ~k m = (compile ?target ~optimize ~regalloc ~k m).program

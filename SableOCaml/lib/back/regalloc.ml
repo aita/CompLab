@@ -360,7 +360,7 @@ let run g =
   done;
   assign_colors g
 
-let rewrite (f : Quad.function_) (code : instr list) (spilled : int list) (fresh : (int, unit) Hashtbl.t) =
+let rewrite (tg : Target.t) (f : Quad.function_) (code : instr list) (spilled : int list) (fresh : (int, unit) Hashtbl.t) =
   let slot = Hashtbl.create 16 in
   List.iter (fun t -> if not (Hashtbl.mem slot t) then Hashtbl.replace slot t (Naive.new_spill_slot f)) spilled;
   let out = ref [] in
@@ -384,7 +384,7 @@ let rewrite (f : Quad.function_) (code : instr list) (spilled : int list) (fresh
         List.iter
           (fun t ->
             if Hashtbl.mem slot t then
-              push (oper ~slot:(Hashtbl.find slot t) "ld `d0, {off}(`s0)" [ Hashtbl.find ren t ] [ fp ]))
+              push (tg.spill_load (Hashtbl.find ren t) (Hashtbl.find slot t)))
           (uses i);
         let dst = List.map (fun t -> if Hashtbl.mem slot t then nw t else t) (defs i) in
         (match i with
@@ -394,7 +394,7 @@ let rewrite (f : Quad.function_) (code : instr list) (spilled : int list) (fresh
         List.iter
           (fun t ->
             if Hashtbl.mem slot t then
-              push (oper ~slot:(Hashtbl.find slot t) "sd `s0, {off}(`s1)" [] [ Hashtbl.find ren t; fp ]))
+              push (tg.spill_store (Hashtbl.find ren t) (Hashtbl.find slot t)))
           (defs i))
     code;
   List.rev !out
@@ -407,8 +407,9 @@ type result = {
   coalesced : int;
 }
 
-let allocate (f : Quad.function_) (code : instr list) (k : int) : result =
-  let colours = Assem.colours k in
+(** Colour [code] with [k] registers of [target] (RISC-V by default). *)
+let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list) (k : int) : result =
+  let colours = Target.colours target k in
   let fresh = Hashtbl.create 16 in
   let rec go code rounds spilled_all =
     let g = create (Array.of_list code) colours (Hashtbl.copy fresh) in
@@ -420,7 +421,7 @@ let allocate (f : Quad.function_) (code : instr list) (k : int) : result =
     end else begin
       if rounds > 20 then failwith (f.Quad.name ^ ": register allocation does not converge");
       let sp = List.rev g.spilled in
-      go (rewrite f code sp fresh) (rounds + 1) (spilled_all @ sp)
+      go (rewrite target f code sp fresh) (rounds + 1) (spilled_all @ sp)
     end
   in
   go code 1 []

@@ -108,3 +108,60 @@ let run_exe ?(stdin = "") exe : string * int =
   let out = read_file tmp_out in
   Sys.remove tmp_in; Sys.remove tmp_out;
   (out, code)
+
+(* ------------------------------------------- AArch64 and x86-64: GNU as/ld *)
+
+(* The runtime of [target], crt0.s and rt.s together (Target.runtime_source). *)
+let target_runtime = function
+  | "riscv64" -> runtime_all ()
+  | "aarch64" -> Runtime_files.aarch64_crt0 ^ Runtime_files.aarch64_rt
+  | "x86_64" -> Runtime_files.x86_64_crt0 ^ Runtime_files.x86_64_rt
+  | n -> invalid_arg ("Toolchain.target_runtime: " ^ n)
+
+let host_machine =
+  lazy
+    (try
+       let ic = Unix.open_process_in "uname -m" in
+       let m = String.trim (In_channel.input_all ic) in
+       ignore (Unix.close_process_in ic);
+       m
+     with _ -> "")
+
+(* Run directly on a [machine] host, under [qemu] elsewhere. *)
+let host_runs machine qemu = if Lazy.force host_machine = machine then [] else [ qemu ]
+
+(* The assembler, the linker, and the command that runs an executable (empty: directly). *)
+let target_tools = function
+  | "aarch64" -> ("aarch64-linux-gnu-as", "aarch64-linux-gnu-ld", host_runs "aarch64" "qemu-aarch64")
+  | "x86_64" ->
+    if Lazy.force host_machine = "x86_64" then ("as", "ld", [])
+    else ("x86_64-linux-gnu-as", "x86_64-linux-gnu-ld", [ "qemu-x86_64" ])
+  | n -> invalid_arg ("Toolchain.target_tools: " ^ n)
+
+(* GNU as on each file, ld on the objects; the first file holds the runtime. *)
+let link_target target asms exe =
+  let as_, ld, _ = target_tools target in
+  let tmp = Filename.temp_file "sablec" "" in
+  Sys.remove tmp; Sys.mkdir tmp 0o700;
+  let finally () = ignore (Sys.command ("rm -rf " ^ Filename.quote tmp)) in
+  Fun.protect ~finally (fun () ->
+      let objs = List.mapi (fun k asm ->
+          let s = Filename.concat tmp (Printf.sprintf "m%d.s" k) and o = Filename.concat tmp (Printf.sprintf "m%d.o" k) in
+          write_file s asm;
+          if Sys.command (Printf.sprintf "%s -o %s %s" as_ (Filename.quote o) (Filename.quote s)) <> 0 then
+            failwith (as_ ^ " failed");
+          Filename.quote o) asms in
+      if Sys.command (Printf.sprintf "%s -o %s %s" ld (Filename.quote exe) (String.concat " " objs)) <> 0 then
+        failwith (ld ^ " failed"))
+
+(* Run [exe] of [target] with [stdin]: under qemu unless the host is that machine. *)
+let run_target ?(stdin = "") target exe : string * int =
+  let _, _, run = target_tools target in
+  let tmp_in = Filename.temp_file "sable_in" "" and tmp_out = Filename.temp_file "sable_out" "" in
+  write_file tmp_in stdin;
+  let cmd = Printf.sprintf "%s %s < %s > %s" (String.concat " " (List.map Filename.quote run)) (Filename.quote exe)
+      (Filename.quote tmp_in) (Filename.quote tmp_out) in
+  let code = Sys.command cmd in
+  let out = read_file tmp_out in
+  Sys.remove tmp_in; Sys.remove tmp_out;
+  (out, code)

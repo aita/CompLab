@@ -12,13 +12,14 @@ open Sable_asm
 let prog = "sablec"
 
 let usage =
-  "usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--regalloc {irc,naive}] [--k K]\n\
-  \              [--dump DUMP] [--stats] [--run] [--exe FILE] [--toolchain {sable,gnu}]\n\
+  "usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--regalloc {irc,naive}]\n\
+  \              [--target {riscv64,aarch64,x86_64}] [--k K] [--dump DUMP] [--stats]\n\
+  \              [--run] [--exe FILE] [--toolchain {sable,gnu}]\n\
   \              [--dynamic] [--dynamic-linker PATH] [-rpath DIR] [--interp] [--emit-quad JSON]\n\
   \              [source]"
 
 let help =
-  usage ^ "\n\nA Turbo-Pascal-like language to RISC-V (RV64IM).\n\n\
+  usage ^ "\n\nA Turbo-Pascal-like language to RISC-V (RV64IM), AArch64 and x86-64.\n\n\
   positional arguments:\n\
   \  source                a .pas program, or Quad IR as .json (from --emit-quad)\n\n\
   options:\n\
@@ -29,13 +30,18 @@ let help =
   \  -O                    SSA optimisations (default)\n\
   \  -O0                   no SSA, no optimisation\n\
   \  --regalloc {irc,naive}\n\
-  \  --k K                 number of registers the allocator may use (9..25)\n\
+  \  --target {riscv64,aarch64,x86_64}\n\
+  \                        the machine to compile for (default riscv64); aarch64 and x86_64 are assembled\n\
+  \                        and linked with GNU as and ld\n\
+  \  --k K                 number of registers the allocator may use (9..25 on riscv64, 9..27 on aarch64,\n\
+  \                        9..14 on x86_64; default: all of them)\n\
   \  --dump DUMP           comma-separated stages to print: " ^ String.concat "," Sable_back.Back.stages ^ "\n\
   \  --stats               print what the passes did\n\
-  \  --run                 assemble, link and run under qemu-riscv64\n\
+  \  --run                 assemble, link and run (under qemu-riscv64, qemu-aarch64, or directly on an x86-64 host)\n\
   \  --exe FILE            write an executable (with Sable's own assembler and linker)\n\
   \  --toolchain {sable,gnu}\n\
-  \                        assembler and linker for --run: Sable's own (default) or GNU as/ld\n\
+  \                        assembler and linker for --run: Sable's own (default) or GNU as/ld;\n\
+  \                        riscv64 only (the other targets always use GNU as/ld)\n\
   \  --dynamic             link dynamically: lib<unit>.so per unit, libsablert.so and ld-sable.so beside the executable\n\
   \  --dynamic-linker PATH\n\
   \                        PT_INTERP with --dynamic (default: the ld-sable.so written beside the executable)\n\
@@ -57,12 +63,13 @@ type args = {
   mutable optimize : bool;
   mutable opt_flag : string option;          (* -O or -O0, which exclude each other *)
   mutable regalloc : string;
-  mutable k : int;
+  mutable k : int option;
+  mutable target : string;
   mutable dump : string;
   mutable stats : bool;
   mutable run : bool;
   mutable exe : string option;
-  mutable toolchain : string;
+  mutable toolchain : string option;
   mutable dynamic : bool;
   mutable dynamic_linker : string option;
   mutable rpath : string list;
@@ -72,7 +79,7 @@ type args = {
 
 let parse_args argv =
   let a = { source = None; output = None; compile_only = false; include_ = []; optimize = true; opt_flag = None;
-            regalloc = "irc"; k = 25; dump = ""; stats = false; run = false; exe = None; toolchain = "sable";
+            regalloc = "irc"; k = None; target = "riscv64"; dump = ""; stats = false; run = false; exe = None; toolchain = None;
             dynamic = false; dynamic_linker = None; rpath = []; interp = false; emit_quad = None } in
   let rec go = function
     | [] -> ()
@@ -115,9 +122,14 @@ let parse_args argv =
             (match int_of_string_opt (String.trim v) with
              | Some k when String.trim v <> "" && not (String.contains v 'x' || String.contains v 'o'
                                                       || String.contains v 'b' || String.contains v '_') ->
-                 a.k <- k
+                 a.k <- Some k
              | _ -> error (Printf.sprintf "argument --k: invalid int value: '%s'" v));
             go r
+        | "--target" ->
+            let v, r = value rest in
+            if not (List.mem v Sable_back.Targets.names) then
+              error (Printf.sprintf "argument --target: invalid choice: '%s' (choose from 'riscv64', 'aarch64', 'x86_64')" v);
+            a.target <- v; go r
         | "--dump" -> let v, r = value rest in a.dump <- v; go r
         | "--stats" -> flag (); a.stats <- true; go rest
         | "--run" -> flag (); a.run <- true; go rest
@@ -126,7 +138,7 @@ let parse_args argv =
             let v, r = value rest in
             if v <> "sable" && v <> "gnu" then
               error (Printf.sprintf "argument --toolchain: invalid choice: '%s' (choose from 'sable', 'gnu')" v);
-            a.toolchain <- v; go r
+            a.toolchain <- Some v; go r
         | "--dynamic" -> flag (); a.dynamic <- true; go rest
         | "--dynamic-linker" -> let v, r = value rest in a.dynamic_linker <- Some v; go r
         | "-rpath" -> let v, r = value rest in a.rpath <- a.rpath @ [ v ]; go r
@@ -180,10 +192,19 @@ type part = { pname : string; is_unit : bool; uses : string list; m : Quad.modul
 
 let main () =
   let a = parse_args (List.tl (Array.to_list Sys.argv)) in
-  if a.k < 9 || a.k > 25 then error "--k must be between 9 and 25: a0..a7 are needed for every call";
+  let tg = Sable_back.Targets.get a.target in
+  let k = match a.k with Some k -> k | None -> Sable_back.Target.kmax tg in
+  if k < tg.kmin || k > Sable_back.Target.kmax tg then error (Sable_back.Target.k_error tg);
+  let riscv = a.target = "riscv64" in
+  if not riscv then begin
+    if a.toolchain = Some "sable" then
+      error (Printf.sprintf "--toolchain sable assembles RISC-V only; %s uses GNU as and ld" a.target);
+    if a.dynamic then error "--dynamic is RISC-V only (Sable's own linker and ld-sable.so)"
+  end;
+  let toolchain = match a.toolchain with Some t -> t | None -> if riscv then "sable" else "gnu" in
   let src = match a.source with Some s -> s | None -> error "a source file is required" in
   if a.compile_only && (a.run || a.exe <> None || a.interp) then error "-c compiles to assembly only";
-  if a.dynamic && a.toolchain = "gnu" then error "--dynamic needs Sable's own linker (--toolchain sable)";
+  if a.dynamic && toolchain = "gnu" then error "--dynamic needs Sable's own linker (--toolchain sable)";
   let dumps = List.filter (fun s -> s <> "") (String.split_on_char ',' a.dump) in
   let bad = List.sort_uniq compare (List.filter (fun s -> not (List.mem s Sable_back.Back.stages)) dumps) in
   if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
@@ -223,7 +244,7 @@ let main () =
       | Error msg -> prerr_endline msg; exit 1
     else parts in
   let regalloc = if a.regalloc = "naive" then `Naive else `Irc in
-  let compile m = Sable_back.Back.compile ~optimize:a.optimize ~regalloc ~k:a.k m in
+  let compile m = Sable_back.Back.compile ~target:tg ~optimize:a.optimize ~regalloc ~k m in
   let outs =
     if parts <> [] then
       List.map (fun p -> compile p.m) parts
@@ -235,7 +256,7 @@ let main () =
     Sable_back.Back.stages;
   if a.stats then List.iter (fun o -> prerr_string (Sable_back.Back.show_stats o)) outs;
   let asm_path = match a.output with Some o -> o | None -> with_suffix src ".s" in
-  let full_asm = out.program ^ Toolchain.runtime_all () in
+  let full_asm = out.program ^ Toolchain.target_runtime a.target in
   write_file asm_path (if alone then out.program else full_asm);
   List.iteri (fun i (p, (o : Sable_back.Back.output)) ->
       if i > 0 then write_file (Filename.concat (Filename.dirname asm_path) (String.lowercase_ascii p.pname ^ ".s")) o.program)
@@ -247,16 +268,18 @@ let main () =
     | None -> None in
   Option.iter (fun exe ->
       try
-        if a.dynamic then begin
+        if not riscv then
+          Toolchain.link_target a.target (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
+        else if a.dynamic then begin
           let units = List.filteri (fun i _ -> i > 0) (List.combine parts outs) in
           ignore (Toolchain.link_dynamic ?interp:a.dynamic_linker ~rpath:a.rpath ~program:out.program ~exe
                     ~uses:(match parts with p :: _ -> p.uses | [] -> [])
                     ~units:(List.map (fun (p, (o : Sable_back.Back.output)) -> (p.pname, o.program, p.uses)) units) ())
-        end else if List.length outs > 1 && a.toolchain = "gnu" then
+        end else if List.length outs > 1 && toolchain = "gnu" then
           gnu_link (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
         else if List.length outs > 1 then
           write_file exe (Toolchain.link_units (List.map (fun (o : Sable_back.Back.output) -> o.program) outs))
-        else if a.toolchain = "gnu" then gnu_link [ full_asm ] exe
+        else if toolchain = "gnu" then gnu_link [ full_asm ] exe
         else write_file exe (Toolchain.link_own out.program);
         Unix.chmod exe 0o755
       with
@@ -266,7 +289,8 @@ let main () =
   if a.run then begin
     let exe = Option.get exe_path in
     let exe = if Filename.is_implicit exe then Filename.concat "." exe else exe in
-    let stdout_s, code = Toolchain.run_exe ~stdin:(read_stdin ()) exe in
+    let stdin = read_stdin () in
+    let stdout_s, code = if riscv then Toolchain.run_exe ~stdin exe else Toolchain.run_target ~stdin a.target exe in
     print_string stdout_s;
     exit code
   end;
