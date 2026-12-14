@@ -342,7 +342,7 @@ P.Gcd:
     ret
 .LP.Gcd.B3:
     bne %40, zero, 1f
-    j __rt_error200
+    call __rt_error200
 1:
     rem %42, %39, %40
     mv %39, %40
@@ -397,7 +397,7 @@ P.Gcd:
     ret
 .LP.Gcd.B3:
     bne a1, zero, 1f
-    j __rt_error200
+    call __rt_error200
 1:
     rem t0, a0, a1
     mv a0, a1

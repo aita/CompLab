@@ -93,7 +93,7 @@ P.Gcd:
     ret
 .LP.Gcd.B3:
     bne a1, zero, 1f
-    j __rt_error200
+    call __rt_error200
 1:
     rem t0, a0, a1
     mv a0, a1
