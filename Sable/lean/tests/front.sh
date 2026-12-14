@@ -91,6 +91,7 @@ check_error builtins $'program p;\nvar s: string; i: Integer; c: Char;\nbegin St
 check_error hexchar "program a; begin writeln(#\$) end."
 check_error untyped "program a; const P = (1, 2); begin end."
 check_error constparam "program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end."
+check_error realdiv "program p; var a: Integer; begin a := 1 / 2 end."
 check_error dup "program p; var a: Integer; a: Char; procedure a; begin end; begin end."
 
 echo "front: $pass passed, $fail failed"

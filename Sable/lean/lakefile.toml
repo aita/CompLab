@@ -25,3 +25,7 @@ root = "SableCFront"
 [[lean_exe]]
 name = "sablec-back"
 root = "SableCBack"
+
+[[lean_exe]]
+name = "sablec-dbg"
+root = "SableCDbg"
