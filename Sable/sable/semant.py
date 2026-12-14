@@ -15,7 +15,7 @@ temp and is subject to SSA and register allocation.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import ast as A
 from . import types as T
@@ -168,7 +168,6 @@ class Checker:
         self.errors: list[tuple[Pos, str]] = []
         self.routine: RoutineSym | None = None
         self.loops = 0
-        self.labels: set[str] = set()
         top = Scope(None, None)
         builtin_types: list[tuple[str, PType]] = [("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE),
                                                   ("char", T.CHAR), ("boolean", T.BOOLEAN)]
@@ -307,8 +306,10 @@ class Checker:
         pending.clear()
 
     def declare(self, name: A.Name, sym: Symbol) -> None:
-        if name.id in self.scope.names and not (
-                isinstance(sym, RoutineSym) and isinstance(self.scope.names[name.id], RoutineSym)):
+        prev = self.scope.names.get(name.id)
+        # A routine may follow its own heading (forward, or in a unit's interface), not a body.
+        if prev is not None and not (
+                isinstance(sym, RoutineSym) and isinstance(prev, RoutineSym) and not prev.defined):
             self.err(name.pos, f"'{name.text}' is already declared in this scope")
         self.scope.names[name.id] = sym
 
@@ -349,10 +350,13 @@ class Checker:
                 self.check_init(it, t.elem)
             return
         et = self.expr(init)
-        if init not in self.info.consts:
+        v = self.info.consts.get(init)
+        if v is None:
             self.err(init.pos, "constant expression expected")
         elif not T.assignable(t, et):
             self.err(init.pos, f"cannot initialise {T.show(t)} with {T.show(et)}")
+        elif T.is_ordinal(t) and not T.bounds(t)[0] <= ordinal_value(v) <= T.bounds(t)[1]:
+            self.err(init.pos, "constant out of range")
 
     def routine_decl(self, d: A.Routine, parent: RoutineSym) -> None:
         prev = self.scope.names.get(d.name.id)
@@ -360,6 +364,10 @@ class Checker:
             r = prev                  # the body of a forward declaration
             if r.iface is not None and d.body is not None and not same_heading(r.iface, d):
                 self.err(d.pos, f"'{d.name.text}' does not match its heading in the interface")
+            elif r.iface is None and d.body is not None and r.decl is not None and not (
+                    same_heading(r.decl, d) or not d.params and same_heading(replace(r.decl, params=()), d)):
+                # As in Turbo Pascal, the body may leave out the parameter list.
+                self.err(d.pos, f"'{d.name.text}' does not match its forward declaration")
         else:
             if parent.level > 0:
                 label = f"{parent.label}.{d.name.text}"
@@ -386,9 +394,6 @@ class Checker:
                 r.result_var = VarSym(d.name.id, rt, r.level, "result", owner=r,
                                       escapes=isinstance(rt, T.StringT))
         if d.body is None:
-            return
-        if r.defined:
-            self.err(d.pos, f"'{d.name.text}' is already defined")
             return
         r.defined = True
         r.decl = d
@@ -429,6 +434,8 @@ class Checker:
                 lv, hv = self.info.consts.get(lo), self.info.consts.get(hi)
                 if lv is None or hv is None:
                     return self.err(te.pos, "subrange bounds must be constants")
+                if not T.is_ordinal(lt) or not T.is_ordinal(ht):
+                    return self.err(te.pos, "subrange bounds must be ordinal")
                 if not T.same_ordinal_family(lt, ht):
                     return self.err(te.pos, "subrange bounds have different types")
                 a, b = ordinal_value(lv), ordinal_value(hv)
@@ -531,6 +538,8 @@ class Checker:
                 vt = T.ERROR
                 if not isinstance(sym, VarSym) or sym.kind == "typedconst" or sym.is_ref:
                     self.err(v.pos, "the control variable must be a simple variable")
+                elif sym.kind == "param" and sym.mode == "const":
+                    self.err(v.pos, f"cannot modify the const parameter '{v.text}'")
                 elif not T.is_ordinal(sym.type):
                     self.err(v.pos, "the control variable must be of an ordinal type")
                 else:
@@ -553,6 +562,11 @@ class Checker:
                     for lo, hi in arm.labels:
                         a = self.case_label(lo, et)
                         b = self.case_label(hi, et) if hi is not None else a
+                        if a is None or b is None:
+                            continue
+                        if a > b:
+                            self.err(lo.pos, "empty range in a case label")
+                            continue
                         for (c, d) in seen:
                             if a <= d and c <= b:
                                 self.err(lo.pos, "duplicate case label")
@@ -582,7 +596,8 @@ class Checker:
             case A.Empty():
                 pass
 
-    def case_label(self, e: A.Expr, sel: PType) -> int:
+    def case_label(self, e: A.Expr, sel: PType) -> int | None:
+        """The label's value; None if it has none (the error is reported)."""
         t = self.expr(e)
         v = self.info.consts.get(e)
         if v is None:
@@ -590,6 +605,8 @@ class Checker:
             return 0
         if not T.same_ordinal_family(t, sel) and not isinstance(sel, T.ErrorT):
             self.err(e.pos, f"case label of type {T.show(t)} for a {T.show(sel)} selector")
+        if not T.is_ordinal(t):
+            return None
         return ordinal_value(v)
 
     def condition(self, e: A.Expr) -> None:
@@ -614,7 +631,31 @@ class Checker:
         t = self.expr(e)
         if not self.is_designator(e):
             return self.err(e.pos, "cannot assign to this expression")
+        c = self.const_root(e)
+        if c is not None:
+            return self.err(c.pos, f"cannot assign to the const parameter '{c.text}'")
         return t
+
+    def const_root(self, e: A.Expr) -> A.Name | None:
+        """The const parameter a designator is part of (cs[1], cr.f), if any;
+        through a pointer (cp^.f) it is not the parameter that changes."""
+        while True:
+            match self.info.alias.get(e, e):
+                case A.Name() as n:
+                    sym = self.info.refs.get(n)
+                    if isinstance(sym, VarSym) and sym.kind == "param" and sym.mode == "const":
+                        return n
+                    return None
+                case A.Field(base=b) | A.Index(base=b):
+                    e = b
+                case _:
+                    return None
+
+    def no_const(self, e: A.Expr) -> None:
+        """e is about to be changed (Inc, Read, a var argument...): not a const parameter."""
+        c = self.const_root(e)
+        if c is not None:
+            self.err(c.pos, f"cannot modify the const parameter '{c.text}'")
 
     def inside(self, r: RoutineSym) -> bool:
         x = self.routine
@@ -629,7 +670,7 @@ class Checker:
             case A.Name() as n:
                 return isinstance(self.info.refs.get(n), (VarSym, WithField))
             case A.Field(base=b) | A.Index(base=b):
-                return isinstance(self.info.types.get(b), T.StringT) or self.is_designator(b) or isinstance(b, (A.Deref, A.Call))
+                return self.is_designator(b)
             case A.Deref():
                 return True
         return False
@@ -736,15 +777,18 @@ class Checker:
                 if isinstance(bt, T.ErrorT):
                     return bt
                 if isinstance(bt, T.StringT):
+                    sv = self.info.consts.get(ix)
                     if not isinstance(T.base_of(it), (T.IntT, T.ErrorT)):
                         self.err(ix.pos, "string index must be an integer")
+                    elif isinstance(sv, int) and not 0 <= sv <= bt.maxlen:
+                        self.err(ix.pos, "constant index out of range")
                     return T.CHAR
                 if not isinstance(bt, T.ArrayT):
                     return self.err(e.pos, f"'{T.show(bt)}' cannot be indexed")
                 if not T.assignable(bt.index, it):
                     self.err(ix.pos, f"index of type {T.show(it)} for {T.show(bt.index)}")
                 v = self.info.consts.get(ix)
-                if v is not None:
+                if v is not None and T.is_ordinal(it):
                     lo, hi = T.bounds(bt.index)
                     if not lo <= ordinal_value(v) <= hi:
                         self.err(ix.pos, "constant index out of range")
@@ -782,7 +826,6 @@ class Checker:
                 return self.binary(e, want)
             case A.SetCons(elems=elems):
                 base: PType | None = None
-                allconst = True
                 for lo, hi in elems:
                     for x in (lo, hi):
                         if x is None:
@@ -794,14 +837,22 @@ class Checker:
                             base = T.base_of(xt)
                         elif not T.same_ordinal_family(base, xt):
                             self.err(x.pos, "set elements of different types")
-                        if x not in self.info.consts:
-                            allconst = False
-                _ = allconst
                 if isinstance(want, T.SetT):
                     st = want
                 else:
                     st = T.SetT(T.SubrangeT(base, 0, 255) if base is not None and not isinstance(base, (T.ErrorT, T.EnumT, T.BoolT)) else (base or T.ERROR))
                 self.info.set_ctx[e] = st
+                if not isinstance(st.base, T.ErrorT):
+                    # A constant element must be one of the set's (a variable one is dropped).
+                    slo, shi = T.bounds(st.base)
+                    for lo, hi in elems:
+                        for x in (lo, hi):
+                            v = self.info.consts.get(x) if x is not None else None
+                            if x is not None and v is not None and T.is_ordinal(self.info.types[x]) \
+                                    and not slo <= ordinal_value(v) <= shi:
+                                msg = "constant set element out of range"
+                                if (x.pos, msg) not in self.errors:     # a constructor may be checked twice
+                                    self.err(x.pos, msg)
                 return st
             case A.AddrOf(operand=x):
                 xt = self.expr(x)
@@ -855,6 +906,8 @@ class Checker:
                 isinstance(lt, T.StringT) or isinstance(rt, T.StringT)
                 or isinstance(e.left, A.StrLit) or isinstance(e.right, A.StrLit)):
             if isinstance(lv, str) and isinstance(rv, str):
+                if len(lv) + len(rv) > 255:
+                    return self.err(e.pos, "string constant longer than 255 characters")
                 self.const(e, lv + rv)
             return T.STRING
         if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
@@ -917,7 +970,9 @@ class Checker:
             if T.is_ordinal(sym.type) and (T.is_ordinal(at) or isinstance(at, T.ErrorT)):
                 v = self.info.consts.get(e.args[0].expr)
                 if v is not None:
-                    self.const(e, ordinal_value(v))
+                    # A one-byte type keeps the low byte, as Chr does.
+                    n = ordinal_value(v)
+                    self.const(e, n & 255 if T.size_of(sym.type) == 1 else n)
                 self.info.calls[e] = BuiltinSym("cast")
                 return sym.type
         return self.err(e.pos, f"'{fn.text}' is not a routine")
@@ -936,6 +991,8 @@ class Checker:
                     self.err(a.pos, "a var argument must be a variable")
                 elif not same_for_var(p.type, at):
                     self.err(a.pos, f"var argument of type {T.show(at)} for {T.show(p.type)}")
+                else:
+                    self.no_const(a.expr)
                 self.address_taken(a.expr)
             elif not T.assignable(p.type, at):
                 self.err(a.pos, f"argument of type {T.show(at)} for {T.show(p.type)}")
@@ -980,6 +1037,8 @@ class Checker:
                     self.err(a.pos, "Read needs variables")
                 elif not isinstance(T.base_of(t), (T.IntT, T.CharT, T.ErrorT)) and not isinstance(t, T.StringT):
                     self.err(a.pos, f"cannot read a {T.show(t)}")
+                else:
+                    self.no_const(a.expr)
                 self.address_taken(a.expr)
             return T.ERROR
         if name in ("break", "continue"):
@@ -995,6 +1054,8 @@ class Checker:
                 t = self.expr(args[0].expr)
                 if not self.is_designator(args[0].expr) or not T.is_ordinal(t) and not isinstance(t, T.ErrorT):
                     self.err(args[0].pos, f"{name} needs an ordinal variable")
+                else:
+                    self.no_const(args[0].expr)
                 if len(args) == 2:
                     nt = self.expr(args[1].expr)
                     if not isinstance(T.base_of(nt), (T.IntT, T.ErrorT)):
@@ -1009,6 +1070,8 @@ class Checker:
                 t = self.expr(args[0].expr)
                 if not isinstance(t, (T.PointerT, T.ErrorT)) or not self.is_designator(args[0].expr):
                     self.err(args[0].pos, f"{name} needs a pointer variable")
+                elif name == "new":
+                    self.no_const(args[0].expr)
             return T.ERROR
         if name == "str":
             if arity(2, 2):
@@ -1018,6 +1081,8 @@ class Checker:
                 st = self.expr(args[1].expr)
                 if not isinstance(st, (T.StringT, T.ErrorT)) or not self.is_designator(args[1].expr):
                     self.err(args[1].pos, "Str needs a string variable")
+                else:
+                    self.no_const(args[1].expr)
                 self.address_taken(args[1].expr)
             return T.ERROR
         if name == "sizeof":
@@ -1132,11 +1197,12 @@ def same_heading(a: A.Routine, b: A.Routine) -> bool:
 
 
 def same_for_var(p: PType, a: PType) -> bool:
-    """A var argument must have the parameter's type (strings of any length pass)."""
+    """A var argument must have the parameter's type. A string variable passes
+    if it is at least as long as the parameter's type: the callee may write that many."""
     if p is a or isinstance(a, T.ErrorT):
         return True
     if isinstance(p, T.StringT) and isinstance(a, T.StringT):
-        return True
+        return a.maxlen >= p.maxlen
     return T.is_ordinal(p) and T.is_ordinal(a) and T.same_ordinal_family(p, a) \
         and T.bounds(p) == T.bounds(a) and T.size_of(p) == T.size_of(a)
 

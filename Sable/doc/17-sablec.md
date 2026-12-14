@@ -11,7 +11,7 @@ lake build sablec
 ```
 
 段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
-**バイト単位で同じ**です。全 28 例題を K = 25 と K = 9 でコンパイルし、56 組すべてで `cmp` が一致します
+**バイト単位で同じ**です。全 31 例題を K = 25 と K = 9 でコンパイルし、62 組すべてで `cmp` が一致します
 （§5）。そのうえで、レジスタ割付の結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
 通してから書き出します。つまり `sablec` が出すコードには、**毎回**定理 `regalloc_sound` が当てはまります
 （§3）。
@@ -308,7 +308,7 @@ _start:\n\
 $ for k in 25 9; do for p in examples/*.pas; do ...
     sablec $p -o l.s --k $k; python3 -m sable $p -O0 --k $k -o p.s; cmp -s l.s p.s || echo DIFF
   done; done
-56 compared, 0 differ
+62 compared, 0 differ
 ```
 
 同じになるのは、アルゴリズムの細部まで写したからです。たとえば次のような点です。
@@ -324,10 +324,10 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
 
 | スクリプト | 何をつなぐか | 結果 |
 |---|---|---|
-| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること | 86 passed |
-| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 57 passed |
-| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9 | 56 passed |
-| `pytest tests/test_sablec.py` | 上と同じものを pytest から。誤りの報告の形も | 57 passed |
+| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること | 92 passed |
+| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 63 passed |
+| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9 | 62 passed |
+| `pytest tests/test_sablec.py` | 上と同じものを pytest から。誤りの報告の形も | 63 passed |
 
 `back.sh` と `sablec.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`
 （なければ 0）と比べます。Python の出力とは比べていません。Python とのバイト単位の比較は、上の

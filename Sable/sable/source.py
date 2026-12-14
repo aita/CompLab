@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +25,12 @@ class CompileError(Exception):
         self.diags = diags
         self.path = path            # the file the positions are in, if not the one compiled
         super().__init__("\n".join(f"{p}: {m}" for p, m in diags))
+
+
+def read_source(path: Path) -> str:
+    """A source file is UTF-8; the lexer takes CR LF and a lone CR as line ends.
+    Raises OSError or UnicodeDecodeError."""
+    return path.read_bytes().decode("utf-8")
 
 
 def error(pos: Pos, msg: str) -> CompileError:
