@@ -2,6 +2,7 @@
   Coloring：干渉の検査、彩色の検査、割付後の命令列の再構成、そして模倣の定理。
 -/
 import SableProof.Liveness
+import SableProof.Fast
 
 namespace Sable
 
@@ -47,7 +48,90 @@ structure RegallocCert where
   liveOut : List (List Temp)
   color : List (Temp × Temp)
   result : Prog
+  /-- 対象の機械（`riscv64`・`aarch64`・`x86_64`）。命令のメタデータの検査に使う。 -/
+  target : String := "riscv64"
   deriving Repr
+
+/-! ## 命令のメタデータの検査
+
+  意味論（Mach）は、一般命令の効果が「宣言した `defs` にだけ及び、後継は `jumps` のとおり」で
+  あることを仮定しています。この仮定は asm の文字列と `defs`・`uses`・`jumps`・種類の対応で
+  決まるので、証明書がそれを偽れば、定理の前提が実機とずれます。そこで、次の対応を検査します
+  （どれも 1 命令ずつ見るだけで、証明の変更は要りません。定理には余分な前提として入ります）。
+-/
+
+/-- 対象の機械ごとの表：move の asm、呼出しの命令名、呼出しで壊れる（caller-saved の）レジスタ。
+    番号は Python の `sable/target/*.py` の temp の番号（riscv64 は x0..x31、aarch64 は xn が n+1、
+    x86_64 は rax=1, rcx=2, rdx=3, rbx=4, rsp=5, rbp=6, rsi=7, rdi=8, r8..r15=9..16）。 -/
+structure Arch where
+  moveAsm : String
+  callPrefixes : List String
+  callerSaved : List Temp
+
+def archOf : String → Option Arch
+  | "riscv64" => some ⟨"mv `d0, `s0", ["call ", "jal ", "jalr "],
+      [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17]⟩      -- t0..t5, a0..a7
+  | "aarch64" => some ⟨"mov `d0, `s0", ["bl ", "blr "],
+      [9, 10, 11, 12, 13, 14, 15, 16, 19, 1, 2, 3, 4, 5, 6, 7, 8]⟩  -- x8..x15, x18, x0..x7
+  | "x86_64" => some ⟨"mov `d0, `s0", ["call "],
+      [1, 8, 7, 3, 2, 9, 10, 11, 12]⟩                            -- rax と 8 つの引数レジスタ
+  | _ => none
+
+/-- asm のどこかの行が呼出しの命令で始まるか。 -/
+def isCall (a : Arch) (asm : String) : Bool :=
+  (asm.splitOn "\n").any fun ln => a.callPrefixes.any fun pre => ln.trimLeft.startsWith pre
+
+/-- 添字の数字列が 1 文字以上あって `n` 未満。 -/
+def phIndexOk (n : Nat) (cs : List Char) : Bool :=
+  let ds := cs.takeWhile Char.isDigit
+  !ds.isEmpty && decide ((String.mk ds).toNat! < n)
+
+/-- asm の `` `dK `` は `K < defs.length`、`` `sK `` は `K < uses.length`。それ以外の `` ` `` は認めない。 -/
+def placeholdersOk (nd ns : Nat) (asm : String) : Bool :=
+  (asm.splitOn "`").tail.all fun piece => match piece.toList with
+    | 'd' :: rest => phIndexOk nd rest
+    | 's' :: rest => phIndexOk ns rest
+    | _ => false
+
+/-- 名前（ラベル）の一部になる文字。 -/
+def isNameChar (ch : Char) : Bool := ch.isAlphanum || ch == '_' || ch == '.' || ch == '$'
+
+def asmLabelsGo : List String → List String
+  | p :: rest =>
+    (match rest with
+     | q :: _ => if p.isEmpty || !isNameChar p.back then [".L" ++ q.takeWhile isNameChar] else []
+     | [] => []) ++ asmLabelsGo rest
+  | [] => []
+
+/-- asm に現れる `.L` で始まるラベル（名前の途中の `.L` は除く）。 -/
+def asmLabels (asm : String) : List String := asmLabelsGo (asm.splitOn ".L")
+
+/-- メタデータの検査（名前つき）。 -/
+def metaChecks (c : RegallocCert) : List (String × Bool) :=
+  match archOf c.target with
+  | none => [("unknown target", false)]
+  | some a =>
+    [ ("move whose asm is not the target's register move",
+        c.instrs.all fun ins => match ins with
+          | .move asm _ _ => asm == a.moveAsm
+          | _ => true),
+      ("call that does not define every caller-saved allocatable register",
+        c.instrs.all fun ins => match ins with
+          | .oper asm ds _ _ => !isCall a asm ||
+              (a.callerSaved.filter fun r => decide (r ∈ c.allocatable)).all fun r => decide (r ∈ ds)
+          | _ => true),
+      ("asm placeholder out of range",
+        c.instrs.all fun ins => match ins with
+          | .oper asm ds us _ => placeholdersOk ds.length us.length asm
+          | _ => true),
+      ("some instruction defines x0",
+        c.instrs.all fun ins => !decide (0 ∈ ins.defs)),
+      ("label in asm missing from jumps",
+        c.instrs.all fun ins => match ins with
+          | .oper asm _ _ js => (asmLabels asm).all fun l => decide (l ∈ js.getD [])
+          | _ => true),
+      ("entry live-in contains a virtual temp",
+        (liveIn c.instrs c.liveOut 0).all fun x => decide (x < 32)) ]
 
 /-- 検査の一覧（名前つき）。`checkRegalloc` はこれらの論理積。 -/
 def regallocChecks (c : RegallocCert) : List (String × Bool) :=
@@ -62,6 +146,7 @@ def regallocChecks (c : RegallocCert) : List (String × Bool) :=
     ("allocatable contains zero or a non-physical register",
       c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
     ("result differs from colored program", decide (c.result = allocate (colorOf c.color) c.instrs)) ]
+    ++ metaChecks c
 
 def checkRegalloc (c : RegallocCert) : Bool := (regallocChecks c).all (·.2)
 
@@ -382,10 +467,10 @@ theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true)
     have := hall ("result differs from colored program",
       decide (cert.result = allocate (colorOf cert.color) cert.instrs)) (by simp [regallocChecks])
     simpa using this
-  have hcol := hall ("some virtual temp has no color", _) (by simp [regallocChecks]; rfl)
-  have hal := hall ("color not in allocatable", _) (by simp [regallocChecks]; rfl)
+  have hcol := hall ("some virtual temp has no color", _) (by simp [regallocChecks]; first | rfl | exact Or.inl rfl)
+  have hal := hall ("color not in allocatable", _) (by simp [regallocChecks]; first | rfl | exact Or.inl rfl)
   have hphys := hall ("allocatable contains zero or a non-physical register", _)
-    (by simp [regallocChecks]; rfl)
+    (by simp [regallocChecks]; first | rfl | exact Or.inl rfl)
   simp only [List.all_eq_true, Bool.or_eq_true, decide_eq_true_eq] at hcol hal hphys
   intro y hy t ht
   rw [hr] at hy
@@ -405,5 +490,136 @@ theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true)
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
       simp only [colorOf, h32, if_false, hrr, Option.getD_some]
       exact ⟨hp.2, fun _ => ⟨hm, hp.1⟩⟩
+
+/-! ## 入口：同じレジスタの中身から始めれば
+
+  検査「entry live-in contains a virtual temp」により、入口で生きている temp は全て物理レジスタで、
+  その色は自分自身です。したがって入口の前提は「割付の前後で、レジスタの中身が同じ」になります。 -/
+
+theorem regalloc_sound_regs {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M) (fuel : Nat) (e e' : Temp → V) (m : M)
+    (hentry : ∀ x, x < 32 → e' x = e x) :
+    run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m := by
+  have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
+    unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
+  apply regalloc_sound cert hc sem fuel e e' m
+  intro x hx
+  cases ha : archOf cert.target with
+  | none =>
+    have := hall ("unknown target", false) (by simp [regallocChecks, metaChecks, ha])
+    cases this
+  | some a =>
+    have h := hall ("entry live-in contains a virtual temp",
+      (liveIn cert.instrs cert.liveOut 0).all fun x => decide (x < 32))
+      (by simp [regallocChecks, metaChecks, ha])
+    simp only [List.all_eq_true, decide_eq_true_eq] at h
+    have h32 := h x hx
+    simp only [colorOf, h32, if_true]
+    exact hentry x h32
+
+/-! ## 速い実装
+
+  上の検査は、証明しやすいように命令列も生存集合も色の表も `List` で持ち、`p[i]?`・`lo.getD i`・
+  `labelPos`・`lookupD` で先頭からたどります。大きな手続きでは命令数の 2 乗になります。
+
+  `regallocChecksF` は同じ式を、配列（O(1) の添字）・ラベルの HashMap・色の HashMap・
+  命令ごとの live_out の HashSet で計算します。`regallocChecksF_eq` で仕様 `regallocChecks` と
+  **等しい**ことを示し、`@[csimp]` でコンパイラに置き換えさせます。したがって `checkRegalloc` を
+  呼ぶコード（`sable-check`、Lean だけのコンパイラ `sablec`）は速い版を実行し、上の定理は
+  そのまま、実行される関数についての定理です。 -/
+
+/-- `succs` と同じ。命令は配列、ラベルは HashMap で引く。 -/
+def succsF (pa : Array Instr) (lm : Std.HashMap String Nat) (i : Nat) : List Nat :=
+  match pa[i]? with
+  | some (.oper _ _ _ (some ls)) => ls.filterMap fun l => lm[l]?
+  | some _ => if i + 1 < pa.size then [i + 1] else []
+  | none => []
+
+/-- `liveIn` と同じ。命令と live_out は配列で引く。 -/
+def liveInF (pa : Array Instr) (la : Array (List Temp)) (i : Nat) : List Temp :=
+  match pa[i]? with
+  | some ins => ins.uses ++ ((la[i]?).getD []).filter (fun x => !decide (x ∈ ins.defs))
+  | none => []
+
+/-- `checkLive` と同じ。命令 `i` の live_out を HashSet にしてから後継の live_in を調べる。 -/
+def checkLiveF (pa : Array Instr) (la : Array (List Temp)) (lm : Std.HashMap String Nat) : Bool :=
+  (List.range pa.size).all fun i =>
+    let s := setOf ((la[i]?).getD [])
+    (succsF pa lm i).all fun j => (liveInF pa la j).all fun x => s.contains x
+
+/-- `checkInterf` と同じ。定義ごとに、その命令の live_out と比べる。 -/
+def checkInterfF (c : Temp → Temp) (pa : Array Instr) (la : Array (List Temp)) : Bool :=
+  (List.range pa.size).all fun i =>
+    match pa[i]? with
+    | some ins => interfOk c ins ((la[i]?).getD [])
+    | none => true
+
+/-- `colorOf` と同じ。表は HashMap で引く。 -/
+def colorFast (cm : Std.HashMap Nat Temp) (t : Temp) : Temp :=
+  if t < 32 then t else (cm[t]?).getD t
+
+def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
+  let pa := c.instrs.toArray
+  let la := c.liveOut.toArray
+  let lm := labelMap c.instrs
+  let cm := firstMap c.color
+  [ ("live_out length differs from instrs", c.liveOut.length == c.instrs.length),
+    ("undefined jump label",
+      c.instrs.all fun ins => match ins with
+        | .oper _ _ _ (some ls) => ls.all fun l => (lm[l]?).isSome
+        | _ => true),
+    ("live_out is not a post-fixpoint", checkLiveF pa la lm),
+    ("interference violated", checkInterfF (colorFast cm) pa la),
+    ("some virtual temp has no color",
+      (allTemps c.instrs).all fun t => decide (t < 32) || (cm[t]?).isSome),
+    ("color not in allocatable",
+      c.color.all fun (t, r) => if t < 32 then decide (r = t) else decide (r ∈ c.allocatable)),
+    ("allocatable contains zero or a non-physical register",
+      c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
+    ("result differs from colored program", decide (c.result = allocate (colorFast cm) c.instrs)) ]
+    ++ metaChecks c
+
+def checkRegallocF (c : RegallocCert) : Bool := (regallocChecksF c).all (·.2)
+
+theorem lookupD_eq_findVal : ∀ (cm : List (Temp × Temp)) (t : Temp), lookupD cm t = findVal cm t
+  | [], _ => rfl
+  | (k, v) :: rest, t => by simp only [lookupD, findVal, lookupD_eq_findVal rest t]
+
+theorem colorFast_eq (cm : List (Temp × Temp)) : colorFast (firstMap cm) = colorOf cm := by
+  funext t; simp [colorFast, colorOf, firstMap_get, lookupD_eq_findVal]
+
+theorem succsF_eq (p : Prog) (i : Nat) : succsF p.toArray (labelMap p) i = succs p i := by
+  unfold succsF succs
+  simp only [List.getElem?_toArray, Array.size_toArray, labelMap_get]
+  rfl
+
+theorem liveInF_eq (p : Prog) (lo : List (List Temp)) (i : Nat) :
+    liveInF p.toArray lo.toArray i = liveIn p lo i := by
+  unfold liveInF liveIn liveOutAt
+  simp only [List.getElem?_toArray, List.getD_eq_getElem?_getD]
+  rfl
+
+theorem checkLiveF_eq (p : Prog) (lo : List (List Temp)) :
+    checkLiveF p.toArray lo.toArray (labelMap p) = checkLive p lo := by
+  unfold checkLiveF checkLive
+  simp only [Array.size_toArray, succsF_eq, liveInF_eq, setOf_contains, liveOutAt,
+    List.getElem?_toArray, List.getD_eq_getElem?_getD]
+
+theorem checkInterfF_eq (c : Temp → Temp) (p : Prog) (lo : List (List Temp)) :
+    checkInterfF c p.toArray lo.toArray = checkInterf c p lo := by
+  unfold checkInterfF checkInterf
+  simp only [Array.size_toArray, liveOutAt, List.getElem?_toArray, List.getD_eq_getElem?_getD]
+
+theorem regallocChecksF_eq (c : RegallocCert) : regallocChecksF c = regallocChecks c := by
+  unfold regallocChecksF regallocChecks checkLabels
+  simp only [colorFast_eq, checkLiveF_eq, checkInterfF_eq, labelMap_get, firstMap_get,
+    lookupD_eq_findVal]
+  rfl
+
+@[csimp] theorem regallocChecks_eq_fast : @regallocChecks = @regallocChecksF := by
+  funext c; exact (regallocChecksF_eq c).symm
+
+@[csimp] theorem checkRegalloc_eq_fast : @checkRegalloc = @checkRegallocF := by
+  funext c; simp [checkRegalloc, checkRegallocF, regallocChecksF_eq]
 
 end Sable

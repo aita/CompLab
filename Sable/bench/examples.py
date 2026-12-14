@@ -1,6 +1,6 @@
 """Time every example: compile (-O, IRC), assemble+link (Sable's own), and the Quad interpreter.
 
-    python3 bench/examples.py
+    python3 -m bench.examples              # from Sable/
 """
 from __future__ import annotations
 
@@ -9,12 +9,11 @@ import os
 import sys
 import time
 
-ROOT = os.path.join(os.path.dirname(__file__), "..")
-sys.path.insert(0, ROOT)
+from sable.compiler import Options, compile_source, link_own
+from sable.driver import front
+from sable.quadinterp import run
 
-from sable.compiler import Options, compile_source, link_own  # noqa: E402
-from sable.driver import front  # noqa: E402
-from sable.quadinterp import run  # noqa: E402
+ROOT = os.path.join(os.path.dirname(__file__), "..")
 
 for p in sorted(glob.glob(os.path.join(ROOT, "examples", "*.pas"))):
     src = open(p).read()

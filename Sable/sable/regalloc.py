@@ -523,7 +523,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         code = rewrite(f, code, irc.spilled, fresh, target)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
     res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
-    res.cert = certificate(code, colour, colours)
+    res.cert = certificate(code, colour, colours, target.name)
     return res
 
 
@@ -552,7 +552,8 @@ def apply_colour(code: list[Instr], colour: dict[int, int]) -> list[Instr]:
     return out
 
 
-def certificate(code: list[Instr], colour: dict[int, int], colours: list[int]) -> dict[str, Any]:
+def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
+                target: str = "riscv64") -> dict[str, Any]:
     live = liveness(code)
     assert len(successors(code)) == len(code)
     return {
@@ -561,4 +562,7 @@ def certificate(code: list[Instr], colour: dict[int, int], colours: list[int]) -
         "live_out": [sorted(s) for s in live],
         "color": sorted([t, r] for t, r in colour.items()),
         "result": [instr_json(i) for i in apply_colour(code, colour)],
+        # the Lean checker matches each instruction's asm against its defs, uses and
+        # jumps with this machine's move, call and caller-saved registers
+        "target": target,
     }

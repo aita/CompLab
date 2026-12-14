@@ -1,1 +1,0 @@
-bad/b137.pas:1:21: at most 8 parameters (Sable passes them all in a0..a7)

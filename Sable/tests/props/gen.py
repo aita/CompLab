@@ -1245,7 +1245,8 @@ class Gen:
         result = self.pick([INT, INT, BOOL, CHAR] + [t for t in self.types if t.kind in ("str", "enum")]) \
             if is_fn else None
         params = [Param("", "d", INT)]
-        for _ in range(self.int_(0, 3)):
+        # now and then more than 8, so that the ninth and later go on the stack
+        for _ in range(self.int_(8, 11) if self.chance(10) else self.int_(0, 3)):
             mode = self.pick(["", "", "var", "const"])
             ty = self.any_type()
             if ty.kind == "str" and mode == "":

@@ -131,7 +131,12 @@ let cfg_gen : function_ G.t =
     by a decreasing argument).  [P.F] stores every slot in its entry block,
     then runs random blocks of loads and stores of the slots, arithmetic and
     calls, and finally writes every variable and slot.  Slot 1's address
-    sometimes goes to [P.V] too. *)
+    sometimes goes to [P.V] too.  [P.F.G0] keeps its static link in its own
+    slot 5, as lowering does for a routine with routines nested in it, and
+    calls [P.F.G0.H], nested in it: [H] reaches [P.F]'s slots by loading
+    slot 5 through its own static link (the chain, again for every access),
+    in a loop that may call [H] itself or [P.F.G1] (with [P.F]'s frame as the
+    link). *)
 let nested_gen : module_ G.t =
   let open G in
   let* nv = int_range 2 4 in
@@ -176,6 +181,17 @@ let nested_gen : module_ G.t =
        and* callee = int_range 0 1
        and* c = imm_gen in
        return (reads, writes, after, callee, c))
+  in
+  (* the routine nested in G0: its accesses before, in and after a loop, the loop's call, the count *)
+  let access = pair bool (int_range 1 3) in
+  let* h_spec =
+    let* before = list_size (int_range 0 2) access
+    and* inside = list_size (int_range 0 3) access
+    and* after = list_size (int_range 0 2) access
+    and* call = int_range 0 2
+    and* cnt = int_range 1 3
+    and* c = imm_gen in
+    return (before, inside, after, call, cnt, c)
   in
   let expand op =
     match op with
@@ -226,27 +242,85 @@ let nested_gen : module_ G.t =
     (* %32 = k, %33 = link, %34 = acc *)
     let n = ref 35 in
     let fr () = let t = !n in incr n; t in
+    (* G0: the link in slot 5, and a call of H *)
+    let save_link, call_h =
+      if gi <> 0 then ([], [])
+      else
+        let a = fr () and fp = fr () and k1 = fr () and r = fr () in
+        ( [ FrameAddr { dst = a; slot = Some 5; base = None }; Store { base = a; off = 0; src = Temp 33; width = 8 } ],
+          [ FrameAddr { dst = fp; slot = None; base = None };
+            Bin { dst = k1; op = SUB; a = Temp 32; b = Imm 1L };
+            Call { dst = Some r; fn = "P.F.G0.H"; args = [ Temp k1 ]; link = Some (Temp fp) };
+            Bin { dst = 34; op = ADD; a = Temp 34; b = Temp r } ] )
+    in
     let read s = let a = fr () and x = fr () in
       [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Load { dst = x; base = a; off = 0; width = width s };
         Bin { dst = 34; op = ADD; a = Temp 34; b = Temp x } ] in
     let write s = let a = fr () in
       [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Store { base = a; off = 0; src = Temp 34; width = width s } ] in
-    let b0 = [ Bin { dst = 34; op = ADD; a = Temp 32; b = Imm c } ] @ List.concat_map read reads @ List.concat_map write writes in
+    let b0 =
+      save_link @ [ Bin { dst = 34; op = ADD; a = Temp 32; b = Imm c } ] @ List.concat_map read reads
+      @ List.concat_map write writes
+    in
     let k1 = fr () and r = fr () in
     let b1 =
       [ Bin { dst = k1; op = SUB; a = Temp 32; b = Imm 1L };
         Call { dst = Some r; fn = Printf.sprintf "P.F.G%d" callee; args = [ Temp k1 ]; link = Some (Temp 33) };
         Bin { dst = 34; op = XOR; a = Temp 34; b = Temp r } ]
-      @ List.concat_map read after
+      @ call_h @ List.concat_map read after
     in
     let g = mk_function ~has_calls:true ~link:(Some 33) ~name:(Printf.sprintf "P.F.G%d" gi) ~params:[ 32 ] ~entry:0
         ~next_temp:!n ~next_block:3 () in
     Odict.replace g.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 2 } };
     Odict.replace g.blocks 1 { id = 1; phis = []; body = b1; term = Jump { target = 2 } };
     Odict.replace g.blocks 2 { id = 2; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
+    if gi = 0 then Odict.replace g.slots 5 { size = 8; align = 8; name = "link" };
     g
   in
   let g0 = mk_g 0 (List.nth gs 0) and g1 = mk_g 1 (List.nth gs 1) in
+  let h =
+    let before, inside, after, call, cnt, c = h_spec in
+    (* %32 = k, %33 = link (G0's frame), %34 = acc, %35 = loop count *)
+    let n = ref 36 in
+    let fr () = let t = !n in incr n; t in
+    let chain () =
+      let a = fr () and fp = fr () in
+      ([ FrameAddr { dst = a; slot = Some 5; base = Some 33 }; Load { dst = fp; base = a; off = 0; width = 8 } ], fp)
+    in
+    let acc (w, s) =
+      let code, fp = chain () in
+      let a = fr () in
+      if w then code @ [ FrameAddr { dst = a; slot = Some s; base = Some fp }; Store { base = a; off = 0; src = Temp 34; width = width s } ]
+      else
+        let x = fr () in
+        code
+        @ [ FrameAddr { dst = a; slot = Some s; base = Some fp }; Load { dst = x; base = a; off = 0; width = width s };
+            Bin { dst = 34; op = ADD; a = Temp 34; b = Temp x } ]
+    in
+    let call_code =
+      let k1 = fr () and r = fr () in
+      let tail = [ Bin { dst = 34; op = XOR; a = Temp 34; b = Temp r } ] in
+      match call with
+      | 1 -> [ Bin { dst = k1; op = SUB; a = Temp 32; b = Imm 1L };
+               Call { dst = Some r; fn = "P.F.G0.H"; args = [ Temp k1 ]; link = Some (Temp 33) } ] @ tail
+      | 2 ->
+        let code, fp = chain () in
+        code @ [ Bin { dst = k1; op = SUB; a = Temp 32; b = Imm 1L };
+                 Call { dst = Some r; fn = "P.F.G1"; args = [ Temp k1 ]; link = Some (Temp fp) } ] @ tail
+      | _ -> []
+    in
+    let b0 = [ Bin { dst = 34; op = ADD; a = Temp 32; b = Imm c }; Copy { dst = 35; src = Imm (Int64.of_int cnt) } ]
+             @ List.concat_map acc before in
+    let b1 = List.concat_map acc inside @ call_code @ [ Bin { dst = 35; op = SUB; a = Temp 35; b = Imm 1L } ] in
+    let b2 = List.concat_map acc after in
+    let h = mk_function ~has_calls:true ~link:(Some 33) ~name:"P.F.G0.H" ~params:[ 32 ] ~entry:0 ~next_temp:!n
+        ~next_block:4 () in
+    Odict.replace h.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 3 } };
+    Odict.replace h.blocks 1 { id = 1; phis = []; body = b1; term = Branch { rel = GT; a = Temp 35; b = Imm 0L; then_ = 1; else_ = 2 } };
+    Odict.replace h.blocks 2 { id = 2; phis = []; body = b2; term = Jump { target = 3 } };
+    Odict.replace h.blocks 3 { id = 3; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
+    h
+  in
   let v = mk_function ~name:"P.V" ~params:[ 32 ] ~entry:0 ~next_temp:35 ~next_block:1 () in
   Odict.replace v.blocks 0
     { id = 0; phis = [];
@@ -256,4 +330,4 @@ let nested_gen : module_ G.t =
   let main = mk_function ~has_calls:true ~name:"sable_main" ~params:[] ~entry:0 ~next_temp:32 ~next_block:1 () in
   Odict.replace main.blocks 0
     { id = 0; phis = []; body = [ Call { dst = None; fn = "P.F"; args = []; link = None } ]; term = Ret { value = None } };
-  return { functions = [ main; f; g0; g1; v ]; data = []; main = "sable_main"; exports = [] }
+  return { functions = [ main; f; g0; g1; h; v ]; data = []; main = "sable_main"; exports = [] }

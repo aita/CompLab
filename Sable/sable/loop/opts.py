@@ -223,7 +223,10 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
                 f.blocks[l.header].phis.append(Q.Phi(p, {l.preheader: start, latch: nxt}))
                 ib = f.blocks[iv.inc_block]
                 at = next(j for j, x in enumerate(ib.body) if iv.inc in Q.defs(x))
-                ib.body.insert(at + 1, Q.Bin(nxt, Op.ADD, p, Imm(Q.signed(c * iv.step))))
+                # Replace q first: if the increment comes earlier in the same block, the
+                # insertion shifts q to k + 1, and replacing afterwards would hit the wrong
+                # instruction (and meet q again forever).
                 blk.body[k] = Q.Copy(q.dst, p)
+                ib.body.insert(at + 1, Q.Bin(nxt, Op.ADD, p, Imm(Q.signed(c * iv.step))))
                 count += 1
     return count

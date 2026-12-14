@@ -15,8 +15,8 @@ the OCaml build never runs Python.
 import json, sys, warnings
 from pathlib import Path
 
+# Run with Sable/ on PYTHONPATH (compare.sh does this).
 SABLE = Path(__file__).resolve().parents[3] / "Sable"
-sys.path.insert(0, str(SABLE))
 
 from sable.driver import front
 from sable.quadjson import module_json, read_module
@@ -49,7 +49,6 @@ def compile_all(out: Path, name: str, j: str) -> None:
 out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 args = sys.argv[2:]
 if args[:1] == ["--random"]:
-    sys.path.insert(0, str(SABLE))
     from tests.props.gen import programs
     warnings.filterwarnings("ignore")
     strat = programs()
@@ -63,8 +62,7 @@ if args[:1] == ["--random"]:
         (out / f"{name}.pas").write_text(src)
         compile_all(out, name, json.dumps(module_json(m)))
 elif args[:1] == ["--big"]:
-    sys.path.insert(0, str(SABLE / "bench"))
-    from big import gen
+    from bench.big import gen
     for n in args[1].split(","):
         _, m = front(gen(int(n)))
         compile_all(out, f"big{n}", json.dumps(module_json(m)))

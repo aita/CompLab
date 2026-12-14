@@ -178,8 +178,11 @@ let test_passes =
 (* Register promotion (Promote) on modules with nested routines that share
    frame slots: the interpreter's result is unchanged after the promotion,
    and after the whole middle end that follows it.  Slot 4's address is
-   passed to a routine, so it is never promoted; slots 1-3 usually are. *)
+   passed to a routine, so it is never promoted; slots 1-3 usually are, in
+   the owner P.F and in the nested routines that use them (P.F.G0.H through
+   the static-link chain, which promotion computes once at its entry). *)
 let promoted_some = ref 0
+let promoted_inner = ref 0
 
 let test_promote =
   QCheck.Test.make ~name:"interpreter result unchanged by promote" ~count
@@ -194,13 +197,20 @@ let test_promote =
       let escapes = List.exists (function Call { fn = "P.V"; args = [ Temp t ]; _ } -> addr4 t | _ -> false) qs in
       let n = Promote.promote m' in
       if List.assoc "P.F" n > 0 then incr promoted_some;
+      if List.assoc "P.F.G0.H" n > 0 then incr promoted_inner;
+      (* H's chain is computed once: slot 5 is loaded only in H's entry block *)
+      let h = List.find (fun (f : function_) -> f.name = "P.F.G0.H") m'.functions in
+      let slot5 = function FrameAddr { slot = Some 5; _ } -> true | _ -> false in
+      let chain_once =
+        List.for_all (fun b -> b.id = h.entry || not (List.exists slot5 b.body)) (blocks h)
+      in
       let slot4 = (not escapes) || (Odict.mem f.slots 4 && List.assoc "P.F" n <= 3) in
       let got = run m' in
       List.iter
         (fun f -> ignore (Ssa_build.build f); Ssa_build.check_ssa f; ignore (Pipeline.optimize f); Ssa_destruct.destruct f; Cfg.tidy f)
         m'.functions;
       let got2 = run m' in
-      if got <> expected || got2 <> expected || not slot4 then
+      if got <> expected || got2 <> expected || not slot4 || not chain_once then
         QCheck.Test.fail_reportf "before: %S (%d)\npromoted: %S (%d)\noptimised: %S (%d)\n%s" (fst expected) (snd expected)
           (fst got) (snd got) (fst got2) (snd got2) (Quadgen.show m');
       true)
@@ -366,6 +376,10 @@ let () =
   (* the generator must exercise the pass: most modules promote something *)
   if !promoted_some * 2 < count then begin
     Printf.printf "promote: only %d of %d modules promoted a slot\n" !promoted_some count;
+    exit 1
+  end;
+  if !promoted_inner * 4 < count then begin
+    Printf.printf "promote: only %d of %d modules promoted a slot in a nested routine\n" !promoted_inner count;
     exit 1
   end;
   exit r

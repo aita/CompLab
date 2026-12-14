@@ -5,6 +5,7 @@ compilers' compile times.
     python3 bench/run.py --quick         # -O and -O0 only, gcc -O2 only, one run each
     python3 bench/run.py --only sieve,fib --no-compile-time
     python3 bench/run.py --hot sort      # the hottest RISC-V instructions of Sable -O and gcc -O2
+    python3 bench/run.py --breakdown     # their executed instructions by class, every program
 
 For each program in bench/programs/ (and its C version in bench/programs/c/) it measures
 
@@ -162,11 +163,17 @@ def run_counted(exe: Path, target: str, stdin: Path, work: Path,
 def time_cmd(cmd: list[str], runs: int, timeout: float = 600) -> float | None:
     best = float("inf")
     for _ in range(runs):
-        t = time.perf_counter()
-        try:
-            p = sh(cmd, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return None
+        for attempt in range(10):          # dune may be replacing SableOCaml's executable just now
+            t = time.perf_counter()
+            try:
+                p = sh(cmd, timeout=timeout)
+                break
+            except subprocess.TimeoutExpired:
+                return None
+            except OSError:
+                if attempt == 9:
+                    return None
+                time.sleep(3)
         if p.returncode != 0:
             raise Failure(f"{' '.join(cmd)}: {p.stderr.decode(errors='replace')[-500:]}")
         best = min(best, time.perf_counter() - t)
@@ -235,6 +242,8 @@ def main() -> None:
     ap.add_argument("--workdir", help="where executables and logs go (default: a fresh temporary directory)")
     ap.add_argument("--json", default=str(BENCH / "results.json"))
     ap.add_argument("--md", default=str(BENCH / "results.md"))
+    ap.add_argument("--breakdown", action="store_true",
+                    help="classify the executed riscv64 instructions of Sable -O and gcc -O2 (bench/breakdown.json)")
     ap.add_argument("--hot", metavar="NAME", help="print the hottest RISC-V instructions of Sable -O and gcc -O2")
     a = ap.parse_args()
 
@@ -251,9 +260,13 @@ def main() -> None:
     if a.hot:
         hot(a.hot, work)
         return
+    if a.breakdown:
+        breakdown(names, work, BENCH / "breakdown.json")
+        return
 
     t_start = time.perf_counter()
     results: dict[str, Any] = {"programs": {}, "baseline": {}, "env": {
+        "git": sh(["git", "-C", str(ROOT), "describe", "--always", "--dirty"]).stdout.decode().strip(),
         "machine": platform.machine(), "python": platform.python_version(), "runs": runs,
         "gcc": sh(["gcc", "-dumpfullversion"]).stdout.decode().strip(),
         "cross_gcc": have_cross, "qemu": have_qemu,
@@ -410,36 +423,93 @@ def markdown(r: dict[str, Any], names: list[str], scfgs: list[str], gcfgs: list[
 
 # ------------------------------------------------------------------------ --hot
 
+def profile(exe: Path, stdin: Path, work: Path) -> tuple[int, Counter[int], dict[int, str], dict[int, str]]:
+    """Executed instructions per address (riscv64), with objdump's text and function for each."""
+    n, _, pcs = run_counted(exe, "riscv64", stdin, work, profile=True)
+    assert pcs is not None
+    dis = sh(["riscv64-linux-gnu-objdump", "-d", "--no-show-raw-insn", str(exe)]).stdout.decode()
+    text: dict[int, str] = {}
+    where: dict[int, str] = {}
+    func = ""
+    for line in dis.splitlines():
+        m = re.match(r"^([0-9a-f]+) <(.+)>:", line)
+        if m:
+            func = m.group(2)
+            continue
+        m = re.match(r"^\s+([0-9a-f]+):\s+(.*)$", line)
+        if m:
+            pc = int(m.group(1), 16)
+            text[pc] = re.sub(r"\s+", " ", m.group(2).strip())
+            where[pc] = func
+    return n, pcs, text, where
+
+
+SAVED = re.compile(r"^(sd|ld) (ra|s[0-9]|s1[01]|fp),-?\d+\((sp|s0|fp)\)$")
+CATEGORIES = ["frame", "call/ret", "move", "jump", "const", "check", "load", "store", "branch", "mul/div", "alu"]
+
+
+def classify(pc: int, text: dict[int, str]) -> str:
+    """A rough class of one RISC-V instruction, from objdump's text."""
+    t = text.get(pc, "?")
+    op = t.split(" ", 1)[0]
+    if SAVED.match(t) or re.match(r"^(addi (sp,sp|s0,sp),|mv (t6,s0|sp,t6|s0,sp|sp,s0)$)", t):
+        return "frame"
+    if op in ("jal", "jalr", "ret", "call", "tail") or (op == "j" and "<P." in t and "+" not in t):
+        return "call/ret"
+    if op == "mv":
+        return "move"
+    if op == "j":
+        return "jump"
+    if op in ("li", "lui", "auipc") or (op == "addiw" and text.get(pc - 4, "").startswith("lui")):
+        return "const"
+    if op.startswith("b"):
+        nxt = text.get(pc + 4, "")
+        return "check" if "__rt_error" in nxt else "branch"
+    if op in ("ld", "lbu", "lb", "lw", "lwu", "lh", "lhu"):
+        return "load"
+    if op in ("sd", "sb", "sw", "sh"):
+        return "store"
+    if op.startswith(("mul", "div", "rem")):
+        return "mul/div"
+    return "alu"
+
+
+def breakdown(names: list[str], work: Path, out: Path) -> None:
+    """Executed riscv64 instructions of Sable -O and gcc -O2 by class (the small inputs; start-up
+    included, about 300 instructions for Sable and 2,000 for glibc)."""
+    res: dict[str, dict[str, dict[str, int]]] = {}
+    rows = ["| program | compiler | total | " + " | ".join(CATEGORIES) + " |",
+            "|---|---|---:|" + "---:|" * len(CATEGORIES)]
+    for name in names:
+        res[name] = {}
+        for cfg, build in (("O", build_sable), ("gcc-O2", build_gcc)):
+            src = PROGS / (f"{name}.pas" if cfg in SABLE else f"c/{name}.c")
+            exe = build(src, cfg, "riscv64", work)
+            n, pcs, text, _ = profile(exe, PROGS / f"{name}.small.in", work)
+            cats: Counter[str] = Counter()
+            for pc, k in pcs.items():
+                cats[classify(pc, text)] += k
+            res[name][cfg] = {"total": n, **{c: cats[c] for c in CATEGORIES}}
+            rows.append(f"| {name} | {cfg} | {n:,} | " + " | ".join(f"{cats[c]:,}" for c in CATEGORIES) + " |")
+            print(rows[-1], flush=True)
+    out.write_text(json.dumps(res, indent=1) + "\n")
+    print("\n".join(rows))
+
+
 def hot(name: str, work: Path, top: int = 40) -> None:
     """The hottest instructions of Sable -O and gcc -O2 on riscv64, with the small input."""
     for cfg, build in (("O", build_sable), ("gcc-O2", build_gcc)):
         src = PROGS / (f"{name}.pas" if cfg in SABLE else f"c/{name}.c")
         exe = build(src, cfg, "riscv64", work)
-        n, _, pcs = run_counted(exe, "riscv64", PROGS / f"{name}.small.in", work, profile=True)
-        assert pcs is not None
-        dis = sh(["riscv64-linux-gnu-objdump", "-d", "--no-show-raw-insn", str(exe)]).stdout.decode()
-        text: dict[int, str] = {}
-        func = ""
+        n, pcs, text, where = profile(exe, PROGS / f"{name}.small.in", work)
         funcs: Counter[str] = Counter()
-        where: dict[int, str] = {}
-        for line in dis.splitlines():
-            m = re.match(r"^([0-9a-f]+) <(.+)>:", line)
-            if m:
-                func = m.group(2)
-                continue
-            m = re.match(r"^\s+([0-9a-f]+):\s+(.*)$", line)
-            if m:
-                pc = int(m.group(1), 16)
-                text[pc] = m.group(2).strip()
-                where[pc] = func
         for pc, k in pcs.items():
             funcs[where.get(pc, "?")] += k
         print(f"==== {name} {cfg}: {n:,} instructions")
         for f, k in funcs.most_common(8):
             print(f"  {k:>12,} {100 * k / n:5.1f}%  {f}")
-        hotpcs = sorted(pc for pc, _ in pcs.most_common(top))
-        for pc in hotpcs:
-            print(f"  {pcs[pc]:>10,}  {pc:x}  {where.get(pc, '?'):24s} {text.get(pc, '?')}")
+        for pc in sorted(pc for pc, _ in pcs.most_common(top)):
+            print(f"  {pcs[pc]:>10,}  {pc:x}  {where.get(pc, '?'):20s} {classify(pc, text):8s} {text.get(pc, '?')}")
 
 
 if __name__ == "__main__":

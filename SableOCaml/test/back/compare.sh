@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 if [ $# -eq 0 ]; then
   set -- "${TMPDIR:-/tmp}/sable-oracle"
-  [ -d "$1" ] || python3 "$HERE/oracle.py" "$1"
+  [ -d "$1" ] || PYTHONPATH="$HERE/../../../Sable${PYTHONPATH:+:$PYTHONPATH}" python3 "$HERE/oracle.py" "$1"
 fi
 (cd "$ROOT" && dune build ./test/back/backc.exe)
 BACKC="$ROOT/_build/default/test/back/backc.exe"

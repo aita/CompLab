@@ -1,7 +1,7 @@
 """A synthetic stress test: one routine with 60 Integer variables that are all live
 nearly everywhere, n assignments, an `if` every 10 and a loop every 50.
 
-    python3 bench/big.py 200 800 2000      # K=9..25 via the environment variable K
+    python3 -m bench.big 200 800 2000      # from Sable/; K=9..25 via the environment variable K
 """
 from __future__ import annotations
 
@@ -9,9 +9,7 @@ import os
 import sys
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-
-from sable.compiler import Options, compile_source, link_own  # noqa: E402
+from sable.compiler import Options, compile_source, link_own
 
 
 def gen(n: int) -> str:

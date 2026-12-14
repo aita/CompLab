@@ -210,8 +210,9 @@ let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
                  in
                  let at = index 0 ib.body in
                  let ins = Bin { dst = nxt; op = ADD; a = Temp p; b = Imm (Int64.mul c iv.step) } in
-                 ib.body <- List.concat (List.mapi (fun j x -> if j = at then [ x; ins ] else [ x ]) ib.body);
+                 (* replace q first: an earlier increment in the same block would shift it *)
                  blk.body <- List.mapi (fun j x -> if j = !k then Copy { dst; src = Temp p } else x) blk.body;
+                 ib.body <- List.concat (List.mapi (fun j x -> if j = at then [ x; ins ] else [ x ]) ib.body);
                  incr count
                | _ -> ());
               incr k

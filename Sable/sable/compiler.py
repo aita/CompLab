@@ -125,7 +125,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                 code[f.name] = naive.allocate(f, instrs, tg)
                 colours[f.name] = {}
                 from .regalloc import certificate
-                cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax))
+                cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax), tg.name)
             else:
                 from .regalloc import allocate
                 if trace is not None:

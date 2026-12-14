@@ -29,6 +29,7 @@ let num n =
   let rec go i = if regs.(i) = n then i else go (i + 1) in
   go 0
 
+let rsp = num "rsp"
 let rax = num "rax" and rcx = num "rcx" and rdx = num "rdx" and rbx = num "rbx" and rbp = num "rbp"
 
 let cc = function

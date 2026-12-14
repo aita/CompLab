@@ -15,6 +15,7 @@ files = ["sable"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 markers = [
     "slow: expensive properties (qemu, many compilations); deselect with -m 'not slow'",
 ]
