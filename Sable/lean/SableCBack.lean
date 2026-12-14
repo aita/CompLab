@@ -1,7 +1,7 @@
 /-
   sablec-back：Quad IR の JSON を読み、Lean の後半だけで RISC-V のアセンブリを書く。
   使い方: sablec-back in.json out.s [--k N]
-          sablec-back --runtime        （埋め込んだランタイムを標準出力へ。rt.s と同じかの検査用）
+          sablec-back --runtime        （埋め込んだランタイムを標準出力へ。crt0.s + rt.s と同じかの検査用）
 -/
 import SableC.QuadRead
 import SableC.Back

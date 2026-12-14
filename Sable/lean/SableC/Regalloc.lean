@@ -25,7 +25,6 @@ namespace SableC.Regalloc
 open Assem Std Lean
 
 def INF : Nat := 1 <<< 60
-def INFf : Float := 1152921504606846976.0
 
 /-- 各命令をまたぐ後ろ向きジャンプの数：ループが全てヘッダへの後ろ向きジャンプである配置での、ループの深さ。 -/
 def loopDepth (code : Array Instr) : Array Nat := Id.run do
@@ -296,7 +295,8 @@ def coalesce : ST σ Unit := do
       else do
         let au ← adjacent g u
         let av ← adjacent g v
-        conservative g (Liveness.union (Liveness.sortDedup au) (Liveness.sortDedup av))
+        let inU : HashSet Nat := au.foldl (·.insert ·) {}
+        conservative g (au ++ av.filter (!inU.contains ·))
     if canMerge then
       setAt g.moveState m MCoalesced
       g.nCoalescedMoves.modify (· + 1)
@@ -330,11 +330,14 @@ def selectSpill : ST σ Unit := do
   let ns ← g.noSpill.get
   let deg ← g.degree.get
   let cost ← g.cost.get
-  let prio (n : Nat) : Float := if ns[n]! then INFf else cost[n]! / (max deg[n]! 1).toFloat
-  let best := cands.foldl (init := (none : Option (Nat × Float))) fun b n =>
+  -- 優先度は（spill 禁止か, コスト/次数）の辞書順。Python は禁止を INF = 2^60 で表すが、
+  -- ループの深さが 18 を超えるとコストがそれを超え、新しい temp を spill して収束しなくなるので、ここでは常に最後にする。
+  let prio (n : Nat) : Bool × Float := (ns[n]!, cost[n]! / (max deg[n]! 1).toUInt64.toFloat)
+  let less (p q : Bool × Float) : Bool := (!p.1 && q.1) || (p.1 == q.1 && p.2 < q.2)
+  let best := cands.foldl (init := (none : Option (Nat × (Bool × Float)))) fun b n =>
     let p := prio n
     match b with
-    | some (_, bp) => if p < bp then some (n, p) else b
+    | some (_, bp) => if less p bp then some (n, p) else b
     | none => some (n, p)
   let some (m, _) := best | return
   g.spillWL.modify (·.erase m)

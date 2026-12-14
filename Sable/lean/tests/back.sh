@@ -1,7 +1,7 @@
 #!/bin/sh
 # Lean の後半（sablec-back）を examples/*.pas で試す。
 #   Python の前半（--emit-quad）→ sablec-back → as/ld → qemu → examples/X.out と終了コード（X.code、既定 0）を比べる。
-#   K=25 と K=9（spill を起こす）の両方で走らせる。埋め込んだランタイムが rt.s と同じことも確かめる。
+#   K=25 と K=9（spill を起こす）の両方で走らせる。埋め込んだランタイムが crt0.s + rt.s と同じことも確かめる。
 # 使い方: lean/ で `sh tests/back.sh`（先に `lake build sablec-back`）
 cd "$(dirname "$0")/.." || exit 2
 LEAN=$(pwd)
@@ -14,9 +14,10 @@ TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0
 
-# ランタイム：Runtime.lean は gen-runtime.sh の出力そのもので、埋め込んだ文字列は rt.s と同じ
+# ランタイム：Runtime.lean は gen-runtime.sh の出力そのもので、埋め込んだ文字列は crt0.s + rt.s と同じ
 sh tests/gen-runtime.sh > "$TMP/Runtime.lean"
-if cmp -s "$TMP/Runtime.lean" SableC/Runtime.lean && "$BIN" --runtime > "$TMP/rt.s" && cmp -s "$TMP/rt.s" "$ROOT/sable/runtime/rt.s"; then
+sh tests/gen-runtime.sh --raw > "$TMP/rt.want"
+if cmp -s "$TMP/Runtime.lean" SableC/Runtime.lean && "$BIN" --runtime > "$TMP/rt.s" && cmp -s "$TMP/rt.s" "$TMP/rt.want"; then
   pass=$((pass+1)); echo "PASS runtime"
 else
   fail=$((fail+1)); echo "FAIL runtime (run: sh tests/gen-runtime.sh > SableC/Runtime.lean && lake build)"

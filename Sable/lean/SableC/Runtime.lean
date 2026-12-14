@@ -1,19 +1,31 @@
 /-
-  ランタイム：`sable/runtime/rt.s` をそのまま文字列にしたもの。出力のアセンブリの末尾に付ける。
+  ランタイム：`sable/runtime/crt0.s` と `rt.s` をつないでそのまま文字列にしたもの（Python の `emit.runtime_source()`）。出力のアセンブリの末尾に付ける。
   自動生成：`sh tests/gen-runtime.sh > SableC/Runtime.lean`（手で書き換えないこと）。
   同じであることは `tests/back.sh` が確かめる。
 -/
 namespace SableC
 
 def runtimeSource : String := "\
+# Sable start-up code: the entry point of every executable, static or dynamic.\n\
+# The kernel (or ld-sable.so) jumps here with sp at argc; nothing else is set.\n\
+# __rt_init and __rt_exit are in rt.s (libsablert.so), sable_main in the program.\n\
+\n\
+\x20   .text\n\
+\x20   .globl _start\n\
+_start:\n\
+\x20   call __rt_init              # the heap starts at the break\n\
+\x20   call sable_main\n\
+\x20   li a0, 0\n\
+\x20   j __rt_exit\n\
 # Sable run-time library, RV64IM, Linux system calls only (read, write, exit, brk).\n\
+# The entry point _start is in crt0.s; this file is libsablert.so when linking dynamically.\n\
 # Same calling convention as compiled code: arguments in a0.., result in a0;\n\
 # t0..t6 and a0..a7 may be clobbered, s0..s11 are preserved.\n\
 # sable/runtime.py is the same library in Python, for the interpreters.\n\
 \n\
 \x20   .text\n\
-\x20   .globl _start\n\
-\x20   # the routines compiled code calls (the rest are private to this file)\n\
+\x20   # the routines compiled code and crt0.s call (the rest are private to this file)\n\
+\x20   .globl __rt_init\n\
 \x20   .globl __rt_halt\n\
 \x20   .globl __rt_int_str\n\
 \x20   .globl __rt_exit\n\
@@ -48,7 +60,9 @@ def runtimeSource : String := "\
 \x20   .globl __rt_set_diff\n\
 \x20   .globl __rt_set_eq\n\
 \x20   .globl __rt_set_le\n\
-_start:\n\
+# ------------------------------------------------------------------- start-up\n\
+\n\
+__rt_init:                      # called once by _start (crt0.s), before sable_main\n\
 \x20   li a0, 0\n\
 \x20   li a7, 214                  # brk(0): where the heap starts\n\
 \x20   ecall\n\
@@ -56,9 +70,7 @@ _start:\n\
 \x20   sd a0, 0(t0)\n\
 \x20   la t0, __rt_heap_end\n\
 \x20   sd a0, 0(t0)\n\
-\x20   call sable_main\n\
-\x20   li a0, 0\n\
-\x20   j __rt_exit\n\
+\x20   ret\n\
 \n\
 # ---------------------------------------------------------------- termination\n\
 \n\
