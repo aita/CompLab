@@ -158,7 +158,7 @@ let body sc st d = "begin\n  " ^ String.concat ";\n  " (List.init (1 + rint st 4
 
 let tyname = function
   | Int -> "Integer" | Chr -> "Char" | Bool -> "Boolean" | Str -> "string" | Small -> "Small"
-  | Color -> "Color" | Arr -> "Arr" | Rec -> "Rec" | Set -> "Bits" | Ptr -> "PRec"
+  | Color -> "Color" | Arr -> "Vec" | Rec -> "Rec" | Set -> "Bits" | Ptr -> "PRec"
 
 let program st : string =
   let base = { vars = globals; assignable = globals; funcs = []; procs = []; loop = false; ints = [ "i"; "j"; "k" ] } in
@@ -197,5 +197,5 @@ let program st : string =
     end
   done;
   Printf.sprintf
-    "program G;\n{$R%s}\ntype\n  Small = 0..9;\n  Color = (Red, Green, Blue);\n  Arr = array[1..5] of Integer;\n  Rec = record n: Integer; ch: Char; ok: Boolean end;\n  Bits = set of 0..31;\n  PRec = ^Rec;\nconst Lim = 10; Greeting: string[10] = 'hi'; Tab: array[1..3] of Integer = (1, 2, 3);\nvar i, j, k: Integer; c, d: Char; b: Boolean; s, t: string; sm: Small; col: Color;\n  arr: Arr; r: Rec; st: Bits; p: PRec;\n\n%s%s.\n"
+    "program G;\n{$R%s}\ntype\n  Small = 0..9;\n  Color = (Red, Green, Blue);\n  Vec = array[1..5] of Integer;\n  Rec = record n: Integer; ch: Char; ok: Boolean end;\n  Bits = set of 0..31;\n  PRec = ^Rec;\nconst Lim = 10; Greeting: string[10] = 'hi'; Tab: array[1..3] of Integer = (1, 2, 3);\nvar i, j, k: Integer; c, d: Char; b: Boolean; s, t: string; sm: Small; col: Color;\n  arr: Vec; r: Rec; st: Bits; p: PRec;\n\n%s%s.\n"
     (if chance st 2 then "+" else "-") (Buffer.contents routines) (body !sc st 3)

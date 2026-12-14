@@ -5,3 +5,12 @@
  (name frontdump)
  (modules frontdump)
  (libraries sable_ir sable_front))
+
+(test
+ (name test_front)
+ (modules test_front gen_ast gen_prog)
+ (libraries sable_ir sable_front qcheck-core qcheck-core.runner)
+ (deps
+  (glob_files bad/*)
+  (source_tree units)
+  (glob_files %{project_root}/examples/*.pas)))

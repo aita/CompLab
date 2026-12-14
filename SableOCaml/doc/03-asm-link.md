@@ -166,6 +166,11 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 プログラムの `.s` の隣に書きます。`--exe` は静的リンク、`--dynamic` はユニットごとの共有ライブラリに
 します。`-c` はファイル 1 つだけを、ランタイム抜きの `.s` にします。
 
+ユニットの公開する記号（interface のルーチンと変数、`U$init`）は `.globl` にしなければなりません。
+バックエンドが公開の一覧を受け取るようになるまでの間、ドライバの `add_exports` が、Python の
+`emit_module` が置くのと同じ場所（ルーチンは `.p2align 2` の前、変数は `.p2align` の後）に
+`.globl` の行を足します。すでに `.globl` があれば何もしません。
+
 `--viz`, `--cert`, `--verify`, `--serve` は Python にしかありません（可視化と Lean の証明書は
 Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ...`、終了コード 2）は Python と同じ
 文面にしてあります。
@@ -222,7 +227,8 @@ Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ..
 | dyn-O | `-O --dynamic` |
 | dyn-K9 | `--k 9 --dynamic` |
 
-さらに付録 B §2.6 の 2 つを確かめます。共有ライブラリを作り直すと（interface が同じなら）実行形式を
+`examples/units/flat/` の、同じプログラムを 1 つのファイルに書いた版も（`-O`、`--interp`、`-O --dynamic` で）
+ユニット版と同じ出力になることを確かめます。さらに付録 B §2.6 の 2 つを確かめます。共有ライブラリを作り直すと（interface が同じなら）実行形式を
 リンクし直さずに新しい動作になること、`readelf -h -l -S -d -r --dyn-syms -s` が全てのファイルを警告なしに
 読めること。ジョブは `fork` で CPU の数だけ並べて動かします。
 
@@ -231,7 +237,7 @@ Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ..
 `test/identity/compare.sh` は、全ての例題と 4 つの構成（`-O`, `-O0`, `--k 9`, naive）について、
 Python と SableOCaml で `.s`、静的な実行形式、動的な実行形式と隣に書かれる全ての `.so` を作り、
 `cmp` で比べます。アセンブラだけ（`sableas` と `python3 -m sable.asm`）、`--shared` の `rt.s` と
-`ldsable.s` も比べます。ユニットを使わない全ての例題で、全てのファイルがバイト単位で一致しました。
+`ldsable.s` も比べます。ユニットを使う例題も含めて、比べた 493 個のファイルが全てバイト単位で一致しました。
 
 `test_interop` は、Python が作った `libsablert.so` と `ld-sable.so`（ユニットがあれば `lib<unit>.so` も）を
 OCaml が作った実行形式の隣に置いて動かし、その逆もします。
