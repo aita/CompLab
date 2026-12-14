@@ -121,6 +121,8 @@ class Interp:
                             raise AssertionError("φ inside a block body")
                 t = b.term
                 self.steps += 1
+                if self.steps > self.fuel:       # a loop of empty blocks must stop too
+                    raise OutOfFuel()
                 match t:
                     case Q.Branch(rel=r, a=x, b=y, then=bt, else_=be):
                         nxt = bt if Q.evaluate(r, val(x), val(y)) else be

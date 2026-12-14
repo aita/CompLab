@@ -28,7 +28,7 @@ from .page import render
 
 EXAMPLES = Path(__file__).resolve().parent.parent.parent / "examples"
 MAX_SOURCE = 200_000
-FUEL = 20_000_000
+FUEL = 3_000_000
 
 
 def build(title: str, source: str, stdin: str, optimize: bool, k: int) -> dict[str, Any]:
