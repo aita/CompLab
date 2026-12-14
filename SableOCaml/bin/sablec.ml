@@ -174,9 +174,42 @@ let gnu_link asms exe =
   ignore (Sys.command ("rm -rf " ^ Filename.quote tmp));
   if rc <> 0 then failwith "GNU ld failed"
 
+(* A unit's exports must be .globl (appendix B §1.5). Until the back end
+   takes the exports itself, put the lines where Python's emit_module puts
+   them: before the ".p2align 2" of a routine, after the ".p2align" of a
+   variable. Labels that are already .globl are left alone. *)
+let add_exports (exports : string list) (asm : string) =
+  let have = String.split_on_char '\n' asm in
+  let missing = List.filter (fun x -> not (List.mem ("    .globl " ^ x) have)) exports in
+  if missing = [] then asm
+  else begin
+    let lines = Array.of_list (String.split_on_char '\n' asm) in
+    let n = Array.length lines in
+    let out = Buffer.create (String.length asm + 256) in
+    let in_text = ref false in
+    Array.iteri (fun i l ->
+        (match String.trim l with
+         | ".text" -> in_text := true
+         | ".data" | ".bss" -> in_text := false
+         | t when String.length t >= 8 && String.sub t 0 8 = ".section" -> in_text := false
+         | _ -> ());
+        let label_next = if i + 1 < n then Some lines.(i + 1) else None in
+        (match label_next with
+         | Some nl when !in_text && l = "    .p2align 2" ->
+             List.iter (fun x -> if nl = x ^ ":" then Buffer.add_string out ("    .globl " ^ x ^ "\n")) missing
+         | _ -> ());
+        Buffer.add_string out l;
+        if i < n - 1 then Buffer.add_char out '\n';
+        (match label_next with
+         | Some nl when (not !in_text) && String.length l > 13 && String.sub l 0 13 = "    .p2align " ->
+             List.iter (fun x -> if nl = x ^ ":" then Buffer.add_string out ("    .globl " ^ x ^ "\n")) missing
+         | _ -> ())) lines;
+    Buffer.contents out
+  end
+
 (* ------------------------------------------------------------------- main *)
 
-type part = { pname : string; is_unit : bool; uses : string list; m : Quad.module_ }
+type part = { pname : string; is_unit : bool; uses : string list; m : Quad.module_; exports : string list }
 
 let main () =
   let a = parse_args (List.tl (Array.to_list Sys.argv)) in
@@ -200,7 +233,8 @@ let main () =
       | Ok ps ->
           let ps = if a.compile_only then [ List.hd ps ] else ps in
           let parts = List.map (fun (p : Sable_front.Front.part) ->
-              { pname = p.name; is_unit = p.is_unit; uses = p.uses; m = (Sable_front.Front.lowered p).m }) ps in
+              { pname = p.name; is_unit = p.is_unit; uses = p.uses; m = (Sable_front.Front.lowered p).m;
+                exports = Sable_front.Front.exports p }) ps in
           let root = List.hd parts in
           if root.is_unit && (a.run || a.exe <> None || a.interp) then
             error (Printf.sprintf "%s is a unit: compile the program that uses it" src);
@@ -224,7 +258,10 @@ let main () =
     else parts in
   let regalloc = if a.regalloc = "naive" then `Naive else `Irc in
   let compile m = Sable_back.Back.compile ~optimize:a.optimize ~regalloc ~k:a.k m in
-  let outs = if parts <> [] then List.map (fun p -> compile p.m) parts else [ compile (Lazy.force m) ] in
+  let outs =
+    if parts <> [] then
+      List.map (fun p -> let o = compile p.m in { o with Sable_back.Back.program = add_exports p.exports o.program }) parts
+    else [ compile (Lazy.force m) ] in
   let out = List.hd outs in
   List.iter (fun s ->
       let ds = List.filter_map (fun (o : Sable_back.Back.output) -> List.assoc_opt s o.dumps) outs in

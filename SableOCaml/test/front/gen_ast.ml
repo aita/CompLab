@@ -148,7 +148,7 @@ let compound st d = mks (Compound (List.init (rint st 4) (fun _ -> stmt ~empty:f
 let param st = { ppos = pos0; mode = pick st [ Val; Var; Const ]; pnames = List.init (1 + rint st 2) (fun _ -> name st); ptype = type_ref st }
 
 let rec decl ?(iface = false) st d : decl =
-  match rint st (if d > 0 then 5 else 4) with
+  match rint st (if d > 0 then 5 else 3) with
   | 0 ->
       let cname = name st in
       if chance st 2 then ConstDecl { cdpos = pos0; cname; ctype = None; value = expr st 2 false }
