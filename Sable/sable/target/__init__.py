@@ -118,8 +118,17 @@ class Target:
 
     # ----------------------------------------------------------- back end
 
-    def select(self, f: Q.Function, callee_saved: list[int]) -> list[Instr]:
+    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False) -> list[Instr]:
+        """Quad IR to instructions over temps; ``long_branches`` asks for
+        conditional branches that reach anywhere (where the machine has a
+        short form that does not)."""
         raise NotImplementedError
+
+    def out_of_reach(self, f: Q.Function, code: list[Instr], colour: dict[int, int]) -> bool:
+        """Whether a short conditional branch in ``code``, allocated, may not
+        reach its target: then the function is selected again with long branches.
+        AArch64's b.cond reaches ±1 MiB and x86-64's jcc ±2 GiB: never."""
+        return False
 
     def spill_load(self, r: int, slot: int) -> Oper:
         raise NotImplementedError
@@ -150,7 +159,7 @@ class Target:
         as_, ld, run = self.tools()
         return all(shutil.which(c) is not None for c in [as_, ld, *run[:1]])
 
-    def link(self, asms: list[str], exe: Path) -> None:
+    def link_exe(self, asms: list[str], exe: Path) -> None:
         """GNU as on each file, ld on the objects; the first file holds the runtime."""
         as_, ld, _ = self.tools()
         with tempfile.TemporaryDirectory() as tmp:
@@ -166,7 +175,7 @@ class Target:
 
     def run(self, exe: Path, stdin: bytes) -> tuple[bytes, int]:
         _, _, run = self.tools()
-        p = subprocess.run([*run, str(exe)], input=stdin, capture_output=True, timeout=60)
+        p = subprocess.run([*run, str(exe.resolve())], input=stdin, capture_output=True, timeout=60)
         return p.stdout, p.returncode
 
 

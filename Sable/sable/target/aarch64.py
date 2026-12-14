@@ -270,7 +270,7 @@ class AArch64(Target):
     move_asm = "mov `d0, `s0"
     comment = "//"
 
-    def select(self, f: Q.Function, callee_saved: list[int]) -> list[Instr]:
+    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False) -> list[Instr]:
         return Selector(self, f, callee_saved).run()
 
     def spill_load(self, r: int, slot: int) -> Oper:

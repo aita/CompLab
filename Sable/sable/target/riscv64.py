@@ -14,11 +14,41 @@ import shutil
 from typing import TYPE_CHECKING
 
 from .. import assem as R
-from ..assem import Instr, Oper
+from ..assem import Instr, MoveI, Oper
 from . import Target
 
 if TYPE_CHECKING:
     from .. import quad as Q
+
+
+def max_size(f: Q.Function, code: list[Instr], colour: dict[int, int]) -> int:
+    """At most how many instructions ``emit_function`` writes for ``code``
+    (4 bytes each: RV64IM, no compressed instructions)."""
+    from ..emit import fits12
+    from ..quadinterp import frame_layout
+    offsets = frame_layout(f)[0]
+    n = 7                                           # the longest prologue
+    for i in code:
+        if isinstance(i, MoveI):
+            n += colour.get(i.dst, i.dst) != colour.get(i.src, i.src)
+        elif isinstance(i, Oper):
+            if i.asm == "ret":
+                n += 5
+                continue
+            for line in i.asm.split("\n"):
+                w = line.split()
+                if not w or w[0].endswith(":"):
+                    continue
+                if w[0] == "li":
+                    v = int(w[-1])
+                    n += 1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8
+                elif w[0] in ("call", "la"):
+                    n += 2                          # auipc and jalr, auipc and addi
+                else:
+                    n += 1
+            if i.slot is not None and not fits12(offsets.get(i.slot, -(1 << 20))):
+                n += 3                              # li t6 (2) and add
+    return n
 
 
 class RiscV64(Target):
@@ -42,9 +72,19 @@ class RiscV64(Target):
     def format_instr(self, i: Instr, colour: dict[int, int] | None = None) -> str:
         return R.format_instr(i, colour)
 
-    def select(self, f: Q.Function, callee_saved: list[int]) -> list[Instr]:
-        from ..select import select
-        return select(f, callee_saved)
+    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False) -> list[Instr]:
+        from ..select import Selector, select
+        if long_branches:
+            return Selector(f, callee_saved, True).run()
+        return select(f, callee_saved)      # long branches past 900 instructions, before allocation
+
+    def out_of_reach(self, f: Q.Function, code: list[Instr], colour: dict[int, int]) -> bool:
+        """A conditional branch reaches ±4 KiB, 1024 instructions: a function
+        that may emit more, and still has a short branch, is out of reach.
+        select() guesses from the length before allocation; spills (all of
+        them, with the naive allocator) can make it much longer."""
+        short = any(isinstance(i, Oper) and i.jumps and i.asm[:1] == "b" and "\n" not in i.asm for i in code)
+        return short and max_size(f, code, colour) > 1024
 
     def spill_load(self, r: int, slot: int) -> Oper:
         return Oper("ld `d0, {off}(`s0)", [r], [R.FP], slot=slot)

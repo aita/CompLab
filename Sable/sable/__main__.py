@@ -20,7 +20,8 @@ from .source import CompileError
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="sable", description="A Turbo-Pascal-like language to RISC-V (RV64IM).")
+    ap = argparse.ArgumentParser(prog="sable", description="A Turbo-Pascal-like language to RISC-V (RV64IM), "
+                                 "AArch64 and x86-64.")
     ap.add_argument("source", nargs="?", help="a .pas program, or Quad IR as .json (from --emit-quad)")
     ap.add_argument("-o", dest="output", help="write assembly here (default: next to the source, .s)")
     ap.add_argument("-c", dest="compile_only", action="store_true",
@@ -31,16 +32,23 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("-O", dest="optimize", action="store_true", default=True, help="SSA optimisations (default)")
     g.add_argument("-O0", dest="optimize", action="store_false", help="no SSA, no optimisation")
     ap.add_argument("--regalloc", choices=["irc", "naive"], default="irc")
-    ap.add_argument("--k", type=int, default=25, help="number of registers the allocator may use (9..25)")
+    ap.add_argument("--target", choices=["riscv64", "aarch64", "x86_64"], default="riscv64",
+                    help="the machine to compile for (default riscv64); aarch64 and x86_64 are assembled "
+                         "and linked with GNU as and ld")
+    ap.add_argument("--k", type=int, default=None,
+                    help="number of registers the allocator may use (9..25 on riscv64, 9..27 on aarch64, "
+                         "9..14 on x86_64; default: all of them)")
     ap.add_argument("--dump", default="", help="comma-separated stages to print: " + ",".join(STAGES))
     ap.add_argument("--stats", action="store_true", help="print what the passes did")
     ap.add_argument("--viz", metavar="HTML", help="write a self-contained page that replays the algorithms")
     ap.add_argument("--cert", metavar="JSON", help="write the certificate for the Lean checker")
     ap.add_argument("--verify", action="store_true", help="check the certificate with the Lean checker")
-    ap.add_argument("--run", action="store_true", help="assemble, link and run under qemu-riscv64")
+    ap.add_argument("--run", action="store_true",
+                    help="assemble, link and run (under qemu-riscv64, qemu-aarch64, or directly on an x86-64 host)")
     ap.add_argument("--exe", metavar="FILE", help="write an executable (with Sable's own assembler and linker)")
-    ap.add_argument("--toolchain", choices=["sable", "gnu"], default="sable",
-                    help="assembler and linker for --run: Sable's own (default) or GNU as/ld")
+    ap.add_argument("--toolchain", choices=["sable", "gnu"], default=None,
+                    help="assembler and linker for --run: Sable's own (default) or GNU as/ld; "
+                         "riscv64 only (the other targets always use GNU as/ld)")
     ap.add_argument("--dynamic", action="store_true",
                     help="link dynamically: lib<unit>.so per unit, libsablert.so and ld-sable.so beside the executable")
     ap.add_argument("--dynamic-linker", metavar="PATH",
@@ -52,8 +60,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args(argv)
-    if not 9 <= a.k <= 25:
-        ap.error("--k must be between 9 and 25: a0..a7 are needed for every call")
+    from .target import get as get_target
+    tg = get_target(a.target)
+    if a.k is None:
+        a.k = tg.kmax
+    if not tg.kmin <= a.k <= tg.kmax:
+        ap.error(tg.k_error())
+    if a.target != "riscv64":
+        if a.toolchain == "sable":
+            ap.error(f"--toolchain sable assembles RISC-V only; {a.target} uses GNU as and ld")
+        if a.dynamic:
+            ap.error("--dynamic is RISC-V only (Sable's own linker and ld-sable.so)")
+        if a.serve:
+            ap.error("--serve is RISC-V only")
+    if a.toolchain is None:
+        a.toolchain = "sable" if a.target == "riscv64" else "gnu"
 
     if a.serve:
         from .viz.server import serve
@@ -93,7 +114,7 @@ def main(argv: list[str] | None = None) -> int:
             r = run(m, sys.stdin.buffer.read())
             sys.stdout.buffer.write(r.output)
             return r.code
-        opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None)
+        opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None, a.target)
         outs = [compile_module(p.module, opts) for p in parts] if parts else [compile_module(m, opts)]
     except CompileError as e:
         for p, msg in e.diags:
@@ -138,7 +159,9 @@ def main(argv: list[str] | None = None) -> int:
     if exe_path is not None:
         from .asm import AsmError, LinkError
         try:
-            if a.dynamic:
+            if a.target != "riscv64":
+                tg.link_exe([out.asm] + [o.program for o in outs[1:]], exe_path)
+            elif a.dynamic:
                 link_dynamic(out.program, exe_path, parts[0].uses if parts else [],
                              [(p.name, o.program, p.uses) for p, o in zip(parts[1:], outs[1:])],
                              a.dynamic_linker, a.rpath)
@@ -154,9 +177,13 @@ def main(argv: list[str] | None = None) -> int:
         except (AsmError, LinkError) as e:
             print(f"sable: {e}", file=sys.stderr)
             return 4
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            print(f"sable: {e}", file=sys.stderr)
+            return 4
     if a.run:
         assert exe_path is not None
-        stdout, code = run_exe(exe_path, sys.stdin.buffer.read() if not sys.stdin.isatty() else b"")
+        stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+        stdout, code = run_exe(exe_path, stdin) if a.target == "riscv64" else tg.run(exe_path, stdin)
         sys.stdout.buffer.write(stdout)
         return code
     return 0
