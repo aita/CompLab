@@ -27,6 +27,7 @@ it: coalesced, the moves vanish; spilled, they become a save and a restore.
 
 from __future__ import annotations
 
+import heapq
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -91,6 +92,8 @@ class IRC:
         self.simplify_wl: set[int] = set()
         self.freeze_wl: set[int] = set()
         self.spill_wl: set[int] = set()
+        # Lower bounds of the spill priorities of the nodes in spill_wl; see select_spill.
+        self.spill_heap: list[tuple[float, int]] = []
         self.spilled: list[int] = []
         self.coalesced: set[int] = set()
         self.colored: set[int] = set()
@@ -179,7 +182,7 @@ class IRC:
     def make_worklist(self) -> None:
         for n in sorted(self.initial):
             if self.degree[n] >= self.K:
-                self.spill_wl.add(n)
+                self.to_spill_wl(n)
             elif self.move_related(n):
                 self.freeze_wl.add(n)
             else:
@@ -272,9 +275,11 @@ class IRC:
         for t in self.adjacent(v):
             self.add_edge(t, u)
             self.decrement_degree(t)
+        if u in self.spill_wl:
+            heapq.heappush(self.spill_heap, (self.priority(u), u))   # u's degree may have grown
         if u not in self.precolored and self.degree[u] >= self.K and u in self.freeze_wl:
             self.freeze_wl.remove(u)
-            self.spill_wl.add(u)
+            self.to_spill_wl(u)
 
     # ------------------------------------------------------------- freeze, spill
 
@@ -301,8 +306,28 @@ class IRC:
             return INF
         return self.cost[n] / max(self.degree[n], 1)
 
+    def to_spill_wl(self, n: int) -> None:
+        self.spill_wl.add(n)
+        heapq.heappush(self.spill_heap, (self.priority(n), n))
+
     def select_spill(self) -> None:
-        m = min(sorted(self.spill_wl), key=self.priority)
+        """Take the node of least cost/degree (the smallest number on a tie).
+
+        Scanning spill_wl every time is quadratic, so the candidates sit in a heap.  A
+        node's priority only grows while it waits (its degree falls), except when
+        Combine merges into it, and then it is pushed again: so every entry is at most
+        the node's priority now.  An entry whose node has left the worklist is dropped;
+        one that is out of date goes back with the priority of now.  The first entry
+        that is up to date is the minimum, exactly as a scan would find it.
+        """
+        while True:
+            p, m = heapq.heappop(self.spill_heap)
+            if m not in self.spill_wl:
+                continue
+            q = self.priority(m)
+            if q == p:
+                break
+            heapq.heappush(self.spill_heap, (q, m))
         self.spill_wl.remove(m)
         self.simplify_wl.add(m)
         self.ev.append(Event("potential-spill", m, note=f"cost {self.priority(m):.3g}"))
