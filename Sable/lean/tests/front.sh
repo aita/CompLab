@@ -93,6 +93,35 @@ check_error untyped "program a; const P = (1, 2); begin end."
 check_error constparam "program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end."
 check_error realdiv "program p; var a: Integer; begin a := 1 / 2 end."
 check_error dup "program p; var a: Integer; a: Char; procedure a; begin end; begin end."
+# 前半の見直しで直したもの（examples にない、誤りになるべきプログラム）
+check_error caserange "program p; var x: Integer; begin x := 7; case x of 5..3: ; 7: end end."
+check_error strindex "program p; var s: string[10]; c: Char; begin s[11] := 'x'; c := s[0]; c := s[10]; c := s[-1] end."
+check_error lvalues $'program p; const Msg = \'hello\'; var p: ^Char; s: string;\nprocedure Q(var c: Char); begin end;\nfunction F: string; begin F := \'a\' end;\nbegin Msg[1] := \'j\'; p := @Msg[1]; Q(Msg[1]); Read(Msg[2]); Inc(Msg[1]); F[1] := \'x\'; Copy(s, 1, 2)[1] := \'y\' end.'
+check_error strordinal $'program p; type S = \'ab\'..\'cd\'; var c: Char; a: array[1..3] of Integer;\nbegin case c of \'ab\': ; \'x\': end; a[\'ab\'] := 1; a[\'\'] := 2 end.'
+check_error duproutine $'program p;\nprocedure P; begin WriteLn(\'one\') end;\nprocedure P; begin WriteLn(\'two\') end;\nbegin P end.'
+check_error fwdmismatch $'program p;\nprocedure Q(x: Integer); forward;\nprocedure Q(x: string; y: Integer); begin end;\nfunction F(n: Integer): Integer; forward;\nprocedure F; begin end;\nfunction G(n: Integer): Integer; forward;\nfunction G: Char; begin end;\nbegin end.'
+check_error constparam $'program p; type R = record a: Integer end; PR = ^R;\nprocedure V(var x: Integer); begin end;\nprocedure Q(const k: Integer; const cs: string; const r: R; const pr: PR);\nbegin Inc(k); Dec(k, 2); for k := 1 to 2 do; cs[1] := \'X\'; V(k); Read(k); Str(1, cs); r.a := 1; pr^.a := 2 end;\nbegin end.'
+check_error typedconst $'program p; type Sub = 1..5;\nconst b: Byte = 300; s: Sub = 9; ok: Sub = 5; c: \'a\'..\'z\' = \'A\'; a: array[1..2] of Byte = (1, 256);\nbegin end.'
+check_error varstring $'program p; var a: string[3]; b: string[200]; c: string;\nprocedure P(var s: string); begin s := \'overflow\' end;\nbegin P(a); P(b); P(c) end.'
+check_error setconst $'program p; var s: set of 0..63; g: set of Byte; x: Integer;\nbegin s := [100]; s := [1, 64..70]; g := [300]; if x in s + [64] then; s := [x, 63] end.'
+check_error longstr "program p; begin WriteLn('$(printf 'y%.0s' $(seq 256))') end."
+check_error longconcat "program p; const A = '$(printf 'a%.0s' $(seq 200))'; B = A + A; begin WriteLn(B) end."
+check_error widechar "program p; begin WriteLn('café €') end."
+check_error unexpected "program p; begin x := ² end."
+check_error unexpected2 "program p; var x: Integer; begin x := € end."
+check_error bom $'\xef\xbb\xbfprogram p; begin end.'
+check_error nonascii "program p; var é: Integer; begin end."
+check_error trailing "program p; begin end. x"
+check_error trailing2 "program p; begin end. end."
+check_error casesemi "program p; var x: Integer; begin case x of 1: ; ; 2: end end."
+check_error deep "program p; var x: Integer; begin x := $(printf '(%.0s' $(seq 300))1$(printf ')%.0s' $(seq 300)) end."
+check_error deepstmt "program p; begin $(printf 'begin %.0s' $(seq 300))$(printf 'end %.0s' $(seq 300))end."
+check_error complex "program p; var x: Integer; begin x := 1$(printf ' + x%.0s' $(seq 1200)) end."
+check_error complex2 "program p; var x: Integer; begin x := x$(printf '^%.0s' $(seq 1200)) end."
+check_error crlines $'program p;\rvar x: Integer;\r\nbegin\r  x := \'a\'\rend.'
+check_error crstring $'program p; begin WriteLn(\'a\rb\') end.'
+check_error reprbackslash "program p; begin WriteLn(1) 'a\\b' end."
+check_error reprctl $'program p; begin WriteLn(1) \'a\tb\xc2\xa0c\xc3\xa9\' end.'
 
 echo "front: $pass passed, $fail failed"
 [ "$fail" == 0 ]

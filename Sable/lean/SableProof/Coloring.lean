@@ -77,9 +77,14 @@ def archOf : String → Option Arch
       [1, 8, 7, 3, 2, 9, 10, 11, 12]⟩                            -- rax と 8 つの引数レジスタ
   | _ => none
 
-/-- asm のどこかの行が呼出しの命令で始まるか。 -/
+/-- 戻らない実行時エラーの手続き（`__rt_error1` など）。呼んだ後のレジスタは問題にならない。 -/
+def noReturnPrefix : String := "__rt_error"
+
+/-- asm のどこかの行が呼出しの命令で始まるか（戻らない `__rt_error…` の呼出しは除く）。 -/
 def isCall (a : Arch) (asm : String) : Bool :=
-  (asm.splitOn "\n").any fun ln => a.callPrefixes.any fun pre => ln.trimLeft.startsWith pre
+  (asm.splitOn "\n").any fun ln => a.callPrefixes.any fun pre =>
+    let t := ln.trimLeft
+    t.startsWith pre && !((t.drop pre.length).trimLeft.startsWith noReturnPrefix)
 
 /-- 添字の数字列が 1 文字以上あって `n` 未満。 -/
 def phIndexOk (n : Nat) (cs : List Char) : Bool :=

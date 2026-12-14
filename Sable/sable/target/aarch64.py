@@ -167,9 +167,10 @@ class Selector(BaseSelector):
             case Q.Call(dst=d, fn=fn, args=args, link=lk):
                 self.call(d, fn, list(args), lk)
             case Q.Check(code=c, rel=r, a=a, b=b):
-                # the check holds: fall through; it fails: to the runtime, never to return
+                # the check holds: over the `b`; it fails: to the runtime, never to return.
+                # `b` (±128 MiB), not `b.cond` (±1 MiB): the runtime is after all the text
                 text, src, r = self.cmp(r, a, b)
-                self.op(f"{text}\n    b.{COND[Q.NEGATE[r]]} __rt_error{c}", [], src)
+                self.op(f"{text}\n    b.{COND[r]} 1f\n    b __rt_error{c}\n1:", [], src)
             case Q.Phi():
                 raise AssertionError("φ reached instruction selection")
 

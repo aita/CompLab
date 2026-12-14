@@ -130,12 +130,12 @@ __rt_putc:                      // x0 = byte
 __rt_pad:                       // x0 = length of the text, x1 = field width
     stp x30, x19, [sp, #-16]!
     sub x19, x1, x0
-1:  cmp x19, #0
-    b.le 2f
-    mov x0, #32
+    cmp x0, x1                  // no room: compare, as width - length may overflow
+    b.ge 2f
+1:  mov x0, #32
     bl __rt_putc
-    sub x19, x19, #1
-    b 1b
+    subs x19, x19, #1
+    b.gt 1b
 2:  ldp x30, x19, [sp], #16
     ret
 

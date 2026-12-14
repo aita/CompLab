@@ -148,11 +148,11 @@ __rt_pad:                       # a0 = length of the text, a1 = field width\n\
 \x20   sd ra, 8(sp)\n\
 \x20   sd s1, 0(sp)\n\
 \x20   sub s1, a1, a0\n\
-1:  blez s1, 2f\n\
-\x20   li a0, 32\n\
+\x20   bge a0, a1, 2f              # no room: compare, as width - length may overflow\n\
+1:  li a0, 32\n\
 \x20   call __rt_putc\n\
 \x20   addi s1, s1, -1\n\
-\x20   j 1b\n\
+\x20   bgtz s1, 1b\n\
 2:  ld s1, 0(sp)\n\
 \x20   ld ra, 8(sp)\n\
 \x20   addi sp, sp, 16\n\

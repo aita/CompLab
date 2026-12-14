@@ -183,7 +183,8 @@ def quad : Quad → M Unit
   | .check c r a b => do
     let ra ← reg a
     let rb ← reg b
-    op s!"{branchName r} `s0, `s1, 1f\n    j __rt_error{c}\n1:" [] [ra, rb]
+    -- `j` でなく `call`：ランタイムは全ての本文の後にあり、`j` の ±1 MiB を越えうる（戻らないので ra は壊してよい）
+    op s!"{branchName r} `s0, `s1, 1f\n    call __rt_error{c}\n1:" [] [ra, rb]
 
 def term (t : Term) (nxt : Option BlockId) : M Unit := do
   let fname := (← get).fname

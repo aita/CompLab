@@ -151,7 +151,9 @@ let rec quad s q =
   | Check { code; rel; a; b } ->
     let ra = reg s a in
     let rb = reg s b in
-    op s (Printf.sprintf "%s `s0, `s1, 1f\n    j __rt_error%d\n1:" (branch rel) code) [] [ ra; rb ]
+    (* [call], not [j]: the runtime is after all the text, maybe past the ±1 MiB of [j];
+       [__rt_error] never returns, so [ra] may go *)
+    op s (Printf.sprintf "%s `s0, `s1, 1f\n    call __rt_error%d\n1:" (branch rel) code) [] [ ra; rb ]
   | Phi _ -> failwith "φ reached instruction selection"
 
 let term s t nxt =

@@ -562,17 +562,26 @@ partial def setCons (e : A.Expr) : LM Operand := do
   let .setCons _ _ elems := e | bug "set constructor"
   let some st := (← info).setCtx[e.nid]? | bug "set context"
   if (← tys).isSmallSet st then
+    -- 0..63 の外の要素は何も足さない（メモリの集合は rt_set_range が 0..255 に切る）。
+    -- 定数の要素は範囲の中（意味解析が調べた）。
     let mut acc : Operand := imm 0
     for (lo, hi) in elems do
       let a ← value lo
       let m ← match hi with
-        | none => bin .shl (imm 1) a
+        | none => do
+          let one ← match a with
+            | .imm _ => pure (imm 1)
+            | _ => do pure (.temp (← bin .ltu a (imm 64)))
+          bin .shl one a
         | some hi => do
           let b ← value hi
-          let x ← bin .shl (imm (-1)) a
-          let k ← bin .sub (imm 63) b
-          let y ← bin .shr (imm (-1)) (.temp k)
-          bin .and (.temp x) (.temp y)
+          match a, b with
+          | .imm _, .imm _ =>
+            let x ← bin .shl (imm (-1)) a
+            let k ← bin .sub (imm 63) b
+            let y ← bin .shr (imm (-1)) (.temp k)
+            bin .and (.temp x) (.temp y)
+          | _, _ => smallRange a b
       acc := .temp (← bin .or acc (.temp m))
     return acc
   let dst ← tempSlot 32 8 "set"
@@ -583,6 +592,35 @@ partial def setCons (e : A.Expr) : LM Operand := do
     | none => rtProc "set_range" [.temp dst, a, a]
     | some hi => rtProc "set_range" [.temp dst, a, ← value hi]
   return .temp dst
+
+/-- 0..63 に切った a..b のビット（Python の `small_range`）：
+      a2 := a; if a2 < 0 then a2 := 0;  b2 := b; if b2 > 63 then b2 := 63;
+      m := 0; if a2 <= b2 then m := (-1 shl a2) and (-1 shr (63 - b2)) -/
+partial def smallRange (a b : Operand) : LM Temp := do
+  let clamp (x : Operand) (rel : Op) (edge : Int) : LM Temp := do
+    let d ← tmp
+    emit (.copy d x)
+    let fix ← newBlock
+    let join ← newBlock
+    curTerm (.branch rel (.temp d) (imm edge) fix join)
+    start fix
+    emit (.copy d (imm edge))
+    jumpTo join
+    return d
+  let a2 ← clamp a .lt 0
+  let b2 ← clamp b .gt 63
+  let m ← tmp
+  emit (.copy m (imm 0))
+  let some_ ← newBlock
+  let join ← newBlock
+  curTerm (.branch .le (.temp a2) (.temp b2) some_ join)
+  start some_
+  let x ← bin .shl (imm (-1)) (.temp a2)
+  let k ← bin .sub (imm 63) (.temp b2)
+  let y ← bin .shr (imm (-1)) (.temp k)
+  emit (.bin m .and (.temp x) (.temp y))
+  jumpTo join
+  return m
 
 partial def stringAddr (e : A.Expr) : LM Temp := do
   let t ← ty e
@@ -703,14 +741,14 @@ partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operan
     let v ← value x
     let a ← address (argE 1)
     rtProc "int_str" [v, .temp a, imm (ts.maxlen st)]
-  | "chr", some x =>
-    -- Chr は Char を作る：広い値は畳み込みと同じくバイトに回す
-    if ts.sizeOf (← ty x) != 1 then
+  | "chr", some x | "cast", some x =>
+    -- Chr、Byte(...)、Char(...)：広い値は畳み込みと同じくバイトに回す
+    if ts.sizeOf (← ty e) == 1 && ts.sizeOf (← ty x) != 1 then
       match ← value x with
       | .imm n => return imm (n % 256)
       | v => return .temp (← bin .and v (imm 255))
     else return ← value x
-  | "ord", some x | "cast", some x => return ← value x
+  | "ord", some x => return ← value x
   | "succ", some x | "pred", some x =>
     return .temp (← bin (if name == "succ" then .add else .sub) (← value x) (imm 1))
   | "abs", some x =>
@@ -795,7 +833,10 @@ partial def stmt (s : A.Stmt) : LM Unit := do
   | .case_ _ e arms el => case_ e arms el
   | .with_ n _ recs b =>
     for (rec, k) in recs.zip (List.range recs.length) do
-      let a ← address rec
+      -- レコードは一度だけ求める：with p^ do の本体で p が変わってもよい
+      let a0 ← address rec
+      let a ← tmp
+      emit (.copy a (.temp a0))
       modify fun st => { st with withs := st.withs.insert (n, k) a }
     stmt b
   | .empty _ => pure ()
@@ -819,9 +860,15 @@ partial def assign (tgt val : A.Expr) (rc : Bool) : LM Unit := do
 partial def for_ (n : Nat) (var lo hi : A.Expr) (down : Bool) (body : A.Stmt) : LM Unit := do
   let some v := (← info).forVars[n]? | bug "for variable"
   let vty := ((← info).var v).type
+  let hiTy ← ty hi
   let lo ← value lo
   let mut hi ← value hi
-  if let .temp h := hi then
+  if width (← tys) vty == 1 && (← tys).sizeOf hiTy != 1 then
+    -- 上限は制御変数の型に変換する（Turbo Pascal と同じ）
+    hi ← match hi with
+      | .imm n => pure (imm (n % 256))
+      | v => do pure (.temp (← bin .and v (imm 255)))
+  else if let .temp h := hi then
     -- 上限は一度だけ評価する
     let d ← tmp
     emit (.copy d (.temp h))

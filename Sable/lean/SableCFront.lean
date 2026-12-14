@@ -7,7 +7,9 @@ import SableC.Front
 def main (args : List String) : IO UInt32 := do
   match args with
   | [src, out] =>
-    let text ← IO.FS.readFile src
+    let text ← match ← SableC.Front.readSource src with
+      | .ok t => pure t
+      | .error e => IO.eprintln s!"sablec-front: cannot read {src}: {e}"; return 1
     match SableC.Front.compile text with
     | .ok m =>
       IO.FS.writeFile out (SableC.QuadJson.render m)

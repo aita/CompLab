@@ -83,8 +83,9 @@ let fail rt code =
   raise (Exit code)
 
 let pad rt s w =
-  let w = Int64.to_int w in
-  Buffer.add_string rt.out (String.make (max 0 (w - String.length s)) ' ');
+  (* compare as int64: [Int64.to_int] of a width near min_int64 would wrap to a large one *)
+  let len = Int64.of_int (String.length s) in
+  if Int64.compare w len > 0 then Buffer.add_string rt.out (String.make (Int64.to_int (Int64.sub w len)) ' ');
   Buffer.add_string rt.out s
 
 let peek rt = if rt.ip < String.length rt.inp then Char.code rt.inp.[rt.ip] else -1
