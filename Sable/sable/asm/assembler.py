@@ -25,6 +25,12 @@ from . import isa
 from .isa import REG, EncodeError
 
 SECTIONS = (".text", ".rodata", ".data", ".bss")
+# Limits that keep absurd directives from exhausting memory: .p2align up to
+# 2**16, .zero up to 1 TiB in .bss (only a size) and 256 MiB elsewhere (bytes).
+MAX_P2ALIGN = 16
+ALIGNS = {1 << k for k in range(MAX_P2ALIGN + 1)}
+MAX_BSS = 1 << 40
+MAX_ZERO = 1 << 28
 
 
 class AsmError(Exception):
@@ -174,6 +180,8 @@ def assemble(text: str) -> Object:
                 obj.globals.update(args)
             elif op in (".p2align", ".align", ".balign"):
                 a = number(args[0])
+                if not (a in ALIGNS if op == ".balign" else 0 <= a <= MAX_P2ALIGN):
+                    raise ValueError(f"bad alignment: {args[0]} (a power of two up to {1 << MAX_P2ALIGN})")
                 n = a if op == ".balign" else 1 << a
                 obj.align[sec] = max(obj.align[sec], n)
                 pad = -here() % n
@@ -184,6 +192,9 @@ def assemble(text: str) -> Object:
                     obj.sections[sec] += (fill * (pad // len(fill)))
             elif op == ".zero" or op == ".space":
                 n = number(args[0])
+                if not 0 <= n <= (MAX_BSS if sec == ".bss" else MAX_ZERO):
+                    raise ValueError(f"bad size: {args[0]} (0 to {MAX_BSS} in .bss, "
+                                     f"to {MAX_ZERO} elsewhere)")
                 if sec == ".bss":
                     obj.bss_size += n
                 else:
