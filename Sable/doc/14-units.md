@@ -326,7 +326,7 @@ Geometry の `const Horizontal = [East, West]` は `ConstSym` の値として構
 | 最上位のルーチン `R` | `P.R` | `U$R` | `Checker.routine_decl` |
 | 入れ子のルーチン | `P.R.Q` | `U$R.Q` | 同上（親のラベル + `.Q`） |
 | 大域変数 `x` | `G.x` | `U$x` | `lower.global_label` |
-| 型付き定数 | `C.k` / `C.R.k` / `C.R.Q.k` | `U$C.k` / `U$C.R.k` / `U$C.R.Q.k` | 同上 |
+| 型付き定数 | `C.k` / `C.R.k` / `C.R.Q.k` | `U$.C.k` / `U$.C.R.k` / `U$.C.R.Q.k` | 同上 |
 | 文字列 | `S.n` | `U$S.n` | `ModuleState.string`（`prefix`） |
 | 初期化 | — | `U$.init` | `Checker.unit_interface` |
 | 初期化済みの印 | — | `U$.inited` | `lower.lower` |
@@ -334,10 +334,11 @@ Geometry の `const Horizontal = [East, West]` は `ConstSym` の値として構
 `global_label` は前と同じく変数の名前を小文字で使います（`G.x` と同じ規則）。手続きのラベルは宣言の
 綴りどおりです。だから Base の変数 `Inits` は `Base$inits`、手続き `Note` は `Base$Note` です。
 
-初期化のラベルは `$` の直後が `.` です。Pascal の識別子は `.` で始まらないので、`U$.init` と
-`U$.inited` は、`init` や `inited` という名前の変数（`U$init`、`U$inited`）とも、どのルーチンの
-ラベルともぶつかりません。型付き定数は主プログラムと同じ形で、`U$C.` の後に持ち主のルーチンの道筋
-（最上位なら何もなし）が続きます。最上位の `k` は `U$C.k`、手続き `C` の中の `k` は `U$C.C.k` です
+`$` の直後が `.` の名前（`U$.…`）は、コンパイラが作る名前のためにとっておきます。初期化の `U$.init` と
+`U$.inited`、型付き定数の `U$.C.…` です。Pascal の識別子は `.` で始まらないので、ルーチンや変数の
+ラベル（`U$` の直後が識別子）とはぶつかりません。変数 `init` は `U$init`、最上位の手続き `C` の中の
+入れ子の手続き `k` は `U$C.k`、最上位の型付き定数 `k` は `U$.C.k` で、全て別のラベルです。型付き定数の
+`.C.` の後は主プログラムと同じく持ち主のルーチンの道筋で、手続き `D` の中の `k` は `U$.C.D.k` です
 （テスト `test_no_label_collisions`）。
 
 使う側は、ユニットの記号をそのまま参照します。プログラムが `Stack.Depth` を読めば、その `VarSym` の
@@ -407,13 +408,13 @@ Left$.inited:
 
 ```
 Rects    globl: sable_main
-         refs:  Geometry$Move Geometry$Show Geometry$.init Geometry$moves Geometry$origin
-                Shapes$Area Shapes$Corner Shapes$MakeRect Shapes$Shift Shapes$.init Shapes$made
-Geometry globl: Geometry$C.dx Geometry$C.dy Geometry$Manhattan Geometry$Move Geometry$Show
-                Geometry$.init Geometry$moves Geometry$origin
+         refs:  Geometry$.init Geometry$Move Geometry$Show Geometry$moves Geometry$origin
+                Shapes$.init Shapes$Area Shapes$Corner Shapes$MakeRect Shapes$Shift Shapes$made
+Geometry globl: Geometry$.C.dx Geometry$.C.dy Geometry$.init Geometry$Manhattan Geometry$Move
+                Geometry$Show Geometry$moves Geometry$origin
          refs:  (なし)
-Shapes   globl: Shapes$Area Shapes$Corner Shapes$MakeRect Shapes$Shift Shapes$.init Shapes$made
-         refs:  Geometry$Move Geometry$.init
+Shapes   globl: Shapes$.init Shapes$Area Shapes$Corner Shapes$MakeRect Shapes$Shift Shapes$made
+         refs:  Geometry$.init Geometry$Move
 ```
 
 ### `U$.init`
@@ -621,11 +622,9 @@ for m in copy.deepcopy(list(modules)):
 - 付録 B にないメッセージを 4 つ足しました：`'P' does not match its heading in the interface`、
   `unit 'U' used as a value`、`stack.pas is a program, not unit 'Stack'`、そして `uses A, A` の
   `'A' is already declared in this scope`。
-- **ラベルの衝突**：最初の付録 B では、最上位の変数 `init` が `U$init` とぶつかりました。今は初期化を
-  `U$.init`・`U$.inited` にして、この穴を塞いであります。ただ 1 つ残っているのは、`C` と綴った最上位の
-  手続きの中の入れ子の**手続き** `k`（`U$C.k`）と、最上位の型付き定数 `k`（`U$C.k`）の組です。
-  ルーチンのラベル `U$R.Q` と型付き定数の `U$C.…` が同じ形をしているためで、この組はアセンブラが重複した
-  ラベルの誤りにします。
+- **ラベルの衝突**：最初の付録 B では、最上位の変数 `init` が `U$init` と、手続き `C` の入れ子の手続き `k` と
+  最上位の型付き定数 `k` が同じ `U$C.k` とぶつかりました。コンパイラが作る名前を全て `U$.` の下
+  （`U$.init`、`U$.inited`、`U$.C.k`）に移して塞ぎ、付録 B もそう改めました。
 
 ---
 

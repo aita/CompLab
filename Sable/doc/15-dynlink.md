@@ -152,7 +152,7 @@ Dynamic section at offset 0x1b28 contains 18 entries:
  0x0000000000000004 (HASH)               0x10468
  0x0000000000000005 (STRTAB)             0x10340
  0x0000000000000006 (SYMTAB)             0x10190
- 0x000000000000000a (STRSZ)              294 (bytes)
+ 0x000000000000000a (STRSZ)              296 (bytes)
  0x000000000000000b (SYMENT)             24 (bytes)
  0x0000000000000007 (RELA)               0x10508
  0x0000000000000008 (RELASZ)             24 (bytes)
@@ -178,8 +178,8 @@ Relocation section '.rela.dyn' at offset 0x508 contains 1 entry:
 
 Relocation section '.rela.plt' at offset 0x520 contains 16 entries:
     Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
-0000000000011c48  0000000100000005 R_RISCV_JUMP_SLOT      0000000000000000 IntStack$init + 0
-0000000000011c50  0000000200000005 R_RISCV_JUMP_SLOT      0000000000000000 IntQueue$init + 0
+0000000000011c48  0000000100000005 R_RISCV_JUMP_SLOT      0000000000000000 IntStack$.init + 0
+0000000000011c50  0000000200000005 R_RISCV_JUMP_SLOT      0000000000000000 IntQueue$.init + 0
 0000000000011c58  0000000300000005 R_RISCV_JUMP_SLOT      0000000000000000 __rt_write_str + 0
 ...
 0000000000011c70  0000000700000005 R_RISCV_JUMP_SLOT      0000000000000000 IntStack$Push + 0
@@ -284,7 +284,7 @@ Symbol table '.dynsym' contains 6 entries:
    Num:    Value          Size Type    Bind   Vis      Ndx Name
      0: 0000000000000000     0 NOTYPE  LOCAL  DEFAULT  UND 
      1: 0000000000000000     0 NOTYPE  GLOBAL DEFAULT  UND __rt_new
-     2: 0000000000000270     0 FUNC    GLOBAL DEFAULT    7 IntQueue$init
+     2: 0000000000000270     0 FUNC    GLOBAL DEFAULT    7 IntQueue$.init
      3: 00000000000002b0     0 FUNC    GLOBAL DEFAULT    7 IntQueue$Enqueue
      4: 0000000000000338     0 FUNC    GLOBAL DEFAULT    7 IntQueue$Dequeue
      5: 00000000000014a0     0 OBJECT  GLOBAL DEFAULT   12 IntQueue$count
@@ -359,13 +359,13 @@ C では `unsigned int` なので 32 ビットで折り返します。Python の
 | 記号 | `elf_hash` | mod 7 |
 |---|---|---|
 | 1 `__rt_new` | `0x069a6297` | 3 |
-| 2 `IntQueue$init` | `0x0b239094` | 0 |
+| 2 `IntQueue$.init` | `0x030c5eb4` | 2 |
 | 3 `IntQueue$Enqueue` | `0x04e10ea5` | 3 |
 | 4 `IntQueue$Dequeue` | `0x02710ea5` | 1 |
 | 5 `IntQueue$count` | `0x0232d3e4` | 5 |
 
 リンカは記号 1, 2, … の順に `chain[i] = bucket[h]; bucket[h] = i` と入れるので、ファイルの中の表は
-`bucket = (2, 4, 0, 3, 0, 5, 0)`、`chain = (0, 0, 0, 1, 0, 0)` です。`IntQueue$count` を引くと
+`bucket = (0, 4, 2, 3, 0, 5, 0)`、`chain = (0, 0, 0, 1, 0, 0)` です。`IntQueue$count` を引くと
 `bucket[5] = 5` で 1 回で当たります。`IntQueue$Enqueue` は `bucket[3] = 3` で当たり、もし違えば
 `chain[3] = 1`（`__rt_new`）へ進みます。未定義の記号（`st_shndx` が 0）も表に入っているので、
 引く側が飛ばします。
