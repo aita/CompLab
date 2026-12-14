@@ -154,4 +154,4 @@ dataclass の命令、`set[int]`、`dict[int, set[int]]` で、Numba の `nopyth
 
 ---
 
-[← 11. Lean](11-lean.md) ・ [目次](index.md)
+[← 11. Lean](11-lean.md) ・ [目次](index.md) ・ [13. アセンブラとリンカ →](13-asm.md)
