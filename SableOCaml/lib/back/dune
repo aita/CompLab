@@ -1,3 +1,4 @@
 (library
- (name sable)
+ (name sable_back)
+ (libraries sable_ir)
  (flags (:standard -w +a-4-9-40-41-42-44-45-70)))
