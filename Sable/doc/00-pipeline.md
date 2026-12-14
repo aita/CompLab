@@ -19,7 +19,9 @@
 | 10 | レジスタ割り付け | `liveness.py`・`regalloc.py` | [8 章](08-regalloc.md) |
 | 11 | 出力 | `emit.py`・`runtime/rt.s` | [9 章](09-emit.md) |
 
-段の順序そのものは `compiler.py` の `compile_source` に、SSA の上で走るパスの順序は `pipeline.py` の
+`-O` では、5 の SSA 構築の直前に、入れ子の手続きと共有する変数を temp に昇格するパス（`opt/promote.py`、[19 章](19-promote.md)）が入ります。
+
+段の順序そのものは `compiler.py` の `compile_module` に、SSA の上で走るパスの順序は `pipeline.py` の
 `optimize` に書いてあります。
 
 ---

@@ -985,9 +985,6 @@ def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params 
     let rv ← newVar { name := nm.id, type := rt, level := lvl, kind := "result", owner := some r,
                       escapes := ts.isString rt }
     modR r fun R => { R with result := some rt, resultVar := some rv }
-  let R ← getR r
-  if R.params.size + (if (← get).info.returnsString r then 1 else 0) > 8 then
-    err_ dpos "aty most 8 parameters (Sable passes them all in a0..a7)"
   return r
 
 mutual

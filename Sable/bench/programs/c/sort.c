@@ -61,7 +61,7 @@ static void HeapSort(long long n) {
   }
 }
 
-static long long Check(long long n) {
+static long long Verify(long long n) {
   long long i, h;
   h = 0;
   for (i = 1; i <= n; i++) {
@@ -80,7 +80,7 @@ int main(void) {
     Fill(n, rep);
     QuickSort(1, n);
     HeapSort(n);
-    check = (check + Check(n)) % 1000000007;
+    check = (check + Verify(n)) % 1000000007;
   }
   printf("%lld\n", check);
   return 0;

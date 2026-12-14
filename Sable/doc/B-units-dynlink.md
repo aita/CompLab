@@ -331,3 +331,7 @@ GOT の欄は 8 バイトで、関数の欄は `.rela.plt` の `R_RISCV_JUMP_SLO
   します。
 - **ELF ヘッダ**。`e_flags` は 0。共有ライブラリの `e_entry` は、入口の記号（既定 `_start`）を定義して
   いればその番地、なければ 0。
+
+---
+
+[← 付録 A. 言語リファレンス](A-language.md) ／ [目次](index.md)

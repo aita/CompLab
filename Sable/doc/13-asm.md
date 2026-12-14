@@ -474,18 +474,18 @@ Program Headers:
 `ackermann.pas` で両方の節の配置を並べると、こうなりました（`readelf -S -W`）。
 
 ```
-Sable:  .text 0x100b0 (0xa2c)  .rodata 0x10ae0  .bss 0x11b00
-GNU:    .text 0x100e8 (0xa2c)  .rodata 0x10b14  .bss 0x11b30
+Sable:  .text 0x100b0 (0xa3c)  .rodata 0x10af0  .bss 0x11b10
+GNU:    .text 0x100e8 (0xa3c)  .rodata 0x10b24  .bss 0x11b40
 ```
 
-`.text` の大きさ `0xa2c` は 8 の倍数でないので、Sable は `.rodata` を 8 バイト境界の `0x10ae0` へ
+`.text` の大きさ `0xa3c` は 8 の倍数でないので、Sable は `.rodata` を 8 バイト境界の `0x10af0` へ
 4 バイト後ろにずらします。その後の `.bss` の 8 バイト境界への切り上げも合わせて、`.text` の先頭から
-`.bss` までの距離は Sable が `0x1a50`、GNU が `0x1a48` で、8 バイト違います。`la t0, __rt_heap_ptr` は
-Sable では `addi t0, t0, -1720`、GNU では `addi t0, t0, -1728` でした。どちらも正しい番地を指しています。
-`.text` の大きさが 8 の倍数の例（`gcd` など）では距離が一致し、`la` も含めて `.text` 全体が一致しました。
+`.bss` までの距離は Sable が `0x1a60`、GNU が `0x1a58` で、8 バイト違います。`la t0, __rt_heap_ptr` は
+Sable では `addi t0, t0, -1732`、GNU では `addi t0, t0, -1740` でした。どちらも正しい番地を指しています。
+`.text` の大きさが 8 の倍数の例（`hanoi` の `0xae8` など）では距離が一致し、`la` も含めて `.text` 全体が一致しました。
 
 最後に `test_runs_with_own_toolchain` が、`words.pas` を `link_own` で作って qemu で動かし、期待出力と
-比べます。全体で 41 個のテストが通りました（`pytest tests/test_asm.py`、0.58 秒）。
+比べます。全体で 50 個のテストが通りました（`pytest tests/test_asm.py`）。
 
 ---
 

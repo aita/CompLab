@@ -11,7 +11,7 @@ lake build sablec
 ```
 
 段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
-**バイト単位で同じ**です。全 19 例題を K = 25 と K = 9 でコンパイルし、38 組すべてで `cmp` が一致します
+**バイト単位で同じ**です。全 28 例題を K = 25 と K = 9 でコンパイルし、56 組すべてで `cmp` が一致します
 （§5）。そのうえで、レジスタ割付の結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
 通してから書き出します。つまり `sablec` が出すコードには、**毎回**定理 `regalloc_sound` が当てはまります
 （§3）。
@@ -308,7 +308,7 @@ _start:\n\
 $ for k in 25 9; do for p in examples/*.pas; do ...
     sablec $p -o l.s --k $k; python3 -m sable $p -O0 --k $k -o p.s; cmp -s l.s p.s || echo DIFF
   done; done
-38 compared, 0 differ
+56 compared, 0 differ
 ```
 
 同じになるのは、アルゴリズムの細部まで写したからです。たとえば次のような点です。
@@ -324,10 +324,10 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
 
 | スクリプト | 何をつなぐか | 結果 |
 |---|---|---|
-| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること | 68 passed |
-| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 39 passed |
-| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9 | 38 passed |
-| `pytest tests/test_sablec.py` | 上と同じものを pytest から。誤りの報告の形も | 39 passed |
+| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること | 86 passed |
+| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 57 passed |
+| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9 | 56 passed |
+| `pytest tests/test_sablec.py` | 上と同じものを pytest から。誤りの報告の形も | 57 passed |
 
 `back.sh` と `sablec.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`
 （なければ 0）と比べます。Python の出力とは比べていません。Python とのバイト単位の比較は、上の
@@ -342,8 +342,8 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
 | | Lean（`sablec`） | Python（`-O0`） |
 |---|---|---|
 | 1 例題をコマンドで（起動込み） | 30〜45 ms | 約 100 ms |
-| 全 19 例題をコマンドで | 0.73 s | 1.90 s |
-| 全 19 例題をプロセス内で（起動なし） | — | 0.14 s |
+| 全例題をコマンドで（19 例題だった時点） | 0.73 s | 1.90 s |
+| 全例題をプロセス内で（起動なし。19 例題だった時点） | — | 0.14 s |
 
 Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で文字列を 1 つ出すだけでも 30 ms
 かかります）。
@@ -377,10 +377,11 @@ Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で�
 
 - **SSA と最適化**（4〜6 章）。`sablec` は `-O0` の道筋だけです。Lean 版の SSA 構築などは
   ありません。
-- **ユニットと動的リンク**（付録 B）。Python 側の作業中の変更（`Module.exports`、`.globl` の付け方、
-  ユニットごとの出力）は、まだ写していません。Lean の `SableC.Module` には `exports` の欄がありません。
+- **ユニットと動的リンク**（付録 B）。Python 側のユニットの仕組み（`Module.exports`、`.globl` の付け方、
+  ユニットごとの出力）は写していません。Lean の `SableC.Module` には `exports` の欄がありません。
   `sablec` が書くのは、ランタイムをつないだ 1 つの `.s` だけです。
 - **ナイーブな割付器**（`--regalloc naive`）、`--dump`、`--viz`、`--cert`。
+- **割り付けの後の長い分岐の選び直し**（[18 章 §7](18-targets.md)）と、**ほかの機械**（`--target`）。`sablec` は選択時の「900 命令」の規則だけを持ちます。例題の `-O0`・IRC では選び直しが起きないので、出力は Python と一致します。
 - **スピルとフレームの証明**。§3 のとおり、定理が当てはまるのはスピル後の命令列の割付までです。
   スピルの書き換え、`{off}` の置き換え、プロローグとエピローグは、Python 版と同じく信用しています。
 

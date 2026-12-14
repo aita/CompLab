@@ -98,8 +98,11 @@
   `--viz` writes a page that replays the algorithms step by step, and every
   stage that decides something checkable writes a certificate that a checker
   in Lean, with proofs, accepts or rejects. It has its own assembler and
-  linker, and `--serve` runs the visualiser as a local app. The book is in
-  [`Sable/doc/`](Sable/doc/index.md), in Japanese.
+  linker, and `--serve` runs the visualiser as a local app. It also compiles
+  for AArch64 and x86-64 (`--target`), has Turbo Pascal units with static and
+  dynamic linking (a hand-written loader), and a second compiler written in
+  Lean alone (`sablec`) whose allocation passes the proved checker on every
+  run. The book is in [`Sable/doc/`](Sable/doc/index.md), in Japanese.
 - [`SableOCaml/`](SableOCaml) — `Sable` again, independently, in OCaml, held to
   writing the same bytes as the Python one: the same assembly, and — through an
   assembler, a static linker and a dynamic linker of its own — the same
@@ -110,5 +113,6 @@
   Every example runs under qemu at every optimisation level and allocator,
   statically and dynamically; property tests check `li` against a small RV64
   model, the assembler against GNU as, and the loader against random sets of
-  libraries that call one another. The book is in
+  libraries that call one another. It has the same AArch64 and x86-64
+  targets, byte-identical to Python's assembly. The book is in
   [`SableOCaml/doc/`](SableOCaml/doc/index.md), in Japanese.
