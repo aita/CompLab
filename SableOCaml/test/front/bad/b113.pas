@@ -1,0 +1,1 @@
+program p; var a: array[1..2] of Integer; begin writeln(a) end.

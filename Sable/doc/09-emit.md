@@ -9,6 +9,7 @@
 | `sable/emit.py` | フレーム、プロローグとエピローグ、`{off}` の置換、データの節 |
 | `sable/quadinterp.py` の `frame_layout` | 枠のオフセット。インタプリタと共有 |
 | `sable/runtime/rt.s` | RISC-V で手書きしたランタイム（入出力、文字列、集合、ヒープ、実行時エラー） |
+| `sable/runtime/crt0.s` | 入口の `_start`（`__rt_init` と `sable_main` を呼ぶ） |
 | `sable/runtime.py` | 同じランタイムを Python で書いたもの（インタプリタ用） |
 | `sable/compiler.py` の `link_own`, `link`, `run_exe` | Sable 自身のアセンブラとリンカ（`sable/asm/`）、または GNU の `as` と `ld --no-relax`、そして qemu |
 
@@ -234,10 +235,20 @@ G.g:
 （[7章 §5](07-select.md)）ことと、ちょうど対応しています。ランタイムの中で `s1` などを使う関数
 （`__rt_write_int` など）は、自分で保存して戻します。
 
-### 起動 — `_start`
+### 起動 — `_start`（`crt0.s`）と `__rt_init`
+
+入口の `_start` は別のファイル `crt0.s` にあり、ヒープの初期化はランタイムの `__rt_init` にあります。
+動的リンク（[15章](15-dynlink.md)）ではランタイムが共有ライブラリ `libsablert.so` になり、
+入口だけは実行ファイルに残さなければならないからです。静的リンクでも同じ 2 つのファイルを使います。
 
 ```
-_start:
+_start:                         # crt0.s
+    call __rt_init              # the heap starts at the break
+    call sable_main
+    li a0, 0
+    j __rt_exit
+
+__rt_init:                      # rt.s
     li a0, 0
     li a7, 214                  # brk(0): where the heap starts
     ecall
@@ -245,13 +256,13 @@ _start:
     sd a0, 0(t0)
     la t0, __rt_heap_end
     sd a0, 0(t0)
-    call sable_main
-    li a0, 0
-    j __rt_exit
+    ret
 ```
 
 `brk(0)` で現在のブレーク（ヒープの始まり）を聞き、`sable_main` を呼び、終了コード 0 で
 `__rt_exit` へ行きます。`__rt_exit` は出力のバッファを書き出してから `exit` を呼びます。
+GNU の `as` に渡す 1 つのファイル（`Output.asm`）には、`runtime_source()` が `crt0.s` と `rt.s` を
+この順に連結したものが付きます。
 
 ### 出力はバッファする
 
@@ -366,7 +377,7 @@ RISC-V の GNU ld は、既定で**リンカ緩和**（relaxation）をします
 値と仮定します。
 
 ところが、`gp` を `__global_pointer$` にするのは本来 C のスタートアップ（crt0）の仕事で、Sable の
-`_start` はそれをしません。`gp` は 0 のままです。緩和を許すと、ランタイムの `la` が `gp` 相対に
+`_start`（`crt0.s`）はそれをしません。`gp` は 0 のままです。緩和を許すと、ランタイムの `la` が `gp` 相対に
 書き換わり、0 番地付近を読み書きして落ちます。実際に `examples/gcd.pas` を `--no-relax` なしで
 リンクすると次のようになります。
 

@@ -102,9 +102,7 @@ let build (f : function_) : Dom.t =
       done)
     defsites;
   List.iter (fun b -> List.iter (fun p -> phi_var := (p, p.pdst) :: !phi_var) b.phis) (blocks f);
-  let phi_vars = Hashtbl.create 16 in
-  (* keyed by the φ record itself: φ records are distinct mutable values *)
-  ignore phi_vars;
+  (* Python keys this by id(φ): here the φ record itself, compared physically *)
   let var_of p = List.assq p !phi_var in
   (* Renaming along the dominator tree. *)
   let stacks : (temp, temp list) Hashtbl.t = Hashtbl.create 64 in

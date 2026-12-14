@@ -156,8 +156,10 @@ def test_sccp_folds_as_evaluate(fa: tuple[Q.Function, list[int]]) -> None:
         for q in [*b.body, b.term]:
             Q.map_operands(q, lambda o: Q.Imm(args[f.params.index(o)]) if isinstance(o, int) and o in f.params else o)
     sccp(f)
-    entry = f.blocks[f.entry]
-    assert isinstance(entry.term, Q.Ret) and entry.term.value == Q.Imm(want), Q.show_function(f)
+    b = f.blocks[f.entry]
+    while isinstance(b.term, Q.Jump):            # SCCP turns branches into jumps; it does not merge blocks
+        b = f.blocks[b.term.target]
+    assert isinstance(b.term, Q.Ret) and b.term.value == Q.Imm(want), Q.show_function(f)
 
 
 @settings(max_examples=examples(400))

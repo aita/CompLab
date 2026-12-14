@@ -16,6 +16,11 @@
 The executable has no dynamic section and no interpreter; the kernel (or
 qemu) maps the two segments and jumps to ``_start``. It also has section
 headers and a symbol table, so ``objdump -d`` can disassemble it.
+
+The three steps are functions of their own (``place``, ``symbols`` and
+``lookup``, ``patch``) because dynamic linking (``dynamic.py``) does the same
+three with more sections, and changes only what a reference to *another file*
+becomes.
 """
 
 from __future__ import annotations

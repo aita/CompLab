@@ -1,0 +1,172 @@
+# 2. Quad IR と中間・後半部（OCaml 版）
+
+この章は、Python 版 Sable の Quad IR・最適化・コード生成を OCaml にどう写したかを説明します。
+アルゴリズムそのものは Python 版の文書に書いてあるので、そちらを参照してください。
+
+| 内容 | Python 版の説明 | OCaml のモジュール |
+|---|---|---|
+| Quad IR | [03-quad](../../Sable/doc/03-quad.md) | `lib/ir/quad.ml`, `quadjson.ml`, `quadinterp.ml` |
+| SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
+| スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
+| ループ最適化 | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
+| 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
+| レジスタ割り付け | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
+| アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
+
+目標は「Python 版と**バイト単位で同じ**アセンブリを出す」ことです。
+そのため、構造は Python のモジュールと一対一に対応させ、反復の順序まで Python に合わせています。
+
+## 2.1 データの表し方
+
+### 値とオペランド
+
+`operand = Temp of int | Imm of int64` です。値は RV64 と同じ 64 ビットの 2 の補数なので、
+即値と演算はすべて `Int64` で扱います（OCaml の `int` は 63 ビットなので使いません）。
+temp・ブロック番号・スロット番号・オフセットは `int` です。
+
+`Quad.evaluate` は Python の `evaluate` と同じ意味を持ちます。
+`div` の 0 除算は -1、`rem` の 0 除算は被除数、`min_int div -1` は `min_int`、シフト量は下位 6 ビットです。
+符号なし比較には `Int64.unsigned_compare` を使います。
+
+### dataclass の代わりにヴァリアント
+
+Python の `Bin`・`Copy`・…・`Check` は、一つのヴァリアント `quad` のコンストラクタになります。
+Python の最適化は命令をその場で書き換える（`q.dst = ...`）ので、インラインレコードのフィールドは
+すべて `mutable` にしてあります。
+
+```ocaml
+type quad =
+  | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
+  | ...
+  | Phi of phi
+```
+
+Python の命令は `eq=False` で、同一性で比べられます。OCaml でもインラインレコードは一つ一つ別の
+ブロックなので、`==` で同じ命令かどうかを判定できます（SSA 構築で φ からもとの変数を引くところが
+`id(p)` の代わりに `List.assq` を使っています）。
+終端命令は別の型 `term`（`Branch | Jump | Ret`）で、`uses`/`defs` も `uses`/`term_uses` のように分けました。
+
+### dict と順序：`Odict`
+
+Python の dict は挿入順に反復します。この順序は出力に現れます（ブロックの並び、スロットの配置、
+φ の引数の並び）。そこで `lib/ir/odict.ml` に、Python の dict と同じ意味の順序付き辞書を書きました。
+
+* 新しいキーは末尾に入る。
+* 既にあるキーの値を置き換えても位置は変わらない。
+* 削除してから入れ直すと末尾に行く。
+
+`function_.blocks` と `function_.slots` が `Odict` です。φ の引数は小さいので、同じ規則を守る
+連想リスト（`phi_set`・`phi_remove`）で持っています。ほかの表（liveness、値番号表など）は
+順序が結果に影響しないので、普通の `Hashtbl` や `Set.Make (Int)` です。
+
+### set の順序：`Pyset`
+
+Python のパスのうち、**set を反復する順序が出力を変える**ところが三つあります。
+
+1. SSA 構築で、支配辺境 `d.frontier[x]` と定義場所の集合 `sites` を反復する順序。
+   これが各ブロックの φ の並び順を決めます。
+2. 引数の集合 `set(f.params) | {f.link}` の順序。引数だけが定義する temp の φ の順を決めます。
+3. 帰納変数の境界を探す `bound_iv` が `loop.blocks` を反復し、最初に見つけた出口判定を使うこと。
+
+CPython の int は自分自身にハッシュされるので、set の反復順は挿入の列から決定的に決まります
+（小さい数だけならほぼ昇順ですが、表の大きさを越える数があると崩れます）。
+`lib/ir/pyset.ml` は CPython の `Objects/setobject.c` と同じ開番地法
+（線形探索 9 回、その後 `perturb` による探索、3/5 で 4 倍に拡張、`set_merge` による複写と和）を
+非負整数について再現し、同じ順で反復します。削除は使わないので実装していません。
+この実装は、乱数で作った挿入列について Python の set と反復順が一致することを確かめてあります。
+
+### 支配木・ループ・レジスタ割り付け
+
+`Dom.t` は Python の `DomInfo` と同じフィールドを `Hashtbl` で持ちます。
+`frontier` だけが `Pyset.t` です。再帰的な木の走査は、Python と同じく明示的なスタック
+（作業リスト）で書き、深い木でもスタックを使い切らないようにしています。
+
+レジスタ割り付け（IRC）は、Python 版の時点ですでに set の順序に依存しないよう作られています。
+Simplify は最小の節点（Python の `MinSet`）、Coalesce は最小の move、Freeze は最小の節点を取り、
+SelectSpill はヒープの最小の（優先度, 節点）を取ります。
+OCaml ではワークリストを `Set.Make (Int)` にし、`min_elt` で同じものを取ります。
+スピルのヒープは「(優先度, 節点) の `Set`」にしました。ヒープから取り出すのは常に最小の要素なので、
+ヒープの内部の形に関係なく同じ節点が選ばれます（重複した項目は、取り出された後は
+ワークリストにない節点として読み飛ばされるだけなので、集合にしても結果は変わりません）。
+優先度は Python と同じく（前のラウンドのスピルで作られた temp か, コスト / 次数）の組で、
+浮動小数点の計算も同じ順で行うので、同じ値になります。
+
+`naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは
+出力に現れず、`f.slots` に入る順序だけが現れるので、OCaml でも一つのカウンタにしています。
+
+## 2.2 JSON とインタプリタ
+
+`lib/ir/json.ml` は小さな JSON の読み書きです（yojson は使いません）。数は整数だけを `int64` で読みます。
+書き出しは Python の `json.dumps` の既定（区切り `", "` と `": "`、非 ASCII は `\uXXXX`）と同じ形なので、
+`Quadjson.to_string` の出力は Python の `--emit-quad` と比べられます。
+形式は [Sable/lean/QUAD.md](../../Sable/lean/QUAD.md) のとおりです。
+
+`Quadinterp.run` は `quadinterp.py` と同じ参照意味論です。燃料（既定 5000 万命令）、
+フレームの配置（`frame_layout`）、データの配置（`0x10000` から）、ヒープ、スタック（32 MiB の
+メモリの末尾）を同じにし、ランタイム呼び出し（`__rt_write_int` など）は `runtime.py` と同じ動作を
+OCaml で書いています。
+
+## 2.3 公開する API
+
+```ocaml
+(* sable_ir *)
+Quad.mk_function : ?link:temp option -> ?has_calls:bool -> name:string -> params:temp list
+                   -> entry:block_id -> next_temp:int -> next_block:int -> unit -> function_
+Quad.new_temp : function_ -> temp
+Quad.new_block : function_ -> block            (* f.blocks の末尾に入る *)
+Quad.show_function : function_ -> string        (* Python の Q.show_function と同じ文字列 *)
+Quadjson.to_string : module_ -> string
+Quadjson.of_string : string -> module_
+Quadinterp.run : ?stdin:string -> ?fuel:int -> module_ -> Quadinterp.result
+
+(* sable_back *)
+Back.compile_module : optimize:bool -> regalloc:[`Irc|`Naive] -> k:int -> Quad.module_ -> string
+Back.compile : optimize:bool -> regalloc:[`Irc|`Naive] -> k:int -> Quad.module_ -> Back.output
+Back.show_dumps : Back.output -> string list -> string   (* --dump *)
+Back.show_stats : Back.output -> string                  (* --stats *)
+```
+
+アセンブリにはランタイムを含めません（Python の `Output.program` に当たります）。
+ランタイム（crt0.s と rt.s）は別のオブジェクトとしてリンクします。
+
+## 2.4 Python と同じであることの確かめ方
+
+`test/back/oracle.py` が Python 版を呼び、Quad JSON と、各構成のアセンブリ・全ダンプ・統計を書き出します。
+`test/back/compare.sh` が同じ JSON を OCaml の後半（`test/back/backc.exe`）にかけ、`cmp` で比べます。
+構成は `-O`/`-O0` × `irc`/`naive` × K=25/9 の 8 通りです。Python は試験の時だけ使い、
+OCaml のビルドは Python に依存しません。
+
+入力は四種類です。
+
+* `Sable/examples/*.pas` の全例題。
+* `Sable/bench/big.py` の大きな手続き（命令が 900 を越えて長い分岐になる場合、スピルの多い場合）。
+* `Sable/tests/props/gen.py` が作る乱数の Pascal プログラム。
+* `test/back/genquad.exe` が作る乱数の Quad モジュール（前半が書かない形の IR）。
+
+どの入力・どの構成でも、アセンブリ・ダンプ・統計がバイト単位で一致しています。
+
+## 2.5 性質テスト（QCheck）
+
+`dune test test/back` で動きます（回数は環境変数 `SABLE_QCHECK_COUNT` で変えられます）。
+乱数の Quad モジュールは `test/back/quadgen.ml` が作ります。前半が作るのと同じく φ のない、
+同じ temp に何度も代入する形で、入口で全変数を初期化し、フレームのスロットを読み書きし、
+補助の手続きを呼び、範囲検査（失敗すると実行時エラー 201）を含みます。
+後ろ向きの辺は、ほかの命令が書かないカウンタが正の間だけ通るので、必ず停止します。
+
+| テスト | 内容 |
+|---|---|
+| evaluate | 64 ビットのビット配列で書いた独立のモデル（加算器・筆算の乗除算）と `Quad.evaluate` が全演算で一致する |
+| dominators | 乱数の CFG で、支配関係・直接支配者・支配辺境が総当たり（「a を除くと b に届かない」）と一致する |
+| strict SSA | SSA 構築の後、各 temp の定義は一つで、すべての使用を支配し、φ の引数が先行ブロックと一致する |
+| sequentialize | 乱数の並列コピーを順に並べた結果が並列の意味と同じで、コピーの数が「自明でないコピーの数 + 循環の数」に等しい（最小） |
+| IRC | 乱数のコードで、全仮想 temp が K 色のどれかを持ち、定義とその後に生きている temp が同じレジスタを持たない |
+| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
+| JSON | 書いて読んで書くと同じ文字列になり、`show_function` も変わらない |
+
+## 2.6 Python と違うところ
+
+出力が変わる違いはありませんが、Python の任意精度整数と `Int64` が分かれる極端な場合があります。
+`strength_reduce` で `i shl 63` を `i * 2^63` に直すとき、Python は即値 `9223372036854775808`
+（64 ビットの範囲外）を作りますが、OCaml では同じビット列の `-9223372036854775808` になります。
+また `bound_iv`・`checkelim` の範囲計算で `±1` が `Int64` の端を越える場合の比較も、Python とは
+厳密には一致しません。どちらも例題や乱数のテストには現れません。

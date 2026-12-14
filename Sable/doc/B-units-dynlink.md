@@ -154,7 +154,9 @@ U の初期化部（なければ何もしない）
 | `ld-sable.so` | 動的ローダ（§2.5）。手書きのアセンブリ `ldsable.s` から作る |
 
 静的リンクも同じ分け方で、`crt0.s`＋プログラム＋ユニット＋`rt.s` を 1 つの実行形式にします
-（今の「`rt.s` の末尾に `_start`」は `crt0.s` に分かれるだけで、出力の命令は変わりません）。
+（今の「`rt.s` の先頭に `_start`」が `crt0.s` に分かれ、`brk(0)` の 7 命令が `__rt_init` に移って
+`call __rt_init` になるだけで、他の命令は変わりません）。GNU の `as` には `crt0.s` と `rt.s` をこの順に
+連結して渡します。
 
 ### 2.2 実行形式（`ET_EXEC`）
 
@@ -162,11 +164,17 @@ U の初期化部（なければ何もしない）
   `PT_PHDR`、`PT_INTERP`、`PT_LOAD`（RX：ヘッダ、`.interp`、`.dynsym`、`.dynstr`、`.hash`、`.rela.dyn`、
   `.rela.plt`、`.plt`、`.text`、`.rodata`）、`PT_LOAD`（RW、次のページから：`.dynamic`、`.got`、`.data`、
   `.bss`）、`PT_DYNAMIC`。
-- `PT_INTERP` はローダの絶対パス。既定は `/usr/lib/sable/ld-sable.so`、`--dynamic-linker PATH` で
-  変えます（テストは作ったローダの絶対パスを渡す）。
+- `PT_INTERP` はローダの絶対パス。リンカ（`python3 -m sable.asm --dynamic`）の既定は
+  `/usr/lib/sable/ld-sable.so`、`--dynamic-linker PATH` で変えます。コンパイラの `--dynamic` は、
+  `--dynamic-linker` がなければ `ld-sable.so` を実行形式と同じディレクトリに書き、その絶対パスを
+  `PT_INTERP` にします（何もインストールせずに `--run` で動かすため。テストもこの形）。
 - `DT_NEEDED`：使う各ユニットの `lib<unit>.so`（`uses` に書いた順）、最後に `libsablert.so`。
-- `DT_RUNPATH`：`:` 区切りのディレクトリの並び。`$ORIGIN` は実行形式のあるディレクトリに置き換えます。
-  既定は `$ORIGIN`（共有ライブラリは実行形式と同じディレクトリに置く）。`-rpath DIR` で足せます。
+- `DT_RUNPATH`：`:` 区切りのディレクトリの並び。`$ORIGIN` は、その `DT_RUNPATH` を持つファイルの
+  あるディレクトリに置き換えます（実行形式なら実行形式のディレクトリで、`AT_EXECFN` の最後の `/` より前。
+  `/` がなければ `.`。相対パスはカレントディレクトリから）。空の要素は `.` です。
+  既定は `$ORIGIN`（共有ライブラリは実行形式と同じディレクトリに置く）。`-rpath DIR` で後ろに足せます。
+  共有ライブラリにも同じ `DT_RUNPATH` を付けます（自分の `DT_NEEDED` を探すのに使われる）。
+- 実行形式の `.dynsym` に載せるのは、参照する未定義の記号だけです（実行形式は何も公開しない）。
 - 実行形式自身は位置独立でなくてよく、自分の中への参照は今と同じく PC 相対で解決済みです。
 
 ### 2.3 共有ライブラリ（`ET_DYN`）
@@ -174,6 +182,8 @@ U の初期化部（なければ何もしない）
 - 番地 0 を基準にリンクし、ローダが任意のページ境界に置きます。セグメントの並びは実行形式と同じで
   `PT_INTERP` と `PT_PHDR` がないだけです。
 - `.dynsym` に載せるのは `.globl` の記号（定義したもの）と、未定義の参照先です。
+- 共有ライブラリは未定義の記号を残してよく（リンク時に誤りにしない）、ローダが探します。実行形式は、
+  リンクに渡した共有ライブラリのどれかが定義していない記号を参照すれば誤り（`undefined symbol x`）です。
 - 共有ライブラリの中の、自分の中で定義した記号への参照は、公開記号でも**リンク時に自分自身に**
   解決します（`-Bsymbolic` と同じ。外から差し替えられない）。
 
@@ -193,6 +203,10 @@ U の初期化部（なければ何もしない）
 `PCREL` の 2 つめの命令が `addi` でないもの（`ld rd, %lo(x)(rd)` のように直接読み書きするもの）が
 別ファイルの記号を指していたら誤りです。Sable のコンパイラは `la` しか出さないので起きません。
 
+動的再配置を置けるのは `.data` の中だけです（§2.5 の 5 のとおり、ローダは RX の部分に書かない）。
+`.rodata` や `.text` の `.dword` が動的再配置を要する（共有ライブラリの中の `.dword`、または別ファイルの
+記号を指す `.dword`）ならリンクの誤りです。コンパイラは `.dword` に記号を書かないので起きません。
+
 PLT のスタブ（16 バイト、GNU と同じ形。`t2` は静的リンクに使うので触らない）：
 
 ```
@@ -202,8 +216,13 @@ jalr  t1, t3, 0
 nop
 ```
 
+`.plt` の先頭 32 バイトは使いません（GNU ld が遅延束縛の PLT0 を置く場所で、`ebreak` を 8 つ置く）。
+GNU の `objdump` は 1 つめのスタブが `.plt`＋32 にあるものとして `sym@plt` の名前を付けるので、
+この 32 バイトがないと名前が 2 つずれます。スタブが 1 つもなければ `.plt` は空（0 バイト）です。
+
 GOT の欄は 8 バイトで、関数の欄は `.rela.plt` の `R_RISCV_JUMP_SLOT`、番地の欄は `.rela.dyn` の
-`R_RISCV_64`（相手の記号、加数 0）で埋めます。**遅延束縛はしません**（`DT_FLAGS` に `DF_BIND_NOW`、
+`R_RISCV_64`（相手の記号、加数 0）で埋めます。`.got` には予約の欄がなく、先に PLT のスタブの順に関数の
+欄、次に番地の欄を並べます。初めの中身は 0 です。**遅延束縛はしません**（`DT_FLAGS` に `DF_BIND_NOW`、
 `DT_FLAGS_1` に `DF_1_NOW`）。
 
 `.dynamic` に置く項目：`DT_NEEDED`…、`DT_RUNPATH`、`DT_HASH`、`DT_STRTAB`、`DT_SYMTAB`、`DT_STRSZ`、
@@ -236,7 +255,15 @@ GOT の欄は 8 バイトで、関数の欄は `.rela.plt` の `R_RISCV_JUMP_SLO
 
 誤りは標準エラーに `ld-sable: ` で始まる 1 行を書き、終了コード 127 で終わります：
 `ld-sable: cannot open libstack.so`、`ld-sable: undefined symbol: Stack$Push`、
-`ld-sable: libstack.so: not a RISC-V shared object`。
+`ld-sable: libstack.so: not a RISC-V shared object`（ELF64・リトルエンディアン・`ET_DYN`・`EM_RISCV`・
+`e_phentsize` 56 でない、最初の 1024 バイトにプログラムヘッダが収まらない、`PT_LOAD` や `PT_DYNAMIC` が
+ない）。ほかに `ld-sable: libstack.so: cannot map`、`ld-sable: libstack.so: unsupported relocation type`、
+`ld-sable: too many shared objects`（64 個まで）、`ld-sable: path too long for libstack.so`
+（パスは 511 バイトまで）があります。
+
+`ld-sable.so` 自身は `ET_DYN` で、`DT_NEEDED` も `DT_RUNPATH` もなく（`--no-origin`）、`DT_SONAME` は
+`ld-sable.so`、入口は `.globl _start` です。入口に飛ぶとき `a0` は 0（`atexit` に登録する関数なし）。
+重複の判定は、`DT_NEEDED` の文字列どうしを比べます。
 
 ### 2.6 試験で確かめること
 
@@ -247,3 +274,36 @@ GOT の欄は 8 バイトで、関数の欄は `.rela.plt` の `R_RISCV_JUMP_SLO
   新しい動作になる。
 - `readelf -h -l -d -r --dyn-syms` が警告なしに読める。
 - ローダの誤り（ライブラリがない、記号がない）が、決まった 1 行と終了コード 127 になる。
+
+### 2.7 細部の取り決め（2 つの実装が合わせるところ）
+
+バイト単位で同じファイルを作る必要はありませんが、互いのファイルを読めるように、次のことは揃えます。
+
+- **ファイルの中の位置**。実行形式は `0x10000`、共有ライブラリは 0 を基準にし、ファイルのオフセットは
+  「番地 − 基準」です（RW セグメントの前はページの残りを 0 で埋める）。RW セグメントは次のページの、
+  同じページ内オフセットから始めます。ローダはこれに頼らず、`p_offset ≡ p_vaddr (mod 4096)` だけを
+  仮定します（GNU ld の作った `.so` も読める）。
+- **節の境界**。`.interp` 1、`.dynsym` 8、`.dynstr` 1、`.hash` 8、`.rela.dyn` 8、`.rela.plt` 8、
+  `.plt` 16、`.text` 4（とオブジェクトの求めるもの）、`.rodata`・`.dynamic`・`.got`・`.data`・`.bss` 8。
+  `.text` はプログラムヘッダの直後から（`.interp` などがあればその後）。
+- **`.dynsym`**。0 番は空。次に未定義の記号を最初に参照した順に、その後に（共有ライブラリなら）定義した
+  `.globl` の記号を番地の順に。結合は `STB_GLOBAL`、可視性は `STV_DEFAULT`、大きさは 0、型は `.text` の
+  記号が `STT_FUNC`、他の節の記号が `STT_OBJECT`、未定義は `STT_NOTYPE`。`st_shndx` は節ヘッダの番号
+  （未定義は 0）。
+- **`.hash`**。`nchain` は `.dynsym` の項目数（0 番を含む）、`nbucket` は `nchain` 以上の最小の素数
+  （ただし 2 以上）。記号 1, 2, … の順に `chain[i] = bucket[h]; bucket[h] = i`（`h` は SysV の
+  ハッシュ関数を `nbucket` で割った余り。32 ビットで計算する）。未定義の記号も表に入れ、引く側が
+  `st_shndx = 0` を飛ばします。
+- **`.rela.dyn`**。`R_RISCV_RELATIVE` を先に、次に `R_RISCV_64`、それぞれ番地の順。`R_RISCV_RELATIVE` の
+  記号は 0 番。再配置の場所にも、リンク時に分かっている値（`RELATIVE` なら基準 0 の番地）を書いておきます。
+- **`.dynamic`**。§2.4 の順に、`DT_NEEDED`…、`DT_RUNPATH`（あれば）、`DT_SONAME`（共有ライブラリ）、
+  `DT_HASH`、`DT_STRTAB`、`DT_SYMTAB`、`DT_STRSZ`、`DT_SYMENT`、`DT_RELA`、`DT_RELASZ`、`DT_RELAENT`、
+  `DT_JMPREL`、`DT_PLTRELSZ`、`DT_PLTREL`、`DT_FLAGS`、`DT_FLAGS_1`、`DT_NULL`。`.rela.dyn` や
+  `.rela.plt` が空でも `DT_RELA`/`DT_JMPREL` は置きます（大きさ 0）。
+- **節ヘッダ**。`.interp`（実行形式のみ）、`.dynsym`、`.dynstr`、`.hash`、`.rela.dyn`、`.rela.plt`、
+  `.plt`、`.text`、`.rodata`、`.dynamic`、`.got`、`.data`、`.bss`、`.symtab`、`.strtab`、`.shstrtab` の順で、
+  空の節も置きます。`.rela.plt` は `sh_info` が `.got` の番号（`SHF_INFO_LINK`）。`.symtab` には、`.plt` が
+  空でなければ最初に `.plt` の節記号（`STT_SECTION`、局所）を置き、`objdump` が先頭を `<.plt>` と呼ぶように
+  します。
+- **ELF ヘッダ**。`e_flags` は 0。共有ライブラリの `e_entry` は、入口の記号（既定 `_start`）を定義して
+  いればその番地、なければ 0。

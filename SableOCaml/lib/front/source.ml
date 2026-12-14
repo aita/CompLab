@@ -56,7 +56,7 @@ let decode_utf8 (s : string) : int array =
     | 13 :: 10 :: rest -> nl (10 :: acc) rest
     | 13 :: rest -> nl (10 :: acc) rest
     | c :: rest -> nl (c :: acc) rest
-    | [] -> acc
+    | [] -> List.rev acc
   in
   Array.of_list (nl [] (List.rev !out))
 

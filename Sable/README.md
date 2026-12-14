@@ -24,7 +24,10 @@ coalescing. Two things are added to the usual shape:
 
 It also has its own **assembler and linker** (`sable/asm/`): two passes,
 relocations, a static ELF64. Its `.text` is byte-for-byte what GNU `as` and
-`ld --no-relax` produce for every example, apart from `la` pairs.
+`ld --no-relax` produce for every example, apart from `la` pairs. With
+`--dynamic` the runtime and each unit become shared libraries, loaded at
+start-up by `ld-sable.so`, a dynamic loader hand-written in RISC-V assembly
+(PLT and GOT, SysV hash lookup, `DT_RUNPATH` with `$ORIGIN`, no glibc).
 
 The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
 
@@ -35,6 +38,7 @@ python3 -m sable --serve                            # the same, as a local app w
 python3 -m sable examples/gcd.pas --dump=quad,ssa,opt,alloc
 python3 -m sable examples/sieve.pas --verify        # check the certificate in Lean
 python3 -m sable examples/gcd.pas --exe gcd         # a static RISC-V executable
+python3 -m sable examples/gcd.pas --exe gcd --dynamic --run   # + libsablert.so, ld-sable.so
 python3 -m sable.asm a.s b.s -o a.out               # the assembler and linker on their own
 python3 bench/big.py                                # timings (doc/12-speed.md)
 
@@ -106,6 +110,7 @@ configurations and send every certificate to the Lean checker.
 | `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |
 | `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
-| `sable/asm/` | the assembler and the linker |
+| `sable/asm/` | the assembler and the linker, static and dynamic |
+| `sable/runtime/ldsable.s` | the dynamic loader |
 | `sable/trace.py`, `viz/` | the visualiser |
 | `lean/` | the certificate checker and its proofs ([format](lean/CERT.md)) |
