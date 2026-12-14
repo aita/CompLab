@@ -1,6 +1,6 @@
 #!/bin/sh
 # Compare the OCaml back end with Python Sable on every example, in every
-# configuration: byte-identical assembly and dumps.
+# configuration, on RISC-V, AArch64 and x86-64: byte-identical assembly and dumps.
 #   test/back/compare.sh [ORACLE_DIR...]
 # The oracle files come from test/back/oracle.py (run here if the directory is missing).
 set -e
@@ -16,14 +16,17 @@ OUT=$(mktemp -d "${TMPDIR:-/tmp}/sable-compare.XXXXXX")
 ok=0; bad=0
 for DIR in "$@"; do for json in "$DIR"/*.json; do
   name=$(basename "$json" .json)
-  for o in O O0; do for ra in irc naive; do for k in 25 9; do
-    cfg="$o.$ra.$k"
-    if "$BACKC" "$json" "-$o" "$ra" "$k" "$OUT/$name.$cfg.s" "$OUT/$name.$cfg.dump" 2>"$OUT/err" \
+  for tk in riscv64:25 aarch64:27 x86_64:14; do target=${tk%:*}; kmax=${tk#*:}
+  [ "$target" = riscv64 ] && pre="" || pre="$target."
+  [ -e "$DIR/$name.${pre}O.irc.$kmax.s" ] || continue      # an oracle written before the targets
+  for o in O O0; do for ra in irc naive; do for k in $kmax 9; do
+    cfg="$pre$o.$ra.$k"
+    if "$BACKC" --target "$target" "$json" "-$o" "$ra" "$k" "$OUT/$name.$cfg.s" "$OUT/$name.$cfg.dump" 2>"$OUT/err" \
        && cmp -s "$OUT/$name.$cfg.s" "$DIR/$name.$cfg.s"; then
       if cmp -s "$OUT/$name.$cfg.dump" "$DIR/$name.$cfg.dump"; then ok=$((ok+1)); else echo "DUMP DIFFERS $name $cfg"; bad=$((bad+1)); fi
     else
       echo "ASM DIFFERS $name $cfg"; bad=$((bad+1))
     fi
-  done; done; done
+  done; done; done; done
 done; done
 echo "identical: $ok, different: $bad (outputs in $OUT)"

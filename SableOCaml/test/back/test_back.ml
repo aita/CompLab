@@ -295,6 +295,59 @@ let test_irc =
            !ok))
         m.functions)
 
+(* -------------------------------------------------------- targets *)
+
+(* RISC-V through Target is the old description (Python's test_riscv_is_the_old_description). *)
+let test_riscv_target =
+  QCheck.Test.make ~name:"RISC-V's Target colours are Assem's" ~count:1 QCheck.unit (fun () ->
+      let t = Riscv64.target in
+      Target.allocatable t = Assem.allocatable && Target.caller t = Assem.caller
+      && List.for_all (fun k -> Target.colours t k = Assem.colours k) (List.init 22 (fun i -> i + 9)))
+
+(* On every target: colours in 1..31, K max 25 / 27 / 14, and IRC over the
+   target's own selection gives a valid colouring among them. *)
+let test_targets =
+  let targets = [ Riscv64.target; Aarch64.target; X86_64.target ] in
+  QCheck.Test.make ~name:"IRC colourings are valid on every target" ~count
+    (QCheck.make ~print:(fun ((t, k), m) -> Printf.sprintf "%s K=%d\n%s" t k (Quadgen.show m))
+       G.(pair (pair (oneofl [ "riscv64"; "aarch64"; "x86_64" ]) (int_range 9 27)) Quadgen.module_gen))
+    (fun ((tname, k), m) ->
+      let t = Targets.get tname in
+      let k = min k (Target.kmax t) in
+      let m = Quadgen.copy m in
+      List.map Target.kmax targets = [ 25; 27; 14 ]
+      && List.for_all (fun t -> List.for_all (fun c -> 1 <= c && c <= 31) (Target.allocatable t)) targets
+      && List.for_all
+           (fun f ->
+             Cfg.tidy f;
+             let allowed = Target.colours t k in
+             let instrs = t.select f (List.filter (fun r -> List.mem r allowed) t.callee) false in
+             let r = Regalloc.allocate ~target:t f instrs k in
+             let code = Array.of_list r.code in
+             let live = Liveness.liveness code in
+             let col x = if x < 32 then Some x else Hashtbl.find_opt r.colour x in
+             Array.for_all
+               (fun i -> List.for_all (fun x -> x < 32 || match col x with Some c -> List.mem c allowed | None -> false)
+                   (Assem.defs i @ Assem.uses i))
+               code
+             && (let ok = ref true in
+                 Array.iteri
+                   (fun n i ->
+                     let out = live.(n) in
+                     let out = match i with Assem.Move { src; _ } -> Liveness.IS.remove src out | _ -> out in
+                     List.iter
+                       (fun d -> Liveness.IS.iter (fun x -> if x <> d && col x = col d && (d >= 32 || x >= 32) then ok := false) out)
+                       (Assem.defs i))
+                   code;
+                 !ok)
+             (* and the emitter fills in every frame offset *)
+             && (let offsets = Hashtbl.create 16 in
+                 List.iter (fun g -> List.iter (fun (s, o) -> Hashtbl.replace offsets s o) (fst (Quadinterp.frame_layout g)))
+                   m.functions;
+                 List.for_all (fun l -> not (String.length l > 0 && String.contains l '{'))
+                   (t.emit_function false f r.code r.colour offsets)))
+           m.functions)
+
 (* -------------------------------------------------------- JSON *)
 
 let test_json =
@@ -307,7 +360,7 @@ let test_json =
 let () =
   let r =
     QCheck_base_runner.run_tests ~verbose:false
-      ([ test_evaluate; test_dominators; test_strict_ssa; test_sequentialize; test_irc; test_json; test_promote ]
+      ([ test_evaluate; test_dominators; test_strict_ssa; test_sequentialize; test_irc; test_riscv_target; test_targets; test_json; test_promote ]
        @ test_passes)
   in
   (* the generator must exercise the pass: most modules promote something *)

@@ -384,11 +384,34 @@ and cond fl (e : expr) (t : int) (f : int) =
           let x = value fl e in
           end_ fl (Q.Branch { rel = Q.NE; a = x; b = imm 0L; then_ = t; else_ = f }))
 
+(* A set in st's representation: the bits in a register, or the address of 32 bytes. *)
+and set_value fl e st =
+  let v = value fl e in
+  let et = ty fl e in
+  match et with
+  | TSet _ when is_small_set et <> is_small_set st ->
+      if is_small_set st then begin
+        (* 32 bytes to a register: elements 0..63 are the first 8 bytes *)
+        let d = tmp fl in
+        emit fl (Q.Load { dst = d; base = as_temp fl v; off = 0; width = 8 });
+        tw d
+      end
+      else begin
+        (* a register to 32 bytes: the bits are bytes 0..7, little-endian; the rest are empty *)
+        let m = temp_slot fl 32 8 "set" in
+        rt_proc fl "memzero" [ tw m; imm 32L ];
+        emit fl (Q.Store { base = m; off = 0; src = v; width = 8 });
+        tw m
+      end
+  | _ -> v
+
 and set_compare fl op l r t f =
   let op, l, r = if op = ">=" then ("<=", r, l) else (op, l, r) in
-  let st = ty fl l in
-  let a = value fl l in
-  let b = value fl r in
+  let lt = ty fl l and rt' = ty fl r in
+  (* a set in memory on either side: compare in memory *)
+  let st = if is_small_set lt && not (is_small_set rt') then rt' else lt in
+  let a = set_value fl l st in
+  let b = set_value fl r st in
   if is_small_set st then begin
     let a, b =
       if op = "<=" then
@@ -537,8 +560,8 @@ and binary fl e op l r : Q.operand =
         rt_proc fl "str_concat" [ tw dst; tw a; tw b ];
         Q.Temp dst
     | TSet _ ->
-        let a = value fl l in
-        let b = value fl r in
+        let a = set_value fl l rest in
+        let b = set_value fl r rest in
         if is_small_set rest then begin
           if op = "+" then Q.Temp (bin fl Q.OR a b)
           else if op = "*" then Q.Temp (bin fl Q.AND a b)
@@ -618,6 +641,10 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
             let v =
               if p.vmode = Var then tw (address fl a.aexpr)
               else if is_string p.vty then tw (string_addr fl a.aexpr)
+              else if (match p.vty with TSet _ -> true | _ -> false) then begin
+                let v = set_value fl a.aexpr p.vty in
+                if is_small_set p.vty then v else tw (as_temp fl v)
+              end
               else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
               else if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
                 (* passing a value parameter is an assignment: a wider value wraps to the byte *)
@@ -827,11 +854,11 @@ and assign fl tgt v rc =
       let a = address fl tgt in
       rt_proc fl "str_assign" [ tw a; imm_i maxlen; tw src ]
   | _ when is_scalar tt ->
-      let x = value fl v in
+      let x = (match tt with TSet _ -> set_value fl v tt | _ -> value fl v) in
       if rc then range_check fl x tt;
       store fl tgt x tt
   | _ ->
-      let src = as_temp fl (value fl v) in
+      let src = as_temp fl (match tt with TSet _ -> set_value fl v tt | _ -> value fl v) in
       let a = address fl tgt in
       rt_proc fl "memcpy" [ tw a; tw src; imm_i (size_of tt) ]
 

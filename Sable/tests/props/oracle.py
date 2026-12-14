@@ -14,6 +14,7 @@ from hypothesis import reject
 
 from sable import quad as Q
 from sable.cfg import tidy
+from sable.opt.promote import Promotion
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, optimize, sccp
 from sable.quadinterp import OutOfFuel, run
 from sable.ssa.build import build, check_ssa
@@ -30,8 +31,12 @@ FUEL = 300_000
 def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
     """Call ``same(stage)`` after lowering and after every stage of the middle end."""
     same("lowered")
+    promotion = Promotion(m)
     for f in m.functions:
         tidy(f)
+        promotion.rewrite(f)
+    same("promote")
+    for f in m.functions:
         build(f)
         check_ssa(f)
     same("ssa")
@@ -49,8 +54,10 @@ def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
 
 def optimise(m: Q.Module) -> None:
     """What ``compile_module`` does at -O before instruction selection."""
+    promotion = Promotion(m)
     for f in m.functions:
         tidy(f)
+        promotion.rewrite(f)
         build(f)
         optimize(f)
         destruct(f)

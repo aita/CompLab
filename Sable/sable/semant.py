@@ -860,7 +860,8 @@ class Checker:
                 self.const(e, lv + rv)
             return T.STRING
         if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
-            return lt
+            # A set in memory on either side makes the result one: no element is lost.
+            return rt if T.is_small_set(lt) and not T.is_small_set(rt) else lt
         if isinstance(lb, T.IntT) and isinstance(rb, T.IntT) and op in (
                 "+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"):
             if isinstance(lv, int) and isinstance(rv, int):

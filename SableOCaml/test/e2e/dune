@@ -1,5 +1,6 @@
 ; End-to-end: every example through bin/sablec.exe in every configuration,
-; run under qemu-riscv64 (skipped when qemu is not installed).
+; run under qemu-riscv64 (skipped when qemu is not installed); and for
+; --target aarch64 (qemu-aarch64) and x86_64 (natively on an x86-64 host).
 (test
  (name test_e2e)
  (modules test_e2e)
