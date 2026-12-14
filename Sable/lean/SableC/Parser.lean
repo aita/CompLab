@@ -485,8 +485,7 @@ partial def routine : ParseM Decl := do
     let _ ← sym ":"
     result := some (← typeRef)
   let _ ← sym ";"
-  let t ← tok
-  let body ← if t.kind == .ident && t.strVal == "forward" then do
+  let body ← if ← atKw ["forward"] then do
       let _ ← advance; pure none
     else some <$> block
   let _ ← sym ";"

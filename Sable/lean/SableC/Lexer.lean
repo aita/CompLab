@@ -145,8 +145,7 @@ partial def string (p : Pos) : LexM String := do
           advance
           readWhile isHex
           let h ← slice (d + 1) (← get).i
-          -- Python では int("" or "x", 16) が例外になる。ここでは診断にする
-          if h.isEmpty then fail p "character code expected after '#'"
+          if h.isEmpty then fail p "hexadecimal digits expected after '#$'"
           pure (hexVal h)
         else do
           readWhile Char.isDigit

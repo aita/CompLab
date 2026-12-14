@@ -85,6 +85,9 @@ check_error sorted $'program p;\nvar a: Integer;\nbegin x := 1; y := 2;\n  z := 
 check_error types $'program p;\ntype C = (Red, Green); R = record a, a: Integer end; P = ^Q;\nvar c: C; s: set of 0..300; r: R; arr: array[1..3] of Integer;\nbegin c := 1; arr[5] := 0; r.b := 1; c := Red + Green end.'
 check_error routines $'program p;\nprocedure q(var x: Integer); begin end;\nfunction f(a: Integer): Integer; begin f := a end;\nbegin q(1); q; f(1); x := f; break; Inc(3); WriteLn(f(1, 2)) end.'
 check_error builtins $'program p;\nvar s: string; i: Integer; c: Char;\nbegin Str(s, i); i := Length(i); c := Chr(c); i := Ord(s); Read(1); New(i);\n  case i of 1: ; 1..2: ; \'a\': end; for c := 1 to 2 do; with i do end.'
+check_error hexchar "program a; begin writeln(#\$) end."
+check_error untyped "program a; const P = (1, 2); begin end."
+check_error constparam "program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end."
 check_error dup "program p; var a: Integer; a: Char; procedure a; begin end; begin end."
 
 echo "front: $pass passed, $fail failed"

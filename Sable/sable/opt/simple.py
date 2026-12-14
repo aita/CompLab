@@ -77,7 +77,10 @@ def copyprop(f: Q.Function) -> bool:
                     if base in alias:            # its value is an immediate
                         kept.add(base)
         for b in f.blocks.values():
+            # A φ of one immediate that is still a base becomes a copy of that immediate.
+            pinned = [Q.Copy(p.dst, find(p.dst)) for p in b.phis if p.dst in kept]
             b.phis = [p for p in b.phis if p.dst not in alias]
+            b.body[:0] = pinned
             b.body = [q for q in b.body if not (isinstance(q, Q.Copy) and q.dst in alias and q.dst not in kept)]
             for q in [*b.phis, *b.body, b.term]:
                 Q.map_operands(q, find)
