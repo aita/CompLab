@@ -22,6 +22,10 @@ coalescing. Two things are added to the usual shape:
   original. `--verify` runs it. The grammar's LL(1) table is proved to have
   exactly the two conflicts the parser resolves on purpose.
 
+It also has its own **assembler and linker** (`sable/asm/`): two passes,
+relocations, a static ELF64. Its `.text` is byte-for-byte what GNU `as` and
+`ld --no-relax` produce for every example, apart from `la` pairs.
+
 The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
 
 ```
@@ -30,16 +34,19 @@ python3 -m sable examples/queens.pas --viz q.html   # and look at what happened
 python3 -m sable --serve                            # the same, as a local app with an editor
 python3 -m sable examples/gcd.pas --dump=quad,ssa,opt,alloc
 python3 -m sable examples/sieve.pas --verify        # check the certificate in Lean
+python3 -m sable examples/gcd.pas --exe gcd         # a static RISC-V executable
+python3 -m sable.asm a.s b.s -o a.out               # the assembler and linker on their own
+python3 bench/big.py                                # timings (doc/12-speed.md)
 
 python3 -m pytest                                   # every example, every configuration
 mypy                                                # --strict, see pyproject.toml
 (cd lean && lake build && sh tests/run.sh)          # the proofs, and the checker's own tests
 ```
 
-`--run` needs `riscv64-linux-gnu-as`, `riscv64-linux-gnu-ld` and
-`qemu-riscv64` (`apt install binutils-riscv64-linux-gnu qemu-user`). Without
-them the compiler still writes the assembly, and `--interp` runs the
-intermediate code in Python instead. `--verify` needs the checker built with
+`--run` needs `qemu-riscv64` (`apt install qemu-user`). It assembles and links
+with Sable's own tools; `--toolchain gnu` uses `riscv64-linux-gnu-as` and
+`riscv64-linux-gnu-ld` instead. Without qemu, `--interp` runs the
+intermediate code in Python. `--verify` needs the checker built with
 `lake build` in `lean/` (Lean 4.15, no Mathlib).
 
 ## The language
@@ -99,5 +106,6 @@ configurations and send every certificate to the Lean checker.
 | `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |
 | `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
+| `sable/asm/` | the assembler and the linker |
 | `sable/trace.py`, `viz/` | the visualiser |
 | `lean/` | the certificate checker and its proofs ([format](lean/CERT.md)) |
