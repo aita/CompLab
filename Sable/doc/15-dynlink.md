@@ -48,6 +48,9 @@ $ ls -l
 | `--dynamic-linker PATH` | `PT_INTERP` に書くローダのパス。なければ横に書いた `ld-sable.so` の絶対パス |
 | `-rpath DIR` | `DT_RUNPATH` に `$ORIGIN` の後ろに `DIR` を足す（何度でも） |
 
+`Sablert` という名前のユニットは `libsablert.so` になってランタイムとぶつかるので、`--dynamic` では
+誤り（`sable: unit Sablert would be libsablert.so, the run-time library: rename the unit`、終了コード 4）です。
+
 アセンブラとリンカを単独で使うこともできます。`.so` を名前に含めると、それにリンクします
 （`DT_NEEDED` になる）。
 

@@ -150,7 +150,8 @@ def test_read_at_end_of_input_is_runtime_error_106() -> None:
 
 @pytest.mark.parametrize("lit, msg", [("9" * 4301, "integer constant out of range"),
                                       ("#" + "7" * 4400, "character code " + "7" * 4400 + " is out of range"),
-                                      ("#$" + "f" * 3600, r"character code 1\d{4334} is out of range")])
+                                      ("#$" + "f" * 3600, r"character code \d{4335} is out of range")],
+                         ids=["int", "char", "hexchar"])
 def test_literals_past_4300_digits(lit: str, msg: str) -> None:
     """Past Python's int()/str() limit of 4300 digits: the usual diagnostics, not a ValueError."""
     from sable.source import CompileError

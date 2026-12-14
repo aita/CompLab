@@ -14,7 +14,8 @@
 | `lib/asm/toolchain.ml` | ランタイムのオブジェクト、静的・動的リンクの手順、qemu での実行 |
 | `lib/asm/runtime_files.ml` | **生成物**。`runtime/*.s` を OCaml の文字列にしたもの（dune の規則） |
 | `bin/sablec.ml` | コンパイラのコマンドライン |
-| `bin/sableas.ml` | アセンブラとリンカだけのコマンド（`python3 -m sable.asm` と同じ引数） |
+| `bin/sableas.ml` | アセンブラとリンカだけのコマンド（`python3 -m sable.asm` と同じ引数、同じ誤りの文と終了コード） |
+| `lib/asm/pyargparse.ml` | Python 3.13 の `argparse` の写し（`sablec` と `sableas` のコマンド行） |
 
 元にしたのは Python の Sable の `sable/asm/`（`isa.py`, `assembler.py`, `linker.py`, `dynamic.py`）と
 `sable/__main__.py`, `sable/compiler.py` です。設計は Sable の
@@ -83,7 +84,15 @@ SableOCaml は Python に合わせています。
 - 正規表現は使いません。ラベル（`[A-Za-z_.$][\w.$]*` か数字の並びの後に `:`）、数、`off(reg)` は
   手で書いた小さな関数で読みます。正規表現のライブラリに依存しないためです。
 - 数字のラベル `1:` は `.L1.k` に改名し、`1f` / `1b` をパス 1 の終わりに置き換えます。
-- 誤りは `Asm_error (行, 文)` で、文は Python の `AsmError` と同じです。
+- 誤りは `Asm_error (行, 文)` で、文は Python の `AsmError` と同じです。そのために、被演算子は
+  Python と同じく**左から順に**評価します（OCaml は関数の引数を右から評価するので、`reg a.(0)` などを
+  `let` で先に束縛します。`addi t0 a0 5` は Python と同じ `not a register: t0 a0 5`）。配列の範囲外は
+  Python の `IndexError` と同じ `list index out of range`、`int` に入らない数は範囲の誤りの文で
+  Python の値どおりに書きます（`Isa.big_shown`）。行の区切りは Python の `splitlines` と同じ
+  （`\r`, `\v`, `\f`, U+2028 なども行の終わり）です。
+- `.p2align`/`.align` は 0〜16、`.balign` は 65536 までの 2 の冪、`.zero` は 0 以上で `.bss` では 1 TiB、
+  他の節では 256 MiB まで（Python の 13 章と同じ上限と文。以前は Python が `OverflowError`/`MemoryError`
+  で、OCaml が `Division_by_zero` やメモリ不足で落ちていました）。
 
 ## 4. 静的リンカ
 
@@ -141,6 +150,16 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 | `shared_runtime name` | `libsablert.so` か `ld-sable.so`（プロセスの中で 1 回だけ作る） |
 | `link_dynamic` | 実行形式の隣に `libsablert.so`、各 `lib<unit>.so`、`ld-sable.so` と実行形式を書く |
 | `run_exe` | qemu で動かし、標準出力と終了コードを返す |
+| `gnu_link_riscv`, `link_target` | GNU as と ld（一時ファイルは 1 つなら `prog.s`、ユニットがあれば `m<k>.s`：Python と同じ名前が実行形式の FILE 記号に残る） |
+
+子プロセスは Python の `subprocess` と同じに扱います（シェルを通さず `Unix.create_process`）。
+`run_exe` と `run_target` は子の標準エラーを捨て、60 秒で止めます（`Toolchain.Timeout`：
+`sablec` はそこまでの出力の後に `sable: the program did not finish in 60 s`、終了コード 124）。
+シグナルで死んだ子の終了コードは Python の `returncode` と同じく負（SIGSEGV なら -11、`sablec` の
+終了コードは 245）です。GNU as/ld が失敗すると `CalledProcessError` と同じ文
+（`Command '[...]' returned non-zero exit status 1.`）、見つからなければ
+`[Errno 2] No such file or directory: '...'` で、どちらも終了コード 4 です。
+ファイルの書き込みの失敗は `Os_error`（Python の `FileNotFoundError` などと同じ `[Errno n] ...` の文）です。
 
 ランタイムのオブジェクトはアセンブルを 1 回だけにして取っておきます。リンカはオブジェクトを
 書き換えない（各節を新しいバッファに写してから再配置する）ので、何度使っても構いません。
@@ -172,8 +191,32 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 `.p2align 2` の前、変数は `.p2align` の後）に `.globl` の行を書きます。
 
 `--viz`, `--cert`, `--verify`, `--serve` は Python にしかありません（可視化と Lean の証明書は
-Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ...`、終了コード 2）は Python と同じ
-文面にしてあります。
+Sable の側の機能です。`sablec` は使い方の誤りとして終了コード 2 で止めます。`--port N` は Python でも
+`--serve` なしでは何もしないので、受け付けて無視します）。
+
+**コマンド行は argparse と同じ**（`lib/asm/pyargparse.ml`。`sableas` も使います）。Python 3.13 の
+`argparse` の手順をそのまま書き写しているので、受け付ける形と誤りの文（`sablec: error: ...`、
+終了コード 2）が同じです：長いオプションの曖昧でない先頭部分（`--reg`, `--stat`, `-r`）、
+値の付け方（`-ofoo.s`, `-o=x.s`, `--k=9`, `-rpath=DIR`）、1 文字のオプションの連結（`-cO` は `-c -O`、
+`-cO0` は `-0` が余り）、`--` の後は全て位置引数、`-1` のような負の数は値、
+`ambiguous option: --dyn could match --dynamic, --dynamic-linker`（Python にしかないオプションも
+数に入れて）、`-O` と `-O0` の排他、`--k` の値は Python の `int()`（前後の空白、`_` の区切り、
+Unicode の数字）。空の文字列の `-o ''`、`--exe ''`、`--emit-quad ''` は Python と同じく指定なしです。
+`usage:` の行だけは違います（オプションの一覧が違うため）。
+
+**パスは pathlib と同じ**：メッセージに出るソースの名前は `PurePosixPath` の正規形（`.//a.pas` は
+`a.pas`）、拡張子は Python 3.13 の規則（`foo.` と `.hidden` には拡張子がなく、`foo..s`、`.hidden.s` を書く）。
+
+ユニットをソースにしたとき（`-c` なしでも）は、そのユニットだけをコンパイルします（使うユニットの
+`.s` は書かず、`--dump`、`--stats`、`--emit-quad` にも入れません）。
+
+**Python が捕まえない例外**（書けない `-o`、ディレクトリへの `--exe` など）は、Python では
+トレースバックと終了コード 1 です。`sablec` はトレースバックの最後の行（`PermissionError: [Errno 13]
+Permission denied: 'x.s'` など）だけを書いて終了コード 1 にします。
+
+`--dynamic` で `Sablert` という名前のユニットは `libsablert.so`（ランタイム）とぶつかるので、
+Python も OCaml も `sable: unit Sablert would be libsablert.so, the run-time library: rename the unit`
+（終了コード 4）にします。
 
 ## 7. テスト
 
@@ -184,6 +227,7 @@ Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ..
 | `test/e2e/test_e2e.ml` | 全ての例題を `sablec` で全ての構成でコンパイルし、qemu で動かす |
 | `test/e2e/test_interop.ml` | Python の作った `.so` と OCaml の作った実行形式を混ぜて動かす |
 | `test/identity/compare.sh` | Python とのバイト単位の比較（開発用。dune のテストではない） |
+| `test/identity/driver.sh` | ドライバ、`--interp`、`--run`、誤りの文と終了コード、`sableas` の比較（`compare.sh` の最後に動く） |
 
 ### 性質テスト（QCheck）
 
@@ -241,6 +285,19 @@ Python と SableOCaml で `.s`、静的な実行形式、動的な実行形式�
 `cmp` で比べます。アセンブラだけ（`sableas` と `python3 -m sable.asm`）、`--shared` の `rt.s` と
 `ldsable.s` も比べます。ユニットを使う例題も含めて、比べた 646 個のファイルが全てバイト単位で一致しました。
 AArch64 と x86-64 の比較は [4 章](04-targets.md) にあります。
+
+`test/identity/driver.sh`（`compare.sh` が最後に呼びます。`IDENTITY_NO_DRIVER=1` で飛ばせます）は、
+同じディレクトリの写しで両方を（同じパスで順に）動かし、標準出力、標準エラー、終了コード、書かれた
+全てのファイルを比べます（トレースバックと argparse の usage は最後の行だけ）。比べるのは、
+ユニットをソースにしたとき（`--dump`、`--stats`、`--emit-quad` 付き）、`-c`、全ての例題の
+`--emit-quad` のバイト列と `--interp`（出力と終了コード。`test/identity/cases/` の深い再帰、
+スタックあふれ、燃料切れ、入力の尽きた `Read`）、Quad JSON を読み直しての `--interp` と `--dump`、
+RISC-V の `--dump` と `--stats`（4 つの構成）、`--toolchain gnu` の実行形式、3 つの機械での `--run`
+（終了コード、SIGSEGV の 245、入力、ユニット、`--dynamic`）、`Sablert` という名のユニット、約 90 の
+誤った・変わったコマンド行とファイル（argparse の形、存在しない・書けないファイル、
+4300 桁を越える整数リテラル）、`sableas` に与える壊れたアセンブリ（足りないオペランド、
+64 ビットを越える数、`.align`・`.zero` の不正な値、UTF-8 でないファイル）とコマンド行です。
+全部で 304 件、約 50 秒です（`compare.sh` 全体では 2966 件と合わせて）。`IDENTITY_SLOW=1` で `--run` の 60 秒の打ち切りも比べます。
 
 `test_interop` は、Python が作った `libsablert.so` と `ld-sable.so`（ユニットがあれば `lib<unit>.so` も）を
 OCaml が作った実行形式の隣に置いて動かし、その逆もします。
