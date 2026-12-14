@@ -121,3 +121,139 @@ let cfg_gen : function_ G.t =
   let f = mk_function ~name:"g" ~params:[ 32 ] ~entry:0 ~next_temp:33 ~next_block:n () in
   List.iteri (fun i t -> Odict.replace f.blocks i { id = i; phis = []; body = []; term = t }) terms;
   return f
+
+(** A module with nested routines, in the shape lowering gives escaped
+    variables, for register promotion: an owner [P.F] whose frame has slots
+    1, 2 (8 bytes), 3 (one byte) and 4 (8 bytes, whose address goes to the
+    top-level [P.V], as a var argument would); two routines nested in it,
+    [P.F.G0] and [P.F.G1], that read and write some of those slots through
+    their static link and call each other or themselves (recursion bounded
+    by a decreasing argument).  [P.F] stores every slot in its entry block,
+    then runs random blocks of loads and stores of the slots, arithmetic and
+    calls, and finally writes every variable and slot.  Slot 1's address
+    sometimes goes to [P.V] too. *)
+let nested_gen : module_ G.t =
+  let open G in
+  let* nv = int_range 2 4 in
+  let* nb = int_range 2 6 in
+  let vars = List.init nv (fun i -> 32 + i) in
+  let counter = 32 + nv in
+  let next = ref (33 + nv) in
+  let fresh () = let t = !next in incr next; t in
+  let var = oneofl vars in
+  let opnd = frequency [ (3, map (fun v -> Temp v) var); (1, map (fun i -> Imm i) imm_gen) ] in
+  let width s = if s = 3 then 1 else 8 in
+  let op_gen =
+    frequency
+      [ (3, let* d = var and* s = int_range 1 3 in return (`Load (d, s)));
+        (3, let* s = int_range 1 3 and* x = opnd in return (`Store (s, x)));
+        (3, let* d = opt var and* g = int_range 0 1 and* k = int_range 0 3 in return (`CallG (d, g, k)));
+        (1, let* s = frequency [ (3, return 4); (1, return 1) ] in return (`CallV s));
+        (3, let* d = var and* op = oneofl arith_ops and* a = opnd and* b = opnd in return (`Bin (d, op, a, b)));
+        (1, let* x = opnd in return (`Write x)) ]
+  in
+  let* bodies = list_repeat nb (list_size (int_range 0 6) op_gen) in
+  let* terms =
+    flatten_l
+      (List.init nb (fun i ->
+           if i = nb - 1 then return `Ret
+           else
+             frequency
+               ((if i >= 1 then [ (2, map (fun j -> `Back j) (int_range 1 i)) ] else [])
+               @ [ (3, map (fun j -> `Jump j) (int_range (i + 1) (nb - 1)));
+                 (3, let* r = oneofl rels and* a = opnd and* b = opnd and* t = int_range (i + 1) (nb - 1)
+                     and* e = int_range (i + 1) (nb - 1) in
+                     return (`Branch (r, a, b, t, e))) ])))
+  in
+  let* inits = list_repeat nv imm_gen in
+  let* slot_inits = list_repeat 4 imm_gen in
+  (* each nested routine: the slots it reads before and after its call, the slots it writes, its callee *)
+  let* gs =
+    list_repeat 2
+      (let* reads = list_size (int_range 0 2) (int_range 1 3)
+       and* writes = list_size (int_range 0 2) (int_range 1 3)
+       and* after = list_size (int_range 0 1) (int_range 1 3)
+       and* callee = int_range 0 1
+       and* c = imm_gen in
+       return (reads, writes, after, callee, c))
+  in
+  let expand op =
+    match op with
+    | `Load (d, s) -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Load { dst = d; base = a; off = 0; width = width s } ]
+    | `Store (s, x) -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Store { base = a; off = 0; src = x; width = width s } ]
+    | `CallG (d, g, k) ->
+      let fp = fresh () in
+      [ FrameAddr { dst = fp; slot = None; base = None };
+        Call { dst = d; fn = Printf.sprintf "P.F.G%d" g; args = [ Imm (Int64.of_int k) ]; link = Some (Temp fp) } ]
+    | `CallV s -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Call { dst = None; fn = "P.V"; args = [ Temp a ]; link = None } ]
+    | `Bin (d, op, a, b) -> [ Bin { dst = d; op; a; b } ]
+    | `Write x -> [ Call { dst = None; fn = "__rt_write_int"; args = [ x; Imm 0L ]; link = None } ]
+  in
+  let f = mk_function ~has_calls:true ~name:"P.F" ~params:[] ~entry:0 ~next_temp:0 ~next_block:nb () in
+  Odict.replace f.slots 1 { size = 8; align = 8; name = "a" };
+  Odict.replace f.slots 2 { size = 8; align = 8; name = "b" };
+  Odict.replace f.slots 3 { size = 1; align = 1; name = "c" };
+  Odict.replace f.slots 4 { size = 8; align = 8; name = "d" };
+  List.iteri
+    (fun i (ops, t) ->
+      let body = List.concat_map expand ops in
+      let body =
+        if i = 0 then
+          List.map2 (fun v x -> Copy { dst = v; src = Imm x }) vars inits
+          @ [ Copy { dst = counter; src = Imm 3L } ]
+          @ List.concat (List.mapi (fun k x -> expand (`Store (k + 1, Imm x))) slot_inits)
+          @ body
+        else body
+      in
+      let body, term =
+        match t with
+        | `Ret ->
+          ( body
+            @ List.concat_map (fun v -> expand (`Write (Temp v))) vars
+            @ List.concat_map (fun s -> let d = fresh () in expand (`Load (d, s)) @ expand (`Write (Temp d))) [ 1; 2; 3; 4 ]
+            @ [ Call { dst = None; fn = "__rt_writeln"; args = []; link = None } ],
+            Ret { value = None } )
+        | `Jump j -> (body, Jump { target = j })
+        | `Branch (rel, a, b, t, e) -> (body, Branch { rel; a; b; then_ = t; else_ = e })
+        | `Back j ->
+          ( body @ [ Bin { dst = counter; op = SUB; a = Temp counter; b = Imm 1L } ],
+            Branch { rel = GT; a = Temp counter; b = Imm 0L; then_ = j; else_ = i + 1 } )
+      in
+      Odict.replace f.blocks i { id = i; phis = []; body; term })
+    (List.combine bodies terms);
+  f.next_temp <- !next;
+  let mk_g gi (reads, writes, after, callee, c) =
+    (* %32 = k, %33 = link, %34 = acc *)
+    let n = ref 35 in
+    let fr () = let t = !n in incr n; t in
+    let read s = let a = fr () and x = fr () in
+      [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Load { dst = x; base = a; off = 0; width = width s };
+        Bin { dst = 34; op = ADD; a = Temp 34; b = Temp x } ] in
+    let write s = let a = fr () in
+      [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Store { base = a; off = 0; src = Temp 34; width = width s } ] in
+    let b0 = [ Bin { dst = 34; op = ADD; a = Temp 32; b = Imm c } ] @ List.concat_map read reads @ List.concat_map write writes in
+    let k1 = fr () and r = fr () in
+    let b1 =
+      [ Bin { dst = k1; op = SUB; a = Temp 32; b = Imm 1L };
+        Call { dst = Some r; fn = Printf.sprintf "P.F.G%d" callee; args = [ Temp k1 ]; link = Some (Temp 33) };
+        Bin { dst = 34; op = XOR; a = Temp 34; b = Temp r } ]
+      @ List.concat_map read after
+    in
+    let g = mk_function ~has_calls:true ~link:(Some 33) ~name:(Printf.sprintf "P.F.G%d" gi) ~params:[ 32 ] ~entry:0
+        ~next_temp:!n ~next_block:3 () in
+    Odict.replace g.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 2 } };
+    Odict.replace g.blocks 1 { id = 1; phis = []; body = b1; term = Jump { target = 2 } };
+    Odict.replace g.blocks 2 { id = 2; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
+    g
+  in
+  let g0 = mk_g 0 (List.nth gs 0) and g1 = mk_g 1 (List.nth gs 1) in
+  let v = mk_function ~name:"P.V" ~params:[ 32 ] ~entry:0 ~next_temp:35 ~next_block:1 () in
+  Odict.replace v.blocks 0
+    { id = 0; phis = [];
+      body = [ Load { dst = 33; base = 32; off = 0; width = 8 }; Bin { dst = 34; op = ADD; a = Temp 33; b = Imm 7L };
+               Store { base = 32; off = 0; src = Temp 34; width = 8 } ];
+      term = Ret { value = None } };
+  let main = mk_function ~has_calls:true ~name:"sable_main" ~params:[] ~entry:0 ~next_temp:32 ~next_block:1 () in
+  Odict.replace main.blocks 0
+    { id = 0; phis = []; body = [ Call { dst = None; fn = "P.F"; args = []; link = None } ]; term = Ret { value = None } };
+  return { functions = [ main; f; g0; g1; v ]; data = []; main = "sable_main"; exports = [] }
