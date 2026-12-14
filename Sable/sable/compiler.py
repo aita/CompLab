@@ -55,7 +55,7 @@ def compile_source(text: str, opt: Options) -> Output:
     certs: list[dict[str, Any]] = []
     code: dict[str, list[R.Instr]] = {}
     colours: dict[str, dict[int, int]] = {}
-    trace = {"functions": []} if opt.trace else None
+    trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
 
     for f in m.functions:
         st: dict[str, Any] = {}

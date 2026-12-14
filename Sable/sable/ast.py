@@ -8,11 +8,14 @@ two nodes are the same key only if they are the same object.
 
 from __future__ import annotations
 
+from typing import dataclass_transform
 from dataclasses import dataclass, field
 
 from .source import Pos
 
-node = dataclass(frozen=True, slots=True, eq=False)
+@dataclass_transform(frozen_default=True, eq_default=False)
+def node[C](cls: type[C]) -> type[C]:
+    return dataclass(frozen=True, slots=True, eq=False)(cls)
 
 
 # ---------------------------------------------------------------- expressions
@@ -104,7 +107,7 @@ class AddrOf:
     operand: Expr
 
 
-type Expr = IntLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf
+type Expr = IntLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf | InitList
 
 
 # ----------------------------------------------------------------- statements

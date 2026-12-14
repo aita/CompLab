@@ -60,8 +60,11 @@ def copyprop(f: Q.Function) -> bool:
 
         def find_base(t: int) -> int:
             # A base must stay a temp: stop at the last temp of the chain.
-            while t in alias and isinstance(alias[t], int):
-                t = alias[t]  # type: ignore[assignment]
+            while t in alias:
+                nxt = alias[t]
+                if not isinstance(nxt, int):
+                    break
+                t = nxt
             return t
 
         for b in f.blocks.values():

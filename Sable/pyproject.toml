@@ -1,0 +1,17 @@
+[project]
+name = "sable"
+version = "0.1.0"
+description = "A Turbo-Pascal-like language compiled to RISC-V, with SSA, iterated register coalescing, a visualiser and Lean-checked certificates"
+requires-python = ">=3.12"
+
+[tool.setuptools.package-data]
+sable = ["runtime/rt.s", "viz/viewer.html"]
+
+[tool.mypy]
+strict = true
+allow_redefinition_new = true
+local_partial_types = true
+files = ["sable"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

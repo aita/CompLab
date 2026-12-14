@@ -144,23 +144,11 @@ class Parser:
         return A.ConstDecl(name.pos, name, None, value)
 
     def typed_const(self) -> A.Init:
-        if self.at_sym("("):
-            # A parenthesised list, or a parenthesised scalar expression:
-            # look past the first element for a comma.
-            save = self.i
-            p = self.advance().pos
-            first = self.typed_const()
-            if self.at_sym(","):
-                items = [first]
-                while self.at_sym(","):
-                    self.advance()
-                    items.append(self.typed_const())
-                self.sym(")")
-                return A.InitList(p, tuple(items))
-            if self.at_sym(")") and isinstance(first, A.InitList):
-                self.advance()
-                return A.InitList(p, (first,))
-            self.i = save
+        # typedConst = expr. An aggregate (1, 2, 3) is a factor: a
+        # parenthesised list of expressions, which semantic analysis reads
+        # by the type it is expected to have. Written as the design first had
+        # it — typedConst = expr | "(" typedConst {"," typedConst} ")" — the
+        # grammar is not LL(1): both alternatives can begin with "(".
         return self.expr()
 
     def type_decl(self) -> A.TypeDecl:
@@ -436,8 +424,17 @@ class Parser:
         if t.kind is K.IDENT:
             return self.designator()
         if self.at_sym("("):
+            # factor = "(" expr {"," expr} ")": one expression is a
+            # parenthesised expression, several are an aggregate.
             self.advance()
             e = self.expr()
+            if self.at_sym(","):
+                items: list[A.Init] = [e]
+                while self.at_sym(","):
+                    self.advance()
+                    items.append(self.expr())
+                self.sym(")")
+                return A.InitList(p, tuple(items))
             self.sym(")")
             return e
         if self.at_kw("not"):

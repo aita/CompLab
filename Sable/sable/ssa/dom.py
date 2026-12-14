@@ -83,7 +83,17 @@ def dominators(f: Q.Function) -> DomInfo:
 
     frontier: dict[int, set[int]] = {b: set() for b in rpo}
     for b in rpo:
-        if len(preds[b]) >= 2:
+        if b == f.entry:
+            # The entry is a join of the edges into it and the start of the
+            # function: it is in the frontier of everything up to the root.
+            for p in preds[b]:
+                r = p
+                while True:
+                    frontier[r].add(b)
+                    if r == b:
+                        break
+                    r = idom[r]
+        elif len(preds[b]) >= 2:
             for p in preds[b]:
                 r = p
                 while r != idom[b]:
