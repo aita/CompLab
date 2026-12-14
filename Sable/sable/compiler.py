@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import assem as R
 from . import quad as Q
@@ -26,6 +26,9 @@ from .cfg import tidy
 from .driver import front
 from .emit import emit_module
 from .select import select
+
+if TYPE_CHECKING:
+    from .asm import Object
 
 STAGES = ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
 
@@ -41,7 +44,8 @@ class Options:
 
 @dataclass(slots=True)
 class Output:
-    asm: str
+    asm: str                        # the program and the runtime: one file for GNU as and ld
+    program: str                    # the program alone, for our assembler and linker
     cert: dict[str, Any]
     dumps: dict[str, str]
     stats: dict[str, dict[str, Any]]
@@ -117,8 +121,10 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         certs.append(cert)
         if trace is not None:
             trace["functions"].append(ftrace)
-    asm = emit_module(m, code, colours)
-    return Output(asm, {"version": 1, "functions": certs},
+    program = emit_module(m, code, colours, runtime=False)
+    from .emit import runtime_source
+    asm = program + runtime_source()
+    return Output(asm, program, {"version": 1, "functions": certs},
                   {k: "\n\n".join(v) for k, v in dumps.items() if v}, stats, trace)
 
 
@@ -130,7 +136,21 @@ def toolchain() -> tuple[str, str, str]:
     return prefix + "as", prefix + "ld", run
 
 
+_runtime_object: "Object | None" = None
+
+
+def link_own(program: str) -> bytes:
+    """Our assembler and linker: the program and the runtime as two objects."""
+    from .asm import assemble, link as link_objects
+    from .emit import runtime_source
+    global _runtime_object
+    if _runtime_object is None:
+        _runtime_object = assemble(runtime_source())
+    return link_objects([assemble(program), _runtime_object])
+
+
 def link(asm: str, exe: Path) -> None:
+    """GNU as and ld, on the one file that holds program and runtime."""
     as_, ld, _ = toolchain()
     with tempfile.TemporaryDirectory() as tmp:
         s, o = Path(tmp) / "prog.s", Path(tmp) / "prog.o"

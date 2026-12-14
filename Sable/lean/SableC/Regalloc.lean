@@ -145,20 +145,16 @@ def addEdge (u v : Nat) : ST σ Unit := do
     g.adjList.modify (·.modify v (·.push u))
     g.degree.modify (·.modify v (· + 1))
 
-def build (code : Array Instr) (liveOut : Array (Array Nat)) : ST σ Unit := do
-  let depth := loopDepth code
-  for k in [0:code.size] do
-    let i := code[k]!
-    let d := i.defs
-    let u := i.uses
-    for n in d ++ u do
-      node g n
-      if n ≥ 32 then
-        let w := Float.pow 10.0 (depth[k]!).toFloat
-        g.cost.modify (·.modify n (· + w))
-    let mut live := liveOut[k]!
-    if let .move _ dst src := i then
-      live := live.filter (· != src)
+/-- 命令 1 つ分の Build。（長いループの本体は関数に分ける：ST の中で継続のクロージャを作るとスタックが伸びるため） -/
+def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := do
+  let d := i.defs
+  let u := i.uses
+  let w := Float.pow 10.0 depth.toFloat
+  for n in d ++ u do
+    node g n
+    if n ≥ 32 then g.cost.modify (·.modify n (· + w))
+  let live ← match i with
+    | .move _ dst src => do
       let ok := [src, dst].all fun t => t ≥ 32 || g.colours.contains t
       let m := (← g.moves.get).size
       g.moves.modify (·.push (dst, src))
@@ -168,11 +164,18 @@ def build (code : Array Instr) (liveOut : Array (Array Nat)) : ST σ Unit := do
         g.moveList.modify (·.modify dst (·.push m))
         setAt g.moveState m MWork
         g.worklistMoves.modify (·.insert m)
-    live := Liveness.union live (Liveness.sortDedup d.toArray)
-    for x in d do
-      for y in live do
-        node g y
-        addEdge g x y
+      pure (liveOut.filter (· != src))
+    | _ => pure liveOut
+  let live := Liveness.union live (Liveness.sortDedup d.toArray)
+  for x in d do
+    for y in live do
+      node g y
+      addEdge g x y
+
+def build (code : Array Instr) (liveOut : Array (Array Nat)) : ST σ Unit := do
+  let depth := loopDepth code
+  for k in [0:code.size] do
+    buildInstr g code[k]! liveOut[k]! depth[k]!
 
 /-! ### 作業リスト -/
 
@@ -190,12 +193,14 @@ def nodeMoves (n : Nat) : ST σ (Array Nat) := do
 def moveRelated (n : Nat) : ST σ Bool := do
   return !(← nodeMoves g n).isEmpty
 
+def classify (n : Nat) : ST σ Unit := do
+  if (← at! g.degree n) ≥ g.K then g.spillWL.modify (·.insert n)
+  else if ← moveRelated g n then g.freezeWL.modify (·.insert n)
+  else g.simplifyWL.modify (·.insert n)
+
 def makeWorklist : ST σ Unit := do
   let init := (← g.initial.get).qsort (· < ·)
-  for n in init do
-    if (← at! g.degree n) ≥ g.K then g.spillWL.modify (·.insert n)
-    else if ← moveRelated g n then g.freezeWL.modify (·.insert n)
-    else g.simplifyWL.modify (·.insert n)
+  for n in init do classify g n
   g.initial.set #[]
 
 def enableMoves (nodes : Array Nat) : ST σ Unit := do
@@ -320,19 +325,17 @@ def freeze : ST σ Unit := do
   g.simplifyWL.modify (·.insert u)
   freezeMoves g u
 
-def priority (n : Nat) : ST σ Float := do
-  if ← at! g.noSpill n then return INFf
-  let d ← at! g.degree n
-  return (← at! g.cost n) / (max d 1).toFloat
-
 def selectSpill : ST σ Unit := do
-  let cands := (← g.spillWL.get).toArray     -- 昇順
-  let mut best : Option (Nat × Float) := none
-  for n in cands do
-    let p ← priority g n
-    match best with
-    | some (_, bp) => if p < bp then best := some (n, p)
-    | none => best := some (n, p)
+  let cands := (← g.spillWL.get).toArray     -- 昇順。同じ優先度なら番号の小さいもの
+  let ns ← g.noSpill.get
+  let deg ← g.degree.get
+  let cost ← g.cost.get
+  let prio (n : Nat) : Float := if ns[n]! then INFf else cost[n]! / (max deg[n]! 1).toFloat
+  let best := cands.foldl (init := (none : Option (Nat × Float))) fun b n =>
+    let p := prio n
+    match b with
+    | some (_, bp) => if p < bp then some (n, p) else b
+    | none => some (n, p)
   let some (m, _) := best | return
   g.spillWL.modify (·.erase m)
   g.simplifyWL.modify (·.insert m)
@@ -340,34 +343,44 @@ def selectSpill : ST σ Unit := do
 
 /-! ### 彩色 -/
 
+def assignOne (n : Nat) : ST σ Unit := do
+  setAt g.onStack n false
+  let mut ok := g.colours
+  for w in ← at! g.adjList n do
+    let a ← getAlias g w
+    if (← at! g.colored a) || a < 32 then
+      if let some c ← at! g.color a then
+        ok := ok.erase c
+  match ok with
+  | [] => g.spilled.modify (·.push n)
+  | c :: _ =>
+    setAt g.colored n true
+    setAt g.color n (some c)
+
+def propagate (n : Nat) : ST σ Unit := do
+  let a ← getAlias g n
+  if let some c ← at! g.color a then setAt g.color n (some c)
+
 def assignColors : ST σ Unit := do
   let stk ← g.stack.get
   g.stack.set #[]
   for r in [0:stk.size] do
-    let n := stk[stk.size - 1 - r]!
-    setAt g.onStack n false
-    let mut ok := g.colours
-    for w in ← at! g.adjList n do
-      let a ← getAlias g w
-      if (← at! g.colored a) || a < 32 then
-        if let some c ← at! g.color a then
-          ok := ok.erase c
-    match ok with
-    | [] => g.spilled.modify (·.push n)
-    | c :: _ =>
-      setAt g.colored n true
-      setAt g.color n (some c)
+    assignOne g stk[stk.size - 1 - r]!
   for n in ← g.coalescedList.get do
-    let a ← getAlias g n
-    if let some c ← at! g.color a then setAt g.color n (some c)
+    propagate g n
+
+/-- 1 歩進める。何もすることがなければ false。 -/
+def step : ST σ Bool := do
+  if !(← g.simplifyWL.get).isEmpty then simplify g
+  else if !(← g.worklistMoves.get).isEmpty then coalesce g
+  else if !(← g.freezeWL.get).isEmpty then freeze g
+  else if !(← g.spillWL.get).isEmpty then selectSpill g
+  else return false
+  return true
 
 def loop : ST σ Unit := do
   repeat
-    if !(← g.simplifyWL.get).isEmpty then simplify g
-    else if !(← g.worklistMoves.get).isEmpty then coalesce g
-    else if !(← g.freezeWL.get).isEmpty then freeze g
-    else if !(← g.spillWL.get).isEmpty then selectSpill g
-    else break
+    if !(← step g) then break
 
 end G
 

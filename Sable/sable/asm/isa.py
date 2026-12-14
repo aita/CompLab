@@ -1,0 +1,143 @@
+"""RV64IM instruction encodings: the six formats and the base instructions.
+
+Every RISC-V instruction is 32 bits in one of six formats, which differ only
+in where the immediate's bits go::
+
+    R  funct7 | rs2 | rs1 | funct3 | rd | opcode
+    I  imm[11:0]    | rs1 | funct3 | rd | opcode
+    S  imm[11:5] | rs2 | rs1 | funct3 | imm[4:0] | opcode
+    B  imm[12|10:5] | rs2 | rs1 | funct3 | imm[4:1|11] | opcode
+    U  imm[31:12]                    | rd | opcode
+    J  imm[20|10:1|11|19:12]         | rd | opcode
+
+The B and J immediates are scrambled so that the sign bit is always bit 31
+and as many bits as possible stay where the I and S formats have them.
+"""
+
+from __future__ import annotations
+
+REGS = ["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
+        "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
+        "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
+        "t3", "t4", "t5", "t6"]
+REG = {n: i for i, n in enumerate(REGS)} | {f"x{i}": i for i in range(32)} | {"fp": 8}
+
+
+class EncodeError(ValueError):
+    pass
+
+
+def check(v: int, bits: int, signed: bool, what: str) -> None:
+    lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
+    if not lo <= v <= hi:
+        raise EncodeError(f"{what} {v} does not fit in {bits} bits")
+
+
+def r_type(op: int, f3: int, f7: int, rd: int, rs1: int, rs2: int) -> int:
+    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+
+
+def i_type(op: int, f3: int, rd: int, rs1: int, imm: int) -> int:
+    check(imm, 12, True, "immediate")
+    return ((imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+
+
+def s_type(op: int, f3: int, rs1: int, rs2: int, imm: int) -> int:
+    check(imm, 12, True, "offset")
+    imm &= 0xFFF
+    return ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((imm & 0x1F) << 7) | op
+
+
+def b_type(op: int, f3: int, rs1: int, rs2: int, off: int) -> int:
+    check(off, 13, True, "branch offset")
+    if off & 1:
+        raise EncodeError("branch offset is odd")
+    o = off & 0x1FFF
+    return (((o >> 12) & 1) << 31) | (((o >> 5) & 0x3F) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) \
+        | (((o >> 1) & 0xF) << 8) | (((o >> 11) & 1) << 7) | op
+
+
+def u_type(op: int, rd: int, imm20: int) -> int:
+    check(imm20, 20, False, "upper immediate")
+    return (imm20 << 12) | (rd << 7) | op
+
+
+def j_type(op: int, rd: int, off: int) -> int:
+    check(off, 21, True, "jump offset")
+    if off & 1:
+        raise EncodeError("jump offset is odd")
+    o = off & 0x1FFFFF
+    return (((o >> 20) & 1) << 31) | (((o >> 1) & 0x3FF) << 21) | (((o >> 11) & 1) << 20) \
+        | (((o >> 12) & 0xFF) << 12) | (rd << 7) | op
+
+
+# opcode, funct3, funct7 of the R-type instructions (OP and OP-32)
+R_OPS = {
+    "add": (0x33, 0, 0x00), "sub": (0x33, 0, 0x20), "sll": (0x33, 1, 0x00), "slt": (0x33, 2, 0x00),
+    "sltu": (0x33, 3, 0x00), "xor": (0x33, 4, 0x00), "srl": (0x33, 5, 0x00), "sra": (0x33, 5, 0x20),
+    "or": (0x33, 6, 0x00), "and": (0x33, 7, 0x00),
+    "mul": (0x33, 0, 0x01), "mulh": (0x33, 1, 0x01), "mulhsu": (0x33, 2, 0x01), "mulhu": (0x33, 3, 0x01),
+    "div": (0x33, 4, 0x01), "divu": (0x33, 5, 0x01), "rem": (0x33, 6, 0x01), "remu": (0x33, 7, 0x01),
+    "addw": (0x3B, 0, 0x00), "subw": (0x3B, 0, 0x20), "sllw": (0x3B, 1, 0x00), "srlw": (0x3B, 5, 0x00),
+    "sraw": (0x3B, 5, 0x20), "mulw": (0x3B, 0, 0x01), "divw": (0x3B, 4, 0x01), "divuw": (0x3B, 5, 0x01),
+    "remw": (0x3B, 6, 0x01), "remuw": (0x3B, 7, 0x01),
+}
+# opcode, funct3 of the I-type arithmetic instructions
+I_OPS = {"addi": (0x13, 0), "slti": (0x13, 2), "sltiu": (0x13, 3), "xori": (0x13, 4), "ori": (0x13, 6),
+         "andi": (0x13, 7), "addiw": (0x1B, 0)}
+# funct3, the high bits of the immediate, and the shift-amount width
+SHIFTS = {"slli": (0x13, 1, 0x00, 6), "srli": (0x13, 5, 0x00, 6), "srai": (0x13, 5, 0x10, 6),
+          "slliw": (0x1B, 1, 0x00, 5), "srliw": (0x1B, 5, 0x00, 5), "sraiw": (0x1B, 5, 0x20, 5)}
+LOADS = {"lb": 0, "lh": 1, "lw": 2, "ld": 3, "lbu": 4, "lhu": 5, "lwu": 6}
+STORES = {"sb": 0, "sh": 1, "sw": 2, "sd": 3}
+BRANCHES = {"beq": 0, "bne": 1, "blt": 4, "bge": 5, "bltu": 6, "bgeu": 7}
+
+
+def shift(name: str, rd: int, rs1: int, sh: int) -> int:
+    op, f3, hi, width = SHIFTS[name]
+    check(sh, width, False, "shift amount")
+    return ((hi << 26) if width == 6 else (hi << 25)) | (sh << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+
+
+def sext(v: int, bits: int) -> int:
+    v &= (1 << bits) - 1
+    return v - (1 << bits) if v >> (bits - 1) else v
+
+
+def li_sequence(rd: int, v: int, top: bool = True) -> list[int]:
+    """``li rd, v`` for any 64-bit v: the usual recursive expansion.
+
+    12 bits: ``addi``. 32 bits: ``lui`` then ``addiw`` (``addiw`` because the
+    sum must wrap at 32 bits, as when v is just below 2³¹). Otherwise: load
+    the upper part shifted right, shift it back, add the low 12 bits. Inside
+    such a sequence the first instruction is ``addiw``, not ``addi``: the
+    value is the same, and it is what GNU as emits, so the bytes match.
+    """
+    v = sext(v, 64)
+    if -2048 <= v < 2048:
+        return [i_type(0x13 if top else 0x1B, 0, rd, 0, v)]
+    if -(1 << 31) <= v < (1 << 31):
+        hi = ((v + 0x800) >> 12) & 0xFFFFF
+        lo = sext(v, 12)
+        out = [u_type(0x37, rd, hi)]
+        if lo:
+            out.append(i_type(0x1B, 0, rd, rd, lo))
+        return out
+    lo = sext(v, 12)
+    hi = (v - lo) >> 12
+    s = 0
+    while not hi & 1:
+        hi >>= 1
+        s += 1
+    out = li_sequence(rd, hi, top=False)
+    out.append(shift("slli", rd, rd, 12 + s))
+    if lo:
+        out.append(i_type(0x13, 0, rd, rd, lo))
+    return out
+
+
+def hi_lo(off: int) -> tuple[int, int]:
+    """Split a 32-bit PC-relative offset for ``auipc`` + a 12-bit signed part."""
+    check(off, 32, True, "PC-relative offset")
+    hi = ((off + 0x800) >> 12) & 0xFFFFF
+    return hi, sext(off, 12)

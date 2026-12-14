@@ -1,0 +1,446 @@
+# 付録A. 言語リファレンス
+
+Sable で書ける形の一覧です。なぜそう処理されるかは各章にあります — 字句と構文は[1 章](01-syntax.md)、
+型・有効範囲・引数の渡し方は[2 章](02-semant.md)、実行時の表現は[3 章](03-quad.md)と[9 章](09-emit.md)です。
+
+言語は Turbo Pascal（7.0）の部分集合に近いものです。違いは §10 にまとめました。この付録の出力例は
+全て、実際に `python3 -m sable 例.pas --run`（qemu 上の機械語）と `--interp`（Quad IR の解釈実行器）の
+両方で走らせて、同じ結果になったものです。
+
+---
+
+## 1. プログラムの形
+
+```
+program 名前 [ ( 名前, ... ) ] ;
+[ uses 名前, ... ; ]
+宣言部
+begin
+  文 ; 文 ; ...
+end.
+```
+
+```pascal
+program GcdDemo;
+function Gcd(a, b: Integer): Integer;
+var t: Integer;
+begin
+  while b <> 0 do
+  begin
+    t := a mod b;
+    a := b;
+    b := t
+  end;
+  Gcd := a
+end;
+
+begin
+  WriteLn(Gcd(1071, 462))
+end.
+```
+
+- `program` の後の `(input, output)` のような並びと、`uses` 節は、読みますが意味を持ちません。
+  ユニットはありません。
+- 宣言部には `const`・`type`・`var` の節と手続き・関数を、何度でも、どの順にでも並べられます。
+  名前は宣言より後でしか使えません（`^名前` だけは例外。§3）。
+- `end.` の後ろは読みません。
+
+---
+
+## 2. 字句
+
+| | |
+|---|---|
+| 注釈 | `{ ... }` と `(* ... *)`。**入れ子にはなりません**（最初の閉じ記号で終わります） |
+| 指令 | `{$R+}`、`{$R-}`、`(*$R+*)`。`R` 以外は無視します。`{$R+,I-}` のように並べられます |
+| 識別子 | 英字か `_` で始まり、英数字と `_` が続く。**大文字小文字を区別しません** |
+| 整数 | `42`、`$FF`（16 進）。0..2⁶³−1。負の数は単項の `-` |
+| 文字列 | `'abc'`。`''` が `'` 1 文字。行をまたげません |
+| 文字コード | `#65`、`#$41`。0..255。文字列と隙間なく並べて 1 つの文字列になります（`'it''s'#13#10`） |
+
+1 文字の文字列（`'a'`、`#65`）は `Char` 型です。
+
+**予約語**（38 語）
+
+```
+and array begin case const div do downto else end for forward function if in
+mod nil not of or packed procedure program record repeat set shl shr string
+then to type until uses var while with xor
+```
+
+`True`・`False`・`MaxInt`・`Integer`・`WriteLn` などは予約語ではなく、あらかじめ宣言された名前です。
+同じ名前を宣言すれば隠れます。`goto` と `label` はありません。
+
+---
+
+## 3. 型
+
+| 型 | 値 | 大きさ |
+|---|---|---|
+| `Integer`、`LongInt` | 64 ビットの符号付き整数。どちらも同じ型 | 8 |
+| `Byte` | `0..255` | 1 |
+| `Boolean` | `False`、`True` | 1 |
+| `Char` | 0..255 の文字 | 1 |
+| `(Red, Green, Blue)` | 列挙型。値は 0, 1, 2, … | 1（256 個まで） |
+| `lo..hi` | 部分範囲型。`lo`、`hi` は順序型の定数式 | 0..255 に収まれば 1、他は 8 |
+| `array[I] of T` | 添字の型 `I` は**上下限のある**順序型（`Integer` そのものは不可） | 要素数 × `T` |
+| `array[I, J] of T` | `array[I] of array[J] of T` と同じ | |
+| `record f, g: T; h: U end` | レコード。フィールドは大きさに応じて揃えて配置 | |
+| `set of T` | `T` の値は 0..255。**0..63 に収まれば 1 語**、他は 32 バイト | 8 か 32 |
+| `^T` | `T` へのポインタ。`T` は後で宣言してもよい | 8 |
+| `String`、`String[n]` | ShortString。先頭 1 バイトが長さ。`String` は `String[255]`。n は 1..255 | n + 1 |
+
+- `packed` は書けますが、意味を持ちません。
+- 配列は 1 つあたり 64 MiB まで。可変部（`case`）のあるレコードはありません。
+- **型は名前で区別します**（名前による同値）。別々に書いた 2 つの `array[1..3] of Integer` は別の型
+  です。順序型だけは、土台の型が同じなら互換です（`1..10` と `5..20` は代入し合えます）。
+- 順序型は型の名前で変換できます：`Char(66)`、`Integer('A')`、`Color(2)`。
+
+```pascal
+type PNode = ^Node;                 { Node はまだ宣言していなくてよい }
+     Node = record
+       value: Integer;
+       next: PNode
+     end;
+     Day = (Mon, Tue, Wed, Thu, Fri, Sat, Sun);
+     Weekday = Mon..Fri;
+     Grid = array[0..9, 0..9] of Integer;
+```
+
+---
+
+## 4. 宣言
+
+**定数**
+
+```pascal
+const N = 10;                                  { 定数式。型は式から決まる }
+      Msg = 'ab' + 'cd';
+      Letters = ['a'..'z', 'A'..'Z'];          { 集合の定数 }
+      Primes: array[1..4] of Integer = (2, 3, 5, 7);   { 型付き定数 }
+      M: array[1..2, 1..3] of Integer = ((1, 2, 3), (4, 5, 6));
+      Calls: Integer = 0;
+```
+
+定数式には、リテラル、定数の名前、算術・比較・論理の演算、`Ord`・`Chr`・`Succ`・`Pred`・`Abs`・`Sqr`・
+`Odd`・`UpCase`・`Length`・`SizeOf`・`Low`・`High`、型による変換が使えます。
+
+**型付き定数**は、初期値を持つ静的な変数です（Turbo Pascal と同じ）。書き換えられ、手続きの中で宣言
+しても値は呼び出しをまたいで残ります。配列の値は `( , )` で並べます。**要素が 1 つの配列は並びで初期化
+できません**（`(7)` は括弧付きの式 7 になるため。[1 章 §6](01-syntax.md#6-3-つめの衝突--lean-が見つけたもの)）。
+
+**変数**
+
+```pascal
+var i, j: Integer;
+    a, b: array[1..3] of Integer;      { a と b は同じ型 }
+```
+
+**局所変数はゼロで始まります**（数は 0、文字列は空、ポインタは `nil`、集合は空）。主プログラムの
+変数も同じです。
+
+**手続きと関数**
+
+```pascal
+procedure Swap(var x, y: Integer);
+var t: Integer;
+begin
+  t := x; x := y; y := t
+end;
+
+function Max(a, b: Integer): Integer;
+begin
+  if a > b then Max := a else Max := b
+end;
+```
+
+| 引数の書き方 | 意味 |
+|---|---|
+| `x: T` | 値渡し。集成体（配列・レコード・文字列・大きい集合）は呼ばれた側が写しを持つ |
+| `var x: T` | 参照渡し。実引数は変数で、型は仮引数と同じでなければならない（文字列は長さが違ってよい） |
+| `const x: T` | 値渡しと同じ意味だが、集成体を写さずに番地で渡す |
+
+- 引数の型は**名前**（か `string`）で書きます。`array[...] of T` をその場で書くことはできません。
+- 引数は **8 個まで**です（文字列を返す関数は 7 個まで）。全てレジスタ `a0`〜`a7` で渡すためです。
+- 関数の結果は**関数の名前に代入**して決めます。入れ子の手続きの中からも代入できます。結果も
+  局所変数と同じく 0（文字列なら空）で始まります。
+- 関数が返せるのは、スカラー（順序型、小さい集合）・ポインタ・文字列です。
+- 関数を文として呼んで、値を捨てることもできます。
+- 手続きは**入れ子にでき**、内側から外側の変数と引数を読み書きできます。再帰も相互再帰もできます。
+- 文法には `forward` 宣言（`procedure P(n: Integer); forward;`）があり、`forward` は予約語ですが、
+  現在の `parser.py` はこれを受け付けません（`Parser.routine` が `forward` を予約語ではなく識別子として
+  探しているためです）。
+
+  ```
+  fw.pas:2:26: 'begin' expected but 'forward' found
+  ```
+
+---
+
+## 5. 文
+
+```
+変数 := 式
+手続き名 [ ( 引数, ... ) ]
+begin 文 ; ... end
+if 条件 then 文 [ else 文 ]
+case 式 of ラベル, ... : 文 ; ... [ else 文 ; ... ] end
+while 条件 do 文
+repeat 文 ; ... until 条件
+for 変数 := 式 to 式 do 文            （downto も）
+with レコード, ... do 文
+（空文）
+```
+
+- `else` は**最も内側の `if`** に付きます。`case` の腕の末尾の `if` に `;` なしで `else` を続けると、
+  それは `case` の `else` ではありません。
+- `case` のラベルは定数か `lo..hi` で、重なると誤りです。どの腕にも当たらず `else` もなければ、何も
+  しません。
+- `for` の制御変数は、順序型の単純な変数（`var` 引数や型付き定数でないもの）です。上限は
+  最初に 1 回だけ評価します。ループの後の制御変数は、1 回以上回れば上限の値、1 回も回らなければ
+  下限の値です（Turbo Pascal では未定義）。
+- `Break`、`Continue` はループの中でだけ使えます。`Exit` は手続きから戻ります（主プログラムなら
+  終了します）。
+- 代入できるのは、変数・引数・フィールド・配列や文字列の要素・`p^`・関数の結果です。レコードや配列も
+  まるごと代入できます（同じ型どうし）。文字列への代入は、入りきらない部分を切り捨てます。
+
+---
+
+## 6. 式
+
+**優先順位**（上ほど強く結び付く）
+
+| | 演算子 | |
+|---|---|---|
+| 1 | `not`、`@` | 単項 |
+| 2 | `*`、`div`、`mod`、`and`、`shl`、`shr` | 乗算の仲間 |
+| 3 | `+`、`-`、`or`、`xor` | 加算の仲間。先頭の単項 `+` `-` もここ |
+| 4 | `=`、`<>`、`<`、`<=`、`>`、`>=`、`in` | 関係。**連ねられません** |
+
+同じ段の演算子は左から結び付きます。
+
+**Pascal の優先順位で気を付けること**
+
+- 関係演算子は `and` `or` より**弱い**ので、`x > 2 and x < 5` は誤りです。`(x > 2) and (x < 5)` と
+  書きます。
+- 単項の `-` は、式の**先頭にだけ**書けて、**最初の項全体**に掛かります。`-1 shr 60` は
+  `-(1 shr 60)` = 0 です。`7 mod -2` や `a * -b` は書けないので、`7 mod (-2)` と括弧を付けます。
+
+**整数の演算** は 64 ビットの 2 の補数で、桁あふれは黙って折り返します（`MaxInt + 1` は最小の整数）。
+
+| | |
+|---|---|
+| `div` | 0 に向かって切り捨て：`-7 div 2` = −3 |
+| `mod` | 符号は被除数に従う：`-7 mod 2` = −1、`7 mod (-2)` = 1 |
+| `shl`、`shr` | シフト量は 64 で割った余り（`1 shl 64` = 1）。`shr` は論理シフト |
+| `and`、`or`、`xor`、`not` | 整数ならビットごと |
+
+`/` はありません（実数の割り算なので）。`div` を使います。
+
+**論理演算** は、`Boolean` どうしなら短絡評価です（`and` は左が偽なら右を評価しません）。
+
+**比較** は、順序型どうし（土台の型が同じもの）、文字列どうし（`Char` も混ぜられる。バイトの辞書順）、
+ポインタどうし（`=`、`<>` だけ）、集合どうし（`=`、`<>`、`<=` は部分集合、`>=` は上位集合）でできます。
+
+**集合**
+
+```pascal
+s := [1, 3, 5..9];            { 構築子。要素は定数でなくてもよい }
+s := s + [0] - [5..8];        { 和、差。* は積 }
+if c in ['a'..'z'] then ...
+```
+
+**文字列**：`+` で連結します（結果は `String`、255 文字まで）。`s[i]` は `Char` で、`s[0]` は長さの
+バイトです。
+
+**ポインタ**：`New(p)` で確保し、`p^` で指す先を読み書きします。`@x` は変数 `x` の番地です。`nil` は
+どのポインタ型にも代入できます。
+
+---
+
+## 7. 組み込み手続きと関数
+
+| 名前 | 形 | |
+|---|---|---|
+| `Write`、`WriteLn` | `WriteLn(式, 式:幅, ...)` | 整数・文字・真偽値（`TRUE`/`FALSE`）・文字列を書く。`:幅` で右詰め。列挙型は書けない |
+| `Read`、`ReadLn` | `Read(変数, ...)` | 整数・文字・文字列を読む。`ReadLn` はその後、行の残りを捨てる |
+| `Inc`、`Dec` | `Inc(x)`、`Inc(x, n)` | 順序型の変数を n（既定 1）増減 |
+| `Ord`、`Chr` | | 順序の値、その値の文字 |
+| `Succ`、`Pred` | | 次、前の値 |
+| `Low`、`High` | `Low(型か変数)` | 順序型・配列の添字・文字列（`0` と最大長）の上下限 |
+| `SizeOf` | `SizeOf(型か変数)` | バイト数 |
+| `Abs`、`Sqr`、`Odd` | | 絶対値、2 乗、奇数か |
+| `Length` | `Length(s)` | 文字列の長さ |
+| `Copy` | `Copy(s, i, n)` | i 文字目からの n 文字。範囲外は切り詰める |
+| `Pos` | `Pos(sub, s)` | `sub` が最初に現れる位置。なければ 0 |
+| `Str` | `Str(n, s)` | 整数を文字列にして文字列変数に入れる |
+| `UpCase` | `UpCase(c)` | 英小文字を大文字に（`Char` だけ） |
+| `New`、`Dispose` | `New(p)` | ゼロで埋めた領域を確保。`Dispose` は何もしない |
+| `Halt` | `Halt`、`Halt(n)` | 終了コード n（既定 0）で終わる |
+| `Break`、`Continue`、`Exit` | | ループを抜ける、次の周へ、手続きから戻る |
+
+`Concat` はありません（`+` を使います）。`Inc`・`Dec`・`Succ`・`Pred` は範囲を検査しません。
+
+```pascal
+program Lang;
+const T: Integer = 5;
+var s: String[10]; n: Integer; c: Char; p: ^Integer;
+
+function Twice(x: Integer): Integer;
+begin
+  Twice := 2 * x
+end;
+
+begin
+  T := T + 1;
+  WriteLn('T=', T);
+  s := 'hello';
+  WriteLn(Ord(s[0]), ' ', s[1], ' ', s < 'help', ' ', 'abc' = 'abc');
+  n := MaxInt;
+  n := n + 1;
+  WriteLn(n);
+  WriteLn(-7 div 2, ' ', -7 mod 2, ' ', 7 mod (-2));
+  WriteLn(n:25, '|', 'ab':4, '|', True:6, '|');
+  Twice(3);
+  New(p); p^ := 42; WriteLn(p^); Dispose(p);
+  c := 'z'; WriteLn(Succ(c), Pred('b'), UpCase('q'), Chr(Ord('A') + 2));
+  WriteLn(Low(n), ' ', High(Byte));
+  Halt(3);
+  WriteLn('not here')
+end.
+```
+
+```
+$ python3 -m sable lang.pas --run; echo "exit=$?"
+T=6
+5 h TRUE TRUE
+-9223372036854775808
+-3 -1 1
+     -9223372036854775808|  ab|  TRUE|
+42
+{aQC
+-9223372036854775808 255
+exit=3
+```
+
+---
+
+## 8. 入出力
+
+入出力は標準入力と標準出力だけです。ファイルはありません。
+
+- `Read(n)`（整数）：空白（空白・タブ・CR・LF）を読み飛ばし、`+` か `-` を 1 つ許し、数字の並びを
+  読みます。数字がなければ実行時エラー 106 です。
+- `Read(c)`（文字）：1 バイト読みます。入力が尽きていれば `#26` です。
+- `Read(s)`（文字列）：改行の手前まで、ただし最大長まで読みます。改行は読みません。
+- `ReadLn`：引数を読んだ後、次の改行までを捨てます。
+
+```pascal
+program ReadSum;
+var n, x, i, s: Integer; name: string;
+begin
+  ReadLn(name);
+  Read(n);
+  s := 0;
+  for i := 1 to n do begin Read(x); s := s + x end;
+  WriteLn('hello ', name, ', sum = ', s)
+end.
+```
+
+```
+$ printf 'Sable\n4\n10 20 30 -5\n' | python3 -m sable examples/readsum.pas --run
+hello Sable, sum = 55
+```
+
+出力はランタイムの中で 4096 バイトずつまとめて書き出し、終了するときに残りを書き出します。
+
+---
+
+## 9. 実行時エラー
+
+実行時エラーが起きると、標準出力に `Runtime error N` と書き、終了コード N で終わります。番号は
+Turbo Pascal と同じです。
+
+| N | 意味 | いつ検査するか |
+|---|---|---|
+| 200 | 0 による `div`・`mod` | 常に |
+| 201 | 範囲外 | `{$R+}` のとき：配列と文字列の添字、部分範囲型・列挙型への代入 |
+| 203 | ヒープが足りない | 常に（`New` が `brk` でメモリを広げられなかったとき） |
+| 204 | `nil` の参照外し | `{$R+}` のとき：`p^` |
+| 106 | 数でない入力 | 常に（`Read` で整数を読むとき） |
+
+```
+$ python3 -m sable examples/divzero.pas --run; echo "exit=$?"
+start
+Runtime error 200
+exit=200
+$ python3 -m sable examples/errors.pas --run; echo "exit=$?"
+before
+Runtime error 201
+exit=201
+$ python3 -m sable nilp.pas --run; echo "exit=$?"
+go
+Runtime error 204
+exit=204
+$ printf 'abc\n' | python3 -m sable rd.pas --run; echo "exit=$?"
+Runtime error 106
+exit=106
+```
+
+（`nilp.pas` は `{$R+}` の下で `nil` のポインタ `p` の `p^` を書くもの、`rd.pas` は `Read(n)` で整数を
+読むものです。）
+
+範囲の検査は `{$R+}` から後ろ、`{$R-}` までに書いた式にだけ付きます。文字列の添字は、今の長さでは
+なく**最大長**と比べます。`{$R+}` でも、`Inc`・`Dec`・`Succ`・`Pred` の結果は検査しません。
+
+配列の添字が定数で範囲外なら、`{$R+}` がなくてもコンパイル時の誤りです。0 による割り算も、定数式なら
+コンパイル時に見つかります。
+
+---
+
+## 10. Turbo Pascal との違い
+
+**同じ書き方で、意味が違うもの**
+
+| | Turbo Pascal | Sable |
+|---|---|---|
+| `Integer` | 16 ビット | **64 ビット**。`LongInt` も同じ型。`MaxInt` = `MaxLongInt` = 2⁶³ − 1 |
+| 局所変数の初期値 | 不定 | **0**（空文字列、`nil`、空集合） |
+| `for` の後の制御変数 | 不定 | 上限（回らなければ下限） |
+| `Dispose` | 領域を返す | 何もしない（ヒープは積み上げるだけ） |
+
+**ないもの**
+
+- 実数（`Real` 型、`/`、浮動小数点のリテラル）
+- ファイルと `Text`（入出力は標準入出力だけ）、ユニット（`uses` は無視）
+- `goto` と `label`、可変部のあるレコード、手続き型の変数と引数、開いた配列引数
+- `Concat`（`+` を使う）。`Insert`・`Delete`・`Val`・`FillChar`・`Move`・`Random`・`Include`・`Exclude`
+  なども、§7 の表にないものはありません
+- 9 個以上の引数、配列やレコードを返す関数
+- 要素が 1 つの配列の型付き定数
+- `{$R}` 以外のコンパイラ指令
+- 入れ子の注釈（これは Turbo Pascal も同じです）
+
+**誤りになる書き方の例**（実際のメッセージ）
+
+```
+m1.pas:2:19: 'real' is not a type
+m1.pas:4:14: 'Concat' is not declared
+m4.pas:4:8: '/' is real division, and Sable has no Real; use 'div'
+m2.pas:2:11: at most 8 parameters (Sable passes them all in a0..a7)
+v3.pas:3:13: a function returns a scalar, a pointer or a string
+v3.pas:5:8: string length must be a constant in 1..255
+v3.pas:7:11: integer constant out of range
+v1.pas:2:14: array index must be a bounded ordinal type
+v1.pas:4:8: set elements must have ordinal values in 0..255
+v1.pas:5:8: array is too large
+v2.pas:2:17: 'end' expected but 'case' found
+```
+
+（順に、`var x: Real`、`Concat('a', 'b')`、`x := / 2`、引数 9 個の手続き、配列を返す関数、
+`String[300]`、`9223372036854775808`、`array[Integer]`、`set of Integer`、`array[1..10000000] of Integer`、
+可変部のあるレコード、を書いたものです。）
+
+---
+
+[← 11. Lean による検査器](11-lean.md) ／ [目次](index.md)

@@ -5,6 +5,41 @@
 
     .text
     .globl _start
+    # the routines compiled code calls (the rest are private to this file)
+    .globl __rt_halt
+    .globl __rt_int_str
+    .globl __rt_exit
+    .globl __rt_error106
+    .globl __rt_error200
+    .globl __rt_error201
+    .globl __rt_error203
+    .globl __rt_error204
+    .globl __rt_flush
+    .globl __rt_write_char
+    .globl __rt_write_str
+    .globl __rt_write_bool
+    .globl __rt_write_int
+    .globl __rt_writeln
+    .globl __rt_read_char
+    .globl __rt_read_int
+    .globl __rt_read_str
+    .globl __rt_readln
+    .globl __rt_str_assign
+    .globl __rt_str_concat
+    .globl __rt_str_cmp
+    .globl __rt_str_copy
+    .globl __rt_str_pos
+    .globl __rt_upcase
+    .globl __rt_memcpy
+    .globl __rt_memzero
+    .globl __rt_new
+    .globl __rt_set_in
+    .globl __rt_set_range
+    .globl __rt_set_union
+    .globl __rt_set_inter
+    .globl __rt_set_diff
+    .globl __rt_set_eq
+    .globl __rt_set_le
 _start:
     li a0, 0
     li a7, 214                  # brk(0): where the heap starts

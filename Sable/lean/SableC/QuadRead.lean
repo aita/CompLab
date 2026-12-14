@@ -120,7 +120,9 @@ def data (j : Json) : R Data := do
   return { label := ← fStr j "label", size := ← fNat j "size", align := ← fNat j "align", init, readonly := ro }
 
 def module (j : Json) : R Module := do
-  if (j.getObjVal? "version" >>= (·.getNat?)) != .ok 1 then throw "Quad JSON version must be 1"
+  match j.getObjVal? "version" >>= (·.getNat?) with
+  | .ok 1 => pure ()
+  | _ => throw "Quad JSON version must be 1"
   return { functions := ← (← arr (← field j "functions")).mapM function
            data := ← (← arr (← field j "data")).mapM data
            main := ← fStr j "main" }

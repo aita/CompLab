@@ -9,7 +9,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .compiler import STAGES, Options, checker, compile_module, link, run_exe
+from .compiler import STAGES, Options, checker, compile_module, link, link_own, run_exe
 from .source import CompileError
 
 
@@ -28,6 +28,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cert", metavar="JSON", help="write the certificate for the Lean checker")
     ap.add_argument("--verify", action="store_true", help="check the certificate with the Lean checker")
     ap.add_argument("--run", action="store_true", help="assemble, link and run under qemu-riscv64")
+    ap.add_argument("--exe", metavar="FILE", help="write an executable (with Sable's own assembler and linker)")
+    ap.add_argument("--toolchain", choices=["sable", "gnu"], default="sable",
+                    help="assembler and linker for --run: Sable's own (default) or GNU as/ld")
     ap.add_argument("--interp", action="store_true", help="run the Quad IR in the interpreter instead")
     ap.add_argument("--emit-quad", metavar="JSON", help="write the Quad IR, as lowered, as JSON (lean/QUAD.md)")
     ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
@@ -94,12 +97,23 @@ def main(argv: list[str] | None = None) -> int:
             print("certificate REJECTED", file=sys.stderr)
             return 3
         print("certificate accepted", file=sys.stderr)
+    exe_path = Path(a.exe) if a.exe else None
+    if a.run and exe_path is None:
+        exe_path = asm_path.with_suffix("") if asm_path.suffix else asm_path.with_suffix(".exe")
+    if exe_path is not None:
+        from .asm import AsmError, LinkError
+        try:
+            if a.toolchain == "gnu":
+                link(out.asm, exe_path)
+            else:
+                exe_path.write_bytes(link_own(out.program))
+                exe_path.chmod(0o755)
+        except (AsmError, LinkError) as e:
+            print(f"sable: {e}", file=sys.stderr)
+            return 4
     if a.run:
-        exe = asm_path.with_suffix("")
-        if exe == asm_path:
-            exe = asm_path.with_suffix(".exe")
-        link(out.asm, exe)
-        stdout, code = run_exe(exe, sys.stdin.buffer.read() if not sys.stdin.isatty() else b"")
+        assert exe_path is not None
+        stdout, code = run_exe(exe_path, sys.stdin.buffer.read() if not sys.stdin.isatty() else b"")
         sys.stdout.buffer.write(stdout)
         return code
     return 0
