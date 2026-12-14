@@ -21,7 +21,7 @@ from sable.opt.promote import Promotion
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, optimize, sccp
 from sable.quadinterp import OutOfFuel, run
 from sable.ssa.build import build, check_ssa
-from sable.ssa.destruct import destruct
+from sable.ssa.destruct import destruct, merge_latch_copies
 
 PASSES: list[Callable[[Q.Function], object]] = [
     sccp, copyprop, dvnt, copyprop, dce, loops, sccp, copyprop, dvnt, copyprop, dce, addrfold, dce]
@@ -59,6 +59,9 @@ def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
         tidy(f)
         assert all(not b.phis for b in f.blocks.values())
     same("out of ssa")
+    for f in m.functions:
+        merge_latch_copies(f)
+    same("latch copies")
 
 
 def optimise(m: Q.Module) -> None:
@@ -75,6 +78,7 @@ def optimise(m: Q.Module) -> None:
         optimize(f)
         destruct(f)
         tidy(f)
+        merge_latch_copies(f)
 
 
 def reference(m: Q.Module, stdin: bytes = b"") -> tuple[bytes, int]:

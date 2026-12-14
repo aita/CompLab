@@ -25,7 +25,7 @@ from sable.opt.promote import promote
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, sccp
 from sable.quadinterp import run
 from sable.ssa.build import build, check_ssa
-from sable.ssa.destruct import destruct
+from sable.ssa.destruct import destruct, merge_latch_copies
 
 EX = Path(__file__).resolve().parent.parent / "examples"
 NAMES = sorted(p.stem for p in EX.glob("*.pas"))
@@ -70,6 +70,9 @@ def test_each_pass_keeps_meaning(name: str) -> None:
         tidy(f)
         assert all(not b.phis for b in f.blocks.values())
     same("out of ssa")
+    for f in m.functions:
+        merge_latch_copies(f)
+    same("latch copies")
 
 
 CONFIGS = {"O": Options(), "O0": Options(optimize=False), "K9": Options(k=9),

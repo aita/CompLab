@@ -127,6 +127,8 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             cert["ssa"] = ssa_cert(f, d)
             cert["pcopies"] = destruct(f)
             tidy(f)
+            from .ssa.destruct import merge_latch_copies
+            st["merged"] = merge_latch_copies(f)
             if opt.regalloc == "irc":
                 from .cfg import shrink_wrap
                 wrap = shrink_wrap(f)
