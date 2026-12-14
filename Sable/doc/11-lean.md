@@ -392,4 +392,4 @@ theorem sable_conflicts :
 
 ---
 
-[目次](index.md) ・ [12. 速さ →](12-speed.md)
+[← 10. 可視化](10-viz.md) ／ [目次](index.md) ／ [12. 速さ →](12-speed.md)

@@ -29,6 +29,13 @@ relocations, a static ELF64. Its `.text` is byte-for-byte what GNU `as` and
 start-up by `ld-sable.so`, a dynamic loader hand-written in RISC-V assembly
 (PLT and GOT, SysV hash lookup, `DT_RUNPATH` with `$ORIGIN`, no glibc).
 
+It also compiles for **AArch64** and **x86-64** (Linux), with `--target`:
+the back end takes a description of the machine (`sable/target/`) — its
+registers, calling convention, instruction selector, frames and runtime —
+and the allocator, liveness and the Lean checker work on all three
+unchanged. These two are assembled and linked with GNU `as` and `ld`
+([chapter 18](doc/18-targets.md)).
+
 The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
 
 ```
@@ -42,6 +49,8 @@ python3 -m sable examples/units/rects.pas --run     # a program and the units it
 python3 -m sable -c examples/units/shapes.pas       # one unit alone, to shapes.s (-I DIR: where units are)
 python3 -m sable examples/gcd.pas --exe gcd --dynamic --run   # + libsablert.so, ld-sable.so
 python3 -m sable.asm a.s b.s -o a.out               # the assembler and linker on their own
+python3 -m sable examples/queens.pas --target aarch64 --run   # AArch64, under qemu-aarch64
+python3 -m sable examples/queens.pas --target x86_64 --run    # x86-64, natively on an x86-64 host
 python3 bench/big.py                                # timings (doc/12-speed.md)
 
 python3 -m pytest                                   # every example, every configuration
@@ -53,7 +62,11 @@ mypy                                                # --strict, see pyproject.to
 with Sable's own tools; `--toolchain gnu` uses `riscv64-linux-gnu-as` and
 `riscv64-linux-gnu-ld` instead. Without qemu, `--interp` runs the
 intermediate code in Python. `--verify` needs the checker built with
-`lake build` in `lean/` (Lean 4.15, no Mathlib).
+`lake build` in `lean/` (Lean 4.15, no Mathlib). `--target aarch64` needs
+`aarch64-linux-gnu-as`/`-ld` (`apt install binutils-aarch64-linux-gnu`) and
+`qemu-aarch64`; `--target x86_64` uses the host's `as` and `ld`. `--k`
+ranges over 9..25 on RISC-V, 9..27 on AArch64 and 9..14 on x86-64; `--dynamic`,
+`--toolchain sable` and `--serve` are RISC-V only.
 
 ## The language
 
@@ -116,6 +129,7 @@ configurations and send every certificate to the Lean checker.
 | `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |
 | `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
+| `sable/target/`, `runtime/aarch64/`, `runtime/x86_64/` | the machines: RISC-V, AArch64, x86-64 |
 | `sable/asm/` | the assembler and the linker, static and dynamic |
 | `sable/runtime/ldsable.s` | the dynamic loader |
 | `sable/trace.py`, `viz/` | the visualiser |

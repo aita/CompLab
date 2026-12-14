@@ -637,4 +637,4 @@ for m in copy.deepcopy(list(modules)):
 
 ---
 
-[← 13. アセンブラとリンカ](13-asm.md) ／ [目次](index.md)
+[← 13. アセンブラとリンカ](13-asm.md) ／ [目次](index.md) ／ [15. 動的リンク →](15-dynlink.md)

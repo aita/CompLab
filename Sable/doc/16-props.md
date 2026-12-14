@@ -135,7 +135,8 @@ Kennedy の支配木と支配辺境を、定義から総当たりで計算した
 |---|---|---|---|
 | `test_li_loads_the_value` | 2000 | 0.6 s | `li` の列を小さな RV64 解釈器で実行 |
 | `test_same_words_as_gnu` | 25 | 0.2〜3 s | GNU `as`・`ld`・`objcopy` |
-| `test_li_near_maxint_as_gnu`（xfail） | — | — | GNU `as`（バグ 2） |
+| `test_li_near_maxint_as_gnu` | — | — | GNU `as`（バグ 2 の回帰試験） |
+| `test_li_zero_as_gnu`（xfail） | — | — | GNU `as`（`li zero` の違い、[13 章](13-asm.md#li-の展開)） |
 | `test_decode_then_encode` | 1500 | 0.7 s | 仕様書の表から起こした復号器 |
 
 `li_sequence` が作る命令の列を `tests/props/rv64.py` の解釈器で実行し、目的の値がレジスタに入る
@@ -220,7 +221,7 @@ qemu で動かし、どれも解釈実行器と同じ出力になることを確
 
 ### 縮小の例
 
-バグ 1（§5）を避けるのをやめて既定の設定で回すと、Hypothesis は 300 例以内に次のプログラムを見つけ、
+バグ 1（§5）がまだ直っておらず、生成器がそれを避けていたころ、避けるのをやめて既定の設定で回すと、Hypothesis は 300 例以内に次のプログラムを見つけ、
 ここまで縮めます。
 
 ```
@@ -271,10 +272,22 @@ end.
 
 ## 5. 見つけたコンパイラのバグ
 
-見つけたバグはコンパイラでは直していません（意味解析、下降、リンカは他の作業と重なるため）。
-それぞれ最小のプログラムを `examples/` に回帰試験として置きました。直るまで `tests/test_examples.py`
-の該当する試験は失敗します。生成器はバグを避けるようにしてあり（`gen.py` の `KNOWN_BUGS`）、
-直ったら名前を消せば、その形もまた生成されるようになります。
+見つけたバグは 6 つで、**今は全て直っています**。性質の試験を書いた作業ではコンパイラを直さず
+（意味解析、下降、リンカは他の作業と重なっていたため）、それぞれ最小のプログラムを `examples/` に
+回帰試験として置いて報告しました。直したのはその後の別の作業です。
+
+直るまでの間、生成器はバグを避けていました（`gen.py` の `KNOWN_BUGS` に名前を入れ、名前があれば
+その形を作らない）。避けないと、同じバグで毎回落ちて、他のバグを探せなくなるからです。直るたびに
+名前を消したので、今の `KNOWN_BUGS` は空で、どの形も生成されます。
+
+| | バグ | 見つけた性質 | 回帰試験 | 直したところ |
+|---|---|---|---|---|
+| 1 | `[] = []` で下降が落ちる | 各パスが意味を保つ | `emptyset.pas` | `types.is_small_set` |
+| 2 | `li` が 2⁶³ の近くで GNU as と違う語 | GNU as と同じ語 | `test_li_near_maxint_as_gnu` | `isa.li_sequence` |
+| 3 | 定数の `Succ`・`Pred` が折り返さない | 畳み込みと実行時の計算 | `predmin.pas` | `semant`（`Succ`・`Pred` の畳み込み） |
+| 4 | naive の割り付けで分岐が届かない | 機械語と解釈実行器 | `farbranch.pas`、`test_far_branch_with_own_linker` | `compiler.py`・`target/riscv64.py` |
+| 5 | 範囲外の定数を Byte に入れても切り詰めない | ユニットに分けても同じ | `byteconst.pas` | `lower.store` |
+| 6 | Byte の値引数の値が置き場所で変わる | （コードを読んで） | `byteparam.pas` | `lower`（呼び出しの引数） |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -284,12 +297,22 @@ program a; var b: Boolean; begin b := [] = []; WriteLn(b) end.
 
 空の集合の型には要素の型がなく（`<error>`）、`lower.binary` の `is_scalar` → `types.bounds` が
 `TypeError: not an ordinal type: <error>` を投げます。意味解析が通すのだから、下降も扱えるべきです。
+**直し方：** `types.is_small_set` が、要素の型が `<error>`（つまり `[]` どうし）の集合を、1 つの
+レジスタに入る小さな集合と見なすようにしました。空の集合はどの集合型とも比べられるので、一番小さい
+形で十分です。
 
-**バグ 2 — `li` が GNU as と違う語になる**（`test_li_near_maxint_as_gnu`、xfail）。値が
+**バグ 2 — `li` が GNU as と違う語になる**（`test_li_near_maxint_as_gnu`）。値が
 `0x7FFFFFFFFFFFF800` から `MaxInt` のとき、`li_sequence` は `addiw 1; slli 63; ...` を出しますが、
 GNU as は `addiw -1; slli 63; ...` を出します。値は同じなので動作は正しく、バイトが違うだけです。
-`(v - lo) >> 12` を 64 ビットで折り返していないためで、`sable/asm/isa.py` で
-`hi = sext(v - lo, 64) >> 12` にすれば揃うはずです。
+`(v - lo) >> 12` を 64 ビットで折り返していないためです。**直し方：** `sable/asm/isa.py` で
+`hi = sext(v - lo, 64) >> 12` としました。詳しくは [13 章](13-asm.md#li-の展開)にあります。
+直るまでは試験を xfail にし、ランダムな命令の列からはこの範囲の値を除いていました。今は除かず、
+境界の値 `MaxInt - 2048` と `MaxInt - 2047` を多めに引きます。
+
+同じ比較で調べ直したところ、もう 1 つ違いがありました。`li zero, -2147483648` のように、書き込み先が
+`zero` で `lui` だけで作れる値のとき、GNU as は余分な `addiw zero, zero, 0`（`sext.w`）を付けます。
+GNU as の判定の癖で、どちらも何もしない命令の列なので、合わせていません（13 章、`test_li_zero_as_gnu`
+が xfail で記録）。ランダムな命令の列ではこの組み合わせだけ書き込み先を `t0` に替えています。
 
 **バグ 3 — 定数の `Succ`・`Pred` が 64 ビットで折り返さない**（`examples/predmin.pas`、`succ-pred-fold`）。
 
@@ -303,10 +326,11 @@ end.
 
 意味解析の畳み込みが折り返さないので、解釈実行器は `-9223372036854775809` と `9223372036854775808`
 を印字し、機械語は `9223372036854775807` と `-9223372036854775808` を印字します。
-`test_folding_agrees_with_run_time` が見つけました。
+`test_folding_agrees_with_run_time` が見つけました。**直し方：** 意味解析で `Succ`・`Pred` を
+畳むときに、他の算術の畳み込みと同じ `wrap` で 64 ビットに折り返すようにしました。
 
 **バグ 4 — `-O0 --regalloc=naive` で分岐が届かない**（`examples/farbranch.pas`、`naive-long-branch`、
-`test_far_branch_with_own_linker` で xfail）。ループの本体が長いと、自前のリンカが
+`test_far_branch_with_own_linker`）。ループの本体が長いと、自前のリンカが
 
 ```
 sable: .Lsable_main.B5 is out of reach from 0x100fc: branch offset 8472 does not fit in 13 bits
@@ -315,27 +339,33 @@ sable: .Lsable_main.B5 is out of reach from 0x100fc: branch offset 8472 does not
 で止まります。`select` は割り付けの前の命令数（900 を超えるか）で長い分岐を使うか決めますが、naive の
 割り付けは退避の `ld`・`sd` で関数を何倍にも膨らませます。割り付けの後で長さを見直すべきです。
 GNU ld は分岐を緩和するので、`tests/test_examples.py`（GNU でリンクする）では表に出ず、
-自前のリンカで試す `test_props_programs.py` の方で確かめています。
+自前のリンカで試す `test_props_programs.py` の方で確かめています（直るまでは xfail でした）。
+**直し方：** `compiler.py` が、まず短い分岐で選択して割り付け、割り付けた後のコードが ±4 KiB
+（1024 命令）を超えうるのに短い分岐が残っていれば（`target/riscv64.py` の `out_of_reach`）、
+長い分岐で選択し直して割り付け直すようにしました。
 
 **バグ 5 — 範囲外の定数を Byte に入れても切り詰めない**（`examples/byteconst.pas`）。`{$R-}` で
 `b := -1` が、`b` がレジスタにあれば `-1`、メモリにあれば `255` を印字しました。ユニットに分けると
-大域変数がメモリに移るので、`test_units_keep_the_meaning` が見つけました。**作業中に別の作業で
-`lower.py` の `store` が直り**、今は通ります。
+大域変数がメモリに移るので、`test_units_keep_the_meaning` が見つけました。**直し方：** 性質の試験を
+書いている間に、別の作業で `lower.py` の `store` が、Byte に定数を入れるときに `v & 255` を入れるように
+なりました。
 
 **バグ 6 — Byte の値引数に範囲外の値を渡すと、置き場所で結果が変わる**（`examples/byteparam.pas`）。
 バグ 5 の周りのコードを読んで見つけました。`{$R-}` で Byte の値引数に 300 を渡すと、引数がレジスタに
 あれば `300`、入れ子の手続きが読むためにメモリにあれば `44` を印字します。値引数を渡すことは代入
-なので、どちらも `44` であるべきです。
+なので、どちらも `44` であるべきです。**直し方：** 下降が、Byte の値引数に幅の広い値を渡すとき、
+呼び出す側で `and 255` を掛けるようにしました（定数ならその場で切り詰めます）。
 
 ---
 
 ## 6. 残っていること
 
-- 生成器は `KNOWN_BUGS` の 3 つを避けています。バグが直ったら名前を消してください。
+- `KNOWN_BUGS` は空です。新しいバグを見つけて、直るまで避けたいときは、名前を足して生成器の
+  その形を `if "名前" in KNOWN_BUGS` で囲んでください。
 - ユニットの分割は「型と大域変数」「手続きの組」「主プログラム」の形だけです。interface と
   implementation で公開する名前を絞る形、ユニットの初期化部、修飾名 `U.x` はまだ生成しません。
 - 入力（`Read`・`ReadLn`）を使うプログラムは生成しません。標準入力はいつも空です。
 
 ---
 
-[← 15. 動的リンク](15-dynlink.md) ・ [目次](index.md) ・ [17. Lean だけのコンパイラ →](17-sablec.md)
+[← 15. 動的リンク](15-dynlink.md) ／ [目次](index.md) ／ [17. Lean だけのコンパイラ →](17-sablec.md)

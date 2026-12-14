@@ -108,13 +108,6 @@ let temp_dir () =
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 let write_file f s = Out_channel.with_open_bin f (fun oc -> output_string oc s)
 
-(* Python's li_sequence (and so ours) computes (v - lo) >> 12 exactly; GNU as
-   wraps it at 64 bits. They differ (both correct) when v is within 2048 of
-   2^63 and its low 12 bits are >= 0x800: GNU writes addiw -1 where Sable
-   writes addiw 1 before the slli 63. *)
-let gnu_differs v =
-  Int64.compare v (Int64.sub Int64.max_int 2048L) > 0 && Int64.logand v 0x800L <> 0L
-
 let rn = Isa.regs
 
 (* A random program: blocks of instructions with their own labels (so that
@@ -132,7 +125,7 @@ let gen_program : string QCheck.Gen.t =
         6, map (fun i -> Decode.to_string i) (gen_instr >>= fun i ->
             match i with Decode.Branch _ | Decode.Jal _ -> return (Decode.I ("addi", 1, 2, 3)) | _ -> return i);
         (* li to zero: GNU as adds a sext.w after lui zero, 0x80000 for -2^31 *)
-        2, map2 (fun d v -> Printf.sprintf "li %s, %Ld" rn.(d) (if gnu_differs v then Int64.div v 2L else v))
+        2, map2 (fun d v -> Printf.sprintf "li %s, %Ld" rn.(d) v)
           (int_range 1 31) gen_i64;
         2, map4 (fun o a c k -> Printf.sprintf "%s %s, %s, %s" o a c (lab k))
           (oneofl [ "beq"; "bne"; "blt"; "bge"; "bltu"; "bgeu"; "bgt"; "ble"; "bgtu"; "bleu" ]) r r (int_range 0 2);

@@ -1,6 +1,6 @@
 # Sable — Turbo Pascal ふうの言語から RISC-V まで
 
-Turbo Pascal に近い言語を RISC-V（RV64IM）へコンパイルする処理系の解説です。コンパイラは型ヒント
+Turbo Pascal に近い言語を RISC-V（RV64IM）へコンパイルする処理系の解説です（AArch64 と x86-64 にも出せます。18 章）。コンパイラは型ヒント
 付きの Python で、使っているのは教科書どおりのアルゴリズムです：LL(1) の再帰下降、三番地コード、
 SSA と疎な条件付き定数伝播、ループ最適化、George と Appel の反復レジスタ融合。1 章が 1 つの段に
 対応し、どの章も**実際に動かした出力**を載せています。
@@ -55,6 +55,7 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | 15 | [動的リンク](15-dynlink.md) | `asm/dynamic.py`・`runtime/ldsable.s`。共有ライブラリ、PLT と GOT、手書きのローダ `ld-sable.so` |
 | 16 | [性質に基づく試験](16-props.md) | `tests/props/`。でたらめなプログラムでの差分試験、定義との比較、縮小。見つけたバグ |
 | 17 | [Lean だけのコンパイラ](17-sablec.md) | `lean/SableC/`。`sablec` は Python を使わずに `.pas` から `.s` まで。出力は Python の `-O0` とバイト単位で同じで、割付は毎回証明済みの検査器を通す |
+| 18 | [3 つの機械](18-targets.md) | `target/`。AArch64 と x86-64 を足す。`Target` の抽象、即値、2 番地と precolour、RV64 の除算の意味、レジスタの数とスピル |
 
 ### 付録
 

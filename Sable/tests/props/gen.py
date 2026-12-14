@@ -43,9 +43,7 @@ from hypothesis import strategies as st
 
 # Bugs this generator found and now steers around, so that the properties keep
 # looking for new ones. Remove a name once the bug is fixed (doc/16-props.md §5).
-KNOWN_BUGS = {
-    "naive-long-branch",      # bug 4: -O0 --regalloc=naive, a conditional branch out of reach
-}
+KNOWN_BUGS: set[str] = set()     # all six are fixed; the history is in doc/16-props.md §5
 
 MININT = -(1 << 63)
 MAXINT = (1 << 63) - 1

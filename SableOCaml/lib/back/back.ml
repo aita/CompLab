@@ -38,6 +38,8 @@ let compile ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : ou
   let dumps = Hashtbl.create 8 in
   let dump s text = Hashtbl.replace dumps s (text :: (try Hashtbl.find dumps s with Not_found -> [])) in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
+  (* module-wide facts for register promotion, before any routine changes *)
+  let promotion = if optimize then Some (Promote.analyse m) else None in
   let stats =
     List.map
       (fun (f : Quad.function_) ->
@@ -45,6 +47,7 @@ let compile ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : ou
         Cfg.tidy f;
         dump "quad" (Quad.show_function f);
         if optimize then begin
+          Option.iter (fun p -> ignore (Promote.rewrite p f)) promotion;
           ignore (Ssa_build.build f);
           dump "ssa" (Quad.show_function f);
           let before = count_quads f in
