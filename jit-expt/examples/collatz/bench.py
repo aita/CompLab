@@ -47,35 +47,42 @@ def build_cython_variants(
     cython + setuptools are dev dependencies, so `uv run python main.py`
     includes them."""
     try:
-        import importlib
+        import importlib.util
         import os
         import shutil
-        import sys
 
-        import pyximport
+        from Cython.Build import cythonize
+        from setuptools import Distribution, Extension
     except Exception as exc:  # Cython/compiler missing -> just skip those rows
         print(f"(Cython unavailable, skipping: {exc})\n")
         return []
 
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels.pyx")
     tmp = tempfile.mkdtemp(prefix="cyvar_")
-    sys.path.insert(0, tmp)
-    pyximport.install(language_level=3, build_dir=os.path.join(tmp, "build"))
 
     out: list[Impl] = []
     for i, (label, cflags) in enumerate(variants):
         mod = f"kernels_v{i}"
-        shutil.copy(src, os.path.join(tmp, f"{mod}.pyx"))
-        # A per-module .pyxbld pins this variant's compile flags (pyximport
-        # picks it up automatically); the flags override the default -O level.
-        with open(os.path.join(tmp, f"{mod}.pyxbld"), "w") as fh:
-            fh.write(
-                "from setuptools import Extension\n"
-                "def make_ext(m, p):\n"
-                f"    return Extension(m, [p], extra_compile_args={cflags!r})\n"
-            )
+        pyx = os.path.join(tmp, f"{mod}.pyx")
+        shutil.copy(src, pyx)
         try:
-            out.append((label, importlib.import_module(mod).collatz_cy))
+            # Build the extension with this variant's flags (they override the
+            # default -O level) and load it from its own file: nothing is added
+            # to sys.path and no import hook is installed.
+            ext = Extension(mod, [pyx], extra_compile_args=cflags)
+            dist = Distribution({"ext_modules": cythonize(
+                [ext], language_level=3, quiet=True,
+                build_dir=os.path.join(tmp, "c"))})
+            cmd = dist.get_command_obj("build_ext")
+            cmd.build_lib = tmp
+            cmd.build_temp = os.path.join(tmp, "build")
+            dist.run_command("build_ext")
+            spec = importlib.util.spec_from_file_location(
+                mod, cmd.get_ext_fullpath(mod))
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            out.append((label, module.collatz_cy))
         except Exception as exc:  # e.g. -march=native unsupported -> skip it
             print(f"({label} build failed, skipping: {exc})")
     return out
