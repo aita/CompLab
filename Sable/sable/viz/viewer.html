@@ -80,6 +80,11 @@ th { color: var(--muted); font-weight: 500; font-family: system-ui, sans-serif; 
 .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 13px; }
 .kv b { font-weight: 500; color: var(--muted); }
 .empty { color: var(--muted); font-style: italic; }
+textarea { width: 100%; min-height: 560px; border: none; resize: vertical; background: var(--panel); color: var(--fg);
+           font: 13px/1.5 var(--mono); padding: 12px 14px; border-radius: 8px; tab-size: 2; }
+textarea:focus { outline: 2px solid var(--accent-soft); }
+.err { color: var(--warn); }
+kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 </style>
 </head>
 <body>
@@ -89,6 +94,26 @@ th { color: var(--muted); font-weight: 500; font-family: system-ui, sans-serif; 
   <nav id="tabs"></nav>
 </header>
 <main>
+  <section id="t-edit">
+    <p class="lead">ここでプログラムを書き換えてコンパイルすると、他のタブが新しい結果に変わる。
+      <kbd>Ctrl</kbd>+<kbd>Enter</kbd> でコンパイルと実行（実行は Quad IR の解釈実行器で行う）。</p>
+    <div class="controls">
+      <label>例題 <select id="ex"><option value="">—</option></select></label>
+      <label><input type="checkbox" id="opt" checked> 最適化（-O）</label>
+      <label>K <input type="number" id="kk" min="9" max="25" value="25" style="width:4em"></label>
+      <button id="compile">コンパイルして実行</button>
+      <span id="status" class="code"></span>
+    </div>
+    <div class="cols" style="grid-template-columns: minmax(0, 3fr) minmax(0, 2fr)">
+      <div class="pane" style="padding:0"><textarea id="editor" spellcheck="false"></textarea></div>
+      <div>
+        <div class="pane" style="margin-bottom:10px"><h3>標準入力</h3><textarea id="stdin" spellcheck="false" style="min-height:4em"></textarea></div>
+        <div class="pane" style="margin-bottom:10px"><h3>出力</h3><pre id="runout" class="empty">まだ実行していない</pre></div>
+        <div class="pane"><h3>各関数の統計</h3><div id="stats" class="code"></div></div>
+      </div>
+    </div>
+  </section>
+
   <section id="t-src">
     <p class="lead">入力のプログラム。以下のタブは、この関数がコンパイラの各段でどう変わり、各アルゴリズムが何を決めたかを示す。</p>
     <div class="pane src"><pre id="src"></pre></div>
@@ -148,7 +173,8 @@ th { color: var(--muted); font-weight: 500; font-family: system-ui, sans-serif; 
 <script id="data" type="application/json">@@DATA@@</script>
 <script>
 "use strict";
-const D = JSON.parse(document.getElementById("data").textContent);
+let D = JSON.parse(document.getElementById("data").textContent);
+const SERVER = D.server === true;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
 const NS = "http://www.w3.org/2000/svg";
@@ -160,9 +186,9 @@ function el(tag, attrs, parent) {
 }
 
 // ---------------------------------------------------------------- tabs
-const TABS = [["src", "ソース"], ["ir", "IR と SSA"], ["dom", "支配木"], ["live", "生存解析"],
+const TABS = [...(SERVER ? [["edit", "編集"]] : []), ["src", "ソース"], ["ir", "IR と SSA"], ["dom", "支配木"], ["live", "生存解析"],
               ["ra", "レジスタ割付"], ["out", "結果"]];
-let tab = location.hash.slice(1) || "ra";
+let tab = location.hash.slice(1) || (SERVER ? "edit" : "ra");
 for (const [id, name] of TABS) {
   const b = document.createElement("button");
   b.textContent = name; b.dataset.id = id;
@@ -174,11 +200,15 @@ function showTab() {
   for (const [id] of TABS) $("t-" + id).classList.toggle("on", id === tab);
 }
 
-$("src").innerHTML = D.source.split("\n").map((l, i) => `<span class="ln">${i + 1}</span>${esc(l)}`).join("\n");
-
-for (const [i, f] of D.functions.entries()) {
-  const o = document.createElement("option");
-  o.value = i; o.textContent = f.name; $("fn").appendChild(o);
+function render() {
+  $("src").innerHTML = D.source.split("\n").map((l, i) => `<span class="ln">${i + 1}</span>${esc(l)}`).join("\n");
+  $("fn").innerHTML = "";
+  for (const [i, f] of D.functions.entries()) {
+    const o = document.createElement("option");
+    o.value = i; o.textContent = f.name; $("fn").appendChild(o);
+  }
+  document.querySelector("header h1 small").textContent = D.title;
+  if (D.functions.length) load(0);
 }
 $("fn").onchange = () => load(+$("fn").value);
 
@@ -516,8 +546,64 @@ function load(i) {
   const f = D.functions[i];
   showIR(f); showDom(f); showLive(f); showRA(f);
 }
-load(0);
+// ---------------------------------------------------------------- server mode: the editor
+function setupEditor() {
+  $("editor").value = D.source;
+  fetch("examples").then((r) => r.json()).then((names) => {
+    for (const n of names) { const o = document.createElement("option"); o.value = n; o.textContent = n; $("ex").appendChild(o); }
+  });
+  $("ex").onchange = async () => {
+    if (!$("ex").value) return;
+    const r = await fetch("examples/" + encodeURIComponent($("ex").value));
+    const j = await r.json();
+    $("editor").value = j.source; $("stdin").value = j.stdin || "";
+    compile();
+  };
+  $("compile").onclick = compile;
+  $("editor").addEventListener("input", () => { $("ex").value = ""; });
+  $("editor").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); compile(); }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      const t = e.target, a = t.selectionStart;
+      t.value = t.value.slice(0, a) + "  " + t.value.slice(t.selectionEnd);
+      t.selectionStart = t.selectionEnd = a + 2;
+    }
+  });
+}
+async function compile() {
+  $("status").textContent = "コンパイル中…";
+  $("compile").disabled = true;
+  try {
+    const r = await fetch("compile", {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({source: $("editor").value, stdin: $("stdin").value,
+                            optimize: $("opt").checked, k: +$("kk").value, title: $("ex").value || "edited.pas"})});
+    const j = await r.json();
+    if (j.errors) {
+      $("status").innerHTML = `<span class="err">${j.errors.length} 個の誤り</span>`;
+      $("runout").className = "err";
+      $("runout").textContent = j.errors.join("\n");
+      return;
+    }
+    D = j.page; D.server = true;
+    const fn = +$("fn").value || 0;
+    render();
+    if (fn < D.functions.length) { $("fn").value = fn; load(fn); }
+    $("runout").className = "";
+    $("runout").textContent = j.output + (j.code ? `\n[終了コード ${j.code}]` : "") + (j.note ? `\n[${j.note}]` : "");
+    $("stats").innerHTML = Object.entries(j.stats).map(([f, st]) =>
+      `<div><b>${esc(f)}</b> ${esc(Object.entries(st).map(([k, v]) => k + "=" + v).join(" "))}</div>`).join("");
+    $("status").textContent = `完了（${j.ms} ms）`;
+  } catch (e) {
+    $("status").innerHTML = `<span class="err">${esc(e)}</span>`;
+  } finally {
+    $("compile").disabled = false;
+  }
+}
+
+render();
 showTab();
+if (SERVER) setupEditor();
 </script>
 </body>
 </html>
