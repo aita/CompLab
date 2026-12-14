@@ -90,7 +90,12 @@ class ModuleState:
 
 
 def global_label(v: VarSym) -> str:
-    return ("C." if v.kind == "typedconst" else "G.") + v.name
+    if v.kind != "typedconst":
+        return "G." + v.name
+    # A typed constant belongs to its routine: two routines may each have their own `k`.
+    if v.owner is None or v.owner.level == 0:
+        return "C." + v.name
+    return f"C.{v.owner.label[2:]}.{v.name}"
 
 
 def encode_init(init: A.Init, t: PType, info: Info) -> bytes:

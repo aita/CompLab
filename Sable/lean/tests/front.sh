@@ -2,11 +2,14 @@
 # Lean 版の前半（sablec-front）の試験。
 #   examples/*.pas を Lean の前半で Quad JSON にし、Python の後半（-O0 と -O）で動かして
 #   出力（X.out）と終了コード（X.code、なければ 0）を比べる。誤りのあるプログラムが誤りになることも見る。
-# 使い方：lean/ で `lake build sablec-front` の後に `bash tests/front.sh`
+# 使い方：bash lean/tests/front.sh（PATH に lake があれば先に sablec-front を作る）
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)        # lean/
 root=$(cd "$here/.." && pwd)                   # Sable/
 exe="$here/.lake/build/bin/sablec-front"
+if command -v lake > /dev/null; then
+  (cd "$here" && lake build sablec-front > /dev/null) || { echo "build of sablec-front failed"; exit 1; }
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0

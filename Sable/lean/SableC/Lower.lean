@@ -235,8 +235,8 @@ def varPlace (v : VId) : LM (Temp × Int) := do
   match ← varLoc v with
   | .refReg t => return (t, 0)
   | .refFrame s l =>
-    let a ← frameLocAddr s l
     let d ← tmp
+    let a ← frameLocAddr s l
     emit (.load d a 0 8)
     return (d, 0)
   | .reg _ => bug s!"{((← info).var v).name} lives in a register and has no address"
