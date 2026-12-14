@@ -88,6 +88,12 @@ class Parser:
 
     # ---------------------------------------------------------------- program
 
+    def comp_unit(self, iface_only: bool = False) -> A.CompUnit:
+        """compUnit = program | unit ."""
+        if self.at_kw("unit"):
+            return self.unit(iface_only)
+        return self.program()
+
     def program(self) -> A.Program:
         p = self.kw("program").pos
         name = self.ident()
@@ -96,16 +102,55 @@ class Parser:
             self.ident_list()
             self.sym(")")
         self.sym(";")
+        uses: tuple[A.Name, ...] = ()
         if self.at_kw("uses"):
-            self.advance()
-            self.ident_list()
-            self.sym(";")
+            uses = self.uses_clause()
         block = self.block()
         self.sym(".")
-        return A.Program(p, name.text, block)
+        return A.Program(p, name.text, block, uses=uses)
+
+    def uses_clause(self) -> tuple[A.Name, ...]:
+        """usesClause = "uses" ident { "," ident } ";" ."""
+        self.kw("uses")
+        names = self.ident_list()
+        self.sym(";")
+        return names
+
+    def unit(self, iface_only: bool = False) -> A.Unit:
+        """unit = "unit" ident ";" "interface" [ usesClause ]
+                  { constDecl | typeDecl | varDecl | heading ";" }
+                  "implementation" { decl } ( "begin" stmtSeq "end" | "end" ) "." .
+
+        With ``iface_only`` the parse stops at ``implementation``: a user of
+        the unit reads no further."""
+        p = self.kw("unit").pos
+        name = self.ident()
+        self.sym(";")
+        self.kw("interface")
+        uses: tuple[A.Name, ...] = ()
+        if self.at_kw("uses"):
+            uses = self.uses_clause()
+        iface = self.decls(headings=True)
+        self.kw("implementation")
+        if iface_only:
+            return A.Unit(p, name, uses, tuple(iface), None, None)
+        impl = self.decls()
+        init: A.Compound | None = None
+        if self.at_kw("begin"):
+            init = self.compound()
+        else:
+            self.kw("end")
+        self.sym(".")
+        return A.Unit(p, name, uses, tuple(iface), tuple(impl), init)
 
     def block(self) -> A.Block:
         p = self.tok.pos
+        decls = self.decls()
+        return A.Block(p, tuple(decls), self.compound())
+
+    def decls(self, headings: bool = False) -> list[A.Decl]:
+        """The declarations of a block; with ``headings``, of an interface,
+        where a routine is its heading alone."""
         decls: list[A.Decl] = []
         while True:
             if self.at_kw("const"):
@@ -124,10 +169,9 @@ class Parser:
                 while self.tok.kind is K.IDENT:
                     decls.append(self.var_decl())
             elif self.at_kw("procedure", "function"):
-                decls.append(self.routine())
+                decls.append(self.heading() if headings else self.routine())
             else:
-                break
-        return A.Block(p, tuple(decls), self.compound())
+                return decls
 
     def const_decl(self) -> A.ConstDecl:
         name = self.ident()
@@ -215,7 +259,11 @@ class Parser:
             return A.TSet(p, self.simple_type())
         if self.at_sym("^"):
             self.advance()
-            return A.TPointer(p, self.ident().id)
+            n = self.ident()
+            if self.at_sym("."):                 # ^U.T
+                self.advance()
+                return A.TPointer(p, self.ident().id, n.id)
+            return A.TPointer(p, n.id)
         return self.simple_type()
 
     def simple_type(self) -> A.TypeExpr:
@@ -231,11 +279,25 @@ class Parser:
             return A.TSubrange(p, lo, self.simple_expr())
         if isinstance(lo, A.Name):
             return A.TName(p, lo.id)
+        if isinstance(lo, A.Field) and isinstance(lo.base, A.Name):
+            return A.TName(p, lo.name, lo.base.id)          # U.T
         raise self.fail("type expected", p)
 
     # --------------------------------------------------------------- routines
 
     def routine(self) -> A.Routine:
+        h = self.heading()
+        body: A.Block | None
+        if self.at_kw("forward"):
+            self.advance()
+            body = None
+        else:
+            body = self.block()
+        self.sym(";")
+        return A.Routine(h.pos, h.name, h.params, h.result, body)
+
+    def heading(self) -> A.Routine:
+        """heading ";" — a routine without a body."""
         is_fn = self.advance().value == "function"
         name = self.ident()
         params: list[A.Param] = []
@@ -251,14 +313,7 @@ class Parser:
             self.sym(":")
             result = self.type_ref()
         self.sym(";")
-        body: A.Block | None
-        if self.at_kw("forward"):
-            self.advance()
-            body = None
-        else:
-            body = self.block()
-        self.sym(";")
-        return A.Routine(name.pos, name, tuple(params), result, body)
+        return A.Routine(name.pos, name, tuple(params), result, None)
 
     def param_group(self) -> A.Param:
         p = self.tok.pos
@@ -274,7 +329,11 @@ class Parser:
         if self.at_kw("string"):
             self.advance()
             return A.TString(p, None)
-        return A.TName(p, self.ident().id)
+        n = self.ident()
+        if self.at_sym("."):                     # U.T
+            self.advance()
+            return A.TName(p, self.ident().id, n.id)
+        return A.TName(p, n.id)
 
     # ------------------------------------------------------------- statements
 
@@ -472,7 +531,8 @@ class Parser:
             p = self.tok.pos
             if self.at_sym("."):
                 self.advance()
-                e = A.Field(p, e, self.ident().id)
+                f = self.ident()
+                e = A.Field(p, e, f.id, f.text)
             elif self.at_sym("["):
                 rc = self.rcheck
                 self.advance()
@@ -509,3 +569,8 @@ def parse(text: str) -> A.Program:
     p = Parser(text)
     prog = p.program()
     return prog
+
+
+def parse_comp_unit(text: str, iface_only: bool = False) -> A.CompUnit:
+    """A program or a unit; of a unit, with ``iface_only``, the interface alone."""
+    return Parser(text).comp_unit(iface_only)

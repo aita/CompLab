@@ -1,0 +1,233 @@
+(* Copy propagation, dominator-based value numbering, dead-code elimination
+   and address folding (port of Sable/sable/opt/simple.py). *)
+
+open Sable_ir
+open Quad
+
+(* ------------------------------------------------------ copy propagation *)
+
+let bases_of_quad = function
+  | Load { base; _ } | Store { base; _ } -> [ base ]
+  | FrameAddr { base = Some b; _ } -> [ b ]
+  | _ -> []
+
+let copyprop (f : function_) : bool =
+  let changed = ref false in
+  let kept = Hashtbl.create 16 in
+  let rec loop () =
+    let alias : (temp, operand) Hashtbl.t = Hashtbl.create 64 in
+    List.iter
+      (fun b ->
+        List.iter
+          (fun p ->
+            let vals = List.sort_uniq compare (List.filter (fun a -> a <> Temp p.pdst) (List.map snd p.pargs)) in
+            match vals with [ v ] -> Hashtbl.replace alias p.pdst v | _ -> ())
+          b.phis;
+        List.iter
+          (function
+            | Copy { dst; src } when not (Hashtbl.mem kept dst) -> Hashtbl.replace alias dst src
+            | _ -> ())
+          b.body)
+      (blocks f);
+    if Hashtbl.length alias = 0 then !changed
+    else begin
+      changed := true;
+      let n_alias = Hashtbl.length alias in
+      let find o =
+        let rec go o n =
+          match o with
+          | Temp t when Hashtbl.mem alias t ->
+            if n + 1 > n_alias then failwith "cycle of copies";
+            go (Hashtbl.find alias t) (n + 1)
+          | _ -> o
+        in
+        go o 0
+      in
+      let rec find_base t =
+        match Hashtbl.find_opt alias t with Some (Temp n) -> find_base n | _ -> t
+      in
+      List.iter
+        (fun b ->
+          List.iter
+            (fun q ->
+              (match q with
+               | Load r -> r.base <- find_base r.base
+               | Store r -> r.base <- find_base r.base
+               | FrameAddr ({ base = Some x; _ } as r) -> r.base <- Some (find_base x)
+               | _ -> ());
+              List.iter (fun base -> if Hashtbl.mem alias base then Hashtbl.replace kept base ()) (bases_of_quad q))
+            b.body)
+        (blocks f);
+      List.iter
+        (fun b ->
+          let pinned =
+            List.filter_map
+              (fun p -> if Hashtbl.mem kept p.pdst then Some (Copy { dst = p.pdst; src = find (Temp p.pdst) }) else None)
+              b.phis
+          in
+          b.phis <- List.filter (fun p -> not (Hashtbl.mem alias p.pdst)) b.phis;
+          b.body <- pinned @ b.body;
+          b.body <-
+            List.filter
+              (function
+                | Copy { dst; _ } -> not (Hashtbl.mem alias dst && not (Hashtbl.mem kept dst))
+                | _ -> true)
+              b.body;
+          List.iter (fun p -> map_operands find (Phi p)) b.phis;
+          List.iter (map_operands find) b.body;
+          map_term_operands find b.term)
+        (blocks f);
+      loop ()
+    end
+  in
+  loop ()
+
+(* ------------------------------------------------------- value numbering *)
+
+let commutative = [ ADD; MUL; AND; OR; XOR; EQ; NE ]
+
+type kv = KT of temp | KI of int64
+
+type key =
+  | KBin of op * kv * kv
+  | KAddr of string
+  | KFrame of slot_id option * temp option
+  | KCheck of int * op * kv * kv
+
+let kv = function Imm v -> KI v | Temp t -> KT t
+
+(* Python compares repr(x) > repr(y): an int prints as digits, an immediate as ('imm', v). *)
+let repr = function KT t -> string_of_int t | KI v -> "('imm', " ^ Int64.to_string v ^ ")"
+
+let dvnt (f : function_) : bool =
+  let d = Dom.dominators f in
+  let changed = ref false in
+  let table : (key, temp) Hashtbl.t = Hashtbl.create 64 in
+  let checks : (key, unit) Hashtbl.t = Hashtbl.create 16 in
+  let key = function
+    | Bin { op; a; b; _ } ->
+      let x = kv a and y = kv b in
+      let x, y = if List.mem op commutative && repr x > repr y then (y, x) else (x, y) in
+      Some (KBin (op, x, y))
+    | Addr { sym; _ } -> Some (KAddr sym)
+    | FrameAddr { slot; base; _ } -> Some (KFrame (slot, base))
+    | _ -> None
+  in
+  let rec walk = function
+    | [] -> ()
+    | `Leave (added, added_checks) :: rest ->
+      List.iter (Hashtbl.remove table) added;
+      List.iter (Hashtbl.remove checks) added_checks;
+      walk rest
+    | `Enter b :: rest ->
+      let added = ref [] and added_checks = ref [] in
+      let blk = block f b in
+      blk.body <-
+        List.filter_map
+          (fun q ->
+            match key q with
+            | Some k -> (
+              let dst = List.hd (defs q) in
+              match Hashtbl.find_opt table k with
+              | Some t ->
+                changed := true;
+                Some (Copy { dst; src = Temp t })
+              | None ->
+                Hashtbl.replace table k dst;
+                added := k :: !added;
+                Some q)
+            | None -> (
+              match q with
+              | Check { code; rel; a; b } ->
+                let ck = KCheck (code, rel, kv a, kv b) in
+                if Hashtbl.mem checks ck then (changed := true; None)
+                else begin
+                  Hashtbl.replace checks ck ();
+                  added_checks := ck :: !added_checks;
+                  Some q
+                end
+              | _ -> Some q))
+          blk.body;
+      walk (List.map (fun c -> `Enter c) (Dom.children d b) @ (`Leave (!added, !added_checks) :: rest))
+  in
+  walk [ `Enter f.entry ];
+  !changed
+
+(* ------------------------------------------------------------------- DCE *)
+
+(** Pure, or a load: neither has an effect if its result is unused. *)
+let removable q = is_pure q || (match q with Load _ -> true | _ -> false)
+
+let dce (f : function_) : bool =
+  let defq : (temp, quad) Hashtbl.t = Hashtbl.create 64 in
+  List.iter
+    (fun b ->
+      List.iter (fun p -> Hashtbl.replace defq p.pdst (Phi p)) b.phis;
+      List.iter (fun q -> List.iter (fun t -> Hashtbl.replace defq t q) (defs q)) b.body)
+    (blocks f);
+  let live = Hashtbl.create 64 in
+  let work = ref [] in
+  let mark us = List.iter (fun t -> if not (Hashtbl.mem live t) then (Hashtbl.replace live t (); work := t :: !work)) us in
+  List.iter
+    (fun b ->
+      List.iter (fun q -> if not (removable q) then mark (uses q)) b.body;
+      mark (term_uses b.term))
+    (blocks f);
+  while !work <> [] do
+    match !work with
+    | [] -> ()
+    | t :: rest ->
+      work := rest;
+      Option.iter (fun q -> mark (uses q)) (Hashtbl.find_opt defq t)
+  done;
+  let changed = ref false in
+  List.iter
+    (fun b ->
+      let n = List.length b.phis + List.length b.body in
+      b.phis <- List.filter (fun p -> Hashtbl.mem live p.pdst) b.phis;
+      b.body <- List.filter (fun q -> (not (removable q)) || List.exists (Hashtbl.mem live) (defs q)) b.body;
+      (match b.term with
+       | Branch { then_; else_; _ } when then_ = else_ -> b.term <- Jump { target = then_ }
+       | _ -> ());
+      if n <> List.length b.phis + List.length b.body then changed := true)
+    (blocks f);
+  List.iter
+    (fun b ->
+      List.iter
+        (function Call ({ dst = Some d; _ } as r) when not (Hashtbl.mem live d) -> r.dst <- None | _ -> ())
+        b.body)
+    (blocks f);
+  !changed
+
+(* ------------------------------------------------------- address folding *)
+
+let addrfold (f : function_) : bool =
+  let sums = Hashtbl.create 16 in
+  List.iter
+    (fun b ->
+      List.iter
+        (function
+          | Bin { dst; op = ADD; a = Temp a; b = Imm v } -> Hashtbl.replace sums dst (a, v)
+          | Bin { dst; op = SUB; a = Temp a; b = Imm v } -> Hashtbl.replace sums dst (a, Int64.neg v)
+          | _ -> ())
+        b.body)
+    (blocks f);
+  let changed = ref false in
+  let fold base off set =
+    match Hashtbl.find_opt sums base with
+    | Some (nb, c) when Int64.compare (Int64.abs c) 0x100_0000_0000L < 0 (* min_int: abs is negative *)
+                        && Int64.compare c Int64.min_int <> 0 ->
+      let o = off + Int64.to_int c in
+      if -2048 <= o && o < 2048 then (set nb o; changed := true)
+    | _ -> ()
+  in
+  List.iter
+    (fun b ->
+      List.iter
+        (function
+          | Load r -> fold r.base r.off (fun nb o -> r.base <- nb; r.off <- o)
+          | Store r -> fold r.base r.off (fun nb o -> r.base <- nb; r.off <- o)
+          | _ -> ())
+        b.body)
+    (blocks f);
+  !changed

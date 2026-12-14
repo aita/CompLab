@@ -48,7 +48,8 @@ class Name:
 class Field:
     pos: Pos
     base: Expr
-    name: str
+    name: str           # lower case
+    text: str = ""      # as written (for a qualified name U.x, in messages)
 
 
 @node
@@ -200,6 +201,7 @@ type Stmt = Assign | CallStmt | Compound | If | Case | While | Repeat | For | Wi
 class TName:
     pos: Pos
     name: str
+    unit: str | None = None     # U.T: the unit's name, lower case
 
 
 @node
@@ -244,6 +246,7 @@ class TSet:
 class TPointer:
     pos: Pos
     target: str
+    unit: str | None = None     # ^U.T
 
 
 type TypeExpr = TName | TString | TEnum | TSubrange | TArray | TRecord | TSet | TPointer
@@ -315,3 +318,22 @@ class Program:
     name: str
     block: Block
     directives: dict[str, bool] = field(default_factory=dict)
+    uses: tuple[Name, ...] = ()
+
+
+@node
+class Unit:
+    """``unit U; interface ... implementation ... [begin ... end].``
+
+    ``iface`` holds the interface's declarations, its routines as headings
+    (``body`` None). ``impl`` is None when only the interface was parsed,
+    which is all a user of the unit needs (appendix B §1.4)."""
+    pos: Pos
+    name: Name
+    uses: tuple[Name, ...]          # the interface's uses clause
+    iface: tuple[Decl, ...]
+    impl: tuple[Decl, ...] | None
+    init: Compound | None           # the initialisation part, if any
+
+
+type CompUnit = Program | Unit

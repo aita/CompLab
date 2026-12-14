@@ -20,8 +20,9 @@ NOWHERE = Pos(0, 0)
 class CompileError(Exception):
     """One or more diagnostics. The front end collects; later stages raise one."""
 
-    def __init__(self, diags: list[tuple[Pos, str]]) -> None:
+    def __init__(self, diags: list[tuple[Pos, str]], path: str | None = None) -> None:
         self.diags = diags
+        self.path = path            # the file the positions are in, if not the one compiled
         super().__init__("\n".join(f"{p}: {m}" for p, m in diags))
 
 

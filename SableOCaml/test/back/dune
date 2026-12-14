@@ -1,0 +1,11 @@
+; The back end's own tests (owned by the IR/back-end agent).
+; backc: runs the OCaml back end on a Quad JSON file, for compare.sh.
+(executable
+ (name backc)
+ (modules backc)
+ (libraries sable_ir sable_back))
+
+(test
+ (name test_back)
+ (modules test_back gen)
+ (libraries sable_ir sable_back qcheck-core qcheck-core.runner))

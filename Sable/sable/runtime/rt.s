@@ -1,11 +1,12 @@
 # Sable run-time library, RV64IM, Linux system calls only (read, write, exit, brk).
+# The entry point _start is in crt0.s; this file is libsablert.so when linking dynamically.
 # Same calling convention as compiled code: arguments in a0.., result in a0;
 # t0..t6 and a0..a7 may be clobbered, s0..s11 are preserved.
 # sable/runtime.py is the same library in Python, for the interpreters.
 
     .text
-    .globl _start
-    # the routines compiled code calls (the rest are private to this file)
+    # the routines compiled code and crt0.s call (the rest are private to this file)
+    .globl __rt_init
     .globl __rt_halt
     .globl __rt_int_str
     .globl __rt_exit
@@ -40,7 +41,9 @@
     .globl __rt_set_diff
     .globl __rt_set_eq
     .globl __rt_set_le
-_start:
+# ------------------------------------------------------------------- start-up
+
+__rt_init:                      # called once by _start (crt0.s), before sable_main
     li a0, 0
     li a7, 214                  # brk(0): where the heap starts
     ecall
@@ -48,9 +51,7 @@ _start:
     sd a0, 0(t0)
     la t0, __rt_heap_end
     sd a0, 0(t0)
-    call sable_main
-    li a0, 0
-    j __rt_exit
+    ret
 
 # ---------------------------------------------------------------- termination
 

@@ -25,9 +25,9 @@ class K(Enum):
 
 
 KEYWORDS = frozenset("""
-and array begin case const div do downto else end for forward function if in
-mod nil not of or packed procedure program record repeat set shl shr string
-then to type until uses var while with xor
+and array begin case const div do downto else end for forward function if
+implementation in interface mod nil not of or packed procedure program record
+repeat set shl shr string then to type unit until uses var while with xor
 """.split())
 
 # Longest first, so that maximal munch is a plain scan of this list.

@@ -1,0 +1,1168 @@
+"""Random Sable programs that are well-typed and terminate, for differential testing.
+
+The generator builds a small model of a program (the classes below), and the
+model prints itself as Pascal. It never produces a program the compiler should
+reject, and every program it produces stops:
+
+* **Types.** Every expression is generated *for* a type: ``expr(INT)`` picks
+  among the forms whose result is an Integer and generates their operands for
+  the types those forms need. Variables and routines are taken from the scope
+  being generated, so every name is declared before it is used.
+* **Constants.** Sable folds constant expressions in the semantic analysis and
+  rejects a constant division by zero or a constant index out of range. The
+  model folds the same way (``Expr.const``) and the generator steers around
+  both: a constant divisor that would be 0 becomes 1, a constant index is
+  chosen in range.
+* **Termination.** ``while`` and ``repeat`` loops count with a counter that
+  nothing else assigns and stop after at most 4 rounds; ``for`` loops run over
+  a small range on a control variable that nothing else assigns (and that no
+  inner loop reuses). Every routine has a first parameter ``d``, the depth it
+  may still recurse: its body runs only when ``d > 0``, and every call inside a
+  routine passes ``d - 1``. The main program passes 0..2.
+* **No undefined behaviour.** Under ``{$R-}`` an index is always in range
+  (``lo + Abs(e mod n)``), var arguments have exactly the parameter's type (a
+  ``string`` var parameter given a shorter string would overflow it), and a
+  string is indexed only where its bytes past the length are known (a
+  variable, which starts zeroed, not a value parameter).
+
+Run-time errors are allowed and are part of the behaviour compared: a
+divisor that is 0 when the program runs gives error 200, and under ``{$R+}``
+an index out of range gives error 201.
+
+``Program.pascal(hoist=True)`` prints the same program with every literal in
+an expression replaced by a variable that the main program sets to it first:
+what the semantic analysis folds in one is computed at run time in the other.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from hypothesis import strategies as st
+
+MININT = -(1 << 63)
+MAXINT = (1 << 63) - 1
+
+
+def wrap(v: int) -> int:
+    v &= (1 << 64) - 1
+    return v - (1 << 64) if v >> 63 else v
+
+
+# ---------------------------------------------------------------------- types
+
+@dataclass(frozen=True, repr=False)
+class Ty:
+    kind: str                         # int byte bool char arr rec set str
+    name: str                         # how a declaration or a parameter names it
+    elem: "Ty | None" = None
+    lo: int = 0
+    hi: int = 0
+    fields: tuple[tuple[str, "Ty"], ...] = ()
+    maxlen: int = 0
+
+    def __repr__(self) -> str:
+        return self.name
+
+    @property
+    def intlike(self) -> bool:
+        return self.kind in ("int", "byte")
+
+    @property
+    def scalar(self) -> bool:
+        return self.kind in ("int", "byte", "bool", "char", "set")
+
+    def decl(self) -> str:
+        match self.kind:
+            case "arr":
+                assert self.elem is not None
+                return f"array[{self.lo}..{self.hi}] of {self.elem.name}"
+            case "rec":
+                return "record " + "; ".join(f"{n}: {t.name}" for n, t in self.fields) + " end"
+            case "set":
+                return "set of 0..63"
+            case "str":
+                return f"String[{self.maxlen}]"
+        return self.name
+
+
+INT = Ty("int", "Integer")
+BYTE = Ty("byte", "Byte")
+BOOL = Ty("bool", "Boolean")
+CHAR = Ty("char", "Char")
+SET = Ty("set", "TSet")
+STRING = Ty("str", "String", maxlen=255)      # the type of a concatenation or a Copy
+SCALARS = (INT, BOOL, CHAR, BYTE)
+
+
+# ---------------------------------------------------------------- expressions
+
+PREC = {"=": 0, "<>": 0, "<": 0, "<=": 0, ">": 0, ">=": 0, "in": 0,
+        "+": 1, "-": 1, "or": 1, "xor": 1,
+        "*": 2, "div": 2, "mod": 2, "and": 2, "shl": 2, "shr": 2}
+FACTOR = 3
+
+
+def char_lit(c: int) -> str:
+    if c == 39:
+        return "''''"
+    if 32 <= c < 127:
+        return f"'{chr(c)}'"
+    return f"#{c}"
+
+
+def str_lit(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+class Expr:
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        raise NotImplementedError
+
+    def const(self) -> int | str | None:
+        """The value the semantic analysis folds this to, or None."""
+        return None
+
+
+@dataclass
+class Lit(Expr):
+    ty: Ty
+    value: int                        # an Integer, a Boolean 0/1, or a character code
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        if p.hoist:
+            return p.hoisted(self), FACTOR
+        return self.text(), FACTOR
+
+    def text(self) -> str:
+        if self.ty.kind == "bool":
+            return "True" if self.value else "False"
+        if self.ty.kind == "char":
+            return char_lit(self.value)
+        if self.value == MININT:
+            return f"(-{MAXINT} - 1)"
+        return str(self.value) if self.value >= 0 else f"(-{-self.value})"
+
+    def const(self) -> int | str | None:
+        return chr(self.value) if self.ty.kind == "char" else self.value
+
+
+@dataclass
+class SLit(Expr):
+    value: str
+    ty: Ty = STRING
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return str_lit(self.value), FACTOR
+
+    def const(self) -> int | str | None:
+        return self.value
+
+
+@dataclass
+class Var(Expr):
+    name: str
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return self.name, FACTOR
+
+
+@dataclass
+class Idx(Expr):
+    base: Expr
+    index: Expr
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return f"{p.at(self.base, FACTOR)}[{p.at(self.index, 0)}]", FACTOR
+
+
+@dataclass
+class Fld(Expr):
+    base: Expr
+    name: str
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return f"{p.at(self.base, FACTOR)}.{self.name}", FACTOR
+
+
+@dataclass
+class Un(Expr):
+    op: str                           # "-" or "not"
+    x: Expr
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        if self.op == "not":
+            return f"not {p.at(self.x, FACTOR)}", FACTOR
+        # A unary minus may only begin a simple expression: give it its own parentheses.
+        return f"(-{p.at(self.x, 2)})", FACTOR
+
+    def const(self) -> int | str | None:
+        v = self.x.const()
+        if not isinstance(v, int) or isinstance(self.x, SLit):
+            return None
+        if self.op == "not":
+            return 1 - v if self.ty.kind == "bool" else ~v
+        return wrap(-v)
+
+
+def fold(op: str, a: int, b: int) -> int | None:
+    match op:
+        case "+":
+            return wrap(a + b)
+        case "-":
+            return wrap(a - b)
+        case "*":
+            return wrap(a * b)
+        case "div":
+            if b == 0:
+                return None
+            q = abs(a) // abs(b)
+            return wrap(q if (a < 0) == (b < 0) else -q)
+        case "mod":
+            if b == 0:
+                return None
+            r = abs(a) % abs(b)
+            return wrap(r if a >= 0 else -r)
+        case "and":
+            return a & b
+        case "or":
+            return a | b
+        case "xor":
+            return a ^ b
+        case "shl":
+            return wrap(a << (b & 63))
+        case "shr":
+            return wrap((a & ((1 << 64) - 1)) >> (b & 63))
+        case "=":
+            return int(a == b)
+        case "<>":
+            return int(a != b)
+        case "<":
+            return int(a < b)
+        case "<=":
+            return int(a <= b)
+        case ">":
+            return int(a > b)
+        case ">=":
+            return int(a >= b)
+    return None
+
+
+def ordinal(v: int | str) -> int:
+    return ord(v) if isinstance(v, str) else v
+
+
+@dataclass
+class Bin(Expr):
+    op: str
+    l: Expr
+    r: Expr
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        k = PREC[self.op]
+        if k == 0:                    # relations do not associate
+            return f"{p.at(self.l, 1)} {self.op} {p.at(self.r, 1)}", 0
+        return f"{p.at(self.l, k)} {self.op} {p.at(self.r, k + 1)}", k
+
+    def const(self) -> int | str | None:
+        if self.op == "in" or self.l.ty.kind in ("set", "str") or self.r.ty.kind in ("set", "str"):
+            if self.op == "+" and self.ty.kind == "str":
+                a, b = self.l.const(), self.r.const()
+                if isinstance(a, str) and isinstance(b, str):
+                    return a + b
+            return None
+        a, b = self.l.const(), self.r.const()
+        if a is None or b is None:
+            return None
+        return fold(self.op, ordinal(a), ordinal(b))
+
+
+# builtins the semantic analysis folds when the argument is constant
+def _fold_builtin(name: str, args: list[Expr]) -> int | str | None:
+    if name not in ("Ord", "Chr", "Succ", "Pred", "Abs", "Sqr", "Odd", "UpCase", "Length"):
+        return None
+    v = args[0].const()
+    if v is None:
+        return None
+    match name:
+        case "Ord":
+            return ordinal(v)
+        case "Chr":
+            assert isinstance(v, int)
+            return chr(v & 255)
+        case "Succ" | "Pred":
+            nv = ordinal(v) + (1 if name == "Succ" else -1)
+            return chr(nv) if isinstance(v, str) and 0 <= nv <= 255 else nv
+        case "Abs":
+            assert isinstance(v, int)
+            return wrap(abs(v))
+        case "Sqr":
+            assert isinstance(v, int)
+            return wrap(v * v)
+        case "Odd":
+            assert isinstance(v, int)
+            return v & 1
+        case "UpCase":
+            assert isinstance(v, str)
+            return v.upper() if "a" <= v <= "z" else v
+        case "Length":
+            return len(v) if isinstance(v, str) else None
+    return None
+
+
+@dataclass
+class Call(Expr):
+    name: str
+    args: list[Expr]
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        if not self.args:
+            return self.name, FACTOR
+        return f"{self.name}({', '.join(p.at(a, 0) for a in self.args)})", FACTOR
+
+    def const(self) -> int | str | None:
+        return _fold_builtin(self.name, self.args)
+
+
+@dataclass
+class SetC(Expr):
+    elems: list[tuple[Expr, Expr | None]]
+    ty: Ty = SET
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return "[" + ", ".join(p.at(a, 0) + ("" if b is None else ".." + p.at(b, 0))
+                               for a, b in self.elems) + "]", FACTOR
+
+
+# ----------------------------------------------------------------- statements
+
+class Stmt:
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        raise NotImplementedError
+
+
+def block_lines(stmts: list[Stmt], p: "Printer", ind: str) -> list[str]:
+    """``begin s; s; ... end``, one statement per line."""
+    out = [ind + "begin"]
+    body: list[list[str]] = [s.lines(p, ind + "  ") for s in stmts]
+    for k, ls in enumerate(body):
+        if k < len(body) - 1:
+            ls = ls[:-1] + [ls[-1] + ";"]
+        out += ls
+    out.append(ind + "end")
+    return out
+
+
+@dataclass
+class Assign(Stmt):
+    target: Expr
+    value: Expr
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        return [f"{ind}{p.at(self.target, FACTOR)} := {p.at(self.value, 0)}"]
+
+
+@dataclass
+class Raw(Stmt):
+    text: str
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        return [ind + self.text]
+
+
+@dataclass
+class CallS(Stmt):
+    call: Call
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        return [ind + p.at(self.call, 0)]
+
+
+@dataclass
+class Write(Stmt):
+    args: list[tuple[Expr, int | None]]
+    ln: bool
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        name = "WriteLn" if self.ln else "Write"
+        if not self.args:
+            return [ind + name]
+        return [ind + name + "(" + ", ".join(p.at(e, 0) + ("" if w is None else f":{w}")
+                                             for e, w in self.args) + ")"]
+
+
+@dataclass
+class Block(Stmt):
+    stmts: list[Stmt]
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        return block_lines(self.stmts, p, ind)
+
+
+@dataclass
+class If(Stmt):
+    cond: Expr
+    then: list[Stmt]
+    else_: list[Stmt] | None
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        out = [f"{ind}if {p.at(self.cond, 0)} then"] + block_lines(self.then, p, ind + "  ")
+        if self.else_ is not None:
+            out += [ind + "else"] + block_lines(self.else_, p, ind + "  ")
+        return out
+
+
+@dataclass
+class While(Stmt):
+    counter: str
+    bound: int
+    cond: Expr
+    body: list[Stmt]
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        c = self.counter
+        return ([f"{ind}{c} := 0;",
+                 f"{ind}while ({c} < {self.bound}) and {p.at(self.cond, FACTOR)} do"]
+                + block_lines([Raw(f"{c} := {c} + 1"), *self.body], p, ind + "  "))
+
+
+@dataclass
+class Repeat(Stmt):
+    counter: str
+    bound: int
+    cond: Expr
+    body: list[Stmt]
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        c = self.counter
+        out = [f"{ind}{c} := 0;", f"{ind}repeat", f"{ind}  {c} := {c} + 1;"]
+        out += block_lines(self.body, p, ind + "  ")
+        out.append(f"{ind}until ({c} >= {self.bound}) or {p.at(self.cond, FACTOR)}")
+        return out
+
+
+@dataclass
+class For(Stmt):
+    var: str
+    lo: Expr
+    hi: Expr
+    down: bool
+    body: list[Stmt]
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        to = "downto" if self.down else "to"
+        return ([f"{ind}for {self.var} := {p.at(self.lo, 0)} {to} {p.at(self.hi, 0)} do"]
+                + block_lines(self.body, p, ind + "  "))
+
+
+@dataclass
+class Case(Stmt):
+    sel: Expr
+    arms: list[tuple[list[tuple[int, int | None]], list[Stmt]]]
+    else_: list[Stmt] | None
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        def lab(v: int) -> str:
+            if self.sel.ty.kind == "char":
+                return char_lit(v)
+            return Lit(INT, v).text()
+        out = [f"{ind}case {p.at(self.sel, 0)} of"]
+        for labels, body in self.arms:
+            ls = ", ".join(lab(a) + ("" if b is None else ".." + lab(b)) for a, b in labels)
+            out += [f"{ind}  {ls}:"] + block_lines(body, p, ind + "    ")
+            out[-1] += ";"
+        if self.else_ is not None:
+            out += [f"{ind}  else"] + block_lines(self.else_, p, ind + "    ")
+        out.append(ind + "end")
+        return out
+
+
+@dataclass
+class With(Stmt):
+    record: Expr
+    body: list[Stmt]
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        return [f"{ind}with {p.at(self.record, FACTOR)} do"] + block_lines(self.body, p, ind + "  ")
+
+
+# --------------------------------------------------------------- declarations
+
+@dataclass
+class Param:
+    mode: str                         # "", "var", "const"
+    name: str
+    ty: Ty
+
+
+@dataclass
+class Routine:
+    name: str
+    params: list[Param]
+    result: Ty | None
+    locals: list[tuple[str, Ty]] = field(default_factory=list)
+    nested: list["Routine"] = field(default_factory=list)
+    body: list[Stmt] = field(default_factory=list)
+
+    def lines(self, p: "Printer", ind: str) -> list[str]:
+        kw = "function" if self.result is not None else "procedure"
+        ps = "; ".join(f"{(m.mode + ' ') if m.mode else ''}{m.name}: {m.ty.name}" for m in self.params)
+        head = f"{ind}{kw} {self.name}({ps})" + (f": {self.result.name}" if self.result else "") + ";"
+        out = [head]
+        if self.locals:
+            out.append(ind + "var " + " ".join(f"{n}: {t.name};" for n, t in self.locals))
+        for r in self.nested:
+            out += r.lines(p, ind + "  ")
+        out += block_lines([If(Bin(">", Var("d", INT), Lit(INT, 0), BOOL), self.body, None)], p, ind)
+        out[-1] += ";"
+        return out
+
+
+@dataclass
+class Program:
+    rcheck: bool
+    types: list[Ty]
+    globals: list[tuple[str, Ty]]
+    routines: list[Routine]
+    body: list[Stmt]
+
+    def __repr__(self) -> str:
+        return "\n" + self.pascal()
+
+    def _repr_pretty_(self, p: Any, cycle: bool) -> None:
+        # what Hypothesis prints for a falsifying example: the program itself
+        p.text(repr(self))
+
+    def pascal(self, hoist: bool = False) -> str:
+        p = Printer(hoist)
+        # The routines and the body first: printing them collects the hoisted literals.
+        routines = [ln for r in self.routines for ln in r.lines(p, "")]
+        body = block_lines(self.body, p, "")
+        out = ["program Gen;", "{$R+}" if self.rcheck else "{$R-}"]
+        if self.types:
+            out.append("type")
+            out += [f"  {t.name} = {t.decl()};" for t in self.types]
+        gl = self.globals + [(n, lit.ty) for n, lit in p.hoisted_vars]
+        if gl:
+            out.append("var")
+            out += [f"  {n}: {t.name};" for n, t in gl]
+        out += routines
+        if p.hoisted_vars:
+            body = ["begin"] + [f"  {n} := {lit.text()};" for n, lit in p.hoisted_vars] + body[1:]
+        return "\n".join(out + body) + ".\n"
+
+
+class Printer:
+    def __init__(self, hoist: bool) -> None:
+        self.hoist = hoist
+        self.hoisted_vars: list[tuple[str, Lit]] = []
+        self.names: dict[tuple[str, int], str] = {}
+
+    def at(self, e: Expr, level: int) -> str:
+        """``e`` printed where an expression of precedence ``level`` is wanted."""
+        s, k = e.show(self)
+        return s if k >= level else f"({s})"
+
+    def hoisted(self, lit: Lit) -> str:
+        key = (lit.ty.kind, lit.value)
+        if key not in self.names:
+            self.names[key] = f"k{len(self.names) + 1}"
+            self.hoisted_vars.append((self.names[key], lit))
+        return self.names[key]
+
+
+# ----------------------------------------------------------------- generation
+
+@dataclass
+class VarInfo:
+    name: str
+    ty: Ty
+    assignable: bool
+    zeroed: bool = True               # bytes past a string's length are known (not a value parameter)
+
+
+@dataclass
+class Frame:
+    routine: Routine | None
+    vars: list[VarInfo] = field(default_factory=list)
+    routines: list[Routine] = field(default_factory=list)
+    active_for: set[str] = field(default_factory=set)
+    for_vars: list[str] = field(default_factory=list)
+    loops: int = 0
+
+
+INTERESTING = [0, 1, -1, 2, 7, 63, 64, 255, 256, -256, 1 << 31, -(1 << 31), (1 << 31) - 1,
+               1 << 32, MAXINT, MININT, MAXINT - 1, MININT + 1, 1 << 62, 10 ** 18]
+
+
+class Gen:
+    """One program, drawn piece by piece from ``draw``."""
+
+    def __init__(self, draw: Callable[[st.SearchStrategy[Any]], Any], max_routines: int = 4) -> None:
+        self.draw = draw
+        self.n = 0
+        self.types: list[Ty] = [SET]
+        self.frames: list[Frame] = []
+        self.rcheck = False
+        self.max_routines = max_routines
+        self.routine_count = 0
+
+    # ---------------------------------------------------------------- helpers
+
+    def int_(self, lo: int, hi: int) -> int:
+        v: int = self.draw(st.integers(lo, hi))
+        return v
+
+    def chance(self, percent: int) -> bool:
+        """True with about this probability; shrinks to False."""
+        return self.int_(0, 99) >= 100 - percent
+
+    def pick[T](self, xs: list[T]) -> T:
+        return xs[self.int_(0, len(xs) - 1)]
+
+    def fresh(self, prefix: str) -> str:
+        self.n += 1
+        return f"{prefix}{self.n}"
+
+    @property
+    def frame(self) -> Frame:
+        return self.frames[-1]
+
+    def visible_vars(self) -> list[VarInfo]:
+        return [v for f in self.frames for v in f.vars]
+
+    def visible_routines(self) -> list[Routine]:
+        out: list[Routine] = []
+        for f in self.frames:
+            if f.routine is not None:
+                out.append(f.routine)         # a routine is visible in itself (recursion)
+            out += f.routines
+        return out
+
+    def new_local(self, ty: Ty, prefix: str = "v") -> str:
+        name = self.fresh(prefix)
+        r = self.frame.routine
+        if r is None:
+            self.globals.append((name, ty))
+        else:
+            r.locals.append((name, ty))
+        return name
+
+    # ------------------------------------------------------------------ types
+
+    def gen_types(self) -> None:
+        for _ in range(self.int_(0, 3)):
+            k = self.int_(0, 3)
+            if k == 0 or k == 1:
+                elem = self.pick([INT, CHAR, BOOL, BYTE] + [t for t in self.types if t.kind in ("rec", "arr")])
+                lo = self.int_(-3, 3)
+                n = self.int_(1, 6)
+                self.types.append(Ty("arr", self.fresh("TA"), elem=elem, lo=lo, hi=lo + n - 1))
+            elif k == 2:
+                fs = tuple((self.fresh("f"), self.pick([INT, CHAR, BOOL, BYTE])) for _ in range(self.int_(1, 3)))
+                self.types.append(Ty("rec", self.fresh("TR"), fields=fs))
+            else:
+                self.types.append(Ty("str", self.fresh("TS"), maxlen=self.int_(1, 12)))
+
+    def any_type(self) -> Ty:
+        return self.pick(list(SCALARS) + self.types)
+
+    # ------------------------------------------------------------ expressions
+
+    def lit(self, ty: Ty) -> Lit:
+        if ty.kind == "bool":
+            return Lit(BOOL, self.int_(0, 1))
+        if ty.kind == "char":
+            if self.chance(85):
+                return Lit(CHAR, self.int_(97, 122) if self.chance(50) else self.int_(32, 126))
+            return Lit(CHAR, self.int_(0, 255))
+        if ty.kind == "byte":
+            return Lit(INT, self.int_(0, 255))
+        k = self.int_(0, 9)
+        if k <= 5:
+            return Lit(INT, self.int_(-10, 10) if k < 5 else self.int_(-1000, 1000))
+        if k <= 8:
+            return Lit(INT, self.pick(INTERESTING))
+        return Lit(INT, self.int_(MININT, MAXINT))
+
+    def designators(self, ty: Ty, assignable: bool, index_strings: bool = True) -> list[tuple[VarInfo, list[Any]]]:
+        """Paths from a visible variable to a place of type ``ty``."""
+        out: list[tuple[VarInfo, list[Any]]] = []
+
+        def walk(v: VarInfo, t: Ty, path: list[Any], depth: int) -> None:
+            if t == ty or (not assignable and ((ty.kind == "int" and t.kind == "byte")
+                                               or (ty is STRING and t.kind == "str"))):
+                out.append((v, path))
+            if depth >= 3:
+                return
+            if t.kind == "arr":
+                assert t.elem is not None
+                walk(v, t.elem, path + [("idx", t)], depth + 1)
+            elif t.kind == "rec":
+                for n, ft in t.fields:
+                    walk(v, ft, path + [("fld", n, ft)], depth + 1)
+            elif t.kind == "str" and ty.kind == "char" and index_strings and v.zeroed:
+                walk(v, CHAR, path + [("sidx", t)], depth + 1)
+
+        for v in self.visible_vars():
+            if assignable and not v.assignable:
+                continue
+            walk(v, v.ty, [], 0)
+        return out
+
+    def index(self, lo: int, hi: int, d: int, may_fail: bool) -> Expr:
+        n = hi - lo + 1
+        k = self.int_(0, 9)
+        if k <= 3:
+            return Lit(INT, self.int_(lo, hi))
+        e = self.expr(INT, d)
+        if k == 9 and may_fail and self.rcheck and e.const() is None:
+            return e                              # may be out of range: error 201
+        if e.const() is not None:
+            return Lit(INT, self.int_(lo, hi))
+        inner = Call("Abs", [Bin("mod", e, Lit(INT, n), INT)], INT)
+        return Bin("+", Lit(INT, lo), inner, INT) if lo else inner
+
+    def build_path(self, v: VarInfo, path: list[Any], d: int, target: bool) -> Expr:
+        e: Expr = Var(v.name, v.ty)
+        for step in path:
+            if step[0] == "idx":
+                t: Ty = step[1]
+                assert t.elem is not None
+                e = Idx(e, self.index(t.lo, t.hi, d, True), t.elem)
+            elif step[0] == "sidx":
+                t = step[1]
+                # a string's element 0 is its length: never write it
+                e = Idx(e, self.index(1, t.maxlen, d, not target), CHAR)
+            else:
+                e = Fld(e, step[1], step[2])
+        return e
+
+    def place(self, ty: Ty, d: int, assignable: bool, need_exact: bool = False) -> Expr | None:
+        cands = self.designators(ty, assignable)
+        if need_exact:
+            cands = [(v, p) for v, p in cands if not p or p[-1][0] != "sidx"]
+        if not cands:
+            return None
+        v, path = self.pick(cands)
+        e = self.build_path(v, path, d - 1, assignable)
+        return e
+
+    def call_user(self, d: int, result: Ty | None) -> Call | None:
+        rs = [r for r in self.visible_routines() if (r.result == result if result is not None else True)]
+        if not rs:
+            return None
+        r = self.pick(rs)
+        args: list[Expr] = []
+        for prm in r.params:
+            if prm.name == "d":
+                args.append(self.fuel())
+            elif prm.mode == "var":
+                e = self.place(prm.ty, d, assignable=True, need_exact=True)
+                if e is None:
+                    return None
+                args.append(e)
+            elif prm.ty.kind in ("arr", "rec"):
+                e = self.place(prm.ty, d, assignable=False)
+                if e is None:
+                    return None
+                args.append(e)
+            else:
+                args.append(self.expr(prm.ty, d - 1))
+        return Call(r.name, args, r.result or INT)
+
+    def fuel(self) -> Expr:
+        if self.frame.routine is None:
+            return Lit(INT, self.int_(0, 2))
+        return Bin("-", Var("d", INT), Lit(INT, 1), INT)
+
+    def expr(self, ty: Ty, d: int) -> Expr:
+        """An expression of type ``ty`` with at most ``d`` levels of operators."""
+        if ty.kind == "byte":
+            ty = INT
+        k = self.int_(0, 9) if d > 0 else self.int_(0, 2)
+        if k <= 1 or ty.kind in ("arr", "rec"):
+            e = self.place(ty, d, assignable=False)
+            if e is not None:
+                return e
+            if ty.kind in ("arr", "rec"):
+                raise AssertionError("aggregate without a variable")
+            if ty.kind == "set":
+                return SetC([(self.elem(0), None)])
+            if ty.kind == "str":
+                return SLit(self.str_value())
+            return self.lit(ty)
+        if k == 2 or d <= 0:
+            if ty.kind == "set":
+                return SetC([(self.elem(d), None)])
+            if ty.kind == "str":
+                return SLit(self.str_value())
+            return self.lit(ty)
+        match ty.kind:
+            case "int":
+                return self.int_expr(d)
+            case "bool":
+                return self.bool_expr(d)
+            case "char":
+                return self.char_expr(d)
+            case "set":
+                return self.set_expr(d)
+            case "str":
+                return self.str_expr(d)
+        raise AssertionError(ty)
+
+    def nonzero(self, e: Expr) -> Expr:
+        v = e.const()
+        if isinstance(v, int) and v == 0:
+            return Lit(INT, 1 + self.int_(0, 5))
+        return e
+
+    def int_expr(self, d: int) -> Expr:
+        k = self.int_(0, 13)
+        if k <= 3:
+            op = self.pick(["+", "-", "*", "and", "or", "xor"])
+            return Bin(op, self.expr(INT, d - 1), self.expr(INT, d - 1), INT)
+        if k == 4:
+            op = self.pick(["div", "mod"])
+            r = self.expr(INT, d - 1)
+            if self.chance(50):
+                r = Bin("or", r, Lit(INT, 1), INT)           # never 0
+            return Bin(op, self.expr(INT, d - 1), self.nonzero(r), INT)
+        if k == 5:
+            return Bin(self.pick(["shl", "shr"]), self.expr(INT, d - 1), self.expr(INT, d - 1), INT)
+        if k == 6:
+            return Un(self.pick(["-", "not"]), self.expr(INT, d - 1), INT)
+        if k == 7:
+            return Call("Ord", [self.expr(self.pick([CHAR, BOOL]), d - 1)], INT)
+        if k == 8:
+            return Call(self.pick(["Abs", "Sqr", "Succ", "Pred"]), [self.expr(INT, d - 1)], INT)
+        if k == 9:
+            s = self.str_operand(d - 1)
+            return Call("Length", [s], INT)
+        if k == 10:
+            return Call("Pos", [self.str_operand(d - 1), self.str_operand(d - 1)], INT)
+        c = self.call_user(d, INT)
+        return c if c is not None else self.lit(INT)
+
+    def bool_expr(self, d: int) -> Expr:
+        k = self.int_(0, 11)
+        if k <= 3:
+            t = self.pick([INT, INT, CHAR, BOOL])
+            op = self.pick(["=", "<>", "<", "<=", ">", ">="])
+            return Bin(op, self.expr(t, d - 1), self.expr(t, d - 1), BOOL)
+        if k <= 5:
+            return Bin(self.pick(["and", "or", "xor"]), self.expr(BOOL, d - 1), self.expr(BOOL, d - 1), BOOL)
+        if k == 6:
+            return Un("not", self.expr(BOOL, d - 1), BOOL)
+        if k == 7:
+            return Call("Odd", [self.expr(INT, d - 1)], BOOL)
+        if k == 8:
+            x = self.expr(INT, d - 1) if self.chance(30) else self.elem(d - 1)
+            return Bin("in", x, self.expr(SET, d - 1), BOOL)
+        if k == 9:
+            op = self.pick(["=", "<>", "<=", ">="])
+            return Bin(op, self.expr(SET, d - 1), self.expr(SET, d - 1), BOOL)
+        if k == 10:
+            op = self.pick(["=", "<>", "<", "<=", ">", ">="])
+            return Bin(op, self.str_operand(d - 1), self.str_operand(d - 1), BOOL)
+        c = self.call_user(d, BOOL)
+        return c if c is not None else self.lit(BOOL)
+
+    def char_expr(self, d: int) -> Expr:
+        k = self.int_(0, 5)
+        if k <= 1:
+            # printable, mostly: 32 + (e and 63)
+            return Call("Chr", [Bin("+", Lit(INT, 32), Bin("and", self.expr(INT, d - 1), Lit(INT, 63), INT), INT)], CHAR)
+        if k == 2:
+            return Call("UpCase", [self.expr(CHAR, d - 1)], CHAR)
+        if k == 3:
+            return Call("Chr", [self.expr(INT, d - 1)], CHAR)
+        if k == 4:
+            return Call(self.pick(["Succ", "Pred"]), [self.expr(CHAR, d - 1)], CHAR)
+        c = self.call_user(d, CHAR)
+        return c if c is not None else self.lit(CHAR)
+
+    def elem(self, d: int) -> Expr:
+        """A set element in 0..63."""
+        e = self.expr(INT, d)
+        v = e.const()
+        if isinstance(v, int):
+            return Lit(INT, v & 63)
+        return Bin("and", e, Lit(INT, 63), INT)
+
+    def set_expr(self, d: int) -> Expr:
+        if self.chance(50):
+            elems: list[tuple[Expr, Expr | None]] = []
+            # never [] (bug 1 of doc/16-props.md: '[] = []' crashed the compiler)
+            for _ in range(self.int_(1, 3)):
+                elems.append((self.elem(d - 1), self.elem(d - 1) if self.chance(30) else None))
+            return SetC(elems)
+        return Bin(self.pick(["+", "-", "*"]), self.expr(SET, d - 1), self.expr(SET, d - 1), SET)
+
+    def str_value(self) -> str:
+        n = self.int_(0, 6)
+        if n == 1:
+            n = 2                            # a one-character literal is a Char
+        return "".join(chr(self.int_(97, 101)) for _ in range(n))
+
+    def str_operand(self, d: int) -> Expr:
+        """Something string-ish: a string, or a Char."""
+        if self.chance(20):
+            return self.expr(CHAR, d)
+        return self.expr(STRING, d)
+
+    def str_expr(self, d: int) -> Expr:
+        k = self.int_(0, 2)
+        if k == 0:
+            # Char + Char is not a string (only a literal or a String operand makes '+' a concatenation)
+            a = self.str_operand(d - 1)
+            b = self.str_operand(d - 1) if a.ty.kind == "str" else self.expr(STRING, d - 1)
+            return Bin("+", a, b, STRING)
+        if k == 1:
+            return Call("Copy", [self.str_operand(d - 1), self.expr(INT, d - 1), self.expr(INT, d - 1)], STRING)
+        s = self.place(STRING, d, False)
+        return s if s is not None else SLit(self.str_value())
+
+    def designators_str(self) -> list[VarInfo]:
+        return [v for v in self.visible_vars() if v.ty.kind == "str"]
+
+    # ------------------------------------------------------------- statements
+
+    def stmts(self, d: int, lo: int = 1, hi: int = 4) -> list[Stmt]:
+        return [self.stmt(d) for _ in range(self.int_(lo, hi))]
+
+    def stmt(self, d: int) -> Stmt:
+        k = self.int_(0, 19) if d > 0 else self.int_(0, 7)
+        if k <= 3:
+            return self.assign(d)
+        if k <= 6:
+            return self.write()
+        if k == 7:
+            c = self.call_user(2, None)
+            if c is not None:
+                return CallS(c)
+            return self.assign(d)
+        if k <= 9:
+            then = self.stmts(d - 1)
+            return If(self.expr(BOOL, 2), then, self.stmts(d - 1) if self.chance(50) else None)
+        if k == 10:
+            return self.loop(d, "while")
+        if k == 11:
+            return self.loop(d, "repeat")
+        if k <= 13:
+            return self.for_(d)
+        if k == 14:
+            return self.case(d)
+        if k == 15:
+            return self.incdec()
+        if k == 16:
+            if self.frame.loops > 0:
+                return If(self.expr(BOOL, 1), [Raw(self.pick(["Break", "Continue"]))], None)
+            return self.assign(d)
+        if k == 17:
+            if self.chance(20):
+                if self.chance(30):
+                    return If(self.expr(BOOL, 1), [Raw(f"Halt({self.int_(0, 3)})")], None)
+                return If(self.expr(BOOL, 1), [Raw("Exit")], None)
+            return self.write()
+        if k == 18:
+            return self.with_(d)
+        return self.aggregate_assign()
+
+    def assign(self, d: int) -> Stmt:
+        ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET] + [t for t in self.types if t.kind == "str"])
+        tgt = self.place(ty, 2, assignable=True)
+        r = self.frame.routine
+        if r is not None and r.result is not None and self.chance(25):
+            return Assign(Var(r.name, r.result), self.expr(r.result, 3))
+        if tgt is None:
+            return self.write()
+        v = self.expr(ty, 3)
+        if ty.kind == "byte" and self.chance(50):
+            v = Bin("and", v, Lit(INT, 255), INT)
+        return Assign(tgt, v)
+
+    def aggregate_assign(self) -> Stmt:
+        aggs = [v for v in self.visible_vars() if v.ty.kind in ("arr", "rec")]
+        if not aggs:
+            return self.write()
+        v = self.pick(aggs)
+        tgt = self.place(v.ty, 2, assignable=True)
+        if tgt is None:
+            return self.write()
+        return Assign(tgt, self.expr(v.ty, 2))
+
+    def write(self) -> Stmt:
+        args: list[tuple[Expr, int | None]] = []
+        for _ in range(self.int_(0, 3)):
+            t = self.pick([INT, INT, BOOL, CHAR, STRING])
+            e = self.expr(t, 3) if t.kind != "str" else self.str_operand(2)
+            args.append((e, self.int_(0, 12) if self.chance(20) else None))
+            if self.chance(70):
+                args.append((Lit(CHAR, 32), None))
+        return Write(args, self.chance(80))
+
+    def incdec(self) -> Stmt:
+        tgt = self.place(self.pick([INT, BYTE, CHAR]), 2, assignable=True)
+        if tgt is None:
+            return self.write()
+        name = self.pick(["Inc", "Dec"])
+        if self.chance(50):
+            return CallS(Call(name, [tgt], INT))
+        return CallS(Call(name, [tgt, self.expr(INT, 1)], INT))
+
+    def loop(self, d: int, kind: str) -> Stmt:
+        c = self.new_local(INT, "c")
+        bound = self.int_(1, 4)
+        self.frame.loops += 1
+        body = self.stmts(d - 1, 1, 3)
+        self.frame.loops -= 1
+        cond = self.expr(BOOL, 2)
+        self.frame.vars.append(VarInfo(c, INT, assignable=False))
+        if kind == "while":
+            return While(c, bound, cond, body)
+        return Repeat(c, bound, cond, body)
+
+    def small(self) -> Expr:
+        """A small bound: a literal, or an expression mod 4."""
+        if self.chance(60):
+            return Lit(INT, self.int_(-2, 4))
+        e = self.expr(INT, 2)
+        if e.const() is not None:
+            return Lit(INT, self.int_(-2, 4))
+        return Bin("mod", e, Lit(INT, 4), INT)
+
+    def for_(self, d: int) -> Stmt:
+        fr = self.frame
+        free = [v for v in fr.for_vars if v not in fr.active_for]
+        if free and self.chance(70):
+            var = self.pick(free)
+        else:
+            var = self.new_local(INT, "i")
+            fr.for_vars.append(var)
+            fr.vars.append(VarInfo(var, INT, assignable=False))
+        lo, hi = self.small(), self.small()
+        down = self.chance(30)
+        if down:
+            lo, hi = hi, lo
+        fr.active_for.add(var)
+        fr.loops += 1
+        body = self.stmts(d - 1, 1, 3)
+        fr.loops -= 1
+        fr.active_for.discard(var)
+        return For(var, lo, hi, down, body)
+
+    def case(self, d: int) -> Stmt:
+        is_char = self.chance(25)
+        pool = list(range(97, 105)) if is_char else list(range(-3, 9))
+        arms: list[tuple[list[tuple[int, int | None]], list[Stmt]]] = []
+        used: set[int] = set()
+        for _ in range(self.int_(1, 4)):
+            labels: list[tuple[int, int | None]] = []
+            for _ in range(self.int_(1, 2)):
+                free = [v for v in pool if v not in used]
+                if not free:
+                    break
+                a = self.pick(free)
+                b = a
+                while self.chance(30) and b + 1 in pool and b + 1 not in used:
+                    b += 1
+                used |= set(range(a, b + 1))
+                labels.append((a, None if a == b else b))
+            if labels:
+                arms.append((labels, self.stmts(d - 1, 1, 2)))
+        if is_char:
+            sel = self.expr(CHAR, 2)
+        else:
+            e = self.expr(INT, 2)
+            sel = e if self.chance(30) else Bin("mod", e, Lit(INT, 9), INT)
+            if isinstance(sel.const(), int):
+                sel = Lit(INT, self.int_(-3, 9))
+        else_ = self.stmts(d - 1, 1, 2) if self.chance(50) else None
+        return Case(sel, arms, else_)
+
+    def with_(self, d: int) -> Stmt:
+        recs = [v for v in self.visible_vars() if v.ty.kind == "rec"]
+        if not recs:
+            return self.write()
+        v = self.pick(recs)
+        fr = self.frame
+        added = [VarInfo(n, t, v.assignable) for n, t in v.ty.fields]
+        fr.vars += added
+        body = self.stmts(d - 1, 1, 3)
+        del fr.vars[len(fr.vars) - len(added):]
+        return With(Var(v.name, v.ty), body)
+
+    # --------------------------------------------------------------- routines
+
+    def routine(self, depth: int) -> Routine:
+        self.routine_count += 1
+        is_fn = self.chance(50)
+        result = self.pick([INT, INT, BOOL, CHAR]) if is_fn else None
+        params = [Param("", "d", INT)]
+        for _ in range(self.int_(0, 3)):
+            mode = self.pick(["", "", "var", "const"])
+            ty = self.any_type()
+            if ty.kind == "str" and mode == "":
+                mode = "const"            # a value string parameter's tail is not known
+            params.append(Param(mode, self.fresh("p"), ty))
+        r = Routine(self.fresh("F" if is_fn else "P"), params, result)
+        fr = Frame(r)
+        for p in params:
+            fr.vars.append(VarInfo(p.name, p.ty, assignable=p.mode != "const" and p.name != "d"))
+        self.frames.append(fr)
+        for _ in range(self.int_(0, 2)):
+            t = self.any_type()
+            r.locals.append((n := self.fresh("l"), t))
+            fr.vars.append(VarInfo(n, t, True))
+        if depth < 1 and self.routine_count < self.max_routines:
+            for _ in range(self.int_(0, 1)):
+                nr = self.routine(depth + 1)
+                r.nested.append(nr)
+                fr.routines.append(nr)
+        r.body = self.stmts(2, 1, 4)
+        self.frames.pop()
+        return r
+
+    def program(self) -> Program:
+        self.rcheck = self.chance(50)
+        self.gen_types()
+        self.globals: list[tuple[str, Ty]] = []
+        main = Frame(None)
+        self.frames.append(main)
+        for _ in range(self.int_(1, 5)):
+            t = self.any_type()
+            n = self.fresh("g")
+            self.globals.append((n, t))
+            main.vars.append(VarInfo(n, t, True))
+        routines: list[Routine] = []
+        for _ in range(self.int_(0, 3)):
+            if self.routine_count >= self.max_routines:
+                break
+            r = self.routine(0)
+            routines.append(r)
+            main.routines.append(r)
+        body = self.stmts(3, 1, 6)
+        # Print every global scalar at the end: the final state is part of the output.
+        finals: list[tuple[Expr, int | None]] = []
+        for n, t in self.globals:
+            if t.kind in ("int", "byte", "bool", "char", "str"):
+                finals += [(Var(n, t), None), (Lit(CHAR, 32), None)]
+        if finals:
+            body.append(Write(finals, True))
+        self.frames.pop()
+        return Program(self.rcheck, self.types, self.globals, routines, body)
+
+
+@st.composite
+def programs(draw: st.DrawFn, max_routines: int = 4) -> Program:
+    return Gen(draw, max_routines).program()

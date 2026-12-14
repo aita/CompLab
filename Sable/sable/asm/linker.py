@@ -22,9 +22,13 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from . import isa
 from .assembler import SECTIONS, Object
+
+if TYPE_CHECKING:
+    from .dynamic import Dynamic
 
 BASE = 0x10000
 PAGE = 0x1000
@@ -45,41 +49,61 @@ class Image:
     text_off: int                       # file offset of .text
 
 
-def link(objs: list[Object], entry: str = "_start") -> bytes:
+def link(objs: list[Object], entry: str = "_start", dyn: "Dynamic | None" = None) -> bytes:
+    """A static executable; with ``dyn``, a dynamic executable or a shared library (dynamic.py)."""
+    if dyn is not None:
+        from .dynamic import link_dynamic
+        return link_dynamic(objs, entry, dyn)
     return write_elf(layout_and_relocate(objs, entry))
 
 
-def layout_and_relocate(objs: list[Object], entry: str) -> Image:
-    # ---- placement of every object's part of every section
-    ehdr, phdr = 64, 56
-    text_off = (ehdr + 2 * phdr + 15) & ~15
-    start = {".text": BASE + text_off}
+NEW_PAGE = "|"          # in a section order: the writable segment starts here, on the next page
+
+
+@dataclass(slots=True)
+class Layout:
+    addr: dict[str, int]                # every section -> start address
+    size: dict[str, int]                # every section -> size
+    out: dict[str, bytearray]           # the objects' sections, concatenated (no .bss)
+    part: list[dict[str, int]]          # object i's part of section s starts at part[i][s]
+
+
+def place(objs: list[Object], start: int, order: list[str], synth: dict[str, tuple[int, int]]) -> Layout:
+    """Lay the sections out from ``start`` in ``order``. A section in ``synth`` is one the linker
+    makes itself (size, alignment); the others are the objects' parts, end to end."""
     part: list[dict[str, int]] = [{} for _ in objs]
     out: dict[str, bytearray] = {s: bytearray() for s in SECTIONS if s != ".bss"}
-    bss = 0
     addr: dict[str, int] = {}
-    cur = start[".text"]
-    for sec in SECTIONS:
-        if sec == ".data":                              # the writable segment starts on a new page,
+    sizes: dict[str, int] = {}
+    cur = start
+    for sec in order:
+        if sec == NEW_PAGE:                             # the writable segment starts on a new page,
             cur = (cur + PAGE - 1) // PAGE * PAGE + (cur % PAGE)   # at the same offset within it
-        al = max([o.align[sec] for o in objs] + [8 if sec != ".text" else 4])
+            continue
+        if sec in synth:
+            size, al = synth[sec]
+        else:
+            al = max([o.align[sec] for o in objs] + [8 if sec != ".text" else 4])
         cur = (cur + al - 1) // al * al
         addr[sec] = cur
-        size = 0
-        for i, o in enumerate(objs):
-            a = o.align[sec]
-            pad = -size % a
-            size += pad
-            if sec != ".bss":
-                out[sec] += bytes(pad) if sec != ".text" else b"\x13\x00\x00\x00" * (pad // 4)
-                out[sec] += o.sections[sec]
-            part[i][sec] = cur + size
-            size += o.size(sec)
-        if sec == ".bss":
-            bss = size
+        if sec not in synth:
+            size = 0
+            for i, o in enumerate(objs):
+                a = o.align[sec]
+                pad = -size % a
+                size += pad
+                if sec != ".bss":
+                    out[sec] += bytes(pad) if sec != ".text" else b"\x13\x00\x00\x00" * (pad // 4)
+                    out[sec] += o.sections[sec]
+                part[i][sec] = cur + size
+                size += o.size(sec)
+        sizes[sec] = size
         cur += size
+    return Layout(addr, sizes, out, part)
 
-    # ---- symbols
+
+def symbols(objs: list[Object], part: list[dict[str, int]]) -> tuple[dict[str, int], dict[str, int]]:
+    """The exported symbols, and every symbol for the symbol table (locals made unique)."""
     exported: dict[str, int] = {}
     table: dict[str, int] = {}
     for i, o in enumerate(objs):
@@ -95,49 +119,61 @@ def layout_and_relocate(objs: list[Object], entry: str) -> Image:
         for g in o.globals:
             if g not in o.symbols:
                 raise LinkError(f".globl {g} is not defined")
+    return exported, table
 
-    def resolve(i: int, name: str) -> int:
-        o = objs[i]
-        if name in o.symbols:
-            s = o.symbols[name]
-            return part[i][s.section] + s.offset
-        if name in exported:
-            return exported[name]
-        raise LinkError(f"undefined symbol {name}")
 
-    # ---- relocation
+def lookup(objs: list[Object], part: list[dict[str, int]], exported: dict[str, int], i: int,
+           name: str) -> int | None:
+    """Where ``name``, referred to from object i, is: its own label, or another object's export."""
+    o = objs[i]
+    if name in o.symbols:
+        s = o.symbols[name]
+        return part[i][s.section] + s.offset
+    return exported.get(name)
+
+
+def patch(buf: bytearray, at: int, kind: str, place: int, target: int, symbol: str) -> None:
+    """Fill in one reference at ``buf[at]`` (address ``place``) to the address ``target``."""
+    off = target - place
+    word = int.from_bytes(buf[at:at + 4], "little")
+    try:
+        if kind == "BRANCH":
+            word = (word & 0x01FFF07F) | isa.b_type(0, 0, 0, 0, off)
+            buf[at:at + 4] = word.to_bytes(4, "little")
+        elif kind == "JAL":
+            word = (word & 0xFFF) | isa.j_type(0, 0, off)
+            buf[at:at + 4] = word.to_bytes(4, "little")
+        elif kind in ("CALL", "PCREL"):
+            hi, lo = isa.hi_lo(off)
+            w1 = (word & 0xFFF) | (hi << 12)
+            w2 = int.from_bytes(buf[at + 4:at + 8], "little")
+            w2 = (w2 & 0xFFFFF) | ((lo & 0xFFF) << 20)
+            buf[at:at + 8] = w1.to_bytes(4, "little") + w2.to_bytes(4, "little")
+        elif kind == "ABS64":
+            buf[at:at + 8] = target.to_bytes(8, "little")
+        else:
+            raise LinkError(f"unknown relocation {kind}")
+    except isa.EncodeError as e:
+        raise LinkError(f"{symbol} is out of reach from {place:#x}: {e}") from None
+
+
+def layout_and_relocate(objs: list[Object], entry: str) -> Image:
+    ehdr, phdr = 64, 56
+    text_off = (ehdr + 2 * phdr + 15) & ~15
+    lay = place(objs, BASE + text_off, [".text", ".rodata", NEW_PAGE, ".data", ".bss"], {})
+    exported, table = symbols(objs, lay.part)
     for i, o in enumerate(objs):
         for r in o.relocs:
             if r.section == ".bss":
                 raise LinkError("relocation in .bss")
-            place = part[i][r.section] + r.offset
-            target = resolve(i, r.symbol) + r.addend
-            off = target - place
-            buf = out[r.section]
-            at = place - addr[r.section]
-            word = int.from_bytes(buf[at:at + 4], "little")
-            try:
-                if r.kind == "BRANCH":
-                    word = (word & 0x01FFF07F) | isa.b_type(0, 0, 0, 0, off)
-                    buf[at:at + 4] = word.to_bytes(4, "little")
-                elif r.kind == "JAL":
-                    word = (word & 0xFFF) | isa.j_type(0, 0, off)
-                    buf[at:at + 4] = word.to_bytes(4, "little")
-                elif r.kind in ("CALL", "PCREL"):
-                    hi, lo = isa.hi_lo(off)
-                    w1 = (word & 0xFFF) | (hi << 12)
-                    w2 = int.from_bytes(buf[at + 4:at + 8], "little")
-                    w2 = (w2 & 0xFFFFF) | ((lo & 0xFFF) << 20)
-                    buf[at:at + 8] = w1.to_bytes(4, "little") + w2.to_bytes(4, "little")
-                elif r.kind == "ABS64":
-                    buf[at:at + 8] = target.to_bytes(8, "little")
-                else:
-                    raise LinkError(f"unknown relocation {r.kind}")
-            except isa.EncodeError as e:
-                raise LinkError(f"{r.symbol} is out of reach from {place:#x}: {e}") from None
+            target = lookup(objs, lay.part, exported, i, r.symbol)
+            if target is None:
+                raise LinkError(f"undefined symbol {r.symbol}")
+            p = lay.part[i][r.section] + r.offset
+            patch(lay.out[r.section], p - lay.addr[r.section], r.kind, p, target + r.addend, r.symbol)
     if entry not in exported:
         raise LinkError(f"no entry point: {entry} is not exported")
-    return Image(exported[entry], addr, out, bss, table, text_off)
+    return Image(exported[entry], lay.addr, lay.out, lay.size[".bss"], table, text_off)
 
 
 # ---------------------------------------------------------------------- ELF

@@ -14,6 +14,7 @@ temp and is subject to SSA and register allocation.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import ast as A
@@ -57,6 +58,8 @@ class RoutineSym:
     body: A.Compound | None = None
     defined: bool = False
     pos: Pos = field(default_factory=lambda: Pos(0, 0))
+    unit: str = ""                # the unit it belongs to ("" in the main program)
+    iface: A.Routine | None = None  # its heading in the unit's interface
 
     @property
     def has_link(self) -> bool:
@@ -94,7 +97,19 @@ class WithField:
     type: PType
 
 
-type Symbol = VarSym | RoutineSym | ConstSym | TypeSym | BuiltinSym | WithField
+@dataclass(eq=False, slots=True)
+class UnitSym:
+    """A unit named in a uses clause: the names its interface declares."""
+    name: str                     # as declared in its 'unit' heading
+    names: dict[str, Symbol]
+    init: str                     # the label of its initialisation, U$init
+
+
+type Symbol = VarSym | RoutineSym | ConstSym | TypeSym | BuiltinSym | WithField | UnitSym
+
+# Finds and reads the interface of the unit a uses clause names; raises a
+# CompileError (unit not found, circular reference, ...) if it cannot.
+type UnitLoader = Callable[[A.Name], UnitSym]
 
 BUILTINS = """write writeln read readln inc dec ord chr succ pred low high length
 copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit""".split()
@@ -113,6 +128,17 @@ class Info:
     routines: list[RoutineSym] = field(default_factory=list)
     main: RoutineSym | None = None
     globals: list[VarSym] = field(default_factory=list)   # in .bss or .data
+    alias: dict[A.Expr, A.Name] = field(default_factory=dict)  # U.x read as the name x of unit U
+    unit: str = ""                # a unit's name as declared; "" for the main program
+    inits: list[str] = field(default_factory=list)        # U$init of each unit in uses, in order
+    exports: list[VarSym | RoutineSym] = field(default_factory=list)  # a unit's interface: .globl
+
+    def share(self) -> Info:
+        """A new Info for another unit of the same compilation: the side tables
+        keyed by AST node are shared (an imported set constant is lowered from
+        its unit's AST), the lists of what the module defines are its own."""
+        return Info(self.types, self.refs, self.consts, self.calls, self.set_ctx,
+                    self.with_types, self.for_vars, alias=self.alias)
 
 
 class Scope:
@@ -135,8 +161,10 @@ def ordinal_value(v: int | str) -> int:
 
 
 class Checker:
-    def __init__(self) -> None:
-        self.info = Info()
+    def __init__(self, info: Info | None = None, load: UnitLoader | None = None) -> None:
+        self.info = info if info is not None else Info()
+        self.load = load
+        self.qual: dict[A.Name, UnitSym] = {}     # the alias of U.x -> U
         self.errors: list[tuple[Pos, str]] = []
         self.routine: RoutineSym | None = None
         self.loops = 0
@@ -165,19 +193,89 @@ class Checker:
         self.info.main = main
         self.info.routines.append(main)
         self.routine = main
+        self.use_units(prog.uses)
         self.scope = Scope(self.scope, main)
         self.block(prog.block, main)
         main.body = prog.block.body
-        for r in self.info.routines:
-            if not r.defined and r is not main:
-                self.err(r.pos, f"forward routine '{r.name}' is never defined")
+        self.check_defined(main)
+        self.raise_errors()
+        return self.info
+
+    def raise_errors(self) -> None:
         if self.errors:
             raise CompileError(sorted(self.errors, key=lambda e: (e[0].line, e[0].col)))
+
+    def check_defined(self, main: RoutineSym) -> None:
+        for r in self.info.routines:
+            if not r.defined and r is not main:
+                if r.iface is not None:
+                    self.err(r.pos, f"'{r.iface.name.text}' is declared in the interface but not implemented")
+                else:
+                    self.err(r.pos, f"forward routine '{r.name}' is never defined")
+
+    # ----------------------------------------------------------------- units
+
+    def use_units(self, names: tuple[A.Name, ...]) -> None:
+        """uses A, B: a scope for each unit's interface, in order, inside the
+        builtins and outside one's own declarations; a later one hides an
+        earlier one. The unit's own name is in its scope, as a qualifier."""
+        seen: set[str] = set()
+        for n in names:
+            if n.id in seen:
+                self.err(n.pos, f"'{n.text}' is already declared in this scope")
+                continue
+            seen.add(n.id)
+            if self.load is None:
+                raise CompileError([(n.pos, f"unit '{n.text}' not found")])
+            u = self.load(n)
+            layer = Scope(self.scope, None)
+            layer.names[n.id] = u
+            layer.names.update(u.names)
+            self.scope = layer
+            self.info.inits.append(u.init)
+
+    def unit_interface(self, u: A.Unit) -> UnitSym:
+        """The first half of a unit: its uses and its interface. What the interface
+        declares is what a user of the unit sees; raises on an error."""
+        name = u.name.text
+        init = RoutineSym("init", f"{name}$init", 0, None, pos=u.pos, unit=name, defined=True)
+        self.info.unit = name
+        self.info.main = init
+        self.info.routines.append(init)
+        self.routine = init
+        self.use_units(u.uses)
+        self.scope = Scope(self.scope, init)
+        self.decls(u.iface, init)
+        for sym in self.scope.names.values():
+            if isinstance(sym, VarSym):
+                self.info.exports.append(sym)
+            elif isinstance(sym, RoutineSym):
+                sym.iface = sym.decl
+                self.info.exports.append(sym)
+        self.raise_errors()
+        return UnitSym(name, dict(self.scope.names), init.label)
+
+    def unit_implementation(self, u: A.Unit) -> Info:
+        """The second half, in the scope the interface left: the implementation's
+        declarations and the initialisation part."""
+        assert u.impl is not None and self.info.main is not None
+        init = self.info.main
+        self.decls(u.impl, init)
+        self.routine = init
+        init.body = u.init if u.init is not None else A.Compound(u.pos, ())
+        self.compound(init.body)
+        self.check_defined(init)
+        self.raise_errors()
         return self.info
 
     def block(self, b: A.Block, r: RoutineSym) -> None:
+        self.decls(b.decls, r)
+        self.routine = r
+        self.compound(b.body)
+
+    def decls(self, decls: tuple[A.Decl, ...], r: RoutineSym) -> None:
         pending: list[tuple[T.PointerT, str, Pos]] = []
-        for d in b.decls:
+        for d in decls:
             match d:
                 case A.ConstDecl():
                     self.const_decl(d, r)
@@ -186,17 +284,17 @@ class Checker:
                     self.declare(d.name, TypeSym(d.name.id, t))
                 case A.VarDecl():
                     t = self.type_expr(d.type, "", pending)
+                    # A unit's variables are always in memory: another object may read them.
+                    in_unit = r.level == 0 and r.unit != ""
                     for n in d.names:
                         v = VarSym(n.id, t, r.level, "local", owner=r,
-                                   escapes=not T.is_scalar(t))
+                                   escapes=not T.is_scalar(t) or in_unit)
                         self.declare(n, v)
                         r.locals.append(v)
                 case A.Routine():
                     self.resolve_pointers(pending)
                     self.routine_decl(d, r)
         self.resolve_pointers(pending)
-        self.routine = r
-        self.compound(b.body)
 
     def resolve_pointers(self, pending: list[tuple[T.PointerT, str, Pos]]) -> None:
         for p, name, pos in pending:
@@ -260,10 +358,17 @@ class Checker:
         prev = self.scope.names.get(d.name.id)
         if isinstance(prev, RoutineSym) and not prev.defined and prev.level == parent.level + 1:
             r = prev                  # the body of a forward declaration
+            if r.iface is not None and d.body is not None and not same_heading(r.iface, d):
+                self.err(d.pos, f"'{d.name.text}' does not match its heading in the interface")
         else:
-            label = "P." + d.name.text if parent.level == 0 else f"{parent.label}.{d.name.text}"
+            if parent.level > 0:
+                label = f"{parent.label}.{d.name.text}"
+            elif parent.unit:
+                label = f"{parent.unit}${d.name.text}"
+            else:
+                label = "P." + d.name.text
             r = RoutineSym(d.name.id, label,
-                           parent.level + 1, parent, decl=d, pos=d.pos)
+                           parent.level + 1, parent, decl=d, pos=d.pos, unit=parent.unit)
             self.declare(d.name, r)
             parent.nested.append(r)
             self.info.routines.append(r)
@@ -302,11 +407,11 @@ class Checker:
 
     def type_expr(self, te: A.TypeExpr, name: str, pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
         match te:
-            case A.TName(name=n):
-                sym = self.scope.lookup(n)
+            case A.TName(name=n, unit=u):
+                sym = self.lookup_in(u, n)
                 if isinstance(sym, TypeSym):
                     return sym.type
-                return self.err(te.pos, f"'{n}' is not a type")
+                return self.err(te.pos, f"'{n if u is None else u + '.' + n}' is not a type")
             case A.TString(length=None):
                 return T.STRING
             case A.TString(length=e):
@@ -370,6 +475,11 @@ class Checker:
                 if lo < 0 or hi > 255:
                     return self.err(te.pos, "set elements must have ordinal values in 0..255")
                 return T.SetT(bt, name)
+            case A.TPointer(target=tn, unit=u) if u is not None:
+                sym = self.lookup_in(u, tn)
+                if isinstance(sym, TypeSym):
+                    return T.PointerT(sym.type, name)
+                return self.err(te.pos, f"type '{u}.{tn}' in '^{u}.{tn}' is not declared")
             case A.TPointer(target=tn):
                 sym = self.scope.lookup(tn)
                 if isinstance(sym, TypeSym):
@@ -490,18 +600,19 @@ class Checker:
             self.err(e.pos, f"Boolean expected, {T.show(t)} found")
 
     def lvalue(self, e: A.Expr, s: A.Stmt | None = None) -> PType:
-        if isinstance(e, A.Name):
-            sym = self.scope.lookup(e.id)
+        n = self.unalias(e)
+        if isinstance(n, A.Name):
+            sym = self.lookup_name(n)
             # Assigning to a function's own name sets its result, also from inside nested routines.
             if isinstance(sym, RoutineSym) and sym.result_var is not None and self.inside(sym):
-                self.info.refs[e] = sym.result_var
-                self.touch(sym.result_var, e.pos)
-                self.info.types[e] = sym.result_var.type
+                self.info.refs[n] = sym.result_var
+                self.touch(sym.result_var, n.pos)
+                self.info.types[n] = self.info.types[e] = sym.result_var.type
                 return sym.result_var.type
-            if isinstance(sym, ConstSym) or isinstance(sym, RoutineSym):
-                return self.err(e.pos, f"cannot assign to '{e.text}'")
+            if isinstance(sym, ConstSym) or isinstance(sym, RoutineSym) or isinstance(sym, UnitSym):
+                return self.err(n.pos, f"cannot assign to '{n.text}'")
             if isinstance(sym, VarSym) and sym.kind == "param" and sym.mode == "const":
-                return self.err(e.pos, f"cannot assign to the const parameter '{e.text}'")
+                return self.err(n.pos, f"cannot assign to the const parameter '{n.text}'")
         t = self.expr(e)
         if not self.is_designator(e):
             return self.err(e.pos, "cannot assign to this expression")
@@ -516,9 +627,9 @@ class Checker:
         return False
 
     def is_designator(self, e: A.Expr) -> bool:
-        match e:
-            case A.Name():
-                return isinstance(self.info.refs.get(e), (VarSym, WithField))
+        match self.info.alias.get(e, e):
+            case A.Name() as n:
+                return isinstance(self.info.refs.get(n), (VarSym, WithField))
             case A.Field(base=b) | A.Index(base=b):
                 return isinstance(self.info.types.get(b), T.StringT) or self.is_designator(b) or isinstance(b, (A.Deref, A.Call))
             case A.Deref():
@@ -534,8 +645,8 @@ class Checker:
     def address_taken(self, e: A.Expr) -> None:
         """The address of the designator's root variable is needed."""
         while True:
-            match e:
-                case A.Name():
+            match self.info.alias.get(e, e):
+                case A.Name() as e:
                     sym = self.info.refs.get(e)
                     if isinstance(sym, VarSym) and not sym.is_ref:
                         sym.escapes = True
@@ -550,9 +661,44 @@ class Checker:
     # ------------------------------------------------------------ expressions
 
     def expr(self, e: A.Expr, want: PType | None = None, stmt: bool = False) -> PType:
-        t = self.expr_(e, want, stmt)
-        self.info.types[e] = t
+        a = self.unalias(e)
+        t = self.expr_(a, want, stmt)
+        self.info.types[a] = t
+        if a is not e:
+            self.info.types[e] = t
+            if a in self.info.consts:
+                self.info.consts[e] = self.info.consts[a]
         return t
+
+    # ------------------------------------------------------- qualified names
+
+    def unalias(self, e: A.Expr) -> A.Expr:
+        """``U.x`` where ``U`` names a unit (and no other name hides it) is the
+        name ``x`` of that unit's interface: a Name made for it, looked up there."""
+        if not isinstance(e, A.Field) or not isinstance(e.base, A.Name):
+            return e
+        if e in self.info.alias:
+            return self.info.alias[e]
+        u = self.scope.lookup(e.base.id)
+        if not isinstance(u, UnitSym):
+            return e
+        n = A.Name(e.base.pos, e.name, f"{e.base.text}.{e.text or e.name}")
+        self.info.alias[e] = n
+        self.qual[n] = u
+        return n
+
+    def lookup_name(self, n: A.Name) -> Symbol | None:
+        u = self.qual.get(n)
+        if u is not None:
+            return u.names.get(n.id)
+        return self.scope.lookup(n.id)
+
+    def lookup_in(self, unit: str | None, name: str) -> Symbol | None:
+        """A type's name, maybe qualified (U.T)."""
+        if unit is None:
+            return self.scope.lookup(name)
+        u = self.scope.lookup(unit)
+        return u.names.get(name) if isinstance(u, UnitSym) else None
 
     def const(self, e: A.Expr, v: int | str) -> None:
         self.info.consts[e] = v
@@ -724,7 +870,7 @@ class Checker:
         return self.err(e.pos, f"operator '{op}' on {T.show(lt)} and {T.show(rt)}")
 
     def name(self, e: A.Name, stmt: bool) -> PType:
-        sym = self.scope.lookup(e.id)
+        sym = self.lookup_name(e)
         if sym is None:
             return self.err(e.pos, f"'{e.text}' is not declared")
         self.info.refs[e] = sym
@@ -740,6 +886,8 @@ class Checker:
                 return t
             case TypeSym():
                 return self.err(e.pos, f"type '{e.text}' used as a value")
+            case UnitSym():
+                return self.err(e.pos, f"unit '{e.text}' used as a value")
             case RoutineSym():
                 self.info.calls[e] = sym
                 return self.check_args(e, sym, (), stmt)
@@ -749,12 +897,13 @@ class Checker:
         return T.ERROR
 
     def call(self, e: A.Call, stmt: bool) -> PType:
-        if not isinstance(e.fn, A.Name):
+        fn = self.unalias(e.fn)
+        if not isinstance(fn, A.Name):
             return self.err(e.pos, "only a routine can be called")
-        sym = self.scope.lookup(e.fn.id)
+        sym = self.lookup_name(fn)
         if sym is None:
-            return self.err(e.pos, f"'{e.fn.text}' is not declared")
-        self.info.refs[e.fn] = sym
+            return self.err(e.pos, f"'{fn.text}' is not declared")
+        self.info.refs[fn] = sym
         if isinstance(sym, RoutineSym):
             self.info.calls[e] = sym
             return self.check_args(e, sym, e.args, stmt)
@@ -770,7 +919,7 @@ class Checker:
                     self.const(e, ordinal_value(v))
                 self.info.calls[e] = BuiltinSym("cast")
                 return sym.type
-        return self.err(e.pos, f"'{e.fn.text}' is not a routine")
+        return self.err(e.pos, f"'{fn.text}' is not a routine")
 
     def check_args(self, e: A.Expr, r: RoutineSym, args: tuple[A.Arg, ...], stmt: bool) -> PType:
         if r.result is None and not stmt:
@@ -872,9 +1021,9 @@ class Checker:
             return T.ERROR
         if name == "sizeof":
             if arity(1, 1):
-                a = args[0].expr
-                if isinstance(a, A.Name) and isinstance(self.scope.lookup(a.id), TypeSym):
-                    sym = self.scope.lookup(a.id)
+                a = self.unalias(args[0].expr)
+                if isinstance(a, A.Name) and isinstance(self.lookup_name(a), TypeSym):
+                    sym = self.lookup_name(a)
                     assert isinstance(sym, TypeSym)
                     self.const(e, T.size_of(sym.type))
                 else:
@@ -882,8 +1031,8 @@ class Checker:
             return T.INTEGER
         if name in ("low", "high"):
             if arity(1, 1):
-                a = args[0].expr
-                sym = self.scope.lookup(a.id) if isinstance(a, A.Name) else None
+                a = self.unalias(args[0].expr)
+                sym = self.lookup_name(a) if isinstance(a, A.Name) else None
                 t = sym.type if isinstance(sym, TypeSym) else self.expr(a)
                 if isinstance(t, T.ArrayT):
                     t = t.index
@@ -964,6 +1113,21 @@ class Checker:
                 self.err(e.pos, "Pos needs strings")
             return T.INTEGER
         return self.err(e.pos, f"unknown builtin {name}")
+
+
+def same_heading(a: A.Routine, b: A.Routine) -> bool:
+    """The implementation repeats the interface's heading: the same parameters,
+    names, modes and type names, and the same result type."""
+    def ref(t: A.TypeExpr | None) -> object:
+        match t:
+            case A.TName(name=n, unit=u):
+                return ("name", n, u)
+            case A.TString(length=None):
+                return ("string",)
+        return t
+    def params(r: A.Routine) -> list[object]:
+        return [(g.mode, [n.id for n in g.names], ref(g.type)) for g in r.params]
+    return params(a) == params(b) and ref(a.result) == ref(b.result) and (a.result is None) == (b.result is None)
 
 
 def same_for_var(p: PType, a: PType) -> bool:

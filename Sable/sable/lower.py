@@ -10,7 +10,8 @@ Where a variable lives was decided by the escape analysis:
   * in a temp (``Reg``)            — scalars used only by their own routine;
   * in a frame slot (``Frame``)    — everything else declared in a routine;
   * in static data (``Global``)    — everything else declared in the main
-                                     program, and typed constants;
+                                     program, every variable declared at the
+                                     top of a unit, and typed constants;
   * behind a pointer (``Ref``)     — var parameters, const aggregates and the
                                      hidden result of a string function.
 
@@ -72,6 +73,7 @@ class ModuleState:
     var_slot: dict[VarSym, int] = field(default_factory=dict)
     link_slot: dict[RoutineSym, int] = field(default_factory=dict)
     next_slot: int = 1
+    prefix: str = ""              # "U$" in unit U
 
     def new_slot(self, owner: RoutineSym, size: int, align: int, name: str = "") -> int:
         s = self.next_slot
@@ -82,7 +84,7 @@ class ModuleState:
 
     def string(self, s: str) -> str:
         if s not in self.strings:
-            label = f"S.{len(self.strings)}"
+            label = f"{self.prefix}S.{len(self.strings)}"
             self.strings[s] = label
             raw = s.encode("latin-1")
             self.data.append(Q.Data(label, len(raw) + 1, 1, bytes([len(raw)]) + raw, readonly=True))
@@ -90,12 +92,15 @@ class ModuleState:
 
 
 def global_label(v: VarSym) -> str:
+    """G.x and C.k in the main program; U$x and U$C.k in unit U."""
+    unit = v.owner.unit if v.owner is not None else ""
+    pre = f"{unit}$" if unit else ""
     if v.kind != "typedconst":
-        return "G." + v.name
+        return f"{pre}{v.name}" if unit else "G." + v.name
     # A typed constant belongs to its routine: two routines may each have their own `k`.
     if v.owner is None or v.owner.level == 0:
-        return "C." + v.name
-    return f"C.{v.owner.label[2:]}.{v.name}"
+        return f"{pre}C.{v.name}"
+    return f"{pre}C.{v.owner.label[len(pre) if unit else 2:]}.{v.name}"
 
 
 def encode_init(init: A.Init, t: PType, info: Info) -> bytes:
@@ -114,7 +119,7 @@ def encode_init(init: A.Init, t: PType, info: Info) -> bytes:
 
 
 def lower(info: Info) -> Q.Module:
-    ms = ModuleState(info)
+    ms = ModuleState(info, prefix=f"{info.unit}$" if info.unit else "")
     # Every escaping variable gets its storage before any routine is lowered,
     # because nested routines must know the slots of their parents.
     for r in info.routines:
@@ -136,8 +141,17 @@ def lower(info: Info) -> Q.Module:
         assert v.init is not None
         ms.data.append(Q.Data(global_label(v), T.size_of(v.type), max(T.align_of(v.type), 8),
                               encode_init(v.init, v.type, info)))
+    exports: list[str] = []
+    if info.unit:
+        # The one-byte flag that makes U$init run once (appendix B §1.6).
+        ms.data.append(Q.Data(f"{info.unit}$inited", 1, 1, None))
+        assert info.main is not None
+        exports.append(info.main.label)
+        for s in info.exports:
+            exports.append(s.label if isinstance(s, RoutineSym) else global_label(s))
     funcs = [FnLower(ms, r).run() for r in info.routines]
-    return Q.Module(funcs, ms.data, "sable_main")
+    assert info.main is not None
+    return Q.Module(funcs, ms.data, info.main.label, exports)
 
 
 class FnLower:
@@ -273,6 +287,8 @@ class FnLower:
                 self.emit(Q.Copy(t, Imm(0)))          # locals start as zero (a Sable rule)
         for g in self.info.globals:
             self.loc[g] = Global(global_label(g))
+        if r is self.info.main:
+            self.init_units()
         assert r.body is not None
         self.compound(r.body)
         self.jump_to(self.exit)
@@ -281,6 +297,24 @@ class FnLower:
         else:
             self.exit.term = Q.Ret(None)
         return f
+
+    def init_units(self) -> None:
+        """The start of sable_main or U$init (appendix B §1.6):
+
+            if U$inited <> 0 then return;  U$inited := 1;     (U$init only)
+            V$init for each unit V in uses, in the order written
+        """
+        if self.info.unit:
+            flag = self.tmp()
+            self.emit(Q.Addr(flag, f"{self.info.unit}$inited"))
+            done = self.tmp()
+            self.emit(Q.Load(done, flag, 0, 1))
+            first = self.f.new_block()
+            self.cur.term = Q.Branch(Op.NE, done, Imm(0), self.exit.id, first.id)
+            self.start(first)
+            self.emit(Q.Store(flag, 0, Imm(1), 1))
+        for label in self.info.inits:
+            self.call(label, [], result=False)
 
     # ----------------------------------------------------------- variables
 
@@ -353,6 +387,7 @@ class FnLower:
 
     def place(self, e: A.Expr) -> tuple[Temp, int]:
         """A memory-resident designator: its address as base + constant offset."""
+        e = self.info.alias.get(e, e)          # U.x is the name x
         match e:
             case A.Name():
                 sym = self.info.refs[e]
@@ -405,6 +440,7 @@ class FnLower:
         return b if o == 0 else self.bin(Op.ADD, b, Imm(o))
 
     def is_reg(self, e: A.Expr) -> Temp | None:
+        e = self.info.alias.get(e, e)
         if isinstance(e, A.Name):
             sym = self.info.refs.get(e)
             if isinstance(sym, VarSym):
@@ -619,6 +655,7 @@ class FnLower:
     def in_(self, l: A.Expr, r: A.Expr, t: int, f: int) -> None:
         st = self.ty(r)
         assert isinstance(st, T.SetT)
+        r = self.info.alias.get(r, r)
         if isinstance(r, A.Name):
             sym = self.info.refs.get(r)
             if isinstance(sym, ConstSym) and isinstance(sym.value, A.SetCons):
@@ -664,6 +701,7 @@ class FnLower:
                 self.emit(Q.Addr(a, self.ms.string(v if isinstance(v, str) else chr(v))))
                 return a
             return Imm(ordinal_value(v))
+        e = self.info.alias.get(e, e)
         match e:
             case A.Name():
                 sym = self.info.refs[e]

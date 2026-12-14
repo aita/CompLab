@@ -1,4 +1,9 @@
-"""python -m sable prog.pas [-o prog.s] [options]"""
+"""python -m sable prog.pas [-o prog.s] [options]
+
+A program that uses units is compiled with every unit it uses: one .s per
+unit next to the program's, linked statically by --exe and --run.
+``-c`` compiles the file alone, a unit or a program, to one .s.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .compiler import STAGES, Options, checker, compile_module, link, link_own, run_exe
+from .compiler import (STAGES, Options, checker, compile_module, link, link_dynamic, link_many, link_own,
+                       link_units, run_exe)
 from .source import CompileError
 
 
@@ -17,6 +23,10 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="sable", description="A Turbo-Pascal-like language to RISC-V (RV64IM).")
     ap.add_argument("source", nargs="?", help="a .pas program, or Quad IR as .json (from --emit-quad)")
     ap.add_argument("-o", dest="output", help="write assembly here (default: next to the source, .s)")
+    ap.add_argument("-c", dest="compile_only", action="store_true",
+                    help="compile this file alone (a unit, or a program without its units) to assembly")
+    ap.add_argument("-I", dest="include", action="append", default=[], metavar="DIR",
+                    help="look for units here too, after the source's directory")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-O", dest="optimize", action="store_true", default=True, help="SSA optimisations (default)")
     g.add_argument("-O0", dest="optimize", action="store_false", help="no SSA, no optimisation")
@@ -31,6 +41,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--exe", metavar="FILE", help="write an executable (with Sable's own assembler and linker)")
     ap.add_argument("--toolchain", choices=["sable", "gnu"], default="sable",
                     help="assembler and linker for --run: Sable's own (default) or GNU as/ld")
+    ap.add_argument("--dynamic", action="store_true",
+                    help="link dynamically: lib<unit>.so per unit, libsablert.so and ld-sable.so beside the executable")
+    ap.add_argument("--dynamic-linker", metavar="PATH",
+                    help="PT_INTERP with --dynamic (default: the ld-sable.so written beside the executable)")
+    ap.add_argument("-rpath", dest="rpath", action="append", default=[], metavar="DIR",
+                    help="with --dynamic, add DIR to DT_RUNPATH (after $ORIGIN)")
     ap.add_argument("--interp", action="store_true", help="run the Quad IR in the interpreter instead")
     ap.add_argument("--emit-quad", metavar="JSON", help="write the Quad IR, as lowered, as JSON (lean/QUAD.md)")
     ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
@@ -44,19 +60,30 @@ def main(argv: list[str] | None = None) -> int:
         return serve(Path(a.source) if a.source else None, a.port)
     if a.source is None:
         ap.error("a source file is required")
+    if a.compile_only and (a.run or a.exe or a.interp):
+        ap.error("-c compiles to assembly only")
+    if a.dynamic and a.toolchain == "gnu":
+        ap.error("--dynamic needs Sable's own linker (--toolchain sable)")
     src = Path(a.source)
     text = src.read_text()
     dumps = {s for s in a.dump.split(",") if s}
     bad = dumps - set(STAGES)
     if bad:
         ap.error(f"unknown stage(s) {', '.join(sorted(bad))}")
+    from .driver import Part
+    parts: list[Part] = []          # the program (or unit) and the units it uses
+    alone = False                   # one module, written without the runtime
     try:
-        from .driver import front
         if src.suffix == ".json":
             from .quadjson import read_module
             m = read_module(json.loads(text))
         else:
-            _, m = front(text)
+            from .driver import front_file, merge
+            parts = front_file(src, [Path(d) for d in a.include], full=not a.compile_only)
+            alone = a.compile_only or parts[0].is_unit
+            if parts[0].is_unit and (a.run or a.exe or a.interp):
+                ap.error(f"{src} is a unit: compile the program that uses it")
+            m = parts[0].module if len(parts) == 1 else merge([p.module for p in parts])
         if a.emit_quad:
             from .quadjson import module_json
             Path(a.emit_quad).write_text(json.dumps(module_json(m)))
@@ -65,28 +92,33 @@ def main(argv: list[str] | None = None) -> int:
             r = run(m, sys.stdin.buffer.read())
             sys.stdout.buffer.write(r.output)
             return r.code
-        out = compile_module(m, Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None))
+        opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None)
+        outs = [compile_module(p.module, opts) for p in parts] if parts else [compile_module(m, opts)]
     except CompileError as e:
         for p, msg in e.diags:
-            print(f"{src}:{p}: {msg}", file=sys.stderr)
+            print(f"{e.path or src}:{p}: {msg}", file=sys.stderr)
         return 1
+    out = outs[0]
     for s in STAGES:
-        if s in dumps and s in out.dumps:
-            print(f"==== {s} ====\n{out.dumps[s]}\n")
+        if any(s in dumps and s in o.dumps for o in outs):
+            print(f"==== {s} ====\n" + "\n\n".join(o.dumps[s] for o in outs if s in o.dumps) + "\n")
     if a.stats:
-        for name, st in out.stats.items():
-            print(name, " ".join(f"{k}={v}" for k, v in st.items()), file=sys.stderr)
+        for o in outs:
+            for name, st in o.stats.items():
+                print(name, " ".join(f"{k}={v}" for k, v in st.items()), file=sys.stderr)
     asm_path = Path(a.output) if a.output else src.with_suffix(".s")
-    asm_path.write_text(out.asm)
+    asm_path.write_text(out.program if alone else out.asm)
+    for p, o in zip(parts[1:], outs[1:]):     # each unit's assembly next to the program's
+        (asm_path.parent / (p.name.lower() + ".s")).write_text(o.program)
     if a.viz:
         from .viz.page import write_page
-        assert out.trace is not None
-        write_page(Path(a.viz), src.name, text, out.trace)
+        assert all(o.trace is not None for o in outs)
+        write_page(Path(a.viz), src.name, text, {"functions": [f for o in outs if o.trace for f in o.trace["functions"]]})
     cert_path = Path(a.cert) if a.cert else None
     if a.verify and cert_path is None:
         cert_path = Path(tempfile.mkdtemp()) / "cert.json"
     if cert_path is not None:
-        cert_path.write_text(json.dumps(out.cert))
+        cert_path.write_text(json.dumps({**out.cert, "functions": [f for o in outs for f in o.cert["functions"]]}))
     if a.verify:
         assert cert_path is not None
         chk = checker()
@@ -105,11 +137,19 @@ def main(argv: list[str] | None = None) -> int:
     if exe_path is not None:
         from .asm import AsmError, LinkError
         try:
-            if a.toolchain == "gnu":
+            if a.dynamic:
+                link_dynamic(out.program, exe_path, parts[0].uses if parts else [],
+                             [(p.name, o.program, p.uses) for p, o in zip(parts[1:], outs[1:])],
+                             a.dynamic_linker, a.rpath)
+            elif len(outs) > 1 and a.toolchain == "gnu":
+                link_many([out.asm] + [o.program for o in outs[1:]], exe_path)
+            elif len(outs) > 1:
+                exe_path.write_bytes(link_units([o.program for o in outs]))
+            elif a.toolchain == "gnu":
                 link(out.asm, exe_path)
             else:
                 exe_path.write_bytes(link_own(out.program))
-                exe_path.chmod(0o755)
+            exe_path.chmod(0o755)
         except (AsmError, LinkError) as e:
             print(f"sable: {e}", file=sys.stderr)
             return 4

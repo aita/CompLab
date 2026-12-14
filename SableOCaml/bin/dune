@@ -1,3 +1,9 @@
 (executable
  (name sablec)
+ (modules sablec)
  (libraries sable_ir sable_front sable_back sable_asm unix))
+
+(executable
+ (name sableas)
+ (modules sableas)
+ (libraries sable_asm unix))
