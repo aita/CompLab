@@ -557,4 +557,4 @@ r.pas:4:11: 'Stack.store' is not declared
 
 ---
 
-[← 20. ベンチマーク](20-bench.md) ／ [目次](index.md) ／ [付録 B. ユニットと動的リンクの仕様 →](B-units-dynlink.md)
+[← 21. 順位表の後で](21-backopt.md) ／ [目次](index.md) ／ [付録 B. ユニットと動的リンクの仕様 →](B-units-dynlink.md)
