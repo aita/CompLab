@@ -51,6 +51,7 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | 11 | [Lean による検査器](11-lean.md) | `lean/`。証明書、検査器、そして何を証明し何を証明していないか |
 | 12 | [速さ](12-speed.md) | `bench/`。測定、2 乗の走査をヒープに替えたこと、Cython と Numba を採らなかった理由 |
 | 13 | [アセンブラとリンカ](13-asm.md) | `asm/`。命令の符号化、2 パス、再配置、ELF。GNU as/ld とバイト単位で比べる |
+| 14 | [ユニット](14-units.md) | `driver.py` ほか。ソースを分けて別々にコンパイルする。uses の有効範囲、`U$` のラベル、初期化の順序 |
 | 15 | [動的リンク](15-dynlink.md) | `asm/dynamic.py`・`runtime/ldsable.s`。共有ライブラリ、PLT と GOT、手書きのローダ `ld-sable.so` |
 | 17 | [Lean だけのコンパイラ](17-sablec.md) | `lean/SableC/`。`sablec` は Python を使わずに `.pas` から `.s` まで。出力は Python の `-O0` とバイト単位で同じで、割付は毎回証明済みの検査器を通す |
 
