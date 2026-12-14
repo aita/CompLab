@@ -30,7 +30,7 @@ GNU = all(shutil.which(t) for t in ("riscv64-linux-gnu-as", "riscv64-linux-gnu-l
 MIN, MAX = -(1 << 63), (1 << 63) - 1
 values = st.one_of(st.integers(MIN, MAX), st.integers(-(1 << 33), 1 << 33), st.integers(-5000, 5000),
                    st.sampled_from([0, -1, 2047, 2048, -2048, -2049, (1 << 31) - 1, 1 << 31, -(1 << 31),
-                                    (1 << 31) - 2048, (1 << 31) + 2047, (1 << 32) - 1, 1 << 32, MAX, MIN]))
+                                    (1 << 31) - 2048, (1 << 31) + 2047, (1 << 32) - 1, 1 << 32, MAX - 2048, MAX - 2047, MAX, MIN]))
 
 
 @settings(max_examples=examples(2000))
@@ -44,10 +44,6 @@ def test_li_loads_the_value(v: int, rd: int) -> None:
 
 
 # ------------------------------------------------------------ against GNU as
-
-# From here to MaxInt, li_sequence computes (v - lo) >> 12 without wrapping at 64 bits:
-# it loads 1 and shifts it to bit 63 where GNU as loads -1. The same value, other bytes.
-LI_DIFFERS = MAX - 2047
 
 reg = st.sampled_from(REGS)
 imm12 = st.integers(-2048, 2047)
@@ -74,8 +70,8 @@ def instruction(draw: st.DrawFn, labels: list[str]) -> str:
             return f"{draw(st.sampled_from(['lui', 'auipc']))} {r1}, {draw(st.integers(0, (1 << 20) - 1))}"
         case 6:
             v = draw(values)
-            if v >= LI_DIFFERS:
-                v -= 4096                   # bug 2 in doc/16-props.md; see test_li_near_maxint_as_gnu
+            if r1 == "zero" and -(1 << 31) <= v < (1 << 31) and v & 0xFFF == 0 and not -2048 <= v < 2048:
+                r1 = "t0"                   # GNU adds a sext.w here; see test_li_zero_as_gnu
             return f"li {r1}, {v}"
         case 7:
             name = draw(st.sampled_from(sorted(BRANCHES.values()) + ["bgt", "ble", "bgtu", "bleu"]))
@@ -204,4 +200,11 @@ def test_decode_then_encode(w: int) -> None:
 @pytest.mark.skipif(not GNU, reason="no GNU RISC-V binutils")
 def test_li_near_maxint_as_gnu(tmp_path: Path) -> None:
     src = "    .globl _start\n_start:\n    li a0, 9223372036854773760\n"
+    assert own_text(src) == gnu_text(src, tmp_path)
+
+
+@pytest.mark.skipif(not GNU, reason="no GNU RISC-V binutils")
+@pytest.mark.xfail(strict=True, reason="GNU as follows 'lui zero, hi' with 'addiw zero, zero, 0' (doc/13-asm.md)")
+def test_li_zero_as_gnu(tmp_path: Path) -> None:
+    src = "    .globl _start\n_start:\n    li zero, -2147483648\n    li zero, 4096\n"
     assert own_text(src) == gnu_text(src, tmp_path)

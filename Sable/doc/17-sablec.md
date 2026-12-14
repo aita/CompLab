@@ -386,4 +386,4 @@ Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で�
 
 ---
 
-[← 13. アセンブラとリンカ](13-asm.md) ・ [目次](index.md)
+[← 16. 性質に基づく試験](16-props.md) ／ [目次](index.md) ／ [18. 3 つの機械 →](18-targets.md)
