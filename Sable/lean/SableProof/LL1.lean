@@ -28,7 +28,7 @@ inductive N where
   | Fields | FieldsTail | OptField
   | Routine | RoutineHead | RoutineBody | TypeRef | OptParams | Params | ParamGroups
   | ParamGroup | ParamMode
-  | Compound | StmtSeq | StmtSeqTail | Stmt | OptAssign | ElsePart | CaseArms | OptCaseArm
+  | Compound | StmtSeq | StmtSeqTail | Stmt | OptAssign | ElsePart | CaseArms | CaseTail
   | CaseElse | ForDir | Designators | CaseArm | CaseLabels | CaseLabel | CaseRange
   | Expr | OptRel | RelOp | SimpleExpr | Sign | AddTerms | AddOp | Term | MulFactors | MulOp
   | Factor | ParenTail | OptElems | Elems | Elem | ElemRange
@@ -48,7 +48,7 @@ abbrev Grammar := List Prod
 
 open T N in
 def part0 : Grammar := [
-  (Program, [kProgram, ident, ProgParams, semi, ProgUses, Block, dot]),
+  (Program, [kProgram, ident, ProgParams, semi, ProgUses, Block, dot, eof]),
   (ProgParams, [lparen, IdentList, rparen]), (ProgParams, []),
   (ProgUses, [kUses, IdentList, semi]), (ProgUses, []),
   (Block, [Decls, Compound]),
@@ -116,8 +116,9 @@ def part3 : Grammar := [
 
 open T N in
 def part4 : Grammar := [
-  (CaseArms, [semi, OptCaseArm, CaseArms]), (CaseArms, []),
-  (OptCaseArm, [CaseArm]), (OptCaseArm, []),
+  -- 腕の間の ; と、else・end の前の ; 一つ（空の腕 `1: ; ; 2:` は書けない）
+  (CaseArms, [semi, CaseTail]), (CaseArms, []),
+  (CaseTail, [CaseArm, CaseArms]), (CaseTail, []),
   (CaseElse, [kElse, StmtSeq]), (CaseElse, []),
   (ForDir, [kTo]), (ForDir, [kDownto]),
   (Designators, [comma, Designator, Designators]), (Designators, []),

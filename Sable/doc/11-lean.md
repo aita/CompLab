@@ -12,16 +12,19 @@ Python で書いたコンパイラの中身を、Lean で証明することは�
 |---|---|
 | `SableProof/Mach.lean` | 抽象的な命令意味論（割付の前後で共通） |
 | `SableProof/Liveness.lean` | 後継の計算と、生存集合の後不動点の検査 |
-| `SableProof/Coloring.lean` | 干渉・彩色・割付後の命令列の検査と、模倣の定理 |
+| `SableProof/Coloring.lean` | 干渉・彩色・割付後の命令列・命令のメタデータの検査と、模倣の定理。末尾に速い実装 |
 | `SableProof/Dom.lean` | 支配木の検査と、「木の祖先は支配者」の定理 |
+| `SableProof/Fast.lean` | 速い実装の部品（HashMap・HashSet）と、支配木の検査の速い実装 |
 | `SableProof/SSA.lean` | 厳格 SSA の検査（支配は Dom を再利用） |
+| `SableProof/SSAFast.lean` | 厳格 SSA の検査の速い実装 |
 | `SableProof/PCopy.lean` | 並列コピーの逐次化の検査器と、Lean 自身の逐次化アルゴリズム |
 | `SableProof/LL1.lean` | 文法の LL(1) 表の衝突が 2 セルだけであること |
 | `SableProof/Cert.lean` | JSON から検査器の型への読み込み（証明しない） |
 | `Main.lean` | `sable-check` の本体 |
 
 依存は Lean 4.15.0 に同梱のものだけです（`import Lean.Data.Json` を含む）。Mathlib も Batteries も
-使っていません。集合はすべて `List` で、必要な補題は自分で書いています。`sorry` も、自前の `axiom` も、
+使っていません。検査器の仕様（定理が述べる関数）では集合はすべて `List` で、必要な補題は自分で
+書いています。実行する速い実装だけが、Lean に同梱の `Std.HashMap`・`Std.HashSet` を使います（§8.1）。`sorry` も、自前の `axiom` も、
 `native_decide` もありません。定理が使う公理は Lean の標準の 3 つ（`propext`、`Quot.sound`、
 `Classical.choice`）だけで、これは `#print axioms` で確かめられます。
 
@@ -58,7 +61,10 @@ Gcd regalloc FAIL: interference violated [interference first fails at instr 6]
 `tests/` には `gcd_ok.json`（全ての段が正しい Gcd）と、そこから 1 か所だけ壊した `bad_*.json` が
 あります。干渉を破る色、後不動点でない生存集合、色を塗り違えた `result`、色のない仮想 temp、
 未定義のラベル、祖先でない idom、支配されない使用、二重定義、前任でない φ の引数、間違った逐次化、
-の 10 通りで、どれも期待どおりの理由で拒否されます。
+の 10 通りで、どれも期待どおりの理由で拒否されます。さらに `call_ok.json`（呼出しのある関数）から
+1 か所だけ偽った 3 つ（呼出しの `defs` を `a0` だけに削って、呼出しをまたいで生きる temp を t1 に
+塗ったもの、条件分岐の `jumps` から飛び先を消したもの、`addi` を `move` と偽って合併したもの）が、
+§3 のメタデータの検査で拒否されます。
 
 ---
 
@@ -108,7 +114,7 @@ inductive Event (V M : Type) where
 
 ### 何を確かめるか
 
-`checkRegalloc` は次の 8 つの論理積です（`regallocChecks`）。
+`checkRegalloc` は次の 8 つと、§3 の終わりの「命令のメタデータ」の検査の論理積です（`regallocChecks`）。
 
 1. `live_out` の長さが `instrs` と同じ。
 2. `jumps` のラベルが全て定義されている。
@@ -125,6 +131,24 @@ inductive Event (V M : Type) where
 生存集合は**後不動点であればよく**、最小である必要はありません。Python の生存解析が多めに見積もっても
 正しさは崩れず、色が塗りにくくなるだけです。
 
+**命令のメタデータ。**意味論（§2）は、一般命令の効果が宣言した `defs` にだけ及び、後継が `jumps` の
+とおりであることを前提にしています。この対応を偽った証明書は、上の 8 つを全て通ってしまいます
+（たとえば呼出しの `defs` を `a0` だけに削れば、呼出しをまたいで生きる temp を caller-saved の
+レジスタに塗っても干渉の検査は通ります）。そこで、証明書の `target`（`riscv64`・`aarch64`・`x86_64`）
+ごとの表（`archOf`）を使って、次も確かめます（`metaChecks`）。
+
+9. `move` の asm は、その機械のレジスタ間 move（riscv64 は ``mv `d0, `s0``、ほかは ``mov `d0, `s0``）
+   そのもの。普通の命令を move と偽って合併させることはできません。
+10. asm のどこかの行が呼出しの命令名（riscv64 は `call`・`jal`・`jalr`、aarch64 は `bl`・`blr`、
+    x86_64 は `call`）で始まる命令は、caller-saved かつ `allocatable` のレジスタを全て `defs` に持つ。
+    ただし戻らない実行時エラーの手続き（`__rt_error…`）を呼ぶ行は除きます（戻らないことは信用しています）。
+11. asm の `` `dK `` は `K < defs` の長さ、`` `sK `` は `K < uses` の長さ。
+12. どの命令も temp 0 を定義しない。
+13. asm に字面で現れる `.L` のラベルは全て、その命令の `jumps` にある。
+14. 入口の `live_in(0)` は物理レジスタ（0..31）だけ。
+
+どれも 1 命令ずつ見るだけの検査で、証明は変わりません（定理には余分な前提として入るだけです）。
+
 ### 定理
 
 ```lean
@@ -138,6 +162,14 @@ theorem regalloc_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
 元の命令列と同じ観測列を出します。前提は入口だけで、`live_in(0)` の temp について、割付後の環境の
 「色の値」が元の値に等しいことです。入口で生きているのは引数レジスタや callee-saved など物理レジスタ
 だけなので、実際には「同じ値で呼ばれる」という意味になります。
+
+検査 14 から、入口で生きている temp の色は自分自身なので、前提は「割付の前後で 0..31 のレジスタの
+中身が同じ」と言い換えられます。
+
+```lean
+theorem regalloc_sound_regs ... (hentry : ∀ x, x < 32 → e' x = e x) :
+    run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m
+```
 
 あわせて、割付後に物理レジスタしか残らないことも示してあります。
 
@@ -186,7 +218,9 @@ def Agree (p : Prog) (lo : List (List Temp)) (c : Temp → Temp) (i : Nat) (e e'
 置いているのと同じです。
 
 - **呼出し**：`call` の効果は、その `oper` が宣言した `defs`（caller-saved レジスタ）だけに及ぶ。
-  つまり**呼ばれた側は callee-saved と sp を保存し、宣言した集合しか壊さない**。
+  つまり**呼ばれた側は callee-saved と sp を保存し、宣言した集合しか壊さない**。宣言した集合が
+  caller-saved を全て含むことは検査 10 で確かめますが、`archOf` の表が ABI どおりであることと、
+  呼ばれた側が約束を守ることは信用しています。
 - **x0**：実機では x0 への書込みは捨てられ、読むと常に 0 ですが、モデルでは普通の temp です。
   x0 を色に使わないこと（検査 7）と、命令選択が x0 を定義に置かないことで食い違いを避けています。
 - **メモリ**：スタックの枠は抽象的なメモリの中にあり、割付はそれに触れません。スピル書換えは
@@ -358,7 +392,10 @@ theorem sable_conflicts :
 - **Lean のカーネル**。定理の検査はここに依存します。
 - **Lean のコンパイラとランタイム**。`sable-check` は検査器を native コードにコンパイルして実行します。
   定理が述べているのは Lean の関数 `checkRegalloc` などで、実行するのもその関数ですが、コンパイルの
-  正しさは証明されていません。
+  正しさは証明されていません。`checkRegalloc` と `checkDom` は、コンパイラが `@[csimp]` の定理に
+  従って速い実装に置き換えます（§8.1）。置き換えの等式そのものは証明済みです。速い実装が使う
+  `Std.HashMap`・`Std.HashSet` は、Lean に同梱の補題（`getElem?_insert`、`contains_insert` など）で
+  性質を使っていますが、そのコンパイル後のコードは他と同じく信用しています。
 - **JSON の構文解析**。`Lean.Json.parse` と、そこから検査器の型へ読み込む `Cert.lean` は証明して
   いません。読み込みの誤りは、検査する対象を取り違えることになります。
 - **意味論の定義と定理の言明そのもの**。`Mach.lean` の `run`、`Path`、`parSem` などが実機と
@@ -366,8 +403,48 @@ theorem sable_conflicts :
 - **抽象的な命令意味論の仮定**。一般命令の効果は、アセンブリ文字列・メモリ・使用値だけで決まり、
   宣言した `defs` にしか及ばない。特に、**呼ばれた手続きは callee-saved レジスタと sp を保存し、
   宣言した集合しか壊さない**。x0 は普通の temp として扱っています。
+- **asm の文字列と `defs`・`uses`・`jumps`・種類の対応**。検査 9〜13（§3）は、Python の命令選択が
+  作る形と食い違うもの（呼出しの `defs` を削る、飛び先を `jumps` から消す、普通の命令を move と偽る、
+  範囲外の `` `dK ``・`` `sK ``、x0 の定義）を拒否します。ただし、呼出しは行頭の命令名で、ラベルは
+  `.L` の字面で見分けているだけで、asm の文字列が実際に何をするかは解釈していません。たとえば
+  `defs` に書いていないレジスタを壊す命令（呼出し以外）や、`.L` で始まらない名前への分岐は
+  見逃します。また `archOf` の表（move の書き方、呼出しの命令名、caller-saved の集合）が Python の
+  `sable/target/*.py` と ABI に合っていることも信用しています。
 - `decide +kernel` はカーネルの評価に頼るだけで、`native_decide` は使っていません（`Lean.ofReduceBool`
   は入りません）。
+
+### 8.1 速い実装
+
+仕様の検査器は、証明しやすいように命令列も生存集合も色の表も `List` で持ち、`p[i]?`・`lo.getD i`・
+`labelPos`・`lookupD`・`findVal` で先頭からたどります。命令 1 つごとにこれを何度も呼ぶので、検査全体は
+命令数の 2 乗になり、大きな手続きでは数十秒かかっていました（[12 章](12-speed.md)の 4 節）。
+
+そこで、実行するのは同じ答えを返す速い実装にしてあります。
+
+| 仕様 | 速い実装 | 仕様との関係 |
+|---|---|---|
+| `regallocChecks`・`checkRegalloc`（`Coloring.lean`） | `regallocChecksF`・`checkRegallocF` | 等しい（`regallocChecksF_eq`）。`@[csimp]` で置き換え |
+| `domChecks`・`checkDom`（`Dom.lean`） | `domChecksF`・`checkDomF`（`Fast.lean`） | 等しい（`domChecksF_eq`）。`@[csimp]` で置き換え |
+| `checkSSA`（`SSA.lean`） | `checkSSAF`（`SSAFast.lean`） | 速い実装が受理すれば仕様も受理する（`checkSSAF_sound`） |
+
+- **割付**：命令列と `live_out` を `Array` にして O(1) で引き、ラベル → 位置（`labelMap`）と色の表
+  （`firstMap`。同じ鍵が複数あれば最初のものが勝つので `lookupD` と同じ答え）を `Std.HashMap` に
+  します。後不動点の検査は、命令 `i` ごとに `live_out(i)` を `Std.HashSet` にしてから、後継の
+  `live_in` の各要素を O(1) で引きます。干渉の検査は、定義ごとにその命令の `live_out` と比べるだけで、
+  色は HashMap で引きます。式の形は仕様と同じで、引き方だけが違うので、`simp` で等式が示せます。
+- **支配木**：`idom` と `succ` を HashMap で引きます。祖先の鎖を辿る部分はそのままなので、
+  計算量はブロック数 × 木の深さです（深い木では 2 乗が残りますが、測った範囲では数十ミリ秒です）。
+- **SSA**：重複の検査は HashSet で 1 回なめ（`nodupFast`）、ブロックの本体は前から 1 回なめて、
+  それまでの定義を HashSet に足していきます（`blockUsesOk`。仕様の `defsBefore` は位置ごとに先頭から
+  作り直していました）。別のブロックの定義は「temp → 定義するブロック」の表から候補を 1 つ引き、
+  そのブロックが本当にその temp を定義し、本当に厳格な祖先であることを確かめます（祖先の集合は
+  ブロックごとに 1 回だけ作ります）。候補を 1 つしか見ないので、二重定義のある証明書では仕様と
+  答えが違うことがあり（そのときは仕様も「定義は一意」で拒否します）、示したのは含意だけです。
+  SSA の定理は `ssa_use_dominated_fast` などとして、速い実装の受理から直接使えます。
+
+`@[csimp]` は「関数 `f` と `g` が等しい」という証明済みの定理を使って、コンパイラに `f` の呼出しを
+`g` に置き換えさせる仕組みです。定理は今までどおり `checkRegalloc` について述べたままで、`sable-check`
+も Lean だけのコンパイラ `sablec` も（`SableC/Back.lean` は変えずに）速い実装を実行します。
 
 ---
 

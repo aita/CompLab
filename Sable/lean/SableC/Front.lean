@@ -18,4 +18,14 @@ def compile (src : String) : Except String SableC.Module := do
     | .error ds => throw (showDiags ds)
   lower info
 
+/-- ソースファイルを読む：UTF-8 でなければ誤り（Python の `read_source`）。誤りは理由の文。 -/
+def readSource (src : String) : IO (Except String String) := do
+  match ← (IO.FS.readBinFile src).toBaseIO with
+  | .error (.noFileOrDirectory ..) => return .error "No such file or directory"
+  | .error e => return .error ((toString e).splitOn "\n").head!
+  | .ok bytes =>
+    match String.fromUTF8? bytes with
+    | some s => return .ok s
+    | none => return .error "not a UTF-8 text file"
+
 end SableC.Front

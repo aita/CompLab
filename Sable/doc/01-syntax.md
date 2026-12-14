@@ -34,12 +34,22 @@ VAR Count: INTEGER;
 BEGIN
   count := 2; WRITELN(COUNT * $10)
 END.
-trailing text is ignored
 $ python3 -m sable lx5.pas --interp
 32
 ```
 
-（最後の行が示すとおり、`end.` の後ろは読みません。`program` 規則は `.` を読んだところで終わります。）
+識別子と数字は ASCII の文字だけです（`é` や `²` は `unexpected character` になります）。改行は LF、
+CR LF、CR だけのどれでもかまいません。字句解析器が最初に全て LF に揃えるので、位置の行と桁は
+どの書き方でも同じです。文字列の字句は 255 文字までで、`U+00FF` より上の文字は書けません
+（Sable の文字列は 1 文字 1 バイトです）。
+
+`end.` の後ろには注釈と空白しか書けません。何か書くと誤りです：
+
+```
+$ printf 'program p; begin end. x\n' > tr.pas
+$ python3 -m sable tr.pas
+tr.pas:1:23: end of file expected but 'x' found
+```
 
 予約語は `KEYWORDS` にある次の 38 語です。`True`、`False`、`MaxInt`、`Integer`、`WriteLn` などは
 予約語ではなく、外側の有効範囲にあらかじめ宣言された名前です（[2 章](02-semant.md)）。
@@ -176,7 +186,7 @@ Runtime error 201
 `|` は選択です。Lean の `LL1.lean` の `sable` は、これを名前のある非終端記号に展開したものです。
 
 ```
-program     = "program" ident [ "(" identList ")" ] ";" [ "uses" identList ";" ] block "." .
+program     = "program" ident [ "(" identList ")" ] ";" [ "uses" identList ";" ] block "." EOF .
 block       = { constSection | typeSection | varSection | routine } compound .
 constSection= "const" constDecl { constDecl } .
 constDecl   = ident ( "=" expr | ":" type "=" typedConst ) ";" .
@@ -200,12 +210,13 @@ compound    = "begin" stmt { ";" stmt } "end" .
 stmt        = designator [ ":=" expr ]
             | compound
             | "if" expr "then" stmt [ "else" stmt ]
-            | "case" expr "of" caseArm { ";" [ caseArm ] } [ "else" stmt { ";" stmt } ] "end"
+            | "case" expr "of" caseArms [ "else" stmt { ";" stmt } ] "end"
             | "while" expr "do" stmt
             | "repeat" stmt { ";" stmt } "until" expr
             | "for" ident ":=" expr ( "to" | "downto" ) expr "do" stmt
             | "with" designator { "," designator } "do" stmt
             | .                                             (空文)
+caseArms    = caseArm [ ";" [ caseArms ] ] .            (else と end の前の ; は一つまで)
 caseArm     = caseLabel { "," caseLabel } ":" stmt .
 caseLabel   = expr [ ".." expr ] .
 expr        = simpleExpr [ ( "=" | "<>" | "<" | "<=" | ">" | ">=" | "in" ) simpleExpr ] .
@@ -229,6 +240,12 @@ identList   = ident { "," ident } .
 変数の参照も、関数の呼び出しも、型による変換 `Char(65)` も、全てこの形で読みます。`x` が変数か、
 引数のない関数か、型かは、構文解析の時点では分からないからです。文も同じで、名前で始まる文は
 `designator` を読んでから、`:=` が続けば代入、続かなければ手続き呼び出しです（`Parser.stmt`）。
+
+**入れ子の深さと式の木の高さには上限があります。**構文解析も意味解析も下降も木を再帰でたどるので、
+`Parser` は文・式・型・手続きの入れ子を 256 段まで（`MAX_DEPTH`、超えると `too deeply nested`）、
+式の木の高さを 1000 まで（`MAX_HEIGHT`、超えると `expression too complex`）に制限します。高さも
+数えるのは、`1 + x + x + ...` のような長い鎖が、入れ子でなくても長さと同じだけ深い木になるからです。
+Lean 版と OCaml 版の構文解析器も同じ数え方をするので、同じ位置で同じ誤りになります。
 
 **引数と関数の結果の型は名前だけです**（`typeRef`）。`procedure P(a: array[1..3] of Integer)` とは
 書けず、先に `type` で名前を付けます。型は名前で同一性を判定するので（[2 章](02-semant.md)）、

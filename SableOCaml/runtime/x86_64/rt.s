@@ -122,12 +122,12 @@ __rt_pad:                       # rdi = length of the text, rsi = field width
     push rbx
     mov rbx, rsi
     sub rbx, rdi
-1:  test rbx, rbx
-    jle 2f
-    mov edi, 32
+    cmp rdi, rsi                # no room: compare, as width - length may overflow
+    jge 2f
+1:  mov edi, 32
     call __rt_putc
     dec rbx
-    jmp 1b
+    jg 1b
 2:  pop rbx
     ret
 

@@ -412,7 +412,8 @@ mp_plain:
     addi t1, t1, 1
     j mp_dir
 mp_dir_end:
-    bne t0, a0, 7f              # an empty directory is the current one
+    bne t1, a1, 7f              # an empty entry is the current directory (not an empty
+                                # $ORIGIN: the requester's directory is "/" for "/h")
     li t3, 46
     sb t3, 0(t0)
     addi t0, t0, 1

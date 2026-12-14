@@ -200,9 +200,10 @@ let quad (s : C.sel) q =
   | Addr { dst; sym } -> C.op s (Printf.sprintf "adrp `d0, %s\n    add `d0, `d0, :lo12:%s" sym sym) [ dst ] []
   | Call { dst; fn; args; link } -> C.call s dst fn args link
   | Check { code; rel; a; b } ->
-    (* the check holds: fall through; it fails: to the runtime, never to return *)
+    (* the check holds: over the [b]; it fails: to the runtime, never to return.
+       [b] (±128 MiB), not [b.cond] (±1 MiB): the runtime is after all the text *)
     let text, src, r = cmp s rel a b in
-    C.op s (Printf.sprintf "%s\n    b.%s __rt_error%d" text (cond (negate r)) code) [] src
+    C.op s (Printf.sprintf "%s\n    b.%s 1f\n    b __rt_error%d\n1:" text (cond r) code) [] src
   | Phi _ -> failwith "φ reached instruction selection"
 
 (** Fill in a frame slot's offset (negative: slots are below fp). *)

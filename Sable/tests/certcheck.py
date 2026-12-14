@@ -41,3 +41,63 @@ def check_regalloc(c: dict[str, Any]) -> None:
                 assert col(x) != col(y), f"%{x} and %{y} interfere at {k} but share a colour"
         for t in d | u:
             col(t)
+    check_metadata(c)
+
+
+# The machine tables of the Lean checker (archOf in lean/SableProof/Coloring.lean):
+# the register move, the call mnemonics and the caller-saved registers.
+ARCH: dict[str, tuple[str, tuple[str, ...], list[int]]] = {
+    "riscv64": ("mv `d0, `s0", ("call ", "jal ", "jalr "), [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17]),
+    "aarch64": ("mov `d0, `s0", ("bl ", "blr "), [9, 10, 11, 12, 13, 14, 15, 16, 19, 1, 2, 3, 4, 5, 6, 7, 8]),
+    "x86_64": ("mov `d0, `s0", ("call ",), [1, 8, 7, 3, 2, 9, 10, 11, 12]),
+}
+
+
+def asm_labels(asm: str) -> list[str]:
+    """The `.L` labels in an asm string that do not sit in the middle of a name."""
+    def name_char(ch: str) -> bool:
+        return ch.isalnum() or ch in "_.$"
+    parts = asm.split(".L")
+    out = []
+    for prev, cur in zip(parts, parts[1:]):
+        if prev == "" or not name_char(prev[-1]):
+            n = 0
+            while n < len(cur) and name_char(cur[n]):
+                n += 1
+            out.append(".L" + cur[:n])
+    return out
+
+
+def check_metadata(c: dict[str, Any]) -> None:
+    """The Lean checker's metadata checks: asm against defs, uses, jumps and kind."""
+    move, calls, caller = ARCH[c.get("target", "riscv64")]
+    clobber = [r for r in caller if r in c["allocatable"]]
+    for k, i in enumerate(c["instrs"]):
+        if i["kind"] == "label":
+            continue
+        d, u = i.get("defs", []), i.get("uses", [])
+        assert 0 not in d, f"instr {k} defines x0"
+        if i["kind"] == "move":
+            assert i["asm"] == move, f"instr {k}: a move must be '{move}'"
+            continue
+        asm = i["asm"]
+        for piece in asm.split("`")[1:]:
+            digits = ""
+            for ch in piece[1:]:
+                if not ch.isdigit():
+                    break
+                digits += ch
+            assert piece[:1] in ("d", "s") and digits, f"instr {k}: bad placeholder in {asm!r}"
+            assert int(digits) < len(d if piece[0] == "d" else u), f"instr {k}: placeholder out of range in {asm!r}"
+        # a call, unless to the runtime's error exits, which never return
+        if any(ln.lstrip().startswith(p) and not ln.lstrip()[len(p):].lstrip().startswith("__rt_error")
+               for ln in asm.split("\n") for p in calls):
+            assert set(clobber) <= set(d), f"instr {k}: a call must define every caller-saved register"
+        for lab in asm_labels(asm):
+            assert lab in (i.get("jumps") or []), f"instr {k}: {lab} is not in jumps"
+    if c["instrs"]:
+        i0 = c["instrs"][0]
+        d0 = i0.get("defs", []) if i0["kind"] != "label" else []
+        u0 = i0.get("uses", []) if i0["kind"] != "label" else []
+        live_in = set(u0) | (set(c["live_out"][0]) - set(d0))
+        assert all(t < 32 for t in live_in), "a virtual temp is live on entry"

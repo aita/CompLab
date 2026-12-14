@@ -43,7 +43,9 @@ def main (argv : List String) : IO UInt32 := do
     | .ok a => pure a
     | .error e => IO.eprintln s!"sablec: {e}\n{usage}"; return 2
   let some src := a.src | IO.eprintln usage; return 2
-  let text ← IO.FS.readFile src
+  let text ← match ← SableC.Front.readSource src with
+    | .ok t => pure t
+    | .error e => IO.eprintln s!"sablec: cannot read {src}: {e}"; return 1
   match SableC.Front.compile text with
   | .error e =>
     -- 前半の誤りは Python 版と同じ形：ファイル名:行:桁: メッセージ

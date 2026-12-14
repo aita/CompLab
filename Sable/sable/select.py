@@ -148,7 +148,9 @@ class Selector:
                     self.mv(d, R.ARGS[0])
             case Q.Check(code=c, rel=r, a=a, b=b):
                 ra, rb = self.reg(a), self.reg(b)
-                self.op(f"{BRANCH[r]} `s0, `s1, 1f\n    j __rt_error{c}\n1:", [], [ra, rb])
+                # `call`, not `j`: the runtime is after all the program's text, which may be
+                # more than the ±1 MiB of `j`; `__rt_error` never returns, so `ra` may go
+                self.op(f"{BRANCH[r]} `s0, `s1, 1f\n    call __rt_error{c}\n1:", [], [ra, rb])
             case Q.Phi():
                 raise AssertionError("φ reached instruction selection")
 

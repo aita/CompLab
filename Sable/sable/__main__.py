@@ -201,6 +201,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             stdout, code = run_exe(exe_path, stdin) if a.target == "riscv64" else tg.run(exe_path, stdin)
         except subprocess.TimeoutExpired as e:
+            # what the program wrote before the limit, then why it stopped
+            sys.stdout.buffer.write(e.stdout or b"")
+            sys.stdout.flush()
+            sys.stderr.buffer.write(e.stderr or b"")
             print(f"sable: the program did not finish in {e.timeout:g} s", file=sys.stderr)
             return 124
         sys.stdout.buffer.write(stdout)

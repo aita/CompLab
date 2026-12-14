@@ -221,7 +221,7 @@ def declare (name : Name) (sym : Sym) : CM Unit := do
   if let some prev ← headHas name.id then
     -- 手続きが続けてよいのは自分の見出し（forward）だけ：本体のあるものには続けない
     let ok ← match sym, prev with
-      | .routine _, .routine pr => return !(← getR pr).defined
+      | .routine _, .routine pr => do pure !(← getR pr).defined
       | _, _ => pure false
     unless ok do
       err_ name.pos s!"'{name.text}' is already declared in this scope"
@@ -251,10 +251,11 @@ def touch (v : VId) : CM Unit := do
 def isStringish (ts : TyTab) (t : Ty) : Bool :=
   ts.isString t || ts.isChar t || (ts.isSubrange t && ts.isChar (ts.baseOf t))
 
-/-- var 引数は引数の型と同じでなければならない（文字列は長さを問わない）。 -/
+/-- var 引数は引数の型と同じでなければならない。文字列の変数は引数の型より短くなければよい
+    （呼ばれた側はその長さまで書く）。 -/
 def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
   if p == a || ts.isError a then true
-  else if ts.isString p && ts.isString a then true
+  else if ts.isString p && ts.isString a then ts.maxlen a ≥ ts.maxlen p
   else ts.isOrdinal p && ts.isOrdinal a && ts.sameOrdinalFamily p a
     && ts.bounds p == ts.bounds a && ts.sizeOf p == ts.sizeOf a
 
@@ -264,16 +265,25 @@ partial def isDesignator (e : Expr) : CM Bool := do
     match ← refOf? e with
     | some (.var _) | some (.withField ..) => return true
     | _ => return false
-  | .field _ _ b _ | .index _ _ b _ _ =>
-    let ts ← tys
-    if let some bt ← typeOf? b then
-      if ts.isString bt then return true
-    if ← isDesignator b then return true
-    match b with
-    | .deref .. | .call .. => return true
-    | _ => return false
+  | .field _ _ b _ | .index _ _ b _ _ => isDesignator b
   | .deref .. => return true
   | _ => return false
+
+/-- 指示子が含まれる const 引数（cs[1]、cr.f）。ポインタの先（cp^.f）なら引数は変わらない。 -/
+partial def constRoot (e : Expr) : CM (Option Name) := do
+  match e with
+  | .name _ _ nm =>
+    if let some (.var v) ← refOf? e then
+      let s ← getVar v
+      if s.kind == "param" && s.mode == "const" then return some nm
+    return none
+  | .field _ _ b _ | .index _ _ b _ _ => constRoot b
+  | _ => return none
+
+/-- e を変える（Inc、Read、var 引数など）：const 引数ではいけない。 -/
+def noConst (e : Expr) : CM Unit := do
+  if let some c ← constRoot e then
+    err_ c.pos s!"cannot modify the const parameter '{c.text}'"
 
 /-- 指示子の根の変数のアドレスが要る。 -/
 partial def addressTaken (e : Expr) : CM Unit := do
@@ -343,15 +353,18 @@ partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
     if ts.isError bt then return bt
     if ts.isString bt then
       let bi := ts.baseOf it
-      unless ts.isInt bi || ts.isError bi do err_ ix.pos "string index must be an integer"
+      if !(ts.isInt bi || ts.isError bi) then err_ ix.pos "string index must be an integer"
+      else if let some (.int v) ← constOf ix then
+        unless 0 ≤ v && v ≤ ts.maxlen bt do err_ ix.pos "constant index out of range"
       return CHAR
     if !ts.isArray bt then return ← err p s!"'{ts.showTy bt}' cannot be indexed"
     let index := ts.arrayIndex bt
     unless ts.assignable index it do
       err_ ix.pos s!"index of type {ts.showTy it} for {ts.showTy index}"
     if let some v ← constOf ix then
-      let (lo, hi) := ts.bounds index
-      unless lo ≤ v.ord && v.ord ≤ hi do err_ ix.pos "constant index out of range"
+      if ts.isOrdinal it then
+        let (lo, hi) := ts.bounds index
+        unless lo ≤ v.ord && v.ord ≤ hi do err_ ix.pos "constant index out of range"
     return ts.arrayElem bt
   | .deref _ p b _ =>
     let bt ← expr b
@@ -397,6 +410,20 @@ partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
       | some w => if ts.isSet w then pure w else mkSet base
       | none => mkSet base
     modInfo fun I => { I with setCtx := I.setCtx.insert e.nid st }
+    let ts ← tys
+    let sb := ts.setBase st
+    if !ts.isError sb then
+      -- 定数の要素は集合の範囲に入っていること（変数の要素は範囲の外なら落ちる）
+      let (slo, shi) := ts.bounds sb
+      for (lo, hi) in elems do
+        for x in [some lo, hi] do
+          let some x := x | continue
+          let some v ← constOf x | continue
+          let some xt ← typeOf? x | continue
+          if ts.isOrdinal xt && !(slo ≤ v.ord && v.ord ≤ shi) then
+            let msg := "constant set element out of range"
+            -- 構成子は二度調べることがある
+            unless (← get).errors.contains (x.pos, msg) do err_ x.pos msg
     return st
   | .addrOf _ p x =>
     let xt ← expr x
@@ -459,7 +486,9 @@ partial def binary (e : Expr) (p : Pos) (op : String) (left right : Expr) (want 
   let isStrLit (x : Expr) : Bool := match x with | .strLit .. => true | _ => false
   if op == "+" && isStringish ts lt && isStringish ts rt &&
       (ts.isString lt || ts.isString rt || isStrLit left || isStrLit right) then
-    if let (some (.str a), some (.str b)) := (lv, rv) then setConst e (.str (a ++ b))
+    if let (some (.str a), some (.str b)) := (lv, rv) then
+      if a.length + b.length > 255 then err_ p "string constant longer than 255 characters"
+      setConst e (.str ((a ++ b).take 255))
     return STRING
   if ts.isSet lt && ts.isSet rt && ["+", "-", "*"].contains op then
     -- どちらかがメモリの集合なら結果もメモリの集合：要素を落とさない
@@ -507,7 +536,9 @@ partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stmt : Bool
       let aty ← expr a.expr
       let ts ← tys
       if ts.isOrdinal t && (ts.isOrdinal aty || ts.isError aty) then
-        if let some v ← constOf a.expr then setConst e (.int v.ord)
+        -- 1 バイトの型は下位バイトを取る（Chr と同じ）
+        if let some v ← constOf a.expr then
+          setConst e (.int (if ts.sizeOf t == 1 then bitAnd v.ord 255 else v.ord))
         setCall e (.builtin "cast")
         return t
     err p s!"'{nm.text}' is not a routine"
@@ -528,6 +559,8 @@ partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Bool) : CM 
         err_ a.pos "a var argument must be a variable"
       else if !sameForVar ts P.type aty then
         err_ a.pos s!"var argument of type {ts.showTy aty} for {ts.showTy P.type}"
+      else
+        noConst a.expr
       addressTaken a.expr
     else if !ts.assignable P.type aty then
       err_ a.pos s!"argument of type {ts.showTy aty} for {ts.showTy P.type}"
@@ -568,6 +601,8 @@ partial def builtin (e : Expr) (name : String) (args : List Arg) (stmt : Bool) :
         err_ a.pos "Read needs variables"
       else if !(ts.isInt b || ts.isChar b || ts.isError b) && !ts.isString t then
         err_ a.pos s!"cannot read a {ts.showTy t}"
+      else
+        noConst a.expr
       addressTaken a.expr
     return ERROR
   if name == "break" || name == "continue" then
@@ -584,6 +619,8 @@ partial def builtin (e : Expr) (name : String) (args : List Arg) (stmt : Bool) :
       let ts ← tys
       if !(← isDesignator a0.expr) || (!ts.isOrdinal t && !ts.isError t) then
         err_ a0.pos s!"{name} needs an ordinal variable"
+      else
+        noConst a0.expr
       if args.length == 2 then
         let nt ← expr args[1]!.expr
         let ts ← tys
@@ -599,6 +636,8 @@ partial def builtin (e : Expr) (name : String) (args : List Arg) (stmt : Bool) :
       let ts ← tys
       if !(ts.isPointer t || ts.isError t) || !(← isDesignator args[0]!.expr) then
         err_ args[0]!.pos s!"{name} needs a pointer variable"
+      else if name == "new" then
+        noConst args[0]!.expr
     return ERROR
   if name == "str" then
     if ← arity 2 2 then
@@ -610,6 +649,8 @@ partial def builtin (e : Expr) (name : String) (args : List Arg) (stmt : Bool) :
       let ts ← tys
       if !(ts.isString st || ts.isError st) || !(← isDesignator args[1]!.expr) then
         err_ args[1]!.pos "Str needs a string variable"
+      else
+        noConst args[1]!.expr
       addressTaken args[1]!.expr
     return ERROR
   if name == "sizeof" then
@@ -724,6 +765,7 @@ partial def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
     let (some lv, some hv) := (← constOf lo, ← constOf hi)
       | err p "subrange bounds must be constants"
     let ts ← tys
+    if !ts.isOrdinal lt || !ts.isOrdinal ht then return ← err p "subrange bounds must be ordinal"
     if !ts.sameOrdinalFamily lt ht then return ← err p "subrange bounds have different types"
     let (a, b) := (lv.ord, hv.ord)
     if a > b then return ← err p "empty subrange"
@@ -793,13 +835,15 @@ def resolvePointers : CM Unit := do
 
 -- ------------------------------------------------------------------ 文
 
-def caseLabel (e : Expr) (sel : Ty) : CM Int := do
+/-- ラベルの値。値のないものは none（誤りは報告済み）。 -/
+def caseLabel (e : Expr) (sel : Ty) : CM (Option Int) := do
   let t ← expr e
-  let some v ← constOf e | do err_ e.pos "case label must be a constant"; return 0
+  let some v ← constOf e | do err_ e.pos "case label must be a constant"; return some 0
   let ts ← tys
   if !ts.sameOrdinalFamily t sel && !ts.isError sel then
     err_ e.pos s!"case label of type {ts.showTy t} for a {ts.showTy sel} selector"
-  return v.ord
+  if !ts.isOrdinal t then return none
+  return some v.ord
 
 def condition (e : Expr) : CM Unit := do
   let t ← expr e
@@ -828,6 +872,8 @@ def lvalue (e : Expr) : CM Ty := do
     | _ => pure ()
   let t ← expr e
   if !(← isDesignator e) then return ← err e.pos "cannot assign to this expression"
+  if let some c ← constRoot e then
+    return ← err c.pos s!"cannot assign to the const parameter '{c.text}'"
   return t
 
 partial def stmt (s : Stmt) : CM Unit := do
@@ -868,7 +914,9 @@ partial def stmt (s : Stmt) : CM Unit := do
       err_ v.pos "the control variable must be a simple variable"
     else if let some (.var x) := sym then
       let xs ← getVar x
-      if !(← tys).isOrdinal xs.type then
+      if xs.kind == "param" && xs.mode == "const" then
+        err_ v.pos s!"cannot modify the const parameter '{v.text}'"
+      else if !(← tys).isOrdinal xs.type then
         err_ v.pos "the control variable must be of an ordinal type"
       else
         vt := xs.type
@@ -893,6 +941,10 @@ partial def stmt (s : Stmt) : CM Unit := do
         let b ← match hi with
           | some h => caseLabel h et
           | none => pure a
+        let (some a, some b) := (a, b) | continue
+        if a > b then
+          err_ lo.pos "empty range in a case label"
+          continue
         for (c, d) in seen do
           if a ≤ d && c ≤ b then err_ lo.pos "duplicate case label"
         seen := seen.push (a, b)
@@ -930,10 +982,13 @@ partial def checkInit (init : Expr) (t : Ty) : CM Unit := do
     return
   let et ← expr init
   let ts ← tys
-  if (← constOf init).isNone then
-    err_ init.pos "constant expression expected"
-  else if !ts.assignable t et then
-    err_ init.pos s!"cannot initialise {ts.showTy t} with {ts.showTy et}"
+  match ← constOf init with
+  | none => err_ init.pos "constant expression expected"
+  | some v =>
+    if !ts.assignable t et then
+      err_ init.pos s!"cannot initialise {ts.showTy t} with {ts.showTy et}"
+    else if ts.isOrdinal t && !((ts.bounds t).1 ≤ v.ord && v.ord ≤ (ts.bounds t).2) then
+      err_ init.pos "constant out of range"
 
 def constDecl (d : Decl) (r : RId) : CM Unit := do
   let .const _ nm ty value := d | return
@@ -963,11 +1018,25 @@ def constDecl (d : Decl) (r : RId) : CM Unit := do
     declare nm (.var v)
     modInfo fun I => { I with globals := I.globals.push v }
 
+/-- 見出しの型の書き方（Python の `same_heading` の `ref`）：型の名前か string。ほかは一つ一つ別物。 -/
+def tyKey : Option TypeExpr → String
+  | none => "-"
+  | some (.tname _ n) => "n:" ++ n
+  | some (.tstring _ none) => "s"
+  | some t => s!"?{t.pos}"
+
+/-- 二つの見出しが同じか：引数の名前・渡し方・型の名前と、結果の型。 -/
+def sameHeading (a b : List Param × Option TypeExpr) : Bool :=
+  let ps (h : List Param × Option TypeExpr) : List (String × List String × String) :=
+    h.1.map fun g => (g.mode, g.names.map (·.id), tyKey (some g.type))
+  ps a == ps b && tyKey a.2 == tyKey b.2
+
 /-- 新しい手続きの記号を作り、引数と結果の変数を宣言する。 -/
 def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params : List Param)
     (result : Option TypeExpr) : CM RId := do
   let label := if P.level == 0 then "P." ++ nm.text else s!"{P.label}.{nm.text}"
-  let r ← newR { name := nm.id, label, level := P.level + 1, parent := some parent, pos := dpos }
+  let r ← newR { name := nm.id, label, level := P.level + 1, parent := some parent, pos := dpos,
+                 head := (params, result) }
   declare nm (.routine r)
   modR parent fun R => { R with nested := R.nested.push r }
   modInfo fun I => { I with routines := I.routines.push r }
@@ -1026,13 +1095,15 @@ partial def routineDecl (d : Decl) (parent : RId) : CM Unit := do
   let r ← match prev with
     | some (.routine pr) =>
       let PR ← getR pr
-      if !PR.defined && PR.level == P.level + 1 then pure pr   -- forward 宣言の本体
+      if !PR.defined && PR.level == P.level + 1 then   -- forward 宣言の本体
+        -- Turbo Pascal と同じく、本体は引数の並びを省いてよい
+        if body.isSome && !(sameHeading PR.head (params, result) ||
+            params.isEmpty && sameHeading ([], PR.head.2) (params, result)) then
+          err_ dpos s!"'{nm.text}' does not match its forward declaration"
+        pure pr
       else newRoutine parent P dpos nm params result
     | _ => newRoutine parent P dpos nm params result
   let some bd := body | return
-  if (← getR r).defined then
-    err_ dpos s!"'{nm.text}' is already defined"
-    return
   modR r fun R => { R with defined := true }
   let outerScope := (← get).scope
   let outerRoutine := (← get).routine

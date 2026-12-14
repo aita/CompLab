@@ -1,7 +1,7 @@
 """The benchmark suite (doc/20-bench.md): Sable's generated code against gcc, and the three
 compilers' compile times. Run it from Sable/ as a module:
 
-    python3 -m bench.run                 # everything (about 10 minutes on 4 cores)
+    python3 -m bench.run                 # everything (13 minutes on a busy 4-core machine)
     python3 -m bench.run --quick         # -O and -O0 only, gcc -O2 only, one run each
     python3 -m bench.run --only sieve,fib --no-compile-time
     python3 -m bench.run --hot sort      # the hottest RISC-V instructions of Sable -O and gcc -O2

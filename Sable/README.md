@@ -59,6 +59,7 @@ python3 -m sable.asm a.s b.s -o a.out               # the assembler and linker o
 python3 -m sable examples/queens.pas --target aarch64 --run   # AArch64, under qemu-aarch64
 python3 -m sable examples/queens.pas --target x86_64 --run    # x86-64, natively on an x86-64 host
 python3 -m bench.big                                # timings (doc/12-speed.md)
+python3 -m bench.run --quick                        # generated code against gcc (doc/20-bench.md)
 
 python3 -m pytest                                   # every example, every configuration
 mypy                                                # --strict, see pyproject.toml
