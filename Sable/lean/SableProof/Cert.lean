@@ -72,7 +72,10 @@ def regalloc (j : Json) : P RegallocCert := do
     instrs := ← (← arr (← field j "instrs")).mapM instr
     liveOut := ← (← arr (← field j "live_out")).mapM nats
     color := ← natPairs (← field j "color")
-    result := ← (← arr (← field j "result")).mapM instr }
+    result := ← (← arr (← field j "result")).mapM instr
+    target := ← match optField j "target" with
+      | some t => t.getStr?
+      | none => pure "riscv64" }
 
 def succEntry (j : Json) : P (Nat × List Nat) := do
   let (a, b) ← pair j

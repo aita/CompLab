@@ -58,7 +58,7 @@ python3 -m sable examples/gcd.pas --exe gcd --dynamic --run   # + libsablert.so,
 python3 -m sable.asm a.s b.s -o a.out               # the assembler and linker on their own
 python3 -m sable examples/queens.pas --target aarch64 --run   # AArch64, under qemu-aarch64
 python3 -m sable examples/queens.pas --target x86_64 --run    # x86-64, natively on an x86-64 host
-python3 bench/big.py                                # timings (doc/12-speed.md)
+python3 -m bench.big                                # timings (doc/12-speed.md)
 
 python3 -m pytest                                   # every example, every configuration
 mypy                                                # --strict, see pyproject.toml

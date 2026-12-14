@@ -13,8 +13,8 @@
 測るためのスクリプトは `bench/` にあります。
 
 ```
-python3 bench/examples.py           # 例題ごとの時間
-python3 bench/big.py 200 800 2000   # 人工の大きな手続き（K=9 などは環境変数 K で）
+python3 -m bench.examples              # 例題ごとの時間（Sable/ で）
+python3 -m bench.big 200 800 2000      # 人工の大きな手続き（K=9 などは環境変数 K で）
 ```
 
 ---

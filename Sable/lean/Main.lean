@@ -1,6 +1,9 @@
 /-
   sable-check：証明書を読み、関数ごとに全ての検査器を走らせる。
-  ここで呼ぶ checkRegalloc / checkDom / checkSSA / checkPCopy は、定理の対象そのものである。
+  ここで呼ぶ checkRegalloc / checkDom / checkPCopy は、定理の対象そのものである
+  （checkRegalloc と checkDom は、仕様と等しいことを証明した速い版に `@[csimp]` で置き換えて
+  コンパイルされる）。SSA は速い版 checkSSAF を呼ぶ。受理すれば checkSSA も受理する
+  （`checkSSAF_sound`）。
 -/
 import SableProof
 import SableProof.Cert
@@ -13,14 +16,16 @@ def reasons (cs : List (String × Bool)) : String :=
 
 /-- 診断用（判定には使わない）：最初に問題のある命令の位置。 -/
 def regallocDiag (c : RegallocCert) : String :=
-  let p := c.instrs
-  let lo := c.liveOut
-  let col := colorOf c.color
-  let badLive := (List.range p.length).find? fun i =>
-    !((succs p i).all fun j => (liveIn p lo j).all fun x => decide (x ∈ liveOutAt lo i))
-  let badInt := (List.range p.length).find? fun i =>
-    match p[i]? with
-    | some ins => !interfOk col ins (liveOutAt lo i)
+  let pa := c.instrs.toArray
+  let la := c.liveOut.toArray
+  let lm := labelMap c.instrs
+  let col := colorFast (firstMap c.color)
+  let badLive := (List.range pa.size).find? fun i =>
+    let s := setOf ((la[i]?).getD [])
+    !((succsF pa lm i).all fun j => (liveInF pa la j).all fun x => s.contains x)
+  let badInt := (List.range pa.size).find? fun i =>
+    match pa[i]? with
+    | some ins => !interfOk col ins ((la[i]?).getD [])
     | none => false
   let s1 := match badLive with | some i => s!" [liveness first fails at instr {i}]" | none => ""
   let s2 := match badInt with | some i => s!" [interference first fails at instr {i}]" | none => ""
@@ -47,7 +52,7 @@ def checkFunction (j : Json) : IO Bool := do
   if let some sj := Cert.optField j "ssa" then
     match Cert.ssa sj with
     | .error e => ok := (← report name "ssa" false fun _ => s!"parse error: {e}") && ok
-    | .ok s => ok := (← report name "ssa" (checkSSA s) fun _ => reasons (ssaChecks s)) && ok
+    | .ok s => ok := (← report name "ssa" (checkSSAF s) fun _ => reasons (ssaChecksF s)) && ok
   -- pcopies
   if let some pj := Cert.optField j "pcopies" then
     match Cert.arr pj >>= (·.mapM Cert.pcopy) with

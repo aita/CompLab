@@ -1168,8 +1168,6 @@ and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
        r.result_ty <- Some rt;
        r.result_var <- Some (new_var ~owner:r ~escapes:(is_string rt) d.rname.id rt r.level Result)
    | None -> ());
-  if List.length r.params + (if returns_string r then 1 else 0) > 8 then
-    err_ c d.rpos "at most 8 parameters (Sable passes them all in a0..a7)";
   r
 
 and routine_decl c (d : routine) (parent : routine_sym) =

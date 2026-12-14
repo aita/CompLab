@@ -294,4 +294,4 @@ list, matrix, optimistic, phibase, predmin, quicksort, ranges, readsum, setleft,
 
 ---
 
-[← 18. 3 つの機械](18-targets.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)
+[← 18. 3 つの機械](18-targets.md) ／ [目次](index.md) ／ [20. ベンチマーク →](20-bench.md)

@@ -1,7 +1,7 @@
 """Random well-typed programs from Sable's own generator (Sable/tests/props/gen.py),
 compiled by both front ends: the Quad JSON must be the same.
 
-    python3 test/front/random_vs_python.py FRONTDUMP [N] [SEED]
+    PYTHONPATH=../Sable python3 test/front/random_vs_python.py FRONTDUMP [N] [SEED]
 
 Python is the oracle only: it makes the programs and lowers them; the OCaml
 front end (frontdump) lowers the same text."""
@@ -12,22 +12,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-here = Path(__file__).resolve().parent
-sable = here.parent.parent.parent / "Sable"
-sys.path.insert(0, str(sable))
-sys.path.insert(0, str(here))
+from hypothesis import HealthCheck, given, settings, strategies as st
 
-from hypothesis import HealthCheck, given, settings, strategies as st  # noqa: E402
+from sable.driver import front
+from sable.quadjson import module_json
+from tests.props.gen import programs
 
-from sable.driver import front  # noqa: E402
-from sable.quadjson import module_json  # noqa: E402
-from tests.props.gen import programs  # noqa: E402
+from quadnorm_lib import norm  # next to this script
 
 dump = sys.argv[1]
 n = int(sys.argv[2]) if len(sys.argv) > 2 else 200
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
-
-from quadnorm_lib import norm  # noqa: E402
 
 work = Path(tempfile.mkdtemp())
 results = {"pass": 0, "fail": 0}

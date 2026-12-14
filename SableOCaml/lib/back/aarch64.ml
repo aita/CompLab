@@ -93,6 +93,14 @@ let li (s : C.sel) d v = C.op s (String.concat "\n    " (mov_imm v)) [ d ] []
     means sp, not xzr: so never the zero register. *)
 let rn s = function Imm v -> let r = C.tmp s in li s r v; r | Temp t -> t
 
+(** An argument past the eighth into the outgoing area: sp is not a temp, so
+    it is written into the template. *)
+let store_arg (s : C.sel) off a =
+  let r = C.reg s a in
+  if off < 32768 then C.op s (Printf.sprintf "str `s0, [sp, #%d]" off) [] [ r ]
+  else
+    C.op s (String.concat "\n    " (mov_imm ~d:"x16" (Int64.of_int off)) ^ "\n    add x16, sp, x16\n    str `s0, [x16]") [] [ r ]
+
 (** The load and store mnemonics that take offset [o] as an immediate. *)
 let address o w =
   if 0 <= o && o < 4096 * w && o mod w = 0 then Some ("ldr", "str")
