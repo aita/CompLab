@@ -192,7 +192,8 @@ def term (t : Term) (nxt : Option BlockId) : M Unit := do
     let lt := blockLabel fname th
     let le := blockLabel fname el
     -- 落下先はラベルでなければならない：次が else ならそれ、さもなくば下の `j else` の前のラベル
-    let fall := if some el == nxt then le else lt ++ ".f" ++ toString (← get).out.size
+    let n := (← get).out.size
+    let fall := if some el == nxt then le else lt ++ ".f" ++ toString n
     if (← get).long then
       op s!"{branchName r.negate} `s0, `s1, 1f\n    j {lt}\n1:" [] [ra, rb] (some [lt, fall])
     else

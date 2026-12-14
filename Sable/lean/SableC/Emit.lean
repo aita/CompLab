@@ -52,6 +52,33 @@ def substOff (text : String) (off : Int) : Except String String := do
           return s!"li t6, {off}\n    add t6, `s{base}, t6\n    {ins} `{kind}0, 0(t6)"
   throw s!"cannot place a large frame offset in: {text}"
 
+/-- 命令 1 つの出力。 -/
+def emitInstr (f : Function) (framed : Bool) (size : Nat) (offsets : HashMap SlotId Int) (i : Instr) :
+    Except String (Array String) := do
+  match i with
+  | .label _ l =>
+    let mut out := #[s!"{l}:"]
+    if l == f.name && framed then
+      out := out ++ #["    addi sp, sp, -16", "    sd ra, 8(sp)", "    sd s0, 0(sp)", "    addi s0, sp, 16"]
+      if size > 16 then
+        let d : Int := 16 - (size : Int)
+        if fits12 d then out := out.push s!"    addi sp, sp, {d}"
+        else out := out ++ #[s!"    li t6, {size - 16}", "    sub sp, sp, t6"]
+    return out
+  | .move _ d s =>
+    return if d != s then #[s!"    mv {regName d}, {regName s}"] else #[]
+  | .oper a d s _ sl =>
+    if a == "ret" then
+      let epi := if framed then
+        #["    ld ra, -8(s0)", "    mv t6, s0", "    ld s0, -16(s0)", "    mv sp, t6"] else #[]
+      return epi.push "    ret"
+    let text ← match sl with
+      | some slot => do
+        let some off := offsets[slot]? | throw s!"{f.name}: unknown slot {slot}"
+        substOff a off
+      | none => pure a
+    return #["    " ++ subst text d s]
+
 def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId Int) :
     Except String (Array String) := do
   let (_, size) := frameLayout f
@@ -59,28 +86,7 @@ def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId I
   let mut out : Array String :=
     #[if f.name == "sable_main" then s!"    .globl {f.name}" else "", "    .p2align 2"]
   for i in code do
-    match i with
-    | .label _ l =>
-      out := out.push s!"{l}:"
-      if l == f.name && framed then
-        out := out ++ #["    addi sp, sp, -16", "    sd ra, 8(sp)", "    sd s0, 0(sp)", "    addi s0, sp, 16"]
-        if size > 16 then
-          let d : Int := 16 - (size : Int)
-          if fits12 d then out := out.push s!"    addi sp, sp, {d}"
-          else out := out ++ #[s!"    li t6, {size - 16}", "    sub sp, sp, t6"]
-    | .move _ d s =>
-      if d != s then out := out.push s!"    mv {regName d}, {regName s}"
-    | .oper a d s _ sl =>
-      if a == "ret" then
-        if framed then
-          out := out ++ #["    ld ra, -8(s0)", "    mv t6, s0", "    ld s0, -16(s0)", "    mv sp, t6"]
-        out := out.push "    ret"
-        continue
-      let mut text := a
-      if let some slot := sl then
-        let some off := offsets[slot]? | throw s!"{f.name}: unknown slot {slot}"
-        text ← substOff text off
-      out := out.push ("    " ++ subst text d s)
+    out := out ++ (← emitInstr f framed size offsets i)
   return out
 
 /-- 整列の log2（Python の `max(align, 1).bit_length() - 1`）。 -/

@@ -88,7 +88,10 @@ def emit_function(f: Q.Function, code: list[Instr], colour: dict[int, int],
     return out
 
 
-def emit_module(m: Q.Module, code: dict[str, list[Instr]], colours: dict[str, dict[int, int]]) -> str:
+def emit_module(m: Q.Module, code: dict[str, list[Instr]], colours: dict[str, dict[int, int]],
+                runtime: bool = True) -> str:
+    """The program's assembly; with ``runtime``, followed by the run-time library's,
+    so that the one file assembles and links on its own."""
     offsets: dict[int, int] = {}
     for f in m.functions:
         offsets.update(frame_layout(f)[0])
@@ -115,7 +118,8 @@ def emit_module(m: Q.Module, code: dict[str, list[Instr]], colours: dict[str, di
             lines.append(f"    .p2align {max(d.align, 1).bit_length() - 1}")
             lines.append(f"{d.label}:")
             lines.append(f"    .zero {d.size}")
-    lines.append(runtime_source())
+    if runtime:
+        lines.append(runtime_source())
     return "\n".join(x for x in lines if x != "") + "\n"
 
 

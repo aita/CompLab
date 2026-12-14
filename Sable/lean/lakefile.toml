@@ -20,3 +20,8 @@ root = "SableCMain"
 [[lean_exe]]
 name = "sablec-front"
 root = "SableCFront"
+
+# 後半だけ（Quad JSON → アセンブリ）。後半の試験用
+[[lean_exe]]
+name = "sablec-back"
+root = "SableCBack"

@@ -1,0 +1,1061 @@
+/-
+  Semant：意味解析。有効範囲、型、定数、逃避解析（Python の `sable/semant.py`）。
+
+  結果は AST の節（の通し番号）をキーにした表（`Info`）。AST は変えない。
+  誤りは一つずつ投げずに集める：誤りのあった式は `ERROR` 型になり、何とでも互換なので連鎖しない。
+
+  逃避解析（Appel 6.2 FindEscape）はその場で行う：宣言した手続き以外から使われる変数、
+  アドレスを取られる変数（`@x` や var 引数）、集成体はメモリに置く。ほかは temp に置く。
+
+  記号（変数・手続き）は後から書き換わる（escapes など）ので表に置き、添字で指す。
+-/
+import Std.Data.HashMap
+import SableC.Ast
+import SableC.Types
+
+namespace SableC
+
+open Std (HashMap)
+
+abbrev VId := Nat
+abbrev RId := Nat
+
+/-- 定数の値：整数か文字列（1 文字の文字列は Char）。 -/
+inductive CVal where
+  | int (v : Int)
+  | str (s : String)
+  deriving Inhabited, BEq, Repr
+
+/-- Python の `ordinal_value`。 -/
+def CVal.ord : CVal → Int
+  | .int v => v
+  | .str s => (s.get 0).toNat
+
+structure VarSym where
+  name : String
+  type : Ty
+  level : Nat
+  kind : String                  -- "local", "param", "result", "typedconst"
+  mode : String := "val"         -- 引数なら "val", "var", "const"
+  escapes : Bool := false
+  init : Option A.Expr := none   -- 型つき定数の初期値
+  owner : Option RId := none
+  deriving Inhabited
+
+structure RoutineSym where
+  name : String
+  label : String
+  level : Nat
+  parent : Option RId
+  params : Array VId := #[]
+  result : Option Ty := none
+  resultVar : Option VId := none
+  locals : Array VId := #[]
+  nested : Array RId := #[]
+  body : Option (List A.Stmt) := none
+  defined : Bool := false
+  pos : Pos := ⟨0, 0⟩
+  deriving Inhabited
+
+/-- 定数記号の値。集合の定数はその構成子（式）のまま持つ。 -/
+inductive ConstVal where
+  | val (v : CVal)
+  | set (cons : A.Expr)
+  deriving Inhabited
+
+inductive Sym where
+  | var (v : VId)
+  | routine (r : RId)
+  | const (name : String) (type : Ty) (value : ConstVal)
+  | type_ (name : String) (type : Ty)
+  | builtin (name : String)
+  /-- `with` で見えるようになった欄：レコードのアドレスは temp にある。 -/
+  | withField (withId : Nat) (index : Nat) (offset : Int) (type : Ty)
+  deriving Inhabited
+
+inductive CallTarget where
+  | routine (r : RId)
+  | builtin (name : String)
+  deriving Inhabited
+
+def builtinNames : List String :=
+  ("write writeln read readln inc dec ord chr succ pred low high length " ++
+   "copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit").splitOn " "
+
+/-- 解析で分かったこと全部（節の通し番号がキー）。 -/
+structure Info where
+  tys : TyTab := initialTypes
+  vars : Array VarSym := #[]
+  rts : Array RoutineSym := #[]
+  types : HashMap Nat Ty := {}
+  refs : HashMap Nat Sym := {}
+  consts : HashMap Nat CVal := {}
+  calls : HashMap Nat CallTarget := {}
+  setCtx : HashMap Nat Ty := {}
+  forVars : HashMap Nat VId := {}
+  routines : Array RId := #[]
+  main : RId := 0
+  globals : Array VId := #[]          -- .bss か .data に置くもの（型つき定数）
+  deriving Inhabited
+
+namespace Info
+def var (I : Info) (v : VId) : VarSym := I.vars[v]!
+def rt (I : Info) (r : RId) : RoutineSym := I.rts[r]!
+/-- 値ではなく値のアドレスを持つ引数か。 -/
+def isRef (I : Info) (v : VId) : Bool :=
+  let s := I.var v
+  s.kind == "param" && (s.mode == "var" || (s.mode == "const" && !I.tys.isScalar s.type))
+def hasLink (I : Info) (r : RId) : Bool := (I.rt r).level ≥ 2
+def returnsString (I : Info) (r : RId) : Bool :=
+  match (I.rt r).result with
+  | some t => I.tys.isString t
+  | none => false
+end Info
+
+-- ------------------------------------------------------------------ 定数の計算
+
+def wrap64 (v : Int) : Int :=
+  let m : Int := 2 ^ 64
+  let r := v % m
+  if r ≥ 2 ^ 63 then r - m else r
+
+/-- 64 ビットの符号なしの値（Nat）にする。 -/
+def toU64 (v : Int) : Nat := (v % (2 ^ 64 : Int)).toNat
+
+def bitAnd (a b : Int) : Int := wrap64 (toU64 a &&& toU64 b)
+def bitOr (a b : Int) : Int := wrap64 (toU64 a ||| toU64 b)
+def bitXor (a b : Int) : Int := wrap64 (toU64 a ^^^ toU64 b)
+
+/-- 定数式の二項演算（Python の `fold`）。0 除算は none。 -/
+def fold (op : String) (a b : Int) : Option Int :=
+  match op with
+  | "+" => some (wrap64 (a + b))
+  | "-" => some (wrap64 (a - b))
+  | "*" => some (wrap64 (a * b))
+  | "div" =>
+    if b == 0 then none else
+    let q : Int := (a.natAbs / b.natAbs : Nat)
+    some (wrap64 (if (a < 0) == (b < 0) then q else -q))
+  | "mod" =>
+    if b == 0 then none else
+    let r : Int := (a.natAbs % b.natAbs : Nat)
+    some (wrap64 (if a ≥ 0 then r else -r))
+  | "and" => some (bitAnd a b)
+  | "or" => some (bitOr a b)
+  | "xor" => some (bitXor a b)
+  | "shl" => some (wrap64 ((toU64 a <<< (toU64 b % 64)) % 2 ^ 64))
+  | "shr" => some (wrap64 (toU64 a >>> (toU64 b % 64)))
+  | _ => none
+
+-- ------------------------------------------------------------------ 検査器
+
+/-- 有効範囲：名前の表の並び（先頭が最も内側）。 -/
+abbrev Scope := List (HashMap String Sym)
+
+structure CState where
+  info : Info := {}
+  errors : Array Diag := #[]
+  routine : Option RId := none
+  loops : Nat := 0
+  scope : Scope := []
+  pending : Array (Ty × String × Pos) := #[]    -- 行き先が未解決のポインタ型
+
+abbrev CM := StateM CState
+
+namespace Checker
+open A
+
+def tys : CM TyTab := return (← get).info.tys
+def newTy (d : TyD) : CM Ty := modifyGet fun st =>
+  (st.info.tys.size, { st with info := { st.info with tys := st.info.tys.push d } })
+def setTy (t : Ty) (d : TyD) : CM Unit :=
+  modify fun st => { st with info := { st.info with tys := st.info.tys.set! t d } }
+
+def getVar (v : VId) : CM VarSym := return (← get).info.var v
+def modVar (v : VId) (f : VarSym → VarSym) : CM Unit :=
+  modify fun st => { st with info := { st.info with vars := st.info.vars.modify v f } }
+def newVar (s : VarSym) : CM VId := modifyGet fun st =>
+  (st.info.vars.size, { st with info := { st.info with vars := st.info.vars.push s } })
+def getR (r : RId) : CM RoutineSym := return (← get).info.rt r
+def modR (r : RId) (f : RoutineSym → RoutineSym) : CM Unit :=
+  modify fun st => { st with info := { st.info with rts := st.info.rts.modify r f } }
+def newR (s : RoutineSym) : CM RId := modifyGet fun st =>
+  (st.info.rts.size, { st with info := { st.info with rts := st.info.rts.push s } })
+def modInfo (f : Info → Info) : CM Unit := modify fun st => { st with info := f st.info }
+
+def isRef (v : VId) : CM Bool := return (← get).info.isRef v
+
+def err (pos : Pos) (msg : String) : CM Ty := do
+  modify fun st => { st with errors := st.errors.push (pos, msg) }
+  return ERROR
+
+def err_ (pos : Pos) (msg : String) : CM Unit := discard <| err pos msg
+
+def constOf (e : Expr) : CM (Option CVal) := return (← get).info.consts[e.nid]?
+def setConst (e : Expr) (v : CVal) : CM Unit :=
+  modInfo fun I => { I with consts := I.consts.insert e.nid v }
+def typeOf? (e : Expr) : CM (Option Ty) := return (← get).info.types[e.nid]?
+def refOf? (e : Expr) : CM (Option Sym) := return (← get).info.refs[e.nid]?
+def setRef (e : Expr) (s : Sym) : CM Unit := modInfo fun I => { I with refs := I.refs.insert e.nid s }
+def setCall (e : Expr) (c : CallTarget) : CM Unit :=
+  modInfo fun I => { I with calls := I.calls.insert e.nid c }
+
+def lookup (name : String) : CM (Option Sym) := do
+  return (← get).scope.findSome? (·[name]?)
+
+def pushScope : CM Unit := modify fun st => { st with scope := {} :: st.scope }
+
+def headHas (name : String) : CM (Option Sym) := do
+  match (← get).scope with
+  | h :: _ => return h[name]?
+  | [] => return none
+
+def setHead (name : String) (s : Sym) : CM Unit :=
+  modify fun st => match st.scope with
+    | h :: rest => { st with scope := h.insert name s :: rest }
+    | [] => { st with scope := [HashMap.empty.insert name s] }
+
+def isRoutineSym : Sym → Bool | .routine _ => true | _ => false
+
+def declare (name : Name) (sym : Sym) : CM Unit := do
+  if let some prev ← headHas name.id then
+    unless isRoutineSym sym && isRoutineSym prev do
+      err_ name.pos s!"'{name.text}' is already declared in this scope"
+  setHead name.id sym
+
+/-- 一番外の有効範囲：組み込みの型・定数・手続き。 -/
+def topScope : HashMap String Sym := Id.run do
+  let mut m : HashMap String Sym := {}
+  for (n, t) in [("integer", INTEGER), ("longint", INTEGER), ("byte", BYTE), ("char", CHAR),
+                 ("boolean", BOOLEAN)] do
+    m := m.insert n (.type_ n t)
+  m := m.insert "false" (.const "false" BOOLEAN (.val (.int 0)))
+  m := m.insert "true" (.const "true" BOOLEAN (.val (.int 1)))
+  m := m.insert "maxint" (.const "maxint" INTEGER (.val (.int INT_MAX)))
+  m := m.insert "maxlongint" (.const "maxlongint" INTEGER (.val (.int INT_MAX)))
+  for b in builtinNames do
+    m := m.insert b (.builtin b)
+  return m
+
+/-- 変数を使う：別の手続きからなら逃避する。 -/
+def touch (v : VId) : CM Unit := do
+  let s ← getVar v
+  if let some r := (← get).routine then
+    if let some o := s.owner then
+      if o != r && s.kind != "typedconst" then modVar v fun s => { s with escapes := true }
+
+def isStringish (ts : TyTab) (t : Ty) : Bool :=
+  ts.isString t || ts.isChar t || (ts.isSubrange t && ts.isChar (ts.baseOf t))
+
+/-- var 引数は引数の型と同じでなければならない（文字列は長さを問わない）。 -/
+def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
+  if p == a || ts.isError a then true
+  else if ts.isString p && ts.isString a then true
+  else ts.isOrdinal p && ts.isOrdinal a && ts.sameOrdinalFamily p a
+    && ts.bounds p == ts.bounds a && ts.sizeOf p == ts.sizeOf a
+
+partial def isDesignator (e : Expr) : CM Bool := do
+  match e with
+  | .name .. =>
+    match ← refOf? e with
+    | some (.var _) | some (.withField ..) => return true
+    | _ => return false
+  | .field _ _ b _ | .index _ _ b _ _ =>
+    let ts ← tys
+    if let some bt ← typeOf? b then
+      if ts.isString bt then return true
+    if ← isDesignator b then return true
+    match b with
+    | .deref .. | .call .. => return true
+    | _ => return false
+  | .deref .. => return true
+  | _ => return false
+
+/-- 指示子の根の変数のアドレスが要る。 -/
+partial def addressTaken (e : Expr) : CM Unit := do
+  match e with
+  | .name .. =>
+    if let some (.var v) ← refOf? e then
+      unless ← isRef v do modVar v fun s => { s with escapes := true }
+  | .field _ _ b _ | .index _ _ b _ _ =>
+    let ts ← tys
+    if let some bt ← typeOf? b then
+      if ts.isPointer bt then return
+    addressTaken b
+  | _ => pure ()
+
+def inside (r : RId) : CM Bool := do
+  let mut x := (← get).routine
+  let I := (← get).info
+  for _ in [0:I.rts.size + 1] do
+    match x with
+    | some y => if y == r then return true else x := (I.rt y).parent
+    | none => return false
+  return false
+
+/-- 式が型の名前ならその型。 -/
+def typeSymOf (a : Expr) : CM (Option Ty) := do
+  match a with
+  | .name _ _ nm =>
+    match ← lookup nm.id with
+    | some (.type_ _ t) => return some t
+    | _ => return none
+  | _ => return none
+
+-- ------------------------------------------------------------------ 式
+
+mutual
+
+partial def expr (e : Expr) (want : Option Ty := none) (stmt : Bool := false) : CM Ty := do
+  let t ← expr_ e want stmt
+  modInfo fun I => { I with types := I.types.insert e.nid t }
+  return t
+
+partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
+  let ts ← tys
+  match e with
+  | .initList _ p _ => err p "a parenthesised list is only the value of a typed constant"
+  | .intLit _ p v =>
+    if v > INT_MAX then return ← err p "integer constant out of range"
+    setConst e (.int v)
+    return INTEGER
+  | .strLit _ _ s =>
+    setConst e (.str s)
+    if s.length == 1 then return CHAR
+    newTy (.string (max s.length 1))
+  | .nilLit .. => return NIL
+  | .name _ _ nm => name e nm stmt
+  | .field _ p b f =>
+    let bt ← expr b
+    let ts ← tys
+    if ts.isError bt then return bt
+    if !ts.isRecord bt then return ← err p s!"'{ts.showTy bt}' has no fields"
+    match ts.field? bt f with
+    | some (_, ft) => return ft
+    | none => err p s!"no field '{f}'"
+  | .index _ p b ix _ =>
+    let bt ← expr b
+    let it ← expr ix
+    let ts ← tys
+    if ts.isError bt then return bt
+    if ts.isString bt then
+      let bi := ts.baseOf it
+      unless ts.isInt bi || ts.isError bi do err_ ix.pos "string index must be an integer"
+      return CHAR
+    if !ts.isArray bt then return ← err p s!"'{ts.showTy bt}' cannot be indexed"
+    let index := ts.arrayIndex bt
+    unless ts.assignable index it do
+      err_ ix.pos s!"index of type {ts.showTy it} for {ts.showTy index}"
+    if let some v ← constOf ix then
+      let (lo, hi) := ts.bounds index
+      unless lo ≤ v.ord && v.ord ≤ hi do err_ ix.pos "constant index out of range"
+    return ts.arrayElem bt
+  | .deref _ p b _ =>
+    let bt ← expr b
+    let ts ← tys
+    if ts.isError bt then return bt
+    match ts.pointerTarget bt with
+    | some t => if ts.isPointer bt then return t else err p s!"'{ts.showTy bt}' is not a pointer"
+    | none => err p s!"'{ts.showTy bt}' is not a pointer"
+  | .call _ p fn args => call e p fn args stmt
+  | .unary _ p op x =>
+    let xt ← expr x want
+    let xv ← constOf x
+    let ts ← tys
+    if ts.isError xt then return xt
+    let b := ts.baseOf xt
+    if op == "not" then
+      if ts.isBool b then
+        if let some v := xv then setConst e (.int (1 - v.ord))
+        return BOOLEAN
+      if ts.isInt b then
+        if let some (.int v) := xv then setConst e (.int (-v - 1))
+        return INTEGER
+      return ← err p s!"'not' on {ts.showTy xt}"
+    if !ts.isInt b then return ← err p s!"'{op}' on {ts.showTy xt}"
+    if let some (.int v) := xv then setConst e (.int (wrap64 (if op == "-" then -v else v)))
+    return INTEGER
+  | .binary _ p op l r => binary e p op l r want
+  | .setCons _ _ elems =>
+    let mut base : Option Ty := none
+    for (lo, hi) in elems do
+      for x in [some lo, hi] do
+        let some x := x | continue
+        let xt ← expr x
+        let ts ← tys
+        if !ts.isOrdinal xt && !ts.isError xt then
+          err_ x.pos "set elements must be ordinal"
+        else if base.isNone || base.any ts.isError then
+          base := some (ts.baseOf xt)
+        else if !ts.sameOrdinalFamily base.get! xt then
+          err_ x.pos "set elements of different types"
+    let ts ← tys
+    let st ← match want with
+      | some w => if ts.isSet w then pure w else mkSet base
+      | none => mkSet base
+    modInfo fun I => { I with setCtx := I.setCtx.insert e.nid st }
+    return st
+  | .addrOf _ p x =>
+    let xt ← expr x
+    if !(← isDesignator x) then return ← err p "'@' needs a variable"
+    addressTaken x
+    newTy (.pointer (some xt) "")
+where
+  mkSet (base : Option Ty) : CM Ty := do
+    let ts ← tys
+    match base with
+    | some b =>
+      if ts.isError b || ts.isEnum b || ts.isBool b then newTy (.set b "")
+      else
+        let sr ← newTy (.subrange b 0 255 "")
+        newTy (.set sr "")
+    | none => newTy (.set ERROR "")
+
+partial def binary (e : Expr) (p : Pos) (op : String) (left right : Expr) (want : Option Ty) : CM Ty := do
+  let mut lt ← expr left (if ["+", "-", "*"].contains op then want else none)
+  let rt ← if op == "in" then expr right
+    else do
+      let ts ← tys
+      let rt ← expr right (if ts.isSet lt then some lt else none)
+      if (← tys).isSet rt then
+        if let .setCons .. := left then
+          lt ← expr left (some rt)
+      pure rt
+  let lv ← constOf left
+  let rv ← constOf right
+  let ts ← tys
+  if ts.isError lt || ts.isError rt then return ERROR
+  let lb := ts.baseOf lt
+  let rb := ts.baseOf rt
+  let sh := ts.showTy
+  if op == "in" then
+    if !ts.isSet rt then return ← err p "'in' needs a set on the right"
+    let sb := ts.setBase rt
+    if !ts.sameOrdinalFamily lt sb && !ts.isError sb then
+      return ← err p s!"{sh lt} is not an element type of {sh rt}"
+    return BOOLEAN
+  if ["=", "<>", "<", "<=", ">", ">="].contains op then
+    if ts.isOrdinal lt && ts.isOrdinal rt then
+      if !ts.sameOrdinalFamily lt rt then return ← err p s!"cannot compare {sh lt} with {sh rt}"
+      if let (some a, some b) := (lv, rv) then
+        let (a, b) := (a.ord, b.ord)
+        let r := match op with
+          | "=" => a == b | "<>" => a != b | "<" => a < b | "<=" => a ≤ b | ">" => a > b | _ => a ≥ b
+        setConst e (.int (if r then 1 else 0))
+      return BOOLEAN
+    if isStringish ts lt && isStringish ts rt then return BOOLEAN
+    if (ts.isPointer lt || ts.isNil lt) && (ts.isPointer rt || ts.isNil rt) && (op == "=" || op == "<>") then
+      return BOOLEAN
+    if ts.isSet lt && ts.isSet rt && ["=", "<>", "<=", ">="].contains op then return BOOLEAN
+    return ← err p s!"cannot compare {sh lt} with {sh rt}"
+  if ["and", "or", "xor"].contains op && ts.isBool lb && ts.isBool rb then
+    if let (some a, some b) := (lv, rv) then
+      let (a, b) := (a.ord, b.ord)
+      setConst e (.int (if op == "and" then bitAnd a b else if op == "or" then bitOr a b else bitXor a b))
+    return BOOLEAN
+  let isStrLit (x : Expr) : Bool := match x with | .strLit .. => true | _ => false
+  if op == "+" && isStringish ts lt && isStringish ts rt &&
+      (ts.isString lt || ts.isString rt || isStrLit left || isStrLit right) then
+    if let (some (.str a), some (.str b)) := (lv, rv) then setConst e (.str (a ++ b))
+    return STRING
+  if ts.isSet lt && ts.isSet rt && ["+", "-", "*"].contains op then return lt
+  if ts.isInt lb && ts.isInt rb &&
+      ["+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"].contains op then
+    if let (some (.int a), some (.int b)) := (lv, rv) then
+      match fold op a b with
+      | none => return ← err p "division by zero in a constant expression"
+      | some v => setConst e (.int v)
+    return INTEGER
+  err p s!"operator '{op}' on {sh lt} and {sh rt}"
+
+partial def name (e : Expr) (nm : Name) (stmt : Bool) : CM Ty := do
+  let some sym ← lookup nm.id | err nm.pos s!"'{nm.text}' is not declared"
+  setRef e sym
+  match sym with
+  | .var v => touch v; return (← getVar v).type
+  | .const _ t v =>
+    if let .val c := v then setConst e c
+    return t
+  | .withField _ _ _ t => return t
+  | .type_ .. => err nm.pos s!"type '{nm.text}' used as a value"
+  | .routine r =>
+    setCall e (.routine r)
+    checkArgs e r [] stmt
+  | .builtin b =>
+    setCall e (.builtin b)
+    builtin e b [] stmt
+
+partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stmt : Bool) : CM Ty := do
+  let .name _ _ nm := fn | err p "only a routine can be called"
+  let some sym ← lookup nm.id | err p s!"'{nm.text}' is not declared"
+  setRef fn sym
+  match sym with
+  | .routine r =>
+    setCall e (.routine r)
+    checkArgs e r args stmt
+  | .builtin b =>
+    setCall e (.builtin b)
+    builtin e b args stmt
+  | .type_ _ t =>
+    if let [a] := args then
+      -- 順序型どうしの型変換。例：Char(65)、Color(2)
+      let aty ← expr a.expr
+      let ts ← tys
+      if ts.isOrdinal t && (ts.isOrdinal aty || ts.isError aty) then
+        if let some v ← constOf a.expr then setConst e (.int v.ord)
+        setCall e (.builtin "cast")
+        return t
+    err p s!"'{nm.text}' is not a routine"
+  | _ => err p s!"'{nm.text}' is not a routine"
+
+partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Bool) : CM Ty := do
+  let R ← getR r
+  if R.result.isNone && !stmt then return ← err e.pos s!"procedure '{R.name}' used as a value"
+  if args.length != R.params.size then
+    err_ e.pos s!"'{R.name}' takes {R.params.size} arguments, {args.length} given"
+  for (a, pv) in args.zip R.params.toList do
+    let P ← getVar pv
+    if a.width.isSome then err_ a.pos "a width is allowed only in Write"
+    let aty ← expr a.expr (some P.type)
+    let ts ← tys
+    if P.mode == "var" then
+      if !(← isDesignator a.expr) then
+        err_ a.pos "a var argument must be a variable"
+      else if !sameForVar ts P.type aty then
+        err_ a.pos s!"var argument of type {ts.showTy aty} for {ts.showTy P.type}"
+      addressTaken a.expr
+    else if !ts.assignable P.type aty then
+      err_ a.pos s!"argument of type {ts.showTy aty} for {ts.showTy P.type}"
+    else if P.mode == "const" && !ts.isScalar P.type && (← isDesignator a.expr) then
+      addressTaken a.expr
+  return R.result.getD ERROR
+
+partial def builtin (e : Expr) (name : String) (args : List Arg) (stmt : Bool) : CM Ty := do
+  let arity (lo hi : Nat) : CM Bool := do
+    if !(lo ≤ args.length && args.length ≤ hi) then
+      err_ e.pos (if lo != hi then s!"{name} takes {lo}..{hi} arguments" else s!"{name} takes {lo} argument(s)")
+      return false
+    return true
+  let procs := ["write", "writeln", "read", "readln", "inc", "dec", "str", "halt",
+                "new", "dispose", "break", "continue", "exit"]
+  if procs.contains name && !stmt then return ← err e.pos s!"'{name}' is a procedure"
+  if !procs.contains name && stmt then err_ e.pos s!"'{name}' is a function; its value is unused"
+  if name == "write" || name == "writeln" then
+    for a in args do
+      let t ← expr a.expr
+      let ts ← tys
+      if !(ts.isOrdinal t && !ts.isEnum (ts.baseOf t)) && !isStringish ts t && !ts.isError t then
+        err_ a.pos s!"cannot write a {ts.showTy t}"
+      if let some w := a.width then
+        let wt ← expr w
+        let ts ← tys
+        let b := ts.baseOf wt
+        unless ts.isInt b || ts.isError b do err_ w.pos "width must be an integer"
+    return ERROR
+  for a in args do
+    if a.width.isSome then err_ a.pos "a width is allowed only in Write"
+  if name == "read" || name == "readln" then
+    for a in args do
+      let t ← expr a.expr
+      let ts ← tys
+      let b := ts.baseOf t
+      if !(← isDesignator a.expr) then
+        err_ a.pos "Read needs variables"
+      else if !(ts.isInt b || ts.isChar b || ts.isError b) && !ts.isString t then
+        err_ a.pos s!"cannot read a {ts.showTy t}"
+      addressTaken a.expr
+    return ERROR
+  if name == "break" || name == "continue" then
+    discard <| arity 0 0
+    if (← get).loops == 0 then err_ e.pos s!"{name} outside a loop"
+    return ERROR
+  if name == "exit" then
+    discard <| arity 0 0
+    return ERROR
+  if name == "inc" || name == "dec" then
+    if ← arity 1 2 then
+      let a0 := args[0]!
+      let t ← expr a0.expr
+      let ts ← tys
+      if !(← isDesignator a0.expr) || (!ts.isOrdinal t && !ts.isError t) then
+        err_ a0.pos s!"{name} needs an ordinal variable"
+      if args.length == 2 then
+        let nt ← expr args[1]!.expr
+        let ts ← tys
+        let b := ts.baseOf nt
+        unless ts.isInt b || ts.isError b do err_ args[1]!.pos "the step must be an integer"
+    return ERROR
+  if name == "halt" then
+    if (← arity 0 1) && !args.isEmpty then discard <| expr args[0]!.expr
+    return ERROR
+  if name == "new" || name == "dispose" then
+    if ← arity 1 1 then
+      let t ← expr args[0]!.expr
+      let ts ← tys
+      if !(ts.isPointer t || ts.isError t) || !(← isDesignator args[0]!.expr) then
+        err_ args[0]!.pos s!"{name} needs a pointer variable"
+    return ERROR
+  if name == "str" then
+    if ← arity 2 2 then
+      let t ← expr args[0]!.expr
+      let ts ← tys
+      let b := ts.baseOf t
+      unless ts.isInt b || ts.isError b do err_ args[0]!.pos "Str converts an integer"
+      let st ← expr args[1]!.expr
+      let ts ← tys
+      if !(ts.isString st || ts.isError st) || !(← isDesignator args[1]!.expr) then
+        err_ args[1]!.pos "Str needs a string variable"
+      addressTaken args[1]!.expr
+    return ERROR
+  if name == "sizeof" then
+    if ← arity 1 1 then
+      let a := args[0]!.expr
+      let tsym ← typeSymOf a
+      match tsym with
+      | some t => setConst e (.int ((← tys).sizeOf t))
+      | none =>
+        let t ← expr a
+        setConst e (.int ((← tys).sizeOf t))
+    return INTEGER
+  if name == "low" || name == "high" then
+    if ← arity 1 1 then
+      let a := args[0]!.expr
+      let tsym ← typeSymOf a
+      let t0 ← match tsym with
+        | some x => pure x
+        | none => expr a
+      let ts ← tys
+      let t := if ts.isArray t0 then ts.arrayIndex t0 else t0
+      if ts.isString t then
+        setConst e (.int (if name == "low" then 0 else ts.maxlen t))
+        return INTEGER
+      if !ts.isOrdinal t then return ← err e.pos s!"{name} of {ts.showTy t}"
+      let (lo, hi) := ts.bounds t
+      setConst e (.int (if name == "low" then lo else hi))
+      return t
+    return ERROR
+  if !(← arity 1 (if name == "copy" then 3 else if name == "pos" then 2 else 1)) then return ERROR
+  let a0 := args[0]!
+  let t ← expr a0.expr
+  let v ← constOf a0.expr
+  let ts ← tys
+  if ts.isError t then return t
+  let b := ts.baseOf t
+  match name with
+  | "ord" =>
+    if !ts.isOrdinal t then return ← err e.pos "Ord needs an ordinal"
+    if let some v := v then setConst e (.int v.ord)
+    return INTEGER
+  | "chr" =>
+    if !ts.isInt b then return ← err e.pos "Chr needs an integer"
+    if let some (.int v) := v then setConst e (.str (String.singleton (Char.ofNat (toU64 v % 256))))
+    return CHAR
+  | "succ" | "pred" =>
+    if !ts.isOrdinal t then return ← err e.pos s!"{name} needs an ordinal"
+    if let some v := v then
+      let nv := v.ord + (if name == "succ" then 1 else -1)
+      setConst e (if ts.isChar b && 0 ≤ nv && nv ≤ 255 then .str (String.singleton (Char.ofNat nv.toNat)) else .int nv)
+    return t
+  | "abs" | "sqr" =>
+    if !ts.isInt b then return ← err e.pos s!"{name} needs an integer"
+    if let some (.int v) := v then setConst e (.int (wrap64 (if name == "abs" then v.natAbs else v * v)))
+    return INTEGER
+  | "odd" =>
+    if !ts.isInt b then return ← err e.pos "Odd needs an integer"
+    if let some (.int v) := v then setConst e (.int (bitAnd v 1))
+    return BOOLEAN
+  | "upcase" =>
+    if !ts.isChar b then return ← err e.pos "UpCase needs a Char"
+    if let some (.str s) := v then
+      setConst e (.str (if "a" ≤ s && s ≤ "z" then s.toUpper else s))
+    return CHAR
+  | "length" =>
+    if !isStringish ts t then return ← err e.pos "Length needs a string"
+    if let some (.str s) := v then setConst e (.int s.length)
+    return INTEGER
+  | "copy" =>
+    if args.length != 3 then return ← err e.pos "Copy takes 3 arguments"
+    if !isStringish ts t then err_ e.pos "Copy needs a string"
+    for a in args.drop 1 do
+      let aty ← expr a.expr
+      let ts ← tys
+      let b := ts.baseOf aty
+      unless ts.isInt b || ts.isError b do err_ a.pos "Copy's position and count are integers"
+    return STRING
+  | "pos" =>
+    if args.length != 2 then return ← err e.pos "Pos takes 2 arguments"
+    let st ← expr args[1]!.expr
+    let ts ← tys
+    if !isStringish ts t || !isStringish ts st then err_ e.pos "Pos needs strings"
+    return INTEGER
+  | _ => err e.pos s!"unknown builtin {name}"
+
+end
+
+-- ------------------------------------------------------------------ 型の式
+
+/-- Python の `type_expr`。前方参照のポインタは `pending` に入れる。 -/
+partial def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
+  match te with
+  | .tname p n =>
+    match ← lookup n with
+    | some (.type_ _ t) => return t
+    | _ => err p s!"'{n}' is not a type"
+  | .tstring _ none => return STRING
+  | .tstring p (some e) =>
+    discard <| expr e
+    match ← constOf e with
+    | some (.int n) => if 1 ≤ n && n ≤ 255 then newTy (.string n.toNat)
+                       else err p "string length must be a constant in 1..255"
+    | _ => err p "string length must be a constant in 1..255"
+  | .tenum _ names =>
+    let et ← newTy (.enum name (names.map (·.text)).toArray)
+    for (n, k) in names.zip (List.range names.length) do
+      declare n (.const n.id et (.val (.int k)))
+    return et
+  | .tsubrange p lo hi =>
+    let lt ← expr lo
+    let ht ← expr hi
+    let (some lv, some hv) := (← constOf lo, ← constOf hi)
+      | err p "subrange bounds must be constants"
+    let ts ← tys
+    if !ts.sameOrdinalFamily lt ht then return ← err p "subrange bounds have different types"
+    let (a, b) := (lv.ord, hv.ord)
+    if a > b then return ← err p "empty subrange"
+    newTy (.subrange (ts.baseOf lt) a b name)
+  | .tarray p ix el =>
+    let it ← typeExpr ix ""
+    let et ← typeExpr el ""
+    let ts ← tys
+    if ts.isError it || ts.isError et then return ERROR
+    if !ts.isOrdinal it || ts.isInt it then return ← err ix.pos "array index must be a bounded ordinal type"
+    let (lo, hi) := ts.bounds it
+    if (hi - lo + 1) * ts.sizeOf et > 2 ^ 26 then return ← err p "array is too large"
+    newTy (.array it et name)
+  | .trecord _ groups =>
+    let mut fields : Array (String × Int × Ty) := #[]
+    let mut off : Int := 0
+    for (names, fte) in groups do
+      let ft ← typeExpr fte ""
+      let ts ← tys
+      if ts.isError ft then continue
+      let a := ts.alignOf ft
+      for n in names do
+        off := (off + a - 1) / a * a
+        match fields.findIdx? (·.1 == n.id) with
+        | some i =>
+          err_ n.pos s!"duplicate field '{n.text}'"
+          fields := fields.set! i (n.id, off, ft)
+        | none => fields := fields.push (n.id, off, ft)
+        off := off + ts.sizeOf ft
+    let rec0 ← newTy (.record fields 0 name)
+    let ts ← tys
+    let a := ts.alignOf rec0
+    setTy rec0 (.record fields (max 1 ((off + a - 1) / a * a)).toNat name)
+    return rec0
+  | .tset p b =>
+    let bt ← typeExpr b ""
+    let ts ← tys
+    if ts.isError bt then return bt
+    if !ts.isOrdinal bt then return ← err p "set base must be an ordinal type"
+    let (lo, hi) := ts.bounds bt
+    if lo < 0 || hi > 255 then return ← err p "set elements must have ordinal values in 0..255"
+    newTy (.set bt name)
+  | .tpointer p tn =>
+    match ← lookup tn with
+    | some (.type_ _ t) => newTy (.pointer (some t) name)
+    | _ =>
+      let pt ← newTy (.pointer none name)
+      modify fun st => { st with pending := st.pending.push (pt, tn, p) }
+      return pt
+
+/-- 未解決のポインタを捨てる `type_expr(te, "", [])`。 -/
+def typeExprFresh (te : TypeExpr) (name : String) : CM Ty := do
+  let saved := (← get).pending
+  modify fun st => { st with pending := #[] }
+  let t ← typeExpr te name
+  modify fun st => { st with pending := saved }
+  return t
+
+def resolvePointers : CM Unit := do
+  for (p, name, pos) in (← get).pending do
+    match ← lookup name with
+    | some (.type_ _ t) => setTy p (.pointer (some t) (match (← tys).get p with | .pointer _ n => n | _ => ""))
+    | _ =>
+      err_ pos s!"type '{name}' in '^{name}' is not declared"
+      setTy p (.pointer (some ERROR) (match (← tys).get p with | .pointer _ n => n | _ => ""))
+  modify fun st => { st with pending := #[] }
+
+-- ------------------------------------------------------------------ 文
+
+def caseLabel (e : Expr) (sel : Ty) : CM Int := do
+  let t ← expr e
+  let some v ← constOf e | do err_ e.pos "case label must be a constant"; return 0
+  let ts ← tys
+  if !ts.sameOrdinalFamily t sel && !ts.isError sel then
+    err_ e.pos s!"case label of type {ts.showTy t} for a {ts.showTy sel} selector"
+  return v.ord
+
+def condition (e : Expr) : CM Unit := do
+  let t ← expr e
+  let ts ← tys
+  let b := ts.baseOf t
+  unless ts.isBool b || ts.isError b do err_ e.pos s!"Boolean expected, {ts.showTy t} found"
+
+def lvalue (e : Expr) : CM Ty := do
+  if let .name _ _ nm := e then
+    let sym ← lookup nm.id
+    -- 関数の名前への代入は結果を決める（入れ子の手続きの中からでも）
+    if let some (.routine r) := sym then
+      if let some rv := (← getR r).resultVar then
+        if ← inside r then
+          setRef e (.var rv)
+          touch rv
+          let t := (← getVar rv).type
+          modInfo fun I => { I with types := I.types.insert e.nid t }
+          return t
+    match sym with
+    | some (.const ..) | some (.routine _) => return ← err e.pos s!"cannot assign to '{nm.text}'"
+    | _ => pure ()
+  let t ← expr e
+  if !(← isDesignator e) then return ← err e.pos "cannot assign to this expression"
+  return t
+
+partial def stmt (s : Stmt) : CM Unit := do
+  match s with
+  | .assign p tgt val _ =>
+    let tt ← lvalue tgt
+    let vt ← expr val (some tt)
+    let ts ← tys
+    unless ts.assignable tt vt do err_ p s!"cannot assign {ts.showTy vt} to {ts.showTy tt}"
+  | .callStmt p c =>
+    discard <| expr c none true
+    if (← get).info.calls[c.nid]?.isNone then
+      err_ p "a statement must be an assignment or a procedure call"
+  | .compound _ ss => for x in ss do stmt x
+  | .if_ _ c th el =>
+    condition c
+    stmt th
+    if let some el := el then stmt el
+  | .while_ _ c b =>
+    condition c
+    modify fun st => { st with loops := st.loops + 1 }
+    stmt b
+    modify fun st => { st with loops := st.loops - 1 }
+  | .repeat_ _ b c =>
+    modify fun st => { st with loops := st.loops + 1 }
+    for x in b do stmt x
+    modify fun st => { st with loops := st.loops - 1 }
+    condition c
+  | .for_ n _ var lo hi _ b =>
+    let .name _ _ v := var | return
+    let sym ← lookup v.id
+    setRef var (sym.getD (.const "?" ERROR (.val (.int 0))))
+    let mut vt := ERROR
+    let simple ← match sym with
+      | some (.var x) => do pure ((← getVar x).kind != "typedconst" && !(← isRef x))
+      | _ => pure false
+    if !simple then
+      err_ v.pos "the control variable must be a simple variable"
+    else if let some (.var x) := sym then
+      let xs ← getVar x
+      if !(← tys).isOrdinal xs.type then
+        err_ v.pos "the control variable must be of an ordinal type"
+      else
+        vt := xs.type
+        modInfo fun I => { I with forVars := I.forVars.insert n x }
+        touch x
+    for e in [lo, hi] do
+      let et ← expr e (some vt)
+      let ts ← tys
+      unless ts.assignable vt et do
+        err_ e.pos s!"bound of type {ts.showTy et} for a {ts.showTy vt} variable"
+    modify fun st => { st with loops := st.loops + 1 }
+    stmt b
+    modify fun st => { st with loops := st.loops - 1 }
+  | .case_ _ e arms el =>
+    let et ← expr e
+    let ts ← tys
+    if !ts.isOrdinal et && !ts.isError et then err_ e.pos "case selector must be ordinal"
+    let mut seen : Array (Int × Int) := #[]
+    for .mk _ labels body in arms do
+      for (lo, hi) in labels do
+        let a ← caseLabel lo et
+        let b ← match hi with
+          | some h => caseLabel h et
+          | none => pure a
+        for (c, d) in seen do
+          if a ≤ d && c ≤ b then err_ lo.pos "duplicate case label"
+        seen := seen.push (a, b)
+      stmt body
+    if let some el := el then
+      for x in el do stmt x
+  | .with_ n _ recs b =>
+    let outer := (← get).scope
+    pushScope
+    for (r, k) in recs.zip (List.range recs.length) do
+      let rt ← expr r
+      let ts ← tys
+      if !ts.isRecord rt then
+        if !ts.isError rt then err_ r.pos "with needs a record"
+        continue
+      addressTaken r
+      for (fname, off, ft) in ts.recordFields rt do
+        setHead fname (.withField n k off ft)
+    stmt b
+    modify fun st => { st with scope := outer }
+  | .empty _ => pure ()
+
+-- ------------------------------------------------------------------ 宣言
+
+partial def checkInit (init : Expr) (t : Ty) : CM Unit := do
+  let ts ← tys
+  if let .initList _ p items := init then
+    if !ts.isArray t then
+      err_ p "a parenthesised list initialises only an array"
+      return
+    let (lo, hi) := ts.bounds (ts.arrayIndex t)
+    if (items.length : Int) != hi - lo + 1 then
+      err_ p s!"{hi - lo + 1} values expected, {items.length} given"
+    for it in items do checkInit it (ts.arrayElem t)
+    return
+  let et ← expr init
+  let ts ← tys
+  if (← constOf init).isNone then
+    err_ init.pos "constant expression expected"
+  else if !ts.assignable t et then
+    err_ init.pos s!"cannot initialise {ts.showTy t} with {ts.showTy et}"
+
+def constDecl (d : Decl) (r : RId) : CM Unit := do
+  let .const _ nm ty value := d | return
+  match ty with
+  | none =>
+    let t ← expr value
+    if let .setCons _ _ elems := value then
+      if (← tys).isSet t then
+        let I := (← get).info
+        let allConst := elems.all fun (x, y) => I.consts.contains x.nid && (y.all (I.consts.contains ·.nid))
+        if !allConst then err_ value.pos "constant expression expected"
+        declare nm (.const nm.id t (.set value))
+        return
+    let v ← match ← constOf value with
+      | some v => pure v
+      | none => do err_ value.pos "constant expression expected"; pure (.int 0)
+    declare nm (.const nm.id t (.val v))
+  | some te =>
+    let t ← typeExprFresh te ""
+    checkInit value t
+    let v ← newVar { name := nm.id, type := t, level := 0, kind := "typedconst", escapes := true,
+                     init := some value, owner := some r }
+    declare nm (.var v)
+    modInfo fun I => { I with globals := I.globals.push v }
+
+/-- 新しい手続きの記号を作り、引数と結果の変数を宣言する。 -/
+def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params : List Param)
+    (result : Option TypeExpr) : CM RId := do
+  let label := if P.level == 0 then "P." ++ nm.text else s!"{P.label}.{nm.text}"
+  let r ← newR { name := nm.id, label, level := P.level + 1, parent := some parent, pos := dpos }
+  declare nm (.routine r)
+  modR parent fun R => { R with nested := R.nested.push r }
+  modInfo fun I => { I with routines := I.routines.push r }
+  let lvl := P.level + 1
+  for g in params do
+    let t ← typeExprFresh g.type ""
+    for n in g.names do
+      let v ← newVar { name := n.id, type := t, level := lvl, kind := "param", mode := g.mode,
+                       owner := some r }
+      let ref ← isRef v
+      let sc := (← tys).isScalar t
+      modVar v fun s => { s with escapes := !ref && !sc }      -- フレームにコピーする
+      modR r fun R => { R with params := R.params.push v }
+  if let some res := result then
+    let rt ← typeExprFresh res ""
+    let ts ← tys
+    if !(ts.isScalar rt || ts.isString rt) then
+      err_ res.pos "a function returns a scalar, a pointer or a string"
+    let rv ← newVar { name := nm.id, type := rt, level := lvl, kind := "result", owner := some r,
+                      escapes := ts.isString rt }
+    modR r fun R => { R with result := some rt, resultVar := some rv }
+  let R ← getR r
+  if R.params.size + (if (← get).info.returnsString r then 1 else 0) > 8 then
+    err_ dpos "aty most 8 parameters (Sable passes them all in a0..a7)"
+  return r
+
+mutual
+
+partial def block (b : Block) (r : RId) : CM Unit := do
+  let .mk _ decls body := b
+  let saved := (← get).pending
+  modify fun st => { st with pending := #[] }
+  let lvl := (← getR r).level
+  for d in decls do
+    match d with
+    | .const .. => constDecl d r
+    | .type _ nm te =>
+      let t ← typeExpr te nm.text
+      declare nm (.type_ nm.id t)
+    | .var _ names te =>
+      let t ← typeExpr te ""
+      let sc := (← tys).isScalar t
+      for n in names do
+        let v ← newVar { name := n.id, type := t, level := lvl, kind := "local", owner := some r,
+                         escapes := !sc }
+        declare n (.var v)
+        modR r fun R => { R with locals := R.locals.push v }
+    | .routine .. =>
+      resolvePointers
+      routineDecl d r
+  resolvePointers
+  modify fun st => { st with routine := some r, pending := saved }
+  for s in body do stmt s
+
+partial def routineDecl (d : Decl) (parent : RId) : CM Unit := do
+  let .routine dpos nm params result body := d | return
+  let P ← getR parent
+  let prev ← headHas nm.id
+  let r ← match prev with
+    | some (.routine pr) =>
+      let PR ← getR pr
+      if !PR.defined && PR.level == P.level + 1 then pure pr   -- forward 宣言の本体
+      else newRoutine parent P dpos nm params result
+    | _ => newRoutine parent P dpos nm params result
+  let some bd := body | return
+  if (← getR r).defined then
+    err_ dpos s!"'{nm.text}' is already defined"
+    return
+  modR r fun R => { R with defined := true }
+  let outerScope := (← get).scope
+  let outerRoutine := (← get).routine
+  pushScope
+  modify fun st => { st with routine := some r }
+  for v in (← getR r).params do
+    setHead (← getVar v).name (.var v)
+  block bd r
+  let .mk _ _ stmts := bd
+  modR r fun R => { R with body := some stmts }
+  modify fun st => { st with scope := outerScope, routine := outerRoutine }
+
+end
+
+def program (prog : A.Program) : CM Unit := do
+  modify fun st => { st with scope := [topScope] }
+  let main ← newR { name := "main", label := "sable_main", level := 0, parent := none, pos := prog.pos }
+  modInfo fun I => { I with main, routines := I.routines.push main }
+  modify fun st => { st with routine := some main }
+  pushScope
+  block prog.block main
+  let .mk _ _ stmts := prog.block
+  modR main fun R => { R with body := some stmts }
+  for r in (← get).info.routines do
+    let R ← getR r
+    if !R.defined && r != main then
+      err_ R.pos s!"forward routine '{R.name}' is never defined"
+
+end Checker
+
+/-- 意味解析。誤りがあれば位置順に並べた診断を返す。 -/
+def check (prog : A.Program) : Except (List Diag) Info :=
+  let ((), st) := (Checker.program prog).run {}
+  if st.errors.isEmpty then .ok st.info else .error (sortDiags st.errors.toList)
+
+end SableC

@@ -504,4 +504,4 @@ self.op(f"{BRANCH[Q.NEGATE[r]]} `s0, `s1, 1f\n    j {lt}\n1:", [], [ra, rb], [lt
 
 ---
 
-[← 6. ループの最適化](06-loops.md) ／ [目次](index.md) ／ [8. レジスタ割り付け →](08-regalloc.md)
+[← 6. ループ最適化](06-loops.md) ／ [目次](index.md) ／ [8. レジスタ割り付け →](08-regalloc.md)
