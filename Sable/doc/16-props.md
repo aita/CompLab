@@ -357,8 +357,8 @@ GNU ld は分岐を緩和するので、`tests/test_examples.py`（GNU でリン
 なので、どちらも `44` であるべきです。**直し方：** 下降が、Byte の値引数に幅の広い値を渡すとき、
 呼び出す側で `and 255` を掛けるようにしました（定数ならその場で切り詰めます）。
 
-**バグ 7 — 実行時の `Chr` がバイトに切り詰めない**（`examples/chrwrap.pas`）。バグ 1〜6 が直り、
-生成器が避けるものがなくなってから、`test_folding_agrees_with_run_time` が見つけました。
+**バグ 7 — 実行時の `Chr` がバイトに切り詰めない**（`examples/chrwrap.pas`）。
+`test_folding_agrees_with_run_time` が見つけました。
 
 ```
 program ChrWrap;
