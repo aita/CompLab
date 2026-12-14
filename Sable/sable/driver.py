@@ -25,3 +25,17 @@ def back_naive(m: Q.Module) -> str:
         tidy(f)
         code[f.name] = naive.allocate(f, select(f, []))
     return emit_module(m, code, {})
+
+
+def back_irc(m: Q.Module, k: int = 25) -> str:
+    from . import assem as R
+    from .cfg import tidy
+    from .emit import emit_module
+    from .regalloc import allocate
+    from .select import select
+    code, colours = {}, {}
+    for f in m.functions:
+        tidy(f)
+        r = allocate(f, select(f, list(R.CALLEE)), k)
+        code[f.name], colours[f.name] = r.code, r.colour
+    return emit_module(m, code, colours)
