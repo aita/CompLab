@@ -348,10 +348,9 @@ $ echo $?
 
 ## 6. アセンブル、リンク、実行
 
-`--run` は実行ファイルを作ってから `compiler.run_exe` で動かします。実行ファイルを作る道具は
-2 つあり、`--toolchain` で選びます。既定の `sable` は Sable 自身のアセンブラとリンカ（`sable/asm/`、
-`compiler.link_own`）で、`gnu` は GNU の `as` と `ld` です（`compiler.link`）。どちらでも
-`examples/gcd.pas` は同じ出力になりました。以下は `gnu` の場合の話です。
+`--run` は実行ファイルを作ってから `compiler.run_exe` で動かします。既定では Sable 自身の
+アセンブラとリンカ（`sable/asm/`）を使います。その中身は [13章](13-asm.md)で説明します。
+`--toolchain gnu` を付けると GNU の `as` と `ld` を使い（`compiler.link`）、この節はその場合の話です。
 
 ```python
 subprocess.run([as_, "-o", str(o), str(s)], check=True)
