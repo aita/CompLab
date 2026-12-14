@@ -33,6 +33,28 @@ for src in "$root"/examples/*.pas; do
   done
 done
 
+# lean/tests/front/*.pas：Python の前半＋後半（-O0）と同じ出力・終了コードになること
+for src in "$here"/tests/front/*.pas; do
+  name=$(basename "$src" .pas)
+  json="$work/$name.json"
+  input=/dev/null
+  [ -f "${src%.pas}.in" ] && input="${src%.pas}.in"
+  if ! "$exe" "$src" "$json" 2> "$work/$name.err"; then
+    echo "FAIL front/$name: front end rejected it: $(head -3 "$work/$name.err")"; fail=$((fail+1)); continue
+  fi
+  want=$(cd "$root" && python3 -m sable "$src" -O0 -o "$work/$name.py.s" --run < "$input" 2>&1); want_code=$?
+  for opt in -O0 -O; do
+    got=$(cd "$root" && python3 -m sable "$json" $opt --run < "$input" 2>&1); code=$?
+    if [ "$got" == "$want" ] && [ "$code" == "$want_code" ]; then
+      pass=$((pass+1))
+    else
+      echo "FAIL front/$name $opt: exit $code (want $want_code)"
+      diff <(echo "$got") <(echo "$want") | head -5
+      fail=$((fail+1))
+    fi
+  done
+done
+
 # 誤りのあるプログラム：前半が誤り（終了コード 1）を返し、診断が Python の前半と同じであること
 check_error() {   # 名前 ソース
   printf '%s\n' "$2" > "$work/bad.pas"

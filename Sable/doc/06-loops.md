@@ -337,7 +337,7 @@ end.
 ```
 $ python3 -m sable examples/ranges.pas --run
 sum of squares 2870
-anti-diagonal 450
+anti-diagonal 495
 Runtime error 201
 ```
 
