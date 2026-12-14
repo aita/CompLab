@@ -142,8 +142,9 @@ class Checker:
         self.loops = 0
         self.labels: set[str] = set()
         top = Scope(None, None)
-        for name, t in [("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE),
-                        ("char", T.CHAR), ("boolean", T.BOOLEAN)]:
+        builtin_types: list[tuple[str, PType]] = [("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE),
+                                                  ("char", T.CHAR), ("boolean", T.BOOLEAN)]
+        for name, t in builtin_types:
             top.names[name] = TypeSym(name, t)
         top.names["false"] = ConstSym("false", T.BOOLEAN, 0)
         top.names["true"] = ConstSym("true", T.BOOLEAN, 1)
@@ -416,7 +417,7 @@ class Checker:
             case A.For(var=v, lo=lo, hi=hi, body=b):
                 sym = self.scope.lookup(v.id)
                 self.info.refs[v] = sym if sym is not None else ConstSym("?", T.ERROR, 0)
-                vt: PType = T.ERROR
+                vt = T.ERROR
                 if not isinstance(sym, VarSym) or sym.kind == "typedconst" or sym.is_ref:
                     self.err(v.pos, "the control variable must be a simple variable")
                 elif not T.is_ordinal(sym.type):
@@ -553,6 +554,8 @@ class Checker:
 
     def expr_(self, e: A.Expr, want: PType | None, stmt: bool) -> PType:
         match e:
+            case A.InitList():
+                return self.err(e.pos, "a parenthesised list is only the value of a typed constant")
             case A.IntLit(value=v):
                 if v > T.INT_MAX:
                     return self.err(e.pos, "integer constant out of range")

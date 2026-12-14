@@ -57,6 +57,7 @@ class Result:
     coalesced: int
     events: list[Event] = field(default_factory=list)
     cert: dict[str, Any] = field(default_factory=dict)
+    graphs: list[dict[str, Any]] = field(default_factory=list)     # one per round
 
 
 def loop_depth(code: list[Instr]) -> list[int]:
@@ -110,6 +111,7 @@ class IRC:
         self.alias: dict[int, int] = {}
         self.color: dict[int, int] = {}
         self.cost: dict[int, float] = {}
+        self.snap: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ build
 
@@ -331,8 +333,18 @@ class IRC:
             if a in self.color:
                 self.color[n] = self.color[a]
 
+    def snapshot(self) -> dict[str, Any]:
+        """The graph as Build made it, for the visualiser."""
+        virt = sorted(n for n in self.degree if n >= 32)
+        edges = sorted((u, v) for u, v in self.adj_set if 32 <= u < v)
+        pre = {n: sorted(v for v in self.adj_list[n] if v < 32) for n in virt}
+        moves = sorted({(m.dst, m.src) for k, m in enumerate(self.moves) if k in self.worklist_moves})
+        return {"nodes": virt, "edges": edges, "precolored": pre, "moves": moves,
+                "cost": {n: self.cost[n] for n in virt}, "K": self.K, "colours": self.colours}
+
     def run(self) -> None:
         self.build(liveness(self.code))
+        self.snap = self.snapshot()
         self.make_worklist()
         while self.simplify_wl or self.worklist_moves or self.freeze_wl or self.spill_wl:
             if self.simplify_wl:
@@ -381,12 +393,14 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25) -> Result:
     fresh: set[int] = set()
     events: list[Event] = []
     spilled_all: list[int] = []
+    graphs: list[dict[str, Any]] = []
     rounds = 0
     while True:
         rounds += 1
         events.append(Event("round", note=str(rounds)))
         irc = IRC(code, colours, set(fresh), events)
         irc.run()
+        graphs.append(irc.snap)
         if not irc.spilled:
             break
         if rounds > 20:
@@ -394,7 +408,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25) -> Result:
         spilled_all += irc.spilled
         code = rewrite(f, code, irc.spilled, fresh)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
-    res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events)
+    res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
     res.cert = certificate(code, colour, colours)
     return res
 

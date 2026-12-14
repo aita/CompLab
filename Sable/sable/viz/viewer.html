@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sable — @@TITLE@@</title>
+<style>
+:root {
+  --bg: #fbfaf7; --fg: #1d1d1f; --muted: #6b6b70; --line: #e2dfd8; --panel: #ffffff;
+  --accent: #2f5d9e; --accent-soft: #e6eef9; --warn: #b3261e; --hl: #fff3c4;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Noto Sans Mono", monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #17181b; --fg: #e8e6e1; --muted: #9a9a9f; --line: #2e3035; --panel: #1f2125;
+          --accent: #8db4ec; --accent-soft: #253247; --warn: #f2867c; --hl: #4a4220; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg);
+       font: 14px/1.55 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; padding: 14px 20px;
+         border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 5; }
+header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+header h1 small { color: var(--muted); font-weight: 400; margin-left: 6px; }
+select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line);
+                 border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:disabled { opacity: .4; cursor: default; }
+nav { display: flex; flex-wrap: wrap; gap: 4px; }
+nav button { border: none; background: none; padding: 6px 10px; border-radius: 6px; }
+nav button.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+main { padding: 18px 20px 60px; max-width: 1500px; margin: 0 auto; }
+section { display: none; }
+section.on { display: block; }
+p.lead { color: var(--muted); margin: 0 0 14px; max-width: 820px; }
+pre, .code { font: 12.5px/1.5 var(--mono); margin: 0; }
+.pane { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px;
+        overflow: auto; }
+.cols { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+.pane h3 { margin: 0 0 8px; font-size: 13px; color: var(--muted); font-weight: 600; }
+.src .ln { color: var(--muted); user-select: none; display: inline-block; width: 3em; text-align: right;
+           margin-right: 1em; }
+svg text { font: 11px var(--mono); fill: var(--fg); }
+.blk rect { fill: var(--panel); stroke: var(--line); stroke-width: 1.2; }
+.blk.sel rect { stroke: var(--accent); stroke-width: 2.5; }
+.blk.df rect { fill: var(--hl); }
+.blk.dom rect { fill: var(--accent-soft); }
+.edge { stroke: var(--muted); fill: none; stroke-width: 1.2; }
+.edge.back { stroke-dasharray: 4 3; }
+.tree { stroke: var(--accent); fill: none; stroke-width: 1.4; }
+table { border-collapse: collapse; font: 12.5px var(--mono); }
+td, th { padding: 2px 10px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+th { color: var(--muted); font-weight: 500; font-family: system-ui, sans-serif; }
+.live td.l { color: var(--muted); white-space: pre-wrap; }
+.live tr.hit td.l, .live tr.hit td.c { background: var(--hl); }
+.tmp { cursor: pointer; border-radius: 3px; }
+.tmp:hover, .tmp.on { background: var(--accent-soft); color: var(--accent); }
+.ra { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 14px; }
+@media (max-width: 900px) { .ra { grid-template-columns: 1fr; } }
+.controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+.controls input[type=range] { flex: 1; min-width: 160px; }
+.explain { min-height: 4.5em; padding: 10px 12px; border-left: 3px solid var(--accent);
+           background: var(--accent-soft); border-radius: 0 6px 6px 0; margin-bottom: 10px; }
+.stack { display: flex; flex-wrap: wrap; gap: 4px; font: 12px var(--mono); }
+.stack span { border: 1px solid var(--line); border-radius: 4px; padding: 1px 5px; }
+.log { max-height: 340px; overflow: auto; font: 12px var(--mono); }
+.log div { padding: 1px 6px; cursor: pointer; border-radius: 4px; }
+.log div.cur { background: var(--accent-soft); color: var(--accent); }
+.log div.fut { color: var(--muted); }
+.g-edge { stroke: var(--line); stroke-width: 1; }
+@media (prefers-color-scheme: dark) { .g-edge { stroke: #3a3d44; } }
+.g-move { stroke: var(--accent); stroke-dasharray: 3 3; stroke-width: 1.3; }
+.node circle { stroke: var(--fg); stroke-width: 1.2; }
+.node.stack { opacity: .22; }
+.node.gone { display: none; }
+.node.spill circle { stroke: var(--warn); stroke-width: 3; stroke-dasharray: 3 2; }
+.node.cur circle { stroke: var(--accent); stroke-width: 3.5; }
+.node.nb circle { stroke: var(--accent); stroke-width: 2.2; }
+.node text { pointer-events: none; text-anchor: middle; dominant-baseline: central; font-size: 10px; }
+.legend { font-size: 12px; color: var(--muted); margin-top: 8px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 13px; }
+.kv b { font-weight: 500; color: var(--muted); }
+.empty { color: var(--muted); font-style: italic; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sable <small>@@TITLE@@</small></h1>
+  <label>関数 <select id="fn"></select></label>
+  <nav id="tabs"></nav>
+</header>
+<main>
+  <section id="t-src">
+    <p class="lead">入力のプログラム。以下のタブは、この関数がコンパイラの各段でどう変わり、各アルゴリズムが何を決めたかを示す。</p>
+    <div class="pane src"><pre id="src"></pre></div>
+  </section>
+
+  <section id="t-ir">
+    <p class="lead">Quad IR（三番地コード）、SSA 形式に変換した直後、最適化（SCCP・コピー伝播・値番号付け・DCE・ループ最適化）の後。
+      φ は合流点で、どの前任から来たかで値を選ぶ。</p>
+    <div class="cols" id="ir"></div>
+  </section>
+
+  <section id="t-dom">
+    <p class="lead">左は制御フローグラフ（破線は後退辺）、右は支配木。ブロックを選ぶと、それが支配するブロック（青）と支配辺境（黄）が光る。
+      支配辺境は φ を置く場所の候補になる。</p>
+    <div class="cols" id="dom"></div>
+  </section>
+
+  <section id="t-live">
+    <p class="lead">命令選択後の機械命令と、各命令の直後に生きている temp（live-out）。temp を選ぶと、それが生きている命令が光る：その範囲で同時に生きている temp どうしが干渉する。</p>
+    <div class="pane"><table class="live" id="live"></table></div>
+  </section>
+
+  <section id="t-ra">
+    <p class="lead">反復レジスタ融合（George &amp; Appel）の再生。白は未彩色、薄いのはスタックに積まれたノード、色は割り当てたレジスタ、赤い破線は実スピル。
+      青い破線は mv（融合の候補）。</p>
+    <div class="controls">
+      <label>回 <select id="round"></select></label>
+      <button id="first" title="最初へ">⏮</button>
+      <button id="prev" title="前へ（←）">◀</button>
+      <button id="play">再生</button>
+      <button id="next" title="次へ（→）">▶</button>
+      <button id="last" title="最後へ">⏭</button>
+      <input type="range" id="step" min="0" value="0">
+      <span id="stepno" class="code"></span>
+    </div>
+    <div class="ra">
+      <div class="pane" style="padding:0"><svg id="graph" width="100%" viewBox="0 0 800 600"></svg></div>
+      <div>
+        <div class="explain" id="explain"></div>
+        <div class="pane" style="margin-bottom:10px">
+          <h3>スタック（上が最後に積んだもの）</h3><div class="stack" id="stack"></div>
+        </div>
+        <div class="pane" style="margin-bottom:10px">
+          <h3>このノード</h3><div id="info" class="kv"></div>
+        </div>
+        <div class="pane"><h3>手順</h3><div class="log" id="log"></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="t-out">
+    <p class="lead">割付の結果：仮想 temp を色（レジスタ）に置き換え、両端が同じ色になった mv を消したもの。これが Lean の検査器に渡る証明書の <code>result</code> と同じになる。</p>
+    <div class="pane"><pre id="out"></pre></div>
+  </section>
+</main>
+
+<script id="data" type="application/json">@@DATA@@</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+// ---------------------------------------------------------------- tabs
+const TABS = [["src", "ソース"], ["ir", "IR と SSA"], ["dom", "支配木"], ["live", "生存解析"],
+              ["ra", "レジスタ割付"], ["out", "結果"]];
+let tab = location.hash.slice(1) || "ra";
+for (const [id, name] of TABS) {
+  const b = document.createElement("button");
+  b.textContent = name; b.dataset.id = id;
+  b.onclick = () => { tab = id; location.hash = id; showTab(); };
+  $("tabs").appendChild(b);
+}
+function showTab() {
+  for (const b of $("tabs").children) b.classList.toggle("on", b.dataset.id === tab);
+  for (const [id] of TABS) $("t-" + id).classList.toggle("on", id === tab);
+}
+
+$("src").innerHTML = D.source.split("\n").map((l, i) => `<span class="ln">${i + 1}</span>${esc(l)}`).join("\n");
+
+for (const [i, f] of D.functions.entries()) {
+  const o = document.createElement("option");
+  o.value = i; o.textContent = f.name; $("fn").appendChild(o);
+}
+$("fn").onchange = () => load(+$("fn").value);
+
+// ---------------------------------------------------------------- IR
+function showIR(f) {
+  const panes = [["Quad IR", f.quad], ["SSA", f.ssa], ["最適化後", f.opt]];
+  $("ir").innerHTML = panes.map(([h, t]) =>
+    `<div class="pane"><h3>${h}</h3>${t ? `<pre>${esc(t)}</pre>` : '<p class="empty">-O0 では作らない</p>'}</div>`).join("");
+}
+
+// ---------------------------------------------------------------- dominators
+function showDom(f) {
+  const box = $("dom");
+  box.innerHTML = "";
+  if (!f.dom) { box.innerHTML = '<p class="empty">-O0 では SSA を作らないので、支配木も計算しない。</p>'; return; }
+  const d = f.dom, order = new Map(d.rpo.map((b, i) => [b, i]));
+  const succ = new Map(d.blocks.map((b) => [b.id, b.succ]));
+  // CFG layers: longest path over forward edges (an edge to an earlier block in RPO is a back edge)
+  const layer = new Map([[d.entry, 0]]);
+  for (const b of d.rpo) for (const s of succ.get(b))
+    if (order.get(s) > order.get(b)) layer.set(s, Math.max(layer.get(s) ?? 0, (layer.get(b) ?? 0) + 1));
+  const kids = new Map(d.rpo.map((b) => [b, []]));
+  for (const [b, p] of Object.entries(d.idom)) kids.get(p).push(+b);
+  const depth = new Map([[d.entry, 0]]);
+  for (const b of d.rpo) for (const c of kids.get(b)) depth.set(c, depth.get(b) + 1);
+
+  function draw(title, level, edgesFn, cls) {
+    const pane = document.createElement("div");
+    pane.className = "pane"; pane.innerHTML = `<h3>${title}</h3>`;
+    box.appendChild(pane);
+    const rows = new Map();
+    for (const b of d.rpo) { const l = level.get(b); if (!rows.has(l)) rows.set(l, []); rows.get(l).push(b); }
+    const W = 64, H = 30, GX = 22, GY = 44, LM = 30, pos = new Map();
+    let width = 0;
+    for (const [l, bs] of rows) { width = Math.max(width, bs.length * (W + GX)); }
+    for (const [l, bs] of rows) {
+      const off = (width - bs.length * (W + GX)) / 2;
+      bs.forEach((b, i) => pos.set(b, [LM + off + i * (W + GX) + GX / 2, 16 + l * (H + GY)]));
+    }
+    const svg = el("svg", {viewBox: `0 0 ${Math.max(width, 200) + LM + 40} ${16 + rows.size * (H + GY)}`, width: "100%"}, pane);
+    el("defs", {}, svg).innerHTML =
+      `<marker id="ar${cls}" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker>`;
+    for (const [a, b, back] of edgesFn()) {
+      const [x1, y1] = pos.get(a), [x2, y2] = pos.get(b);
+      let path;
+      if (back) {
+        const sx = Math.max(x1, x2) + W + 18;
+        path = `M${x1 + W},${y1 + H / 2} C${sx},${y1 + H / 2} ${sx},${y2 + H / 2} ${x2 + W},${y2 + H / 2}`;
+      } else if (y2 - y1 > H + GY + 1) {
+        // skips a layer: bend round the blocks in between, on the left
+        const sx = Math.min(x1, x2) - 22;
+        path = `M${x1},${y1 + H / 2} C${sx},${y1 + H / 2} ${sx},${y2 + H / 2} ${x2},${y2 + H / 2}`;
+      } else path = `M${x1 + W / 2},${y1 + H} L${x2 + W / 2},${y2}`;
+      el("path", {d: path, class: (cls === "t" ? "tree" : "edge") + (back ? " back" : ""),
+                  "marker-end": `url(#ar${cls})`, style: "color:var(--muted)"}, svg);
+    }
+    for (const b of d.rpo) {
+      const [x, y] = pos.get(b);
+      const g = el("g", {class: "blk", "data-b": b, transform: `translate(${x},${y})`, style: "cursor:pointer"}, svg);
+      el("rect", {width: W, height: H, rx: 5}, g);
+      const t = el("text", {x: W / 2, y: H / 2 + 4, "text-anchor": "middle"}, g);
+      t.textContent = "B" + b;
+      const tt = el("title", {}, g);
+      tt.textContent = d.blocks.find((x) => x.id === b).code.join("\n");
+      g.onclick = () => selectBlock(b);
+    }
+  }
+  draw("制御フローグラフ", layer, function* () {
+    for (const b of d.rpo) for (const s of succ.get(b)) yield [b, s, order.get(s) <= order.get(b)];
+  }, "c");
+  draw("支配木", depth, function* () { for (const [b, p] of Object.entries(d.idom)) yield [p, +b, false]; }, "t");
+
+  const tbl = document.createElement("div");
+  tbl.className = "pane";
+  tbl.innerHTML = "<h3>直近支配者と支配辺境</h3><table><tr><th>ブロック</th><th>idom</th><th>支配辺境 DF</th></tr>" +
+    d.rpo.map((b) => `<tr data-b="${b}"><td>B${b}</td><td>${b === d.entry ? "—" : "B" + d.idom[b]}</td><td>${
+      d.frontier[b].map((x) => "B" + x).join(" ") || "∅"}</td></tr>`).join("") + "</table>";
+  box.appendChild(tbl);
+
+  function dominated(a) {
+    const out = new Set([a]), work = [a];
+    while (work.length) for (const c of kids.get(work.pop())) { out.add(c); work.push(c); }
+    return out;
+  }
+  function selectBlock(b) {
+    const dom = dominated(b), df = new Set(d.frontier[b]);
+    for (const g of box.querySelectorAll(".blk")) {
+      const x = +g.dataset.b;
+      g.classList.toggle("sel", x === b);
+      g.classList.toggle("dom", dom.has(x) && x !== b);
+      g.classList.toggle("df", df.has(x));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- liveness
+function tempSpans(text) {
+  return esc(text).replace(/%(\d+)/g, '<span class="tmp" data-t="$1">%$1</span>');
+}
+function showLive(f) {
+  const r = f.regalloc;
+  if (!r) { $("live").innerHTML = ""; return; }
+  $("live").innerHTML = "<tr><th>#</th><th>命令</th><th>live-out</th></tr>" + r.code.map((c, i) =>
+    `<tr data-i="${i}"><td class="l">${i}</td><td class="c">${tempSpans(c.trim())}</td><td class="l">${
+      r.live_out[i].map((t) => t < 32 ? D.functions[0].regalloc.names[t] : `<span class="tmp" data-t="${t}">%${t}</span>`).join(" ")}</td></tr>`).join("");
+  $("live").onclick = (e) => {
+    const t = e.target.closest(".tmp");
+    if (!t) return;
+    const n = +t.dataset.t;
+    for (const s of $("live").querySelectorAll(".tmp")) s.classList.toggle("on", +s.dataset.t === n);
+    for (const tr of $("live").querySelectorAll("tr[data-i]")) tr.classList.toggle("hit", r.live_out[+tr.dataset.i].includes(n));
+  };
+}
+
+// ---------------------------------------------------------------- register allocation
+const PALETTE = [];
+for (let i = 0; i < 25; i++) PALETTE.push(`hsl(${(i * 137.5) % 360} ${i % 2 ? 55 : 70}% ${i % 3 === 0 ? 62 : 72}%)`);
+let RA = null;   // {f, round, step, layout}
+function regColour(r) {
+  const cs = RA.g.colours;
+  const i = cs.indexOf(r);
+  return PALETTE[(i < 0 ? r : i) % PALETTE.length];
+}
+function layoutGraph(g) {
+  const n = g.nodes.length, idx = new Map(g.nodes.map((v, i) => [v, i]));
+  const W = 800, H = 600, pos = g.nodes.map((v, i) => {
+    const a = 2 * Math.PI * i / Math.max(n, 1);
+    return [W / 2 + 230 * Math.cos(a), H / 2 + 230 * Math.sin(a)];
+  });
+  const E = g.edges.map(([a, b]) => [idx.get(a), idx.get(b)]);
+  const M = g.moves.filter(([a, b]) => idx.has(a) && idx.has(b)).map(([a, b]) => [idx.get(a), idx.get(b)]);
+  const k = Math.sqrt(W * H / Math.max(n, 1)) * 0.75;
+  for (let it = 0; it < 260; it++) {
+    const t = 40 * (1 - it / 260) + 1;
+    const disp = pos.map(() => [0, 0]);
+    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) {
+      let dx = pos[i][0] - pos[j][0], dy = pos[i][1] - pos[j][1];
+      let dd = Math.hypot(dx, dy) || 0.01;
+      const f = k * k / dd;
+      dx /= dd; dy /= dd;
+      disp[i][0] += dx * f; disp[i][1] += dy * f; disp[j][0] -= dx * f; disp[j][1] -= dy * f;
+    }
+    const pull = (list, w) => { for (const [a, b] of list) {
+      let dx = pos[a][0] - pos[b][0], dy = pos[a][1] - pos[b][1];
+      const dd = Math.hypot(dx, dy) || 0.01, f = w * dd * dd / k;
+      dx /= dd; dy /= dd;
+      disp[a][0] -= dx * f; disp[a][1] -= dy * f; disp[b][0] += dx * f; disp[b][1] += dy * f;
+    } };
+    pull(E, 0.35); pull(M, 1.0);
+    for (let i = 0; i < n; i++) {
+      const [dx, dy] = disp[i], dd = Math.hypot(dx, dy) || 1;
+      pos[i][0] = Math.min(W - 20, Math.max(20, pos[i][0] + dx / dd * Math.min(dd, t)));
+      pos[i][1] = Math.min(H - 20, Math.max(20, pos[i][1] + dy / dd * Math.min(dd, t)));
+    }
+  }
+  return new Map(g.nodes.map((v, i) => [v, pos[i]]));
+}
+
+function replay(round, upto) {
+  const g = round.graph, st = {status: new Map(g.nodes.map((n) => [n, "graph"])), alias: new Map(),
+    colour: new Map(), stack: [], frozen: new Set(), potential: new Set()};
+  for (let i = 0; i < upto; i++) {
+    const [kind, n, o] = round.events[i];
+    if (kind === "simplify") { st.status.set(n, "stack"); st.stack.push(n); }
+    else if (kind === "coalesce" && n !== o) {
+      st.alias.set(o, n); st.status.set(o, "coalesced");
+    } else if (kind === "freeze") st.frozen.add(n);
+    else if (kind === "potential-spill") st.potential.add(n);
+    else if (kind === "select") { st.stack.pop(); st.status.set(n, "colored"); st.colour.set(n, o); }
+    else if (kind === "actual-spill") { st.stack.pop(); st.status.set(n, "spilled"); }
+  }
+  return st;
+}
+function find(st, n) { while (st.alias.has(n)) n = st.alias.get(n); return n; }
+function degreeOf(st, n) {
+  const g = RA.g, nb = new Set(), pre = new Set();
+  const members = g.nodes.filter((m) => find(st, m) === n);
+  if (n < 32) return Infinity;
+  for (const m of members) for (const r of g.precolored[m] || []) pre.add(r);
+  for (const [a, b] of g.edges) {
+    for (const [x, y] of [[a, b], [b, a]]) if (members.includes(x)) {
+      const r = find(st, y);
+      if (r !== n && (r < 32 || st.status.get(r) === "graph")) (r < 32 ? pre : nb).add(r);
+    }
+  }
+  return nb.size + pre.size;
+}
+const NAME = (r) => D.functions[0].regalloc ? D.functions[0].regalloc.names[r] : "x" + r;
+const T = (n) => n < 32 ? NAME(n) : "%" + n;
+
+function explain(ev, st) {
+  if (!ev) return "Build：生存解析から干渉グラフを作った。辺は「同時に生きている」こと、破線は mv。ここから Simplify・Coalesce・Freeze・Spill を、できるものから順に繰り返す。";
+  const [kind, n, o, note] = ev, K = RA.g.K;
+  switch (kind) {
+    case "simplify": return `<b>Simplify</b>：${T(n)} は mv に関わらず、次数が K=${K} 未満。どんな色の付け方でも最後に色が残るので、スタックに積んでグラフから取り除く。`;
+    case "coalesce":
+      if (note === "same") return `<b>Coalesce</b>：この mv の両端はすでに同じノード ${T(n)} になっている。`;
+      if (note === "George") return `<b>Coalesce（George）</b>：${T(o)} をレジスタ ${T(n)} に融合する。${T(o)} の隣接はどれも ${T(n)} とすでに干渉しているか、次数が K 未満なので、彩色できなくなることはない。mv ${T(n)} ← ${T(o)} は消える。`;
+      return `<b>Coalesce（Briggs）</b>：${T(o)} を ${T(n)} に融合する。融合したノードの隣接のうち次数 K 以上のものが K 未満なので、安全。mv は消える。`;
+    case "constrain": return `<b>Constrained</b>：${T(n)} と ${T(o)} は干渉しているので、この mv は融合できない。mv として残る。`;
+    case "freeze": return `<b>Freeze</b>：単純化できるノードも融合できる mv もない。次数の低い ${T(n)} の mv をあきらめ、普通のノードとして単純化を許す。`;
+    case "potential-spill": return `<b>Spill（候補）</b>：次数 K 未満のノードがない。費用 ÷ 次数（${esc(note)}）が最小の ${T(n)} を楽観的にスタックに積む。色が残れば実際にはスピルしない。`;
+    case "select": return `<b>Select</b>：スタックから ${T(n)} を取り出し、隣接（融合したものを含む）が使っていない色 <b>${NAME(o)}</b> を割り当てる。`;
+    case "actual-spill": return `<b>実スピル</b>：${T(n)} の隣接が ${K} 色を使い切っている。${T(n)} はメモリに置き、使う直前に読み、定義の直後に書く命令を入れて、割付をやり直す。`;
+  }
+  return kind;
+}
+
+function drawRA() {
+  const round = RA.f.regalloc.rounds[RA.round], g = round.graph, step = RA.step;
+  const st = replay(round, step), ev = step > 0 ? round.events[step - 1] : null;
+  const svg = $("graph");
+  svg.innerHTML = "";
+  const P = RA.layout;
+  const vis = (n) => st.status.get(n) !== "coalesced";
+  const cur = ev ? ev[1] : null;
+  const nbs = new Set();
+  for (const [a, b] of g.edges) {
+    const x = find(st, a), y = find(st, b);
+    if (x === y) continue;
+    if (x === cur) nbs.add(y); if (y === cur) nbs.add(x);
+  }
+  const drawn = new Set();
+  for (const [a, b] of g.edges) {
+    const x = find(st, a), y = find(st, b);
+    if (x === y || x < 32 || y < 32) continue;
+    const key = x < y ? x + "," + y : y + "," + x;
+    if (drawn.has(key)) continue;
+    drawn.add(key);
+    const [x1, y1] = P.get(x), [x2, y2] = P.get(y);
+    const faded = st.status.get(x) !== "graph" || st.status.get(y) !== "graph";
+    el("line", {x1, y1, x2, y2, class: "g-edge", opacity: faded ? 0.25 : 1}, svg);
+  }
+  for (const [a, b] of g.moves) {
+    const x = find(st, a), y = find(st, b);
+    if (x === y || x < 32 || y < 32 || !P.has(x) || !P.has(y)) continue;
+    const [x1, y1] = P.get(x), [x2, y2] = P.get(y);
+    el("line", {x1, y1, x2, y2, class: "g-move"}, svg);
+  }
+  for (const n of g.nodes) {
+    const [x, y] = P.get(n), s = st.status.get(n);
+    const members = g.nodes.filter((m) => find(st, m) === n);
+    const rep = find(st, n);
+    const c = st.colour.get(n) ?? (rep < 32 ? rep : undefined);
+    const cls = ["node", s === "stack" ? "stack" : "", s === "coalesced" ? "gone" : "", s === "spilled" ? "spill" : "",
+                 n === cur ? "cur" : "", nbs.has(n) ? "nb" : ""].join(" ");
+    const gg = el("g", {class: cls, transform: `translate(${x},${y})`, style: "cursor:pointer"}, svg);
+    const r = 13 + Math.min(members.length - 1, 4) * 2;
+    el("circle", {r, fill: c !== undefined ? regColour(c) : "var(--panel)"}, gg);
+    el("text", {}, gg).textContent = members.length > 1 ? n + "+" + (members.length - 1) : n;
+    if (st.status.get(n) === "graph" && rep === n) {
+      // the register it was merged with, if any
+    }
+    gg.onclick = () => { RA.pick = n; drawInfo(st); };
+  }
+  // nodes coalesced into a machine register are drawn as a ring in that colour
+  for (const [v, u] of st.alias) if (u < 32 && P.has(v)) {
+    const [x, y] = P.get(v);
+    const gg = el("g", {class: "node", transform: `translate(${x},${y})`}, svg);
+    el("circle", {r: 13, fill: regColour(u), opacity: 0.85}, gg);
+    el("text", {}, gg).textContent = NAME(u);
+  }
+  $("explain").innerHTML = explain(ev, st);
+  $("stack").innerHTML = st.stack.length ? st.stack.slice().reverse().map((n) => `<span>%${n}</span>`).join("") : '<span class="empty" style="border:none">空</span>';
+  $("step").max = round.events.length; $("step").value = step;
+  $("stepno").textContent = `${step} / ${round.events.length}`;
+  $("log").innerHTML = ['<div data-s="0">Build</div>'].concat(round.events.map((e, i) =>
+    `<div data-s="${i + 1}" class="${i + 1 === step ? "cur" : i + 1 > step ? "fut" : ""}">${i + 1}. ${e[0]} ${e[1] !== null ? T(e[1]) : ""}${e[2] !== null ? (e[0] === "select" ? " → " + NAME(e[2]) : " " + T(e[2])) : ""}</div>`)).join("");
+  if (step === 0) $("log").firstChild.classList.add("cur");
+  const curEl = $("log").querySelector(".cur");
+  if (curEl) curEl.scrollIntoView({block: "nearest"});
+  $("prev").disabled = $("first").disabled = step === 0;
+  $("next").disabled = $("last").disabled = step === round.events.length;
+  drawInfo(st);
+}
+function drawInfo(st) {
+  const n = RA.pick ?? (RA.step > 0 ? RA.f.regalloc.rounds[RA.round].events[RA.step - 1][1] : null);
+  if (n === null || n === undefined || n < 32) { $("info").innerHTML = '<span class="empty">ノードを選ぶと詳細を表示</span>'; return; }
+  const g = RA.g, rep = find(st, n);
+  const merged = g.nodes.filter((m) => m !== rep && find(st, m) === rep);
+  const deg = degreeOf(st, rep);
+  const rows = [["temp", "%" + n], ["状態", {graph: "グラフ内", stack: "スタック", coalesced: "融合済み → " + T(rep), colored: "彩色済み", spilled: "実スピル"}[st.status.get(n)]],
+    ["現在の次数", rep < 32 ? "∞（レジスタ）" : deg + (deg >= g.K ? "（≥ K）" : "（< K）")],
+    ["費用", (g.cost[n] ?? 0).toFixed(1)],
+    ["干渉するレジスタ", (g.precolored[n] || []).map(NAME).join(" ") || "なし"]];
+  if (merged.length) rows.push(["融合したもの", merged.map((m) => "%" + m).join(" ")]);
+  const c = st.colour.get(rep) ?? (rep < 32 ? rep : undefined);
+  if (c !== undefined) rows.push(["色", NAME(c)]);
+  $("info").innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${esc(v)}</span>`).join("");
+}
+function setStep(s) {
+  const round = RA.f.regalloc.rounds[RA.round];
+  RA.step = Math.max(0, Math.min(round.events.length, s));
+  RA.pick = null;
+  drawRA();
+}
+let timer = null;
+$("first").onclick = () => setStep(0);
+$("last").onclick = () => setStep(1e9);
+$("prev").onclick = () => setStep(RA.step - 1);
+$("next").onclick = () => setStep(RA.step + 1);
+$("step").oninput = (e) => setStep(+e.target.value);
+$("log").onclick = (e) => { const d = e.target.closest("[data-s]"); if (d) setStep(+d.dataset.s); };
+$("play").onclick = () => {
+  if (timer) { clearInterval(timer); timer = null; $("play").textContent = "再生"; return; }
+  $("play").textContent = "停止";
+  timer = setInterval(() => {
+    const round = RA.f.regalloc.rounds[RA.round];
+    if (RA.step >= round.events.length) { $("play").onclick(); return; }
+    setStep(RA.step + 1);
+  }, 450);
+};
+document.addEventListener("keydown", (e) => {
+  if (tab !== "ra" || e.target.tagName === "SELECT") return;
+  if (e.key === "ArrowRight") setStep(RA.step + 1);
+  if (e.key === "ArrowLeft") setStep(RA.step - 1);
+});
+$("round").onchange = () => { setRound(+$("round").value); };
+function setRound(i) {
+  RA.round = i;
+  RA.g = RA.f.regalloc.rounds[i].graph;
+  RA.layout = layoutGraph(RA.g);
+  setStep(0);
+}
+function showRA(f) {
+  if (!f.regalloc) return;
+  RA = {f, round: 0, step: 0, g: null, layout: null, pick: null};
+  $("round").innerHTML = f.regalloc.rounds.map((r, i) =>
+    `<option value="${i}">${i + 1}${i === f.regalloc.rounds.length - 1 ? "（最後）" : "（スピルあり）"}</option>`).join("");
+  setRound(0);
+  $("out").textContent = f.regalloc.final.join("\n");
+}
+
+function load(i) {
+  const f = D.functions[i];
+  showIR(f); showDom(f); showLive(f); showRA(f);
+}
+load(0);
+showTab();
+</script>
+</body>
+</html>

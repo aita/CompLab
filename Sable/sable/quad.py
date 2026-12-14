@@ -18,7 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from collections.abc import Callable
-from typing import Literal
+from typing import dataclass_transform, Literal
 
 type Temp = int
 type BlockId = int
@@ -134,7 +134,9 @@ def evaluate(op: Op, a: int, b: int) -> int:
 
 # --------------------------------------------------------------- instructions
 
-ins = dataclass(eq=False, slots=True)
+@dataclass_transform(eq_default=False)
+def ins[C](cls: type[C]) -> type[C]:
+    return dataclass(eq=False, slots=True)(cls)
 
 
 @ins

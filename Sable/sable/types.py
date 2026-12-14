@@ -7,12 +7,15 @@ they look the same. The predefined scalar types are singletons.
 
 from __future__ import annotations
 
+from typing import dataclass_transform
 from dataclasses import dataclass, field
 
 INT_MIN = -(1 << 63)
 INT_MAX = (1 << 63) - 1
 
-tdef = dataclass(eq=False, slots=True)
+@dataclass_transform(eq_default=False)
+def tdef[C](cls: type[C]) -> type[C]:
+    return dataclass(eq=False, slots=True)(cls)
 
 
 @tdef

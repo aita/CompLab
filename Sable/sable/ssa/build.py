@@ -87,15 +87,15 @@ def build(f: Q.Function) -> DomInfo:
         defsites.setdefault(t, set()).add(f.entry)
     for v, sites in defsites.items():
         has_phi: set[int] = set()
-        work = list(sites)
-        while work:
-            x = work.pop()
+        pending = list(sites)
+        while pending:
+            x = pending.pop()
             for y in d.frontier[x]:
                 if y not in has_phi and v in live[y]:
                     has_phi.add(y)
                     f.blocks[y].phis.append(Q.Phi(v, {}))
                     if y not in sites:
-                        work.append(y)
+                        pending.append(y)
 
     # Renaming along the dominator tree.
     stacks: dict[int, list[int]] = {t: [t] for t in params}

@@ -1,0 +1,115 @@
+"""Every example, through every configuration, against its expected output.
+
+The interpreter of Quad IR is the reference: after lowering, after SSA
+construction, after each optimisation and after leaving SSA, it must print
+the same thing. The machine code runs under qemu-riscv64 when it is
+installed, and the certificate goes to the Lean checker when it is built.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from sable import quad as Q
+from sable.cfg import tidy
+from sable.compiler import Options, checker, compile_source, link, run_exe
+from sable.driver import front
+from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, sccp
+from sable.quadinterp import run
+from sable.ssa.build import build, check_ssa
+from sable.ssa.destruct import destruct
+
+EX = Path(__file__).resolve().parent.parent / "examples"
+NAMES = sorted(p.stem for p in EX.glob("*.pas"))
+
+
+def expected(name: str) -> tuple[bytes, bytes, int]:
+    inp = EX / f"{name}.in"
+    code = EX / f"{name}.code"
+    return ((inp.read_bytes() if inp.exists() else b""), (EX / f"{name}.out").read_bytes(),
+            int(code.read_text()) if code.exists() else 0)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_each_pass_keeps_meaning(name: str) -> None:
+    stdin, out, code = expected(name)
+    _, m = front((EX / f"{name}.pas").read_text())
+
+    def same(stage: str) -> None:
+        r = run(m, stdin)
+        assert (r.output, r.code) == (out, code), stage
+
+    same("lowered")
+    for f in m.functions:
+        tidy(f)
+        build(f)
+        check_ssa(f)
+    same("ssa")
+    for p in [sccp, copyprop, dvnt, copyprop, dce, loops, sccp, copyprop, dvnt, copyprop, dce, addrfold, dce]:
+        for f in m.functions:
+            p(f)
+            check_ssa(f)
+        same(p.__name__)
+    for f in m.functions:
+        destruct(f)
+        tidy(f)
+        assert all(not b.phis for b in f.blocks.values())
+    same("out of ssa")
+
+
+CONFIGS = {"O": Options(), "O0": Options(optimize=False), "K9": Options(k=9),
+           "naive": Options(optimize=False, regalloc="naive")}
+HAVE_QEMU = shutil.which("qemu-riscv64") is not None and shutil.which("riscv64-linux-gnu-as") is not None
+
+
+@pytest.mark.parametrize("config", sorted(CONFIGS))
+@pytest.mark.parametrize("name", NAMES)
+def test_machine_code(name: str, config: str, tmp_path: Path) -> None:
+    stdin, out, code = expected(name)
+    res = compile_source((EX / f"{name}.pas").read_text(), CONFIGS[config])
+    from tests.certcheck import check_regalloc
+    for fn in res.cert["functions"]:
+        check_regalloc(fn["regalloc"])
+    chk = checker()
+    if chk is not None:
+        c = tmp_path / "cert.json"
+        c.write_text(json.dumps(res.cert))
+        p = subprocess.run([str(chk), str(c)], capture_output=True, text=True)
+        assert p.returncode == 0, p.stdout
+    if not HAVE_QEMU:
+        pytest.skip("no RISC-V toolchain")
+    exe = tmp_path / "prog"
+    link(res.asm, exe)
+    assert run_exe(exe, stdin) == (out, code)
+
+
+def test_optimisation_reduces_work() -> None:
+    for name, factor in [("matrix", 0.75), ("sieve", 0.99), ("queens", 0.9)]:
+        stdin, _, _ = expected(name)
+        _, m0 = front((EX / f"{name}.pas").read_text())
+        before = run(m0, stdin).steps
+        _, m = front((EX / f"{name}.pas").read_text())
+        from sable.pipeline import optimize
+        for f in m.functions:
+            tidy(f)
+            build(f)
+            optimize(f)
+            destruct(f)
+            tidy(f)
+        assert run(m, stdin).steps < before * factor, name
+
+
+def test_range_checks_removed_but_not_the_failing_one() -> None:
+    _, m = front((EX / "ranges.pas").read_text())
+    from sable.pipeline import optimize
+    f = m.functions[0]
+    tidy(f)
+    build(f)
+    optimize(f)
+    left = [q for b in f.blocks.values() for q in b.body if isinstance(q, Q.Check)]
+    assert 1 <= len(left) <= 3
