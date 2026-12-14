@@ -1,0 +1,2 @@
+bad/b126.pas:1:42: UpCase needs a Char
+bad/b126.pas:1:58: upcase takes 1 argument(s)

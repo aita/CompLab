@@ -1,0 +1,7 @@
+bad/b139.pas:3:7: 'x' is not declared
+bad/b139.pas:3:7: cannot assign to this expression
+bad/b139.pas:3:15: 'y' is not declared
+bad/b139.pas:3:15: cannot assign to this expression
+bad/b139.pas:4:3: 'z' is not declared
+bad/b139.pas:4:3: cannot assign to this expression
+bad/b139.pas:4:11: cannot assign Boolean to Integer

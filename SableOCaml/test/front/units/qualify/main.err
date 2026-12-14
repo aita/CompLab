@@ -1,0 +1,9 @@
+units/qualify/main.pas:6:3: 'U.Nope' is not declared
+units/qualify/main.pas:6:4: cannot assign to this expression
+units/qualify/main.pas:6:16: type 'U.T' used as a value
+units/qualify/main.pas:6:17: cannot assign to this expression
+units/qualify/main.pas:6:26: cannot assign to 'U.c'
+units/qualify/main.pas:6:36: cannot assign to 'U.Proc'
+units/qualify/main.pas:6:49: cannot assign to 'U'
+units/qualify/main.pas:6:65: unit 'U' used as a value
+units/qualify/main.pas:7:35: 'U.Zed' is not declared

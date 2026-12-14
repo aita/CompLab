@@ -1,0 +1,9 @@
+bad/b140.pas:2:38: duplicate field 'a'
+bad/b140.pas:2:58: type 'q' in '^q' is not declared
+bad/b140.pas:3:5: 'c' is already declared in this scope
+bad/b140.pas:3:14: set elements must have ordinal values in 0..255
+bad/b140.pas:3:29: 'r' is already declared in this scope
+bad/b140.pas:4:7: cannot assign Integer to C
+bad/b140.pas:4:19: constant index out of range
+bad/b140.pas:4:29: no field 'b'
+bad/b140.pas:4:47: operator '+' on C and C

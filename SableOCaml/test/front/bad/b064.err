@@ -1,0 +1,2 @@
+bad/b064.pas:1:38: case selector must be ordinal
+bad/b064.pas:1:43: case label of type Char for a string selector

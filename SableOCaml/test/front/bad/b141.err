@@ -1,0 +1,8 @@
+bad/b141.pas:4:9: a var argument must be a variable
+bad/b141.pas:4:13: 'q' takes 1 arguments, 0 given
+bad/b141.pas:4:22: 'x' is not declared
+bad/b141.pas:4:22: cannot assign to this expression
+bad/b141.pas:4:27: 'f' takes 1 arguments, 0 given
+bad/b141.pas:4:30: break outside a loop
+bad/b141.pas:4:41: inc needs an ordinal variable
+bad/b141.pas:4:54: 'f' takes 1 arguments, 2 given

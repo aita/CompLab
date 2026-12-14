@@ -1,0 +1,3 @@
+bad/b125.pas:1:42: abs needs an integer
+bad/b125.pas:1:57: sqr needs an integer
+bad/b125.pas:1:72: Odd needs an integer

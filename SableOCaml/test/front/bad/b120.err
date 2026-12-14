@@ -1,0 +1,4 @@
+bad/b120.pas:1:49: Str converts an integer
+bad/b120.pas:1:52: Str needs a string variable
+bad/b120.pas:1:63: Str needs a string variable
+bad/b120.pas:1:70: str takes 2 argument(s)

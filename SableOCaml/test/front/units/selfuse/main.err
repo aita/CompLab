@@ -1,0 +1,1 @@
+units/selfuse/s.pas:1:24: circular unit reference: S -> S

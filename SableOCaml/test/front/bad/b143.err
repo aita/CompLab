@@ -1,0 +1,2 @@
+bad/b143.pas:1:34: cannot assign string to Integer
+bad/b143.pas:1:63: operator '*' on Integer and Char

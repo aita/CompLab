@@ -1,0 +1,2 @@
+bad/b065.pas:1:43: bound of type Char for a Integer variable
+bad/b065.pas:1:50: bound of type Char for a Integer variable

@@ -1,0 +1,2 @@
+bad/b111.pas:1:37: 'ord' is a function; its value is unused
+bad/b111.pas:1:47: abs takes 1 argument(s)

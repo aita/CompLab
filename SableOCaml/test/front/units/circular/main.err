@@ -1,0 +1,1 @@
+units/circular/c.pas:3:6: circular unit reference: A -> B -> C -> A

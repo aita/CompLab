@@ -1,0 +1,1 @@
+bad/b020.pas:1:39: '/' is real division, and Sable has no Real; use 'div'

@@ -1,0 +1,2 @@
+bad/b121.pas:1:45: sizeof takes 1 argument(s)
+bad/b121.pas:1:65: 'Foo' is not declared

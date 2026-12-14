@@ -1,0 +1,2 @@
+units/hidden/main.pas:1:34: 'U.secret' is not declared
+units/hidden/main.pas:1:44: 'secret' is not declared

@@ -1,0 +1,5 @@
+bad/b138.pas:1:39: 'unknown' is not declared
+bad/b138.pas:1:48: 'y' is not declared
+bad/b138.pas:1:48: cannot assign to this expression
+bad/b138.pas:1:56: 'z' is not declared
+bad/b138.pas:1:56: cannot assign to this expression

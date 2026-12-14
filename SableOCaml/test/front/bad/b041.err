@@ -1,0 +1,1 @@
+bad/b041.pas:1:22: a parenthesised list needs a type: write 'const name: T = (...)'

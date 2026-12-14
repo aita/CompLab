@@ -1,0 +1,2 @@
+bad/b072.pas:1:48: 'r' is already declared in this scope
+bad/b072.pas:1:61: no field 'b'

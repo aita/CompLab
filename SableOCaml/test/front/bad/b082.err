@@ -1,0 +1,3 @@
+bad/b082.pas:1:41: cannot compare Integer with Char
+bad/b082.pas:1:55: 'in' needs a set on the right
+bad/b082.pas:1:70: Char is not an element type of set of 0..255

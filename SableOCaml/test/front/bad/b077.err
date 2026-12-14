@@ -1,0 +1,3 @@
+bad/b077.pas:1:39: 'not' on Char
+bad/b077.pas:1:53: '-' on Char
+bad/b077.pas:1:64: '+' on Boolean

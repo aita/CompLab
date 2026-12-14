@@ -1,0 +1,2 @@
+bad/b114.pas:1:39: Read needs variables
+bad/b114.pas:1:48: cannot read a Boolean

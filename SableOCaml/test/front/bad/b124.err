@@ -1,0 +1,4 @@
+bad/b124.pas:1:62: Ord needs an ordinal
+bad/b124.pas:1:75: Chr needs an integer
+bad/b124.pas:1:89: succ needs an ordinal
+bad/b124.pas:1:103: pred needs an ordinal

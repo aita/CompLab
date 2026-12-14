@@ -1,0 +1,12 @@
+bad/b142.pas:3:11: Str converts an integer
+bad/b142.pas:3:14: Str needs a string variable
+bad/b142.pas:3:29: Length needs a string
+bad/b142.pas:3:42: Chr needs an integer
+bad/b142.pas:3:55: Ord needs an ordinal
+bad/b142.pas:3:65: Read needs variables
+bad/b142.pas:3:73: new needs a pointer variable
+bad/b142.pas:4:18: duplicate case label
+bad/b142.pas:4:26: case label of type Char for a Integer selector
+bad/b142.pas:4:45: bound of type Integer for a Char variable
+bad/b142.pas:4:50: bound of type Integer for a Char variable
+bad/b142.pas:4:61: with needs a record
