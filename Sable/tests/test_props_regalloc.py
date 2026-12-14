@@ -17,7 +17,7 @@ one counted loop. Properties, at K = 25, 16 and 9:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -30,7 +30,7 @@ from tests.certcheck import check_regalloc
 from tests.props import examples
 from tests.props.certs import check_lean
 
-OPS = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
+OPS: dict[str, Callable[[int, int], int]] = {"add": lambda a, b: a + b, "sub": lambda a, b: a - b, "mul": lambda a, b: a * b,
        "xor": lambda a, b: a ^ b, "and": lambda a, b: a & b, "or": lambda a, b: a | b,
        "slt": lambda a, b: int(a < b)}
 MASK = (1 << 64) - 1
