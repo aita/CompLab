@@ -360,11 +360,11 @@ B11:
     %79 = %51 + 72
     jump B6
 
-sable_main tail=0 inlined=0 loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1 quads=(30, 17) rounds=2 spilled=1 coalesced=25
+sable_main inplace=0 tail=0 inlined=0 loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1 quads=(30, 17) rounds=2 spilled=1 coalesced=25
 ```
 
 `--stats` の行（標準エラーに出ます）の `loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1` が、この段のしたことです
-（`tail=0 inlined=0` は SSA の前のパスの数で、この例には呼び出す手続きがありません）。
+（`inplace=0 tail=0 inlined=0` は SSA の前のパスの数で、この例には呼び出す手続きがありません）。
 
 - **不変式の移動**（`licm=1`）：`addr G.a` が 1 つめのループの前ヘッダ B10 に出ました。
 - **範囲検査の除去**（`checks=2`）：`i` は 0 から始まって 1 ずつ増え、`i = 9` で抜けるので、ループの

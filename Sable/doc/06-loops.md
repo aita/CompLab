@@ -27,9 +27,9 @@ def loops(f: Q.Function) -> dict[str, int]:
 
 ```
 $ python3 -m sable examples/ranges.pas --stats
-sable_main tail=0 inlined=0 loops=6 licm=6 checks=5 strength=4 pointers=4 lftr=2 quads=(85, 56) rounds=2 spilled=2 coalesced=30
+sable_main inplace=0 tail=0 inlined=0 loops=6 licm=6 checks=5 strength=4 pointers=4 lftr=2 quads=(85, 56) rounds=2 spilled=2 coalesced=30
 $ python3 -m sable examples/matrix.pas --stats
-sable_main tail=0 inlined=0 loops=7 licm=28 checks=7 strength=0 pointers=1 lftr=0 quads=(131, 68) rounds=2 spilled=8 coalesced=28
+sable_main inplace=0 tail=0 inlined=0 loops=7 licm=28 checks=7 strength=0 pointers=1 lftr=0 quads=(131, 68) rounds=2 spilled=8 coalesced=28
 ```
 
 ---
