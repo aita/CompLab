@@ -26,25 +26,52 @@ open Assem Std Lean
 
 def INF : Nat := 1 <<< 60
 
-/-- 各命令をまたぐ後ろ向きジャンプの数：ループが全てヘッダへの後ろ向きジャンプである配置での、ループの深さ。 -/
+/-- 入口（命令 0）から `h` を通らずに着く命令。 -/
+def reachableWithout (succ : Array (List Nat)) (h : Nat) : Array Bool := Id.run do
+  let mut seen : Array Bool := Array.mkArray succ.size false
+  let mut todo : Array Nat := if succ.size > 0 && h != 0 then #[0] else #[]
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if seen[n]! || n == h then continue
+    seen := seen.set! n true
+    todo := todo ++ succ[n]!.toArray
+  return seen
+
+/-- 自然ループの本体：`k` から前任を逆に辿り `h` を越えない命令と `h` 自身。 -/
+def loopBody (pred : Array (Array Nat)) (h k : Nat) : Array Nat := Id.run do
+  let mut inBody : Array Bool := (Array.mkArray pred.size false).set! h true
+  let mut body : Array Nat := #[h]
+  let mut todo : Array Nat := #[k]
+  while !todo.isEmpty do
+    let n := todo.back!
+    todo := todo.pop
+    if !inBody[n]! then
+      inBody := inBody.set! n true
+      body := body.push n
+      todo := todo ++ pred[n]!
+  return body
+
+/-- 各命令のループの深さ：命令のグラフの自然ループから（Appel 18.1）。
+    `k` から前のラベル `h` への飛越しは、`h` が `k` を支配するときだけループ
+    （then 部が合流の後に置かれたときの後ろ向きジャンプは深さを足さない）。 -/
 def loopDepth (code : Array Instr) : Array Nat := Id.run do
-  let mut whereL : HashMap String Nat := {}
+  let succ := Liveness.successors code
+  let mut pred : Array (Array Nat) := Array.mkArray code.size #[]
+  for n in [0:code.size] do
+    for m in succ[n]! do
+      pred := pred.modify m (·.push n)
+  let mut depth : Array Nat := Array.mkArray code.size 0
+  let mut avoid : HashMap Nat (Array Bool) := {}
   for k in [0:code.size] do
-    if let .label _ l := code[k]! then whereL := whereL.insert l k
-  -- 差分配列で区間 [h, k] に 1 を足す
-  let mut delta : Array Int := Array.mkArray (code.size + 1) 0
-  for k in [0:code.size] do
-    if let .oper _ _ _ (some js) _ := code[k]! then
-      for j in js do
-        if let some h := whereL[j]? then
-          if h ≤ k then
-            delta := delta.modify h (· + 1)
-            delta := delta.modify (k + 1) (· - 1)
-  let mut depth : Array Nat := Array.mkEmpty code.size
-  let mut acc : Int := 0
-  for k in [0:code.size] do
-    acc := acc + delta[k]!
-    depth := depth.push acc.toNat
+    let .oper .. := code[k]! | continue
+    for h in succ[k]! do
+      let .label .. := code[h]! | continue
+      if h > k then continue
+      if !avoid.contains h then avoid := avoid.insert h (reachableWithout succ h)
+      if avoid[h]![k]! then continue           -- h は k を支配しない：ループではない
+      for n in loopBody pred h k do
+        depth := depth.modify n (· + 1)
   return depth
 
 /-- move の状態（Python の 5 つの集合のどれにいるか）。 -/
@@ -148,7 +175,7 @@ def addEdge (u v : Nat) : ST σ Unit := do
 def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := do
   let d := i.defs
   let u := i.uses
-  let w := Float.pow 10.0 depth.toFloat
+  let w := Float.pow 10.0 (min depth 300).toFloat
   for n in d ++ u do
     node g n
     if n ≥ 32 then g.cost.modify (·.modify n (· + w))
@@ -330,8 +357,7 @@ def selectSpill : ST σ Unit := do
   let ns ← g.noSpill.get
   let deg ← g.degree.get
   let cost ← g.cost.get
-  -- 優先度は（spill 禁止か, コスト/次数）の辞書順。Python は禁止を INF = 2^60 で表すが、
-  -- ループの深さが 18 を超えるとコストがそれを超え、新しい temp を spill して収束しなくなるので、ここでは常に最後にする。
+  -- 優先度は（spill 禁止か, コスト/次数）の辞書順：spill で作った temp は、どれほど深いループのコストよりも後
   let prio (n : Nat) : Bool × Float := (ns[n]!, cost[n]! / (max deg[n]! 1).toUInt64.toFloat)
   let less (p q : Bool × Float) : Bool := (!p.1 && q.1) || (p.1 == q.1 && p.2 < q.2)
   let best := cands.foldl (init := (none : Option (Nat × (Bool × Float)))) fun b n =>
