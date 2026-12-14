@@ -143,8 +143,8 @@ def lower(info: Info) -> Q.Module:
                               encode_init(v.init, v.type, info)))
     exports: list[str] = []
     if info.unit:
-        # The one-byte flag that makes U$init run once (appendix B §1.6).
-        ms.data.append(Q.Data(f"{info.unit}$inited", 1, 1, None))
+        # The one-byte flag that makes U$.init run once (appendix B §1.6).
+        ms.data.append(Q.Data(f"{info.unit}$.inited", 1, 1, None))
         assert info.main is not None
         exports.append(info.main.label)
         for s in info.exports:
@@ -299,14 +299,14 @@ class FnLower:
         return f
 
     def init_units(self) -> None:
-        """The start of sable_main or U$init (appendix B §1.6):
+        """The start of sable_main or U$.init (appendix B §1.6):
 
-            if U$inited <> 0 then return;  U$inited := 1;     (U$init only)
-            V$init for each unit V in uses, in the order written
+            if U$.inited <> 0 then return;  U$.inited := 1;   (U$.init only)
+            V$.init for each unit V in uses, in the order written
         """
         if self.info.unit:
             flag = self.tmp()
-            self.emit(Q.Addr(flag, f"{self.info.unit}$inited"))
+            self.emit(Q.Addr(flag, f"{self.info.unit}$.inited"))
             done = self.tmp()
             self.emit(Q.Load(done, flag, 0, 1))
             first = self.f.new_block()

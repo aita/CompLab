@@ -102,7 +102,7 @@ class UnitSym:
     """A unit named in a uses clause: the names its interface declares."""
     name: str                     # as declared in its 'unit' heading
     names: dict[str, Symbol]
-    init: str                     # the label of its initialisation, U$init
+    init: str                     # the label of its initialisation, U$.init
 
 
 type Symbol = VarSym | RoutineSym | ConstSym | TypeSym | BuiltinSym | WithField | UnitSym
@@ -130,7 +130,7 @@ class Info:
     globals: list[VarSym] = field(default_factory=list)   # in .bss or .data
     alias: dict[A.Expr, A.Name] = field(default_factory=dict)  # U.x read as the name x of unit U
     unit: str = ""                # a unit's name as declared; "" for the main program
-    inits: list[str] = field(default_factory=list)        # U$init of each unit in uses, in order
+    inits: list[str] = field(default_factory=list)        # U$.init of each unit in uses, in order
     exports: list[VarSym | RoutineSym] = field(default_factory=list)  # a unit's interface: .globl
 
     def share(self) -> Info:
@@ -238,7 +238,7 @@ class Checker:
         """The first half of a unit: its uses and its interface. What the interface
         declares is what a user of the unit sees; raises on an error."""
         name = u.name.text
-        init = RoutineSym("init", f"{name}$init", 0, None, pos=u.pos, unit=name, defined=True)
+        init = RoutineSym("init", f"{name}$.init", 0, None, pos=u.pos, unit=name, defined=True)
         self.info.unit = name
         self.info.main = init
         self.info.routines.append(init)
