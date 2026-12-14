@@ -9,8 +9,10 @@
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
-| ループ最適化 | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
+| 末尾再帰とインライン展開 | [21-backopt §5](../../Sable/doc/21-backopt.md) | `inline.ml` |
+| ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
+| ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
 | レジスタ割り付け | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 
@@ -103,6 +105,21 @@ SSA 構築の前に `rewrite` を呼びます。集合は `Set.Make (Int)` で�
 被演算子の評価順が決まっていないので、`let` で順に呼びます）。静的リンクの鎖は `int list`
 （辿るリンクのスロットの列）で表し、入口に置く鎖は（長さ, 列）の辞書式の順に並べます。
 Python のタプルの比較と同じ順です。
+
+`-O` の後段の工夫（[21 章](../../Sable/doc/21-backopt.md)）も同じ形で写しました。
+
+- 末尾再帰とインライン展開（`inline.ml`）は、`back.ml` が全ての手続きを `Cfg.tidy` した後、昇格の
+  `analyse` より先にモジュールに 1 度だけ呼びます。新しいブロックと temp の番号は出力に出るので、
+  Python と同じ順（呼び出しの後半のブロック、次に `G` のブロックを `G` の順に。temp は命令の順、
+  被演算子の順、最後に仮引数）で作ります。OCaml のレコードの更新 `{ r with ... }` で命令を写し、
+  `map_operands` で temp を付け替えます。
+- ループの回転・定数の行き先・shrink-wrap（`layout.ml`）は Python の `cfg.py` の対応する関数の写しです。
+  自然ループの体は `Pyset.t` ですが、結果に順序が出る所では番号順に並べるか、順序によらない値
+  （個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
+- 番地の帰納変数（`Loopopts.ivpointers`）の、どの和をポインタにするかは、ループの体を番号順に、
+  各ブロックの命令を前から見て決めます（Python の `sorted(l.blocks)`）。命令を挿入しながら走査するので、
+  Python と同じく添字で進めます。
+- レジスタ割り付けのループの深さは、深さ優先探索の後退辺と支配で数えます（ブロックの並びによりません）。
 
 `naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは
 出力に現れず、`f.slots` に入る順序だけが現れるので、OCaml でも一つのカウンタにしています。

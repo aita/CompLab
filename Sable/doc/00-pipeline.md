@@ -19,7 +19,7 @@
 | 10 | レジスタ割り付け | `liveness.py`・`regalloc.py` | [8 章](08-regalloc.md) |
 | 11 | 出力 | `emit.py`・`runtime/rt.s` | [9 章](09-emit.md) |
 
-`-O` では、5 の SSA 構築の直前に、入れ子の手続きと共有する変数を temp に昇格するパス（`opt/promote.py`、[19 章](19-promote.md)）が入ります。
+`-O` では、5 の SSA 構築の直前に、末尾再帰をループにして小さな手続きを呼び出し元に展開するパス（`opt/inline.py`、[21 章](21-backopt.md)）と、入れ子の手続きと共有する変数を temp に昇格するパス（`opt/promote.py`、[19 章](19-promote.md)）が、この順に入ります。9〜11 にも `-O` だけの工夫（ループの回転、定数の前出し、軽いフレーム）があり、[21 章](21-backopt.md)にまとめてあります。
 
 段の順序そのものは `compiler.py` の `compile_module` に、SSA の上で走るパスの順序は `pipeline.py` の
 `optimize` に書いてあります。
@@ -311,7 +311,7 @@ B9:
 ## 7. ループ最適化
 
 `loop/forest.py` が自然ループを見つけてそれぞれに**前ヘッダ**（ループに入る直前に 1 回だけ通る
-ブロック）を作り、`loop/opts.py` が不変式の移動・範囲検査の除去・強さの低減を行います。その後もう一度
+ブロック）を作り、`loop/opts.py` が不変式の移動・範囲検査の除去・強さの低減と、番地を帰納変数にする変換を行います。その後もう一度
 スカラー最適化を回したのが `--dump=opt` です。
 
 ```
@@ -324,32 +324,28 @@ B1:
     ret
 B2:
     %49 = φ(B4: %54, B10: 0)
-    %71 = φ(B10: 0, B4: %72)
+    %74 = φ(B10: %51, B4: %75)
     %50 = %49 * %49
-    %53 = %51 + %71
-    store8 [%53 + 0] = %50
+    store8 [%74 + 0] = %50
     jump B3
 B3:
     if %49 == 9 goto B5 else B4
 B4:
     %54 = %49 + 1
-    %72 = %71 + 8
+    %75 = %74 + 8
     jump B2
 B5:
     jump B11
 B6:
-    %58 = φ(B8: %66, B11: 0)
     %59 = φ(B8: %64, B11: 0)
-    %74 = φ(B11: 0, B8: %75)
-    %62 = %51 + %74
-    %63 = load8 [%62 + 0]
+    %76 = φ(B11: %51, B8: %77)
+    %63 = load8 [%76 + 0]
     %64 = %59 + %63
     jump B7
 B7:
-    if %58 == 9 goto B9 else B8
+    if %76 == %79 goto B9 else B8
 B8:
-    %66 = %58 + 1
-    %75 = %74 + 8
+    %77 = %76 + 8
     jump B6
 B9:
     %69 = addr S.0
@@ -361,20 +357,28 @@ B10:
     %51 = addr G.a
     jump B2
 B11:
+    %79 = %51 + 72
     jump B6
 
-sable_main loops=2 licm=1 checks=2 strength=2 quads=(30, 20) rounds=2 spilled=1 coalesced=25
+sable_main tail=0 inlined=0 loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1 quads=(30, 17) rounds=2 spilled=1 coalesced=25
 ```
 
-`--stats` の行（標準エラーに出ます）の `loops=2 licm=1 checks=2 strength=2` が、この段のしたことです。
+`--stats` の行（標準エラーに出ます）の `loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1` が、この段のしたことです
+（`tail=0 inlined=0` は SSA の前のパスの数で、この例には呼び出す手続きがありません）。
 
 - **不変式の移動**（`licm=1`）：`addr G.a` が 1 つめのループの前ヘッダ B10 に出ました。
 - **範囲検査の除去**（`checks=2`）：`i` は 0 から始まって 1 ずつ増え、`i = 9` で抜けるので、ループの
   中では常に 0..9 にあります。`check201 i <=u 9` は失敗し得ないので、2 つとも消えました。
-- **強さの低減**（`strength=2`）：`i shl 3`（= 8i）が、0 から始まって毎回 8 ずつ増える新しい帰納変数
-  `%71`・`%74` に置き換わりました。掛け算（ここではシフト）が足し算になります。
+- **強さの低減**（`strength=2`）：`i shl 3`（= 8i）が、0 から始まって毎回 8 ずつ増える新しい帰納変数に
+  置き換わりました。掛け算（ここではシフト）が足し算になります。
+- **番地を帰納変数に**（`pointers=2`、[21 章 §4](21-backopt.md)）：その 8i に `G.a` を足した番地
+  そのものが、`G.a` から始まって 8 ずつ増える帰納変数 `%74`・`%76` になりました。8i は番地にしか
+  使われていなかったので消えます。
+- **終わりの判定の置き換え**（`lftr=1`）：2 つめのループでは `i` が判定にしか使われていないので、
+  `i = 9` を「番地が `G.a + 72` に着いた」（`%76 == %79`）に置き換え、`i` とその増分が消えました。
+  1 つめのループの `i` は `i * i` に使われるので残ります。
 
-`quads=(30, 20)` は、SSA にした直後と最適化の後の命令数（φ を含む）です。
+`quads=(30, 17)` は、SSA にした直後と最適化の後の命令数（φ を含む）です。
 
 ## 8. SSA から出る
 
@@ -391,30 +395,26 @@ B1:
     ret
 B2:
     %50 = %49 * %49
-    %53 = %51 + %71
-    store8 [%53 + 0] = %50
+    store8 [%74 + 0] = %50
     jump B3
 B3:
     if %49 == 9 goto B11 else B4
 B4:
     %54 = %49 + 1
-    %72 = %71 + 8
+    %75 = %74 + 8
     %49 = %54
-    %71 = %72
+    %74 = %75
     jump B2
 B6:
-    %62 = %51 + %74
-    %63 = load8 [%62 + 0]
+    %63 = load8 [%76 + 0]
     %64 = %59 + %63
     jump B7
 B7:
-    if %58 == 9 goto B9 else B8
+    if %76 == %79 goto B9 else B8
 B8:
-    %66 = %58 + 1
-    %75 = %74 + 8
-    %58 = %66
+    %77 = %76 + 8
     %59 = %64
-    %74 = %75
+    %76 = %77
     jump B6
 B9:
     %69 = addr S.0
@@ -425,12 +425,12 @@ B9:
 B10:
     %51 = addr G.a
     %49 = 0
-    %71 = 0
+    %74 = %51
     jump B2
 B11:
-    %58 = 0
+    %79 = %51 + 72
     %59 = 0
-    %74 = 0
+    %76 = %51
     jump B6
 ```
 
@@ -447,28 +447,27 @@ B11:
 $ python3 -m sable examples/tour.pas --dump=asm
 ==== asm ====
 sable_main:
-    mv %80, s1
-    mv %81, s2
+    mv %84, s1
+    mv %85, s2
     ...（s3〜s10 も同様）
-    mv %90, s11
+    mv %94, s11
 .Lsable_main.B0:
 .Lsable_main.B10:
     la %51, G.a
     li %49, 0
-    li %71, 0
-.Lsable_main.B2:
-    mul %50, %49, %49
-    add %53, %51, %71
-    sd %50, 0(%53)
-.Lsable_main.B3:
-    li %91, 9
-    beq %49, %91, .Lsable_main.B11
+    mv %74, %51
+    li %95, 9
+    j .Lsable_main.B2
 .Lsable_main.B4:
     addi %54, %49, 1
-    addi %72, %71, 8
+    addi %75, %74, 8
     mv %49, %54
-    mv %71, %72
-    j .Lsable_main.B2
+    mv %74, %75
+.Lsable_main.B2:
+    mul %50, %49, %49
+    sd %50, 0(%74)
+.Lsable_main.B3:
+    bne %49, %95, .Lsable_main.B4
 （中略）
 .Lsable_main.B9:
     la %69, S.0
@@ -480,14 +479,17 @@ sable_main:
     call __rt_write_int
     call __rt_writeln
 .Lsable_main.B1:
-    mv s1, %80
+    mv s1, %84
     ...
-    mv s11, %90
+    mv s11, %94
     ret
 ```
 
-比較の `if %49 == 9` は、RISC-V に即値と比べる分岐がないので `li` と `beq` の 2 命令になります。
-`call` の引数は `a0`、`a1` に置きます。
+比較の `if %49 == 9` は、RISC-V に即値と比べる分岐がないので `li` と `bne` になりますが、`9` はループの
+中で変わらないので、`li %95, 9` はループの前（前ヘッダ B10 の末尾）に 1 回だけ置かれます。ブロックの
+並びも `-O` では変えてあります。増分の B4 を本体 B2 の前に置き、入口からは 1 回だけ `j` で本体へ跳び、
+ループの終わりの判定 B3 が条件を逆にした `bne` で B4 へ戻ります（ループの回転）。こうすると毎周の
+無条件ジャンプがなくなります（どちらも [21 章](21-backopt.md)）。`call` の引数は `a0`、`a1` に置きます。
 
 ## 10. レジスタ割り付け
 
@@ -503,17 +505,22 @@ sable_main:
     mv s2, s2
     ...
 .Lsable_main.B10:
-    la t4, G.a
-    li t1, 0
-    li t0, 0
+    la t1, G.a
+    li t2, 0
+    mv t0, t1
+    li t3, 9
+    j .Lsable_main.B2
+.Lsable_main.B4:
+    addi t2, t2, 1
+    addi t0, t0, 8
+    mv t2, t2
+    mv t0, t0
 .Lsable_main.B2:
-    mul t3, t1, t1
-    add t2, t4, t0
-    sd t3, 0(t2)
+    mul t4, t2, t2
+    sd t4, 0(t0)
 （中略）
 .Lsable_main.B6:
-    add t3, t4, t1
-    ld t3, 0(t3)
+    ld t3, 0(t1)
     add s1, t0, t3
 （中略）
 .Lsable_main.B9:
@@ -536,7 +543,7 @@ sable_main:
 
 - 和 `%64` は `__rt_write_str` の呼び出しをまたいで生きるので、呼び出しで壊れる `t`・`a` レジスタには
   置けません。callee-saved の `s1` に塗られました。
-- すると、入口で `s1` の元の値を写した `%80` と `%64` が干渉します。`%80` は関数全体で生きているのに
+- すると、入口で `s1` の元の値を写した `%84` と `%64` が干渉します。`%84` は関数全体で生きているのに
   ほとんど使われないので、**スピル**されました（`spilled=1`）。それが入口の `sd s1, {off}(s0)` と出口の
   `ld s1, {off}(s0)`、つまり callee-saved レジスタの退避と復元です。スピルで命令を書き換えたので、
   割り付けは 2 周しています（`rounds=2`）。
@@ -550,44 +557,38 @@ sable_main:
 
 ```
 sable_main:
-    addi sp, sp, -16
-    sd ra, 8(sp)
-    sd s0, 0(sp)
-    addi s0, sp, 16
-    addi sp, sp, -16
+    addi sp, sp, -32
+    sd ra, 24(sp)
+    sd s0, 16(sp)
+    addi s0, sp, 32
     sd s1, -24(s0)
 .Lsable_main.B0:
 .Lsable_main.B10:
-    la t4, G.a
-    li t1, 0
-    li t0, 0
-.Lsable_main.B2:
-    mul t3, t1, t1
-    add t2, t4, t0
-    sd t3, 0(t2)
-.Lsable_main.B3:
-    li t2, 9
-    beq t1, t2, .Lsable_main.B11
-.Lsable_main.B4:
-    addi t1, t1, 1
-    addi t0, t0, 8
-    j .Lsable_main.B2
-.Lsable_main.B11:
+    la t1, G.a
     li t2, 0
-    li t0, 0
-    li t1, 0
-.Lsable_main.B6:
-    add t3, t4, t1
-    ld t3, 0(t3)
-    add s1, t0, t3
-.Lsable_main.B7:
-    li t0, 9
-    beq t2, t0, .Lsable_main.B9
-.Lsable_main.B8:
+    mv t0, t1
+    li t3, 9
+    j .Lsable_main.B2
+.Lsable_main.B4:
     addi t2, t2, 1
+    addi t0, t0, 8
+.Lsable_main.B2:
+    mul t4, t2, t2
+    sd t4, 0(t0)
+.Lsable_main.B3:
+    bne t2, t3, .Lsable_main.B4
+.Lsable_main.B11:
+    addi t2, t1, 72
+    li t0, 0
+    j .Lsable_main.B6
+.Lsable_main.B8:
     addi t1, t1, 8
     mv t0, s1
-    j .Lsable_main.B6
+.Lsable_main.B6:
+    ld t3, 0(t1)
+    add s1, t0, t3
+.Lsable_main.B7:
+    bne t1, t2, .Lsable_main.B8
 .Lsable_main.B9:
     la a0, S.0
     li a1, 0
@@ -598,10 +599,9 @@ sable_main:
     call __rt_writeln
 .Lsable_main.B1:
     ld s1, -24(s0)
-    ld ra, -8(s0)
-    mv t6, s0
-    ld s0, -16(s0)
-    mv sp, t6
+    ld ra, 24(sp)
+    ld s0, 16(sp)
+    addi sp, sp, 32
     ret
     .section .rodata
     .p2align 0
@@ -620,9 +620,10 @@ G.a:
 に置かれます。`_start` がヒープの位置を `brk` で調べてから `sable_main` を呼び、戻ってきたら終了コード
 0 で `exit` します。
 
-1 つめのループは 1 周あたり `mul, add, sd, li, beq, addi, addi, j` の 8 命令です。`-O0` で同じものを
-コンパイルすると、`la`（配列の番地）、範囲検査の `li, bleu`、`slli`（8 倍）が毎周残り、`sable_main`
-全体で数えると 53 命令が 42 命令になっています。
+1 つめのループは 1 周あたり `mul, sd, bne, addi, addi` の 5 命令、2 つめは `ld, add, bne, addi, mv` の
+5 命令です。`-O0` で同じものをコンパイルすると、`la`（配列の番地）、範囲検査の `li, bleu`、`slli`（8 倍）と
+ループの頭へ戻る `j` が毎周残り、`sable_main` 全体で数えると 53 命令が 35 命令になっています。
+フレームは `-O` では `sp` を 1 回だけ動かし、`ra`・`s0` を `sp` 相対に置く軽い形です（[21 章 §3](21-backopt.md)）。
 
 ---
 
@@ -655,7 +656,7 @@ certificate accepted
 
 **眺める。** `--viz tour.html` は、支配木の計算、SSA、最適化、そしてレジスタ割り付けの
 simplify・coalesce・freeze・spill・select を 1 手ずつ再生できる 1 枚のページを書き出します
-（[10 章](10-viz.md)）。上の `%80` がスピルされる場面も、そこで見られます。
+（[10 章](10-viz.md)）。上の `%84` がスピルされる場面も、そこで見られます。
 
 ---
 

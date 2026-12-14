@@ -113,11 +113,14 @@ is no Real and no files. [Appendix A](doc/A-language.md) has all of it;
 
 ```
 source ─ lexer ─ parser ─ semant ─ lower ──► Quad IR (three-address code, CFG)
+  ─ tail recursion to loops, inlining of small leaf routines (doc/21)
   ─ register promotion of the variables nested routines share (doc/19)
   ─ SSA (Cooper–Harvey–Kennedy dominators, pruned φ, renaming)
   ─ SCCP ─ copy propagation ─ dominator-based value numbering ─ DCE
-  ─ loops: preheaders, LICM, range-check elimination, strength reduction
-  ─ out of SSA (critical edges, parallel copies) ─ instruction selection
+  ─ loops: preheaders, LICM, range-check elimination, strength reduction,
+    pointer induction variables and linear-function test replacement
+  ─ out of SSA (critical edges, parallel copies) ─ shrink-wrapping
+  ─ instruction selection (loop rotation, constants built before loops)
   ─ liveness ─ iterated register coalescing ─ frames ─ RV64 assembly + runtime
 ```
 
@@ -137,6 +140,7 @@ configurations and send every certificate to the Lean checker.
 | `sable/ssa/` | dominators, SSA construction and destruction |
 | `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |
 | `sable/opt/promote.py` | register promotion of the variables nested routines share |
+| `sable/opt/inline.py` | tail recursion to loops and inlining (-O) |
 | `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
 | `sable/target/`, `runtime/aarch64/`, `runtime/x86_64/` | the machines: RISC-V, AArch64, x86-64 |

@@ -11,22 +11,25 @@
 ```python
 def loops(f: Q.Function) -> dict[str, int]:
     from .loop.forest import loops_with_preheaders
-    from .loop.opts import checkelim, licm, strength_reduce
+    from .loop.opts import checkelim, ivpointers, licm, strength_reduce
     ls, d = loops_with_preheaders(f)
     stats = {"loops": len(ls), "licm": licm(f, ls)}
     stats["checks"] = checkelim(f, ls, d)
     stats["strength"] = strength_reduce(f, ls, d)
+    stats["pointers"], stats["lftr"] = ivpointers(f, ls, d)
     return stats
 ```
 
 `--stats` でこの 4 つの数（ループの数、外へ出した命令の数、消した検査の数、低減した掛け算の数）が
-見られます。
+見られます。最後の `ivpointers`（`pointers` と `lftr`）は、強さの低減の続きとして番地そのものを
+誘導変数にし、ループの判定を置き換えるパスで、[21 章 §4](21-backopt.md) で説明します。この章の図は
+`ivpointers` を除いた出力です。
 
 ```
 $ python3 -m sable examples/ranges.pas --stats
-sable_main loops=6 licm=6 checks=5 strength=4 quads=(85, 60) rounds=2 spilled=2 coalesced=30
+sable_main tail=0 inlined=0 loops=6 licm=6 checks=5 strength=4 pointers=4 lftr=2 quads=(85, 56) rounds=2 spilled=2 coalesced=30
 $ python3 -m sable examples/matrix.pas --stats
-sable_main loops=7 licm=28 checks=7 strength=0 quads=(131, 67) rounds=2 spilled=6 coalesced=28
+sable_main tail=0 inlined=0 loops=7 licm=28 checks=7 strength=0 pointers=1 lftr=0 quads=(131, 68) rounds=2 spilled=8 coalesced=28
 ```
 
 ---
@@ -404,7 +407,7 @@ B8:
 ずつ増えます。そこで新しい誘導変数を作り、掛け算を足し算に替えます。
 
 ```
-前ヘッダ:   start = c₀ × c
+前ヘッダ:   start = c₀ × c          （c₀ が即値ならコンパイル時に計算した即値）
 ヘッダ:     p = φ(pre: start, latch: next)
 増分の直後: next = p + c·s
 元の場所:   j = p                   （Copy。後のコピー伝播が消す）
@@ -419,19 +422,19 @@ B8:
 ==== scalar の後 ====                   ==== loops と 2 度目の scalar の後 ====
 B10:                                    B10:
     %102 = φ(B9: 0, B12: %114)              %102 = φ(B12: %114, B31: 0)
-    jump B14                                %148 = φ(B31: 0, B12: %149)    ← i × 10
-                                            %151 = φ(B31: 0, B12: %152)    ← i × 80
+    jump B14                                %145 = φ(B31: 0, B12: %146)    ← i × 10
+                                            %147 = φ(B31: 0, B12: %148)    ← i × 80
                                             jump B29
 B12:                                    B12:
     %114 = %102 + 1                         %114 = %102 + 1
-    jump B10                                %152 = %151 + 80
-                                            %149 = %148 + 10
+    jump B10                                %148 = %147 + 80
+                                            %146 = %145 + 10
                                             jump B10
 B14:                                    B14:
     %104 = φ(B10: 0, B16: %112)             %104 = φ(B16: %112, B29: 0)
-    %105 = %102 * 10                        %145 = φ(B29: 0, B16: %146)    ← j × 8
-    %106 = %105 + %104                      %106 = %148 + %104
-    %107 = addr G.b                         %111 = %109 + %145
+    %105 = %102 * 10                        %143 = φ(B29: 0, B16: %144)    ← j × 8
+    %106 = %105 + %104                      %106 = %145 + %104
+    %107 = addr G.b                         %111 = %109 + %143
     check201 %102 <=u 9                     store8 [%111 + 0] = %106
     %108 = %102 * 80                        jump B15
     %109 = %107 + %108
@@ -442,10 +445,10 @@ B14:                                    B14:
     jump B15
 B16:                                    B16:
     %112 = %104 + 1                         %112 = %104 + 1
-    jump B14                                %146 = %145 + 8
+    jump B14                                %144 = %143 + 8
                                             jump B14
                                         B29:                               ← 内側の前ヘッダ
-                                            %109 = %107 + %151
+                                            %109 = %107 + %147
                                             jump B14
                                         B31:
                                             %107 = addr G.b
@@ -457,8 +460,8 @@ B16:                                    B16:
 1. LICM が、内側のループで不変な `i * 10`、`addr G.b`、`i * 80`、`&b[i, 0]` を内側の前ヘッダへ、
    `addr G.b` はさらに外側の前ヘッダ `B31` へ出す。
 2. 範囲検査の除去が 2 つの検査を消す。
-3. 強さの低減が、内側のループの `j shl 3` を `%145`（歩幅 8）に、外側のループ（内側の前ヘッダは
-   外側のループのブロックです）の `i * 10` と `i * 80` を `%148` と `%151` に替える。
+3. 強さの低減が、内側のループの `j shl 3` を `%143`（歩幅 8）に、外側のループ（内側の前ヘッダは
+   外側のループのブロックです）の `i * 10` と `i * 80` を `%145` と `%147` に替える。
 4. 2 度目のスカラー最適化が、残った `Copy` を伝播して消す。
 
 内側のループの本体 `B14` の命令は 10 から 3 になりました（φ は 1 つから 2 つに増え、増分の `B16` にも
@@ -475,9 +478,9 @@ B16:                                    B16:
   されません。`{$R+}` の下降は添字を `i − lo` にしてから縮尺するので（[3 章](03-quad.md)）、
   `matrix.pas` の添字計算は全てこの形で、`strength=0` でした。同じプログラムから `{$R+}` を外すと、
   下降は `i` を直接縮尺するので `strength=9` になります。④の `9 − i` の `shl 3` も同じ理由で残ります。
-- **線形関数テストの置き換え（LFTR）をしません。** 強さの低減の後も、元の `i` はループの判定のために
-  残ります。判定を新しい誘導変数 `p` の比較に書き換えれば `i` は不要になりますが、していません。
-  上の③でも `%102` と `%148`、`%151` の 3 つが並んで生きています。
+- **このパスは線形関数テストの置き換え（LFTR）をしません。** 強さの低減の後も、元の `i` はループの
+  判定のために残ります。上の③でも `%102` と `%145`、`%147` の 3 つが並んで生きています。判定を
+  新しい誘導変数の比較に書き換えるのは、後に続く `ivpointers` です（[21 章 §4](21-backopt.md)）。
 - **範囲が分かるのは、歩幅 ±1、初期値も判定の相手も即値の誘導変数だけです。** `for i := 1 to n`
   のように上限が変数だと、範囲は分からず検査は消えません。判定は `i` そのものとの比較に限り、
   ラッチは 1 つに限ります。
@@ -499,7 +502,8 @@ B16:                                    B16:
   できることです。検査とメモリの読み出しは動かしません。
 - 歩幅 ±1 の基本誘導変数は、増分の前の出口の判定から値の範囲が分かり、その範囲で範囲検査を消します。
   `ranges.pas` では 7 つのうち 5 つが消え、失敗する 1 つと、値番号付けとの相性で見失った 1 つが残ります。
-- 強さの低減は基本誘導変数の定数倍を新しい誘導変数に替えます。派生した誘導変数と LFTR は扱いません。
+- 強さの低減は基本誘導変数の定数倍を新しい誘導変数に替えます。派生した誘導変数は扱いません。LFTR と
+  番地の誘導変数は `ivpointers`（[21 章](21-backopt.md)）の仕事です。
 
 | 場所 | 中身 |
 |---|---|
@@ -509,7 +513,8 @@ B16:                                    B16:
 | `loop/opts.py` `basic_ivs`・`bound_iv` | 基本誘導変数と、その範囲 |
 | `loop/opts.py` `checkelim` | 範囲検査の除去 |
 | `loop/opts.py` `strength_reduce` | 強さの低減 |
-| `pipeline.py` `loops` | 3 つの順序 |
+| `loop/opts.py` `ivpointers` | 番地の誘導変数と LFTR（[21 章](21-backopt.md)） |
+| `pipeline.py` `loops` | パスの順序 |
 
 ---
 

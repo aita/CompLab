@@ -233,8 +233,12 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
                 else:
                     continue
                 iv = ivs[q.a]
-                start = f.new_temp()
-                pre.body.append(Q.Bin(start, Op.MUL, iv.init, Imm(c)))
+                start: Operand
+                if isinstance(iv.init, Imm):
+                    start = Imm(Q.signed(iv.init.value * c))
+                else:
+                    start = f.new_temp()
+                    pre.body.append(Q.Bin(start, Op.MUL, iv.init, Imm(c)))
                 p, nxt = f.new_temp(), f.new_temp()
                 f.blocks[l.header].phis.append(Q.Phi(p, {l.preheader: start, latch: nxt}))
                 ib = f.blocks[iv.inc_block]
@@ -320,8 +324,11 @@ def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
                 fold = (len(offs) == 1 and 0 not in offs and all(
                     isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst
                     and not (isinstance(u, Q.Store) and u.src == q.dst) for u in us))
-                start = f.new_temp()
-                pre.body.append(Q.Bin(start, Op.ADD, inv, init))
+                if init == Imm(0):
+                    start = inv
+                else:
+                    start = f.new_temp()
+                    pre.body.append(Q.Bin(start, Op.ADD, inv, init))
                 if fold:
                     o = next(iter(offs))
                     moved = f.new_temp()
@@ -367,10 +374,16 @@ def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
                 continue
             ptr = useful[0]
             start, c = ivs[ptr][0], ivs[ptr][1]
-            delta, scaled, end = f.new_temp(), f.new_temp(), f.new_temp()
-            pre.body += [Q.Bin(delta, Op.SUB, n, iv.init),
-                         Q.Bin(scaled, Op.MUL, delta, Imm(Q.signed(c * iv.step))),
-                         Q.Bin(end, Op.ADD, start, scaled)]
+            delta: Operand = n
+            if iv.init != Imm(0):
+                delta = f.new_temp()
+                pre.body.append(Q.Bin(delta, Op.SUB, n, iv.init))
+            scaled = delta
+            if Q.signed(c * iv.step) != 1:
+                scaled = f.new_temp()
+                pre.body.append(Q.Bin(scaled, Op.MUL, delta, Imm(Q.signed(c * iv.step))))
+            end = f.new_temp()
+            pre.body.append(Q.Bin(end, Op.ADD, start, scaled))
             br.a, br.b = ptr, end
             tests += 1
     return made, tests

@@ -527,4 +527,4 @@ OCaml 版と Lean 版の出力も、10 本の全てで（RISC-V、小さい入�
 
 ---
 
-[← 19. 脱出した変数のレジスタ昇格](19-promote.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)
+[← 19. 脱出した変数のレジスタ昇格](19-promote.md) ／ [目次](index.md) ／ [21. 順位表の後で →](21-backopt.md)

@@ -197,12 +197,18 @@ let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
                | Bin { dst; op = (MUL | SHL) as op; a = Temp a; b = Imm v } when Hashtbl.mem ivs a ->
                  let c = if op = MUL then v else Int64.shift_left 1L (Int64.to_int v land 63) in
                  let iv = Hashtbl.find ivs a in
-                 let start = new_temp f in
-                 pre.body <- pre.body @ [ Bin { dst = start; op = MUL; a = iv.init; b = Imm c } ];
+                 let start =
+                   match iv.init with
+                   | Imm v -> Imm (Int64.mul v c)
+                   | init ->
+                     let start = new_temp f in
+                     pre.body <- pre.body @ [ Bin { dst = start; op = MUL; a = init; b = Imm c } ];
+                     Temp start
+                 in
                  let p = new_temp f in
                  let nxt = new_temp f in
                  let hb = block f l.header in
-                 hb.phis <- hb.phis @ [ { pdst = p; pargs = [ (preid, Temp start); (latch, Temp nxt) ] } ];
+                 hb.phis <- hb.phis @ [ { pdst = p; pargs = [ (preid, start); (latch, Temp nxt) ] } ];
                  let ib = block f iv.inc_block in
                  let rec index j = function
                    | [] -> failwith "strength_reduce: no increment"
@@ -301,8 +307,14 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
                              | _ -> false)
                            us
                     in
-                    let start = new_temp f in
-                    pre.body <- pre.body @ [ Bin { dst = start; op = ADD; a = Temp inv; b = init } ];
+                    let start =
+                      if init = Imm 0L then inv
+                      else begin
+                        let start = new_temp f in
+                        pre.body <- pre.body @ [ Bin { dst = start; op = ADD; a = Temp inv; b = init } ];
+                        start
+                      end
+                    in
                     let start =
                       if fold then begin
                         let moved = new_temp f in
@@ -370,14 +382,25 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
                   | Temp t when Hashtbl.mem inside t -> ()
                   | _ ->
                     let start, c, _, _ = Hashtbl.find ivs ptr in
-                    let delta = new_temp f in
-                    let scaled = new_temp f in
+                    let delta =
+                      if iv.init = Imm 0L then n
+                      else begin
+                        let delta = new_temp f in
+                        pre.body <- pre.body @ [ Bin { dst = delta; op = SUB; a = n; b = iv.init } ];
+                        Temp delta
+                      end
+                    in
+                    let k = Int64.mul c iv.step in
+                    let scaled =
+                      if k = 1L then delta
+                      else begin
+                        let scaled = new_temp f in
+                        pre.body <- pre.body @ [ Bin { dst = scaled; op = MUL; a = delta; b = Imm k } ];
+                        Temp scaled
+                      end
+                    in
                     let end_ = new_temp f in
-                    pre.body <-
-                      pre.body
-                      @ [ Bin { dst = delta; op = SUB; a = n; b = iv.init };
-                          Bin { dst = scaled; op = MUL; a = Temp delta; b = Imm (Int64.mul c iv.step) };
-                          Bin { dst = end_; op = ADD; a = start; b = Temp scaled } ];
+                    pre.body <- pre.body @ [ Bin { dst = end_; op = ADD; a = start; b = scaled } ];
                     r.a <- Temp ptr;
                     r.b <- Temp end_;
                     incr tests)
