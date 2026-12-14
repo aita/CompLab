@@ -180,7 +180,7 @@ let lowered p = match p.lowered with Some l -> l | None -> assert false
 let compile_program ~(search : string list) (path : string) : ((string * Q.module_) list, string) result =
   Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
 
-(* The labels a module makes .globl (a unit's interface and U$init), in
+(* The labels a module makes .globl (a unit's interface and U$.init), in
    Python's order; empty for the program. *)
 let exports (p : part) = (lowered p).exports
 

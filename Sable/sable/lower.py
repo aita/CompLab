@@ -92,15 +92,17 @@ class ModuleState:
 
 
 def global_label(v: VarSym) -> str:
-    """G.x and C.k in the main program; U$x and U$C.k in unit U."""
+    """G.x and C.k in the main program; U$x and U$.C.k in unit U."""
     unit = v.owner.unit if v.owner is not None else ""
     pre = f"{unit}$" if unit else ""
     if v.kind != "typedconst":
         return f"{pre}{v.name}" if unit else "G." + v.name
     # A typed constant belongs to its routine: two routines may each have their own `k`.
+    # In a unit, under the compiler's own U$. names, apart from every routine's U$R.
+    cpre = f"{pre}.C." if unit else "C."
     if v.owner is None or v.owner.level == 0:
-        return f"{pre}C.{v.name}"
-    return f"{pre}C.{v.owner.label[len(pre) if unit else 2:]}.{v.name}"
+        return f"{cpre}{v.name}"
+    return f"{cpre}{v.owner.label[len(pre) if unit else 2:]}.{v.name}"
 
 
 def encode_init(init: A.Init, t: PType, info: Info) -> bytes:
