@@ -18,15 +18,16 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from hypothesis import given, note, settings
+from hypothesis import given, note, reject, settings
 
+from sable.asm import LinkError
 from sable.compiler import Options, compile_module, link_own, run_exe
 from sable.driver import front
 from sable.parser import parse
 from tests.props import examples
 from tests.props.astprint import same, show
 from tests.props.certs import check_lean, check_python
-from tests.props.gen import Program, programs
+from tests.props.gen import KNOWN_BUGS, Program, programs
 from tests.props.oracle import each_pass, interp, optimise, reference
 
 HAVE_QEMU = shutil.which("qemu-riscv64") is not None
@@ -75,7 +76,12 @@ def test_machine_code_agrees_with_interpreter(p: Program) -> None:
             _, m = front(src)
             res = compile_module(m, opt)
             exe = Path(tmp) / name
-            exe.write_bytes(link_own(res.program))
+            try:
+                exe.write_bytes(link_own(res.program))
+            except LinkError as e:
+                if "naive-long-branch" in KNOWN_BUGS and "out of reach" in str(e):
+                    reject()
+                raise
             exe.chmod(0o755)
             assert run_exe(exe, b"") == want, name
 

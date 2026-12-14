@@ -43,7 +43,9 @@ for dir in "$here/examples" "$here/examples/units"; do
         same "$name $cfg $rel" "$f" "$tmp/$tag/ml/$rel"
       done
     done
-    # the assembler and linkers alone, on Python's assembly
+    # the assembler and linkers alone, on Python's assembly (a program
+    # with units needs the units' .s too: those are covered above)
+    [ "$dir" = "$here/examples" ] || continue
     d="$tmp/asm_$name"; mkdir -p "$d"
     s="$tmp/$(echo "$name-O" | tr -c 'a-zA-Z0-9\n' '_')/py/$name.s"
     [ -e "$s" ] || continue

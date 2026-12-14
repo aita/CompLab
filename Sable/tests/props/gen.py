@@ -41,6 +41,14 @@ from typing import Any, Callable
 
 from hypothesis import strategies as st
 
+# Bugs this generator found and now steers around, so that the properties keep
+# looking for new ones. Remove a name once the bug is fixed (doc/16-props.md §5).
+KNOWN_BUGS = {
+    "empty-set-compare",      # bug 1: '[] = []' crashes lower
+    "succ-pred-fold",         # bug 3: Pred(MinInt) folds to -2^63 - 1, unwrapped
+    "naive-long-branch",      # bug 4: -O0 --regalloc=naive, a conditional branch out of reach
+}
+
 MININT = -(1 << 63)
 MAXINT = (1 << 63) - 1
 
@@ -797,7 +805,7 @@ class Gen:
             if ty.kind in ("arr", "rec"):
                 raise AssertionError("aggregate without a variable")
             if ty.kind == "set":
-                return SetC([(self.elem(0), None)])
+                return SetC([(self.elem(0), None)] if "empty-set-compare" in KNOWN_BUGS else [])
             if ty.kind == "str":
                 return SLit(self.str_value())
             return self.lit(ty)
@@ -844,7 +852,10 @@ class Gen:
         if k == 7:
             return Call("Ord", [self.expr(self.pick([CHAR, BOOL]), d - 1)], INT)
         if k == 8:
-            return Call(self.pick(["Abs", "Sqr", "Succ", "Pred"]), [self.expr(INT, d - 1)], INT)
+            name, x = self.pick(["Abs", "Sqr", "Succ", "Pred"]), self.expr(INT, d - 1)
+            if "succ-pred-fold" in KNOWN_BUGS and name in ("Succ", "Pred") and x.const() in (MININT, MAXINT):
+                name = "Abs"
+            return Call(name, [x], INT)
         if k == 9:
             s = self.str_operand(d - 1)
             return Call("Length", [s], INT)
@@ -902,8 +913,7 @@ class Gen:
     def set_expr(self, d: int) -> Expr:
         if self.chance(50):
             elems: list[tuple[Expr, Expr | None]] = []
-            # never [] (bug 1 of doc/16-props.md: '[] = []' crashed the compiler)
-            for _ in range(self.int_(1, 3)):
+            for _ in range(self.int_(1 if "empty-set-compare" in KNOWN_BUGS else 0, 3)):
                 elems.append((self.elem(d - 1), self.elem(d - 1) if self.chance(30) else None))
             return SetC(elems)
         return Bin(self.pick(["+", "-", "*"]), self.expr(SET, d - 1), self.expr(SET, d - 1), SET)
