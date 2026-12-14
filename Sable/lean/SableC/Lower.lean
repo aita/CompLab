@@ -37,8 +37,14 @@ def arithOp (op : String) : Op :=
   | "+" => .add | "-" => .sub | "*" => .mul | "and" => .and | "or" => .or
   | "xor" => .xor | "shl" => .shl | _ => .shr
 
-def globalLabel (v : VarSym) : String :=
-  (if v.kind == "typedconst" then "C." else "G.") ++ v.name
+/-- 静的データのラベル。型つき定数は手続きのもの（二つの手続きがそれぞれ `k` を持てる）。 -/
+def globalLabel (I : Info) (v : VarSym) : String :=
+  if v.kind != "typedconst" then "G." ++ v.name
+  else match v.owner with
+    | some o =>
+      let R := I.rt o
+      if R.level == 0 then "C." ++ v.name else s!"C.{R.label.drop 2}.{v.name}"
+    | none => "C." ++ v.name
 
 /-- 即値（64 ビットに丸める）。 -/
 def imm (v : Int) : Operand := .imm (wrap v)
@@ -195,7 +201,7 @@ def varLoc (v : VId) : LM Loc := do
   let I := st.info
   let s := I.var v
   let ownerLevel := s.owner.map fun o => (I.rt o).level
-  if s.kind == "typedconst" || ownerLevel == some 0 then return .global (globalLabel s)
+  if s.kind == "typedconst" || ownerLevel == some 0 then return .global (globalLabel I s)
   if let some sl := st.varSlot[v]? then
     let some o := s.owner | bug "owner"
     let lvl := (I.rt o).level
@@ -898,7 +904,7 @@ def run (r : RId) : LM Function := do
       -- 呼び出し側のバッファは空文字列から始まる
       emit (.store rp 0 (imm 0) 1)
     else if R.level == 0 && V.escapes then
-      setLoc v (.global (globalLabel V))
+      setLoc v (.global (globalLabel I V))
     else if let some s := vs then
       setLoc v (.frame s R.level)
       let a ← slotAddr s
@@ -911,7 +917,7 @@ def run (r : RId) : LM Function := do
       setLoc v (.reg t)
       emit (.copy t (imm 0))           -- 局所変数は 0 から始まる（Sable の規則）
   for g in I.globals do
-    setLoc g (.global (globalLabel (I.var g)))
+    setLoc g (.global (globalLabel I (I.var g)))
   for s in R.body.getD [] do stmt s
   jumpTo ex
   match R.resultVar with
@@ -944,7 +950,7 @@ def module : LM Module := do
           modify fun st => { st with varSlot := st.varSlot.insert v s }
       else if R.level == 0 then
         if V.escapes then
-          let d : Data := { label := globalLabel V, size := (ts.sizeOf V.type).toNat,
+          let d : Data := { label := globalLabel I V, size := (ts.sizeOf V.type).toNat,
                             align := (max (ts.alignOf V.type) 8).toNat, init := none }
           modify fun st => { st with data := st.data.push d }
       else if V.escapes || (V.kind == "result" && I.returnsString r) then
@@ -957,7 +963,7 @@ def module : LM Module := do
   for g in I.globals do
     let V := I.var g
     let some init := V.init | bug "typed constant without a value"
-    let d : Data := { label := globalLabel V, size := (ts.sizeOf V.type).toNat,
+    let d : Data := { label := globalLabel I V, size := (ts.sizeOf V.type).toNat,
                       align := (max (ts.alignOf V.type) 8).toNat,
                       init := some (ByteArray.mk (encodeInit I init V.type).toArray) }
     modify fun st => { st with data := st.data.push d }

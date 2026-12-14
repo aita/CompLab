@@ -116,6 +116,8 @@ partial def term : ParseM Expr := do
     let t ← advance
     let r ← factor
     e := .binary (← fresh) t.pos t.strVal e r
+  if ← atSym ["/"] then
+    fail "'/' is real division, and Sable has no Real; use 'div'"
   return e
 
 partial def factor : ParseM Expr := do
