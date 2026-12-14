@@ -1,0 +1,2 @@
+bad/b220.pas:1:51: index of type string[2] for 1..3
+bad/b220.pas:1:65: index of type string[1] for 1..3

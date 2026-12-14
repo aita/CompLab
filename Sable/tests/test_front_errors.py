@@ -1,0 +1,89 @@
+"""Front-end diagnostics for the bugs the reviews found: each source with
+the exact messages (the Lean and OCaml front ends give the same)."""
+
+from __future__ import annotations
+
+import pytest
+
+from sable.driver import front
+from sable.source import CompileError
+
+
+CASES = {
+ "caserange": ("program p; var x: Integer; begin x := 7; case x of 5..3: ; 7: end end.",
+     '1:52: empty range in a case label'),
+ "strindex": ("program p; var s: string[10]; c: Char; begin s[11] := 'x'; c := s[0]; c := s[10]; c := s[-1] end.",
+     '1:48: constant index out of range\n1:90: constant index out of range'),
+ "constindex": ("program p; const Msg = 'hello'; begin Msg[1] := 'j' end.",
+     '1:42: cannot assign to this expression'),
+ "constaddr": ("program p; const Msg = 'hello'; var p: ^Char; begin p := @Msg[1] end.",
+     "1:58: '@' needs a variable"),
+ "constvar": ("program p; const Msg = 'hello';\nprocedure Q(var c: Char); begin end;\nbegin Q(Msg[1]); Read(Msg[2]); Inc(Msg[1]) end.",
+     '3:9: a var argument must be a variable\n3:23: Read needs variables\n3:36: inc needs an ordinal variable'),
+ "fnindex": ("program p; var s: string;\nfunction F: string; begin F := 'a' end;\nbegin F[1] := 'x'; Copy(s, 1, 2)[1] := 'y' end.",
+     '3:8: cannot assign to this expression\n3:33: cannot assign to this expression'),
+ "strsubrange": ("program p; type S = 'ab'..'cd'; begin end.",
+     '1:21: subrange bounds must be ordinal'),
+ "strcase": ("program p; var c: Char; begin case c of 'ab': ; 'x': end end.",
+     '1:41: case label of type string[2] for a Char selector'),
+ "strarrayindex": ("program p; var a: array[1..3] of Integer; begin a['ab'] := 1; a[''] := 2 end.",
+     '1:51: index of type string[2] for 1..3\n1:65: index of type string[1] for 1..3'),
+ "duproutine": ("program p;\nprocedure P; begin WriteLn('one') end;\nprocedure P; begin WriteLn('two') end;\nbegin P end.",
+     "3:11: 'P' is already declared in this scope"),
+ "fwdmismatch": ("program p;\nprocedure Q(x: Integer); forward;\nprocedure Q(x: string; y: Integer); begin end;\nfunction F(n: Integer): Integer; forward;\nprocedure F; begin end;\nfunction G(n: Integer): Integer; forward;\nfunction G: Char; begin end;\nbegin end.",
+     "3:11: 'Q' does not match its forward declaration\n5:11: 'F' does not match its forward declaration\n7:10: 'G' does not match its forward declaration"),
+ "constparam": ("program p; var s: string; i: Integer; r: record a: Integer end;\nprocedure V(var x: Integer); begin end;\nprocedure Q(const k: Integer; const cs: string; const cr: Integer);\nbegin Inc(k); Dec(k, 2); for k := 1 to 2 do; cs[1] := 'X'; V(k); Read(k); Str(1, cs) end;\nbegin end.",
+     "4:11: cannot modify the const parameter 'k'\n4:19: cannot modify the const parameter 'k'\n4:30: cannot modify the const parameter 'k'\n4:46: cannot assign to the const parameter 'cs'\n4:62: cannot modify the const parameter 'k'\n4:71: cannot modify the const parameter 'k'\n4:82: cannot modify the const parameter 'cs'"),
+ "constrec": ("program p; type R = record a: Integer end; P = ^R;\nprocedure Q(const r: R; const p: P); begin r.a := 1; p^.a := 2 end;\nbegin end.",
+     "2:44: cannot assign to the const parameter 'r'"),
+ "typedconst": ("program p; type Sub = 1..5;\nconst b: Byte = 300; s: Sub = 9; ok: Sub = 5; c: 'a'..'z' = 'A'; a: array[1..2] of Byte = (1, 256);\nbegin end.",
+     '2:17: constant out of range\n2:31: constant out of range\n2:61: constant out of range\n2:95: constant out of range'),
+ "varstring": ("program p; var a: string[3]; b: string[200]; c: string;\nprocedure P(var s: string); begin s := 'overflow' end;\nbegin P(a); P(b); P(c) end.",
+     '3:9: var argument of type string[3] for string\n3:15: var argument of type string[200] for string'),
+ "setconst": ("program p; var s: set of 0..63; g: set of Byte; x: Integer;\nbegin s := [100]; s := [1, 64..70]; g := [300]; if x in s + [64] then; s := [x, 63] end.",
+     '2:13: constant set element out of range\n2:28: constant set element out of range\n2:32: constant set element out of range\n2:43: constant set element out of range\n2:62: constant set element out of range'),
+ "longstr": ("program p; begin WriteLn('" + "y" * 256 + "') end.",
+     '1:26: string constant longer than 255 characters'),
+ "longconcat": ("program p; const A = '" + "a" * 200 + "'; B = A + A; begin WriteLn(B) end.",
+     '1:232: string constant longer than 255 characters'),
+ "widechar": ("program p; begin WriteLn('café €') end.",
+     '1:26: character U+20AC cannot be in a string (codes 0..255 only)'),
+ "unexpected": ("program p; begin x := ² end.",
+     "1:23: unexpected character '²'"),
+ "unexpected2": ("program p; begin x := € end.",
+     '1:23: unexpected character U+20AC'),
+ "unexpected3": ("\ufeffprogram p; begin end.",
+     '1:1: unexpected character U+FEFF'),
+ "nonascii": ("program p; var é: Integer; begin end.",
+     "1:16: unexpected character 'é'"),
+ "trailing": ("program p; begin end. x",
+     "1:23: end of file expected but 'x' found"),
+ "trailing2": ("program p; begin end. end.",
+     "1:23: end of file expected but 'end' found"),
+ "casesemi": ("program p; var x: Integer; begin case x of 1: ; ; 2: end end.",
+     "1:49: expression expected but ';' found"),
+ "deep": ("program p; var x: Integer; begin x := " + "(" * 300 + "1" + ")" * 300 + " end.",
+     '1:294: too deeply nested'),
+ "deepstmt": ("program p; begin " + "begin " * 300 + "end " * 300 + "end.",
+     '1:1554: too deeply nested'),
+ "complex": ("program p; var x: Integer; begin x := 1" + " + x" * 1200 + " end.",
+     '1:4037: expression too complex'),
+ "complex2": ("program p; var x: Integer; begin x := x" + "^" * 1200 + " end.",
+     '1:1039: expression too complex'),
+ "crlines": ("program p;\rvar x: Integer;\r\nbegin\r  x := 'a'\rend.",
+     '4:3: cannot assign Char to Integer'),
+ "crstring": ("program p; begin WriteLn('a\rb') end.",
+     '1:26: unterminated string'),
+ "reprbackslash": ("program p; begin WriteLn(1) 'a\\b' end.",
+     '1:29: \'end\' expected but "\'a\\\\b\'" found'),
+ "reprctl": ("program p; begin WriteLn(1) 'a\tb\xa0cé' end.",
+     '1:29: \'end\' expected but "\'a\\tb\\xa0cé\'" found'),
+}
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_front_error(name: str) -> None:
+    src, want = CASES[name]
+    with pytest.raises(CompileError) as e:
+        front(src)
+    assert str(e.value) == want

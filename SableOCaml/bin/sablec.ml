@@ -61,7 +61,6 @@ type args = {
   mutable compile_only : bool;
   mutable include_ : string list;
   mutable optimize : bool;
-  mutable opt_flag : string option;          (* -O or -O0, which exclude each other *)
   mutable regalloc : string;
   mutable k : int option;
   mutable target : string;
@@ -77,79 +76,60 @@ type args = {
   mutable emit_quad : string option;
 }
 
+(* Python's options, in the order its argparse knows them: prefix matching
+   and "ambiguous option" depend on all of them, so the ones sablec does not
+   implement (--viz, --cert, --verify, --serve) are here too. *)
+let options : Pyargparse.option_spec array =
+  Array.map (fun (names, takes_arg) -> { Pyargparse.names; takes_arg })
+    [| [ "-h"; "--help" ], false; [ "-o" ], true; [ "-c" ], false; [ "-I" ], true; [ "-O" ], false;
+       [ "-O0" ], false; [ "--regalloc" ], true; [ "--target" ], true; [ "--k" ], true; [ "--dump" ], true;
+       [ "--stats" ], false; [ "--viz" ], true; [ "--cert" ], true; [ "--verify" ], false; [ "--run" ], false;
+       [ "--exe" ], true; [ "--toolchain" ], true; [ "--dynamic" ], false; [ "--dynamic-linker" ], true;
+       [ "-rpath" ], true; [ "--interp" ], false; [ "--emit-quad" ], true; [ "--serve" ], false;
+       [ "--port" ], true |]
+
 let parse_args argv =
-  let a = { source = None; output = None; compile_only = false; include_ = []; optimize = true; opt_flag = None;
+  let a = { source = None; output = None; compile_only = false; include_ = []; optimize = true;
             regalloc = "irc"; k = None; target = "riscv64"; dump = ""; stats = false; run = false; exe = None; toolchain = None;
             dynamic = false; dynamic_linker = None; rpath = []; interp = false; emit_quad = None } in
-  let rec go = function
-    | [] -> ()
-    | arg :: rest ->
-        (* --opt=value *)
-        let arg, inline =
-          if String.length arg > 2 && String.sub arg 0 2 = "--" then
-            match String.index_opt arg '=' with
-            | Some i -> (String.sub arg 0 i, Some (String.sub arg (i + 1) (String.length arg - i - 1)))
-            | None -> (arg, None)
-          else (arg, None) in
-        let value rest =
-          match inline, rest with
-          | Some v, rest -> (v, rest)
-          | None, v :: rest when v = "-" || String.length v = 0 || v.[0] <> '-' || (v.[0] = '-' && String.length v > 1
-                                                                                      && v.[1] >= '0' && v.[1] <= '9') -> (v, rest)
-          | None, _ -> error (Printf.sprintf "argument %s: expected one argument" arg) in
-        let flag () = if inline <> None then error (Printf.sprintf "argument %s: ignored explicit argument '%s'" arg (Option.get inline)) in
-        let opt_level f v =
-          (match a.opt_flag with
-           | Some g when g <> f -> error (Printf.sprintf "argument %s: not allowed with argument %s" f g)
-           | _ -> ());
-          a.opt_flag <- Some f; a.optimize <- v in
-        match arg with
-        | "-h" | "--help" -> print_string help; exit 0
-        | "-o" -> let v, r = value rest in a.output <- Some v; go r
-        | "-c" -> a.compile_only <- true; go rest
-        | "-I" -> let v, r = value rest in a.include_ <- a.include_ @ [ v ]; go r
-        | s when String.length s > 2 && String.sub s 0 2 = "-I" ->
-            a.include_ <- a.include_ @ [ String.sub s 2 (String.length s - 2) ]; go rest
-        | "-O" -> opt_level "-O" true; go rest
-        | "-O0" -> opt_level "-O0" false; go rest
-        | "--regalloc" ->
-            let v, r = value rest in
-            if v <> "irc" && v <> "naive" then
-              error (Printf.sprintf "argument --regalloc: invalid choice: '%s' (choose from 'irc', 'naive')" v);
-            a.regalloc <- v; go r
-        | "--k" ->
-            let v, r = value rest in
-            (match int_of_string_opt (String.trim v) with
-             | Some k when String.trim v <> "" && not (String.contains v 'x' || String.contains v 'o'
-                                                      || String.contains v 'b' || String.contains v '_') ->
-                 a.k <- Some k
-             | _ -> error (Printf.sprintf "argument --k: invalid int value: '%s'" v));
-            go r
-        | "--target" ->
-            let v, r = value rest in
-            if not (List.mem v Sable_back.Targets.names) then
-              error (Printf.sprintf "argument --target: invalid choice: '%s' (choose from 'riscv64', 'aarch64', 'x86_64')" v);
-            a.target <- v; go r
-        | "--dump" -> let v, r = value rest in a.dump <- v; go r
-        | "--stats" -> flag (); a.stats <- true; go rest
-        | "--run" -> flag (); a.run <- true; go rest
-        | "--exe" -> let v, r = value rest in a.exe <- Some v; go r
-        | "--toolchain" ->
-            let v, r = value rest in
-            if v <> "sable" && v <> "gnu" then
-              error (Printf.sprintf "argument --toolchain: invalid choice: '%s' (choose from 'sable', 'gnu')" v);
-            a.toolchain <- Some v; go r
-        | "--dynamic" -> flag (); a.dynamic <- true; go rest
-        | "--dynamic-linker" -> let v, r = value rest in a.dynamic_linker <- Some v; go r
-        | "-rpath" -> let v, r = value rest in a.rpath <- a.rpath @ [ v ]; go r
-        | "--interp" -> flag (); a.interp <- true; go rest
-        | "--emit-quad" -> let v, r = value rest in a.emit_quad <- Some v; go r
-        | s when String.length s > 1 && s.[0] = '-' -> error ("unrecognized arguments: " ^ s)
-        | s ->
-            if a.source <> None then error ("unrecognized arguments: " ^ s);
-            a.source <- Some s; go rest
-  in
-  go argv;
+  let unsupported = ref [] in
+  let choice = Pyargparse.choice ~options and int_value = Pyargparse.int_value ~options in
+  let take i v =
+    let v' () = Option.get v in
+    match options.(i).names with
+    | "-h" :: _ -> print_string help; exit 0
+    | [ "-o" ] -> a.output <- v
+    | [ "-c" ] -> a.compile_only <- true
+    | [ "-I" ] -> a.include_ <- a.include_ @ [ v' () ]
+    | [ "-O" ] -> a.optimize <- true
+    | [ "-O0" ] -> a.optimize <- false
+    | [ "--regalloc" ] -> choice i (v' ()) [ "irc"; "naive" ]; a.regalloc <- v' ()
+    | [ "--target" ] -> choice i (v' ()) Sable_back.Targets.names; a.target <- v' ()
+    | [ "--k" ] -> a.k <- Some (int_value i (v' ()))
+    | [ "--dump" ] -> a.dump <- v' ()
+    | [ "--stats" ] -> a.stats <- true
+    | [ "--run" ] -> a.run <- true
+    | [ "--exe" ] -> a.exe <- v
+    | [ "--toolchain" ] -> choice i (v' ()) [ "sable"; "gnu" ]; a.toolchain <- v
+    | [ "--dynamic" ] -> a.dynamic <- true
+    | [ "--dynamic-linker" ] -> a.dynamic_linker <- v
+    | [ "-rpath" ] -> a.rpath <- a.rpath @ [ v' () ]
+    | [ "--interp" ] -> a.interp <- true
+    | [ "--emit-quad" ] -> a.emit_quad <- v
+    | [ "--port" ] -> ignore (int_value i (v' ()))       (* Python's --serve port: without --serve, nothing *)
+    | o :: _ -> unsupported := !unsupported @ [ o ]
+    | [] -> () in
+  (match Pyargparse.parse ~options ~groups:[ [ 4; 5 ] ] ~positional:(Optional, "source") ~take
+           ~take_positional:(function [ s ] -> a.source <- Some s | _ -> ()) argv with
+   | [] -> ()
+   | extras -> error ("unrecognized arguments: " ^ String.concat " " extras)
+   | exception Pyargparse.Arg_error msg -> error msg);
+  (match !unsupported with
+   | o :: _ -> error (Printf.sprintf "%s is Python Sable's only (python3 -m sable %s)" o o)
+   | [] -> ());
+  (* Python tests these for truth: an empty string is no file *)
+  let nonempty = function Some "" -> None | x -> x in
+  a.output <- nonempty a.output; a.exe <- nonempty a.exe; a.emit_quad <- nonempty a.emit_quad;
   a
 
 (* ---------------------------------------------------------------- helpers *)
@@ -157,37 +137,41 @@ let parse_args argv =
 let read_file = Toolchain.read_file
 let write_file = Toolchain.write_file
 
-(* pathlib's with_suffix: replace (or add) the extension of the last component *)
-let with_suffix path suf =
-  let dir = Filename.dirname path and base = Filename.basename path in
-  let stem = match String.rindex_opt base '.' with Some i when i > 0 -> String.sub base 0 i | _ -> base in
-  let p = stem ^ suf in
-  if dir = "." && not (String.length path >= 2 && String.sub path 0 2 = "./") then p else Filename.concat dir p
+(* An exception Python would not catch: its traceback ends with this line, exit code 1 *)
+exception Uncaught of string
 
-let suffix path =
-  let base = Filename.basename path in
-  match String.rindex_opt base '.' with Some i when i > 0 -> String.sub base i (String.length base - i) | _ -> ""
+(* pathlib's PurePosixPath: "" is ".", repeated slashes and "." components
+   go, so does a trailing slash; a leading "//" (exactly two) stays. *)
+let pure_path p =
+  let root =
+    if String.length p >= 2 && String.sub p 0 2 = "//" && not (String.length p >= 3 && p.[2] = '/') then "//"
+    else if String.length p >= 1 && p.[0] = '/' then "/" else "" in
+  let parts = List.filter (fun c -> c <> "" && c <> ".") (String.split_on_char '/' p) in
+  match root ^ String.concat "/" parts with "" -> "." | q -> q
+
+(* the last component, and the rest *)
+let split_name p =
+  match String.rindex_opt p '/' with
+  | Some i -> (String.sub p 0 (i + 1), String.sub p (i + 1) (String.length p - i - 1))
+  | None -> ("", p)
+
+(* Python 3.13's suffix: from the last dot, unless that dot is the first or the last character *)
+let split_suffix name =
+  match String.rindex_opt name '.' with
+  | Some i when i > 0 && i < String.length name - 1 -> (String.sub name 0 i, String.sub name i (String.length name - i))
+  | _ -> (name, "")
+
+let suffix path = snd (split_suffix (snd (split_name (pure_path path))))
+
+(* with_suffix on a pure path (an empty name is Python's ValueError) *)
+let with_suffix path suf =
+  let path = pure_path path in
+  let dir, name = split_name path in
+  if name = "" || name = "." then raise (Uncaught (Printf.sprintf "ValueError: PosixPath('%s') has an empty name" path));
+  dir ^ fst (split_suffix name) ^ suf
 
 let read_stdin () =
   if Unix.isatty Unix.stdin then "" else In_channel.input_all stdin
-
-let gnu_link asms exe =
-  let prefix = Option.value (Sys.getenv_opt "SABLE_CROSS") ~default:"riscv64-linux-gnu-" in
-  let tmp = Filename.temp_file "sablec" "" in
-  Sys.remove tmp; Sys.mkdir tmp 0o700;
-  (* Python's link() names the one file prog.s, link_many() names them m<k>.s:
-     the name is the FILE symbol in the executable *)
-  let name k = match asms with [ _ ] -> "prog" | _ -> Printf.sprintf "m%d" k in
-  let objs = List.mapi (fun k asm ->
-      let s = Filename.concat tmp (name k ^ ".s") and o = Filename.concat tmp (name k ^ ".o") in
-      write_file s asm;
-      if Sys.command (Printf.sprintf "%sas -o %s %s" prefix (Filename.quote o) (Filename.quote s)) <> 0 then
-        failwith "GNU as failed";
-      Filename.quote o) asms in
-  (* --no-relax: the runtime never sets gp, so the linker must not use it *)
-  let rc = Sys.command (Printf.sprintf "%sld --no-relax -o %s %s" prefix (Filename.quote exe) (String.concat " " objs)) in
-  ignore (Sys.command ("rm -rf " ^ Filename.quote tmp));
-  if rc <> 0 then failwith "GNU ld failed"
 
 (* ------------------------------------------------------------------- main *)
 
@@ -205,12 +189,10 @@ let main () =
     if a.dynamic then error "--dynamic is RISC-V only (Sable's own linker and ld-sable.so)"
   end;
   let toolchain = match a.toolchain with Some t -> t | None -> if riscv then "sable" else "gnu" in
-  let src = match a.source with Some s -> s | None -> error "a source file is required" in
+  (* Path(a.source): messages name the source as pathlib prints it *)
+  let src = match a.source with Some s -> pure_path s | None -> error "a source file is required" in
   if a.compile_only && (a.run || a.exe <> None || a.interp) then error "-c compiles to assembly only";
   if a.dynamic && toolchain = "gnu" then error "--dynamic needs Sable's own linker (--toolchain sable)";
-  let dumps = List.filter (fun s -> s <> "") (String.split_on_char ',' a.dump) in
-  let bad = List.sort_uniq compare (List.filter (fun s -> not (List.mem s Sable_back.Back.stages)) dumps) in
-  if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
   let text =
     match read_file src with
     | t when String.is_valid_utf_8 t -> t
@@ -223,6 +205,10 @@ let main () =
         Printf.eprintf "%s: cannot read %s: %s\n" prog src m;
         exit 1
   in
+  (* after reading the source, as Python *)
+  let dumps = List.filter (fun s -> s <> "") (String.split_on_char ',' a.dump) in
+  let bad = List.sort_uniq compare (List.filter (fun s -> not (List.mem s Sable_back.Back.stages)) dumps) in
+  if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
   (* the program (or unit) and the units it uses *)
   let parts, alone, m =
     if suffix src = ".json" then
@@ -302,24 +288,39 @@ let main () =
                     ~uses:(match parts with p :: _ -> p.uses | [] -> [])
                     ~units:(List.map (fun (p, (o : Sable_back.Back.output)) -> (p.pname, o.program, p.uses)) units) ())
         end else if List.length outs > 1 && toolchain = "gnu" then
-          gnu_link (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
+          Toolchain.gnu_link_riscv (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
         else if List.length outs > 1 then
           write_file exe (Toolchain.link_units (List.map (fun (o : Sable_back.Back.output) -> o.program) outs))
-        else if toolchain = "gnu" then gnu_link [ full_asm ] exe
+        else if toolchain = "gnu" then Toolchain.gnu_link_riscv [ full_asm ] exe
         else write_file exe (Toolchain.link_own out.program);
-        Unix.chmod exe 0o755
+        Toolchain.chmod exe 0o755
       with
+      (* what Python catches here: AsmError, LinkError, CalledProcessError, FileNotFoundError *)
       | Assembler.Asm_error (l, msg) -> Printf.eprintf "sable: line %d: %s\n" l msg; exit 4
       | Linker.Link_error msg -> Printf.eprintf "sable: %s\n" msg; exit 4
+      | Toolchain.Called_process_error msg | Toolchain.Os_error (ENOENT, msg) -> Printf.eprintf "sable: %s\n" msg; exit 4
       | Failure msg -> Printf.eprintf "sable: %s\n" msg; exit 4) exe_path;
   if a.run then begin
     let exe = Option.get exe_path in
-    let exe = if Filename.is_implicit exe then Filename.concat "." exe else exe in
     let stdin = read_stdin () in
-    let stdout_s, code = if riscv then Toolchain.run_exe ~stdin exe else Toolchain.run_target ~stdin a.target exe in
-    print_string stdout_s;
-    exit code
+    match if riscv then Toolchain.run_exe ~stdin exe else Toolchain.run_target ~stdin a.target exe with
+    | stdout_s, code -> print_string stdout_s; exit code
+    | exception Toolchain.Timeout (out, err, t) ->
+        (* what the program wrote before the limit, then why it stopped *)
+        print_string out; flush stdout;
+        prerr_string err;
+        Printf.eprintf "sable: the program did not finish in %g s\n" t;
+        exit 124
   end;
   exit 0
 
-let () = main ()
+(* What Python does not catch ends in a traceback and exit code 1; we print
+   its last line only (the frames above it are Python's). *)
+let () =
+  try main () with
+  | Uncaught line -> flush stdout; prerr_endline line; exit 1
+  | Toolchain.Os_error (e, text) -> flush stdout; Printf.eprintf "%s: %s\n" (Toolchain.os_error_class e) text; exit 1
+  | Toolchain.Called_process_error text -> flush stdout; Printf.eprintf "subprocess.CalledProcessError: %s\n" text; exit 1
+  | Sys_error m -> flush stdout; Printf.eprintf "OSError: %s\n" m; exit 1
+  | Stack_overflow -> flush stdout; prerr_endline "RecursionError: maximum recursion depth exceeded"; exit 1
+  | Out_of_memory -> flush stdout; prerr_endline "MemoryError"; exit 1

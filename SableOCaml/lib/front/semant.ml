@@ -449,7 +449,7 @@ and expr_ c e want stmt : ty =
                List.iter
                  (fun (x : expr) ->
                    match get_const c x, Hashtbl.find_opt c.info.types x.eid with
-                   | Some v, Some xt when is_ordinal xt ->
+                   | Some v, Some xt when is_ordinal xt && same_ordinal_family xt sbase ->
                        let o = ordinal_value v in
                        if Int64.compare o slo < 0 || Int64.compare o shi > 0 then begin
                          let msg = "constant set element out of range" in

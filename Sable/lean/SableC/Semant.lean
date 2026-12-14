@@ -420,7 +420,7 @@ partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
           let some x := x | continue
           let some v ← constOf x | continue
           let some xt ← typeOf? x | continue
-          if ts.isOrdinal xt && !(slo ≤ v.ord && v.ord ≤ shi) then
+          if ts.isOrdinal xt && ts.sameOrdinalFamily xt sb && !(slo ≤ v.ord && v.ord ≤ shi) then
             let msg := "constant set element out of range"
             -- 構成子は二度調べることがある
             unless (← get).errors.contains (x.pos, msg) do err_ x.pos msg

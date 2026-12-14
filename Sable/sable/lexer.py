@@ -8,6 +8,7 @@ own; the parser consumes directives wherever they appear.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from enum import Enum, auto
 
@@ -110,7 +111,7 @@ class Lexer:
             while is_digit(self.peek()):
                 self.advance()
             # "1..10" must not swallow the first dot
-            return Token(K.INT, int(self.s[start:self.i]), self.s[start:self.i], p)
+            return Token(K.INT, decimal_int(self.s[start:self.i]), self.s[start:self.i], p)
         if c == "$":
             self.advance()
             h = self.i
@@ -186,14 +187,38 @@ class Lexer:
                         self.advance()
                     if d == self.i:
                         raise self.fail(p, "character code expected after '#'")
-                    code = int(self.s[d:self.i])
+                    code = decimal_int(self.s[d:self.i])
                 if code > 255:
-                    raise self.fail(p, f"character code {code} is out of range")
+                    raise self.fail(p, f"character code {big_str(self.s[d:self.i])} is out of range")
                 out.append(chr(code))
             else:
                 if len(out) > 255:
                     raise self.fail(p, "string constant longer than 255 characters")
                 return "".join(out)
+
+
+# Python's int() and str() refuse more than 4300 decimal digits; a literal
+# that long is out of range, but its value must not be needed.
+INT_DIGITS = 4300
+
+
+def decimal_int(digits: str) -> int:
+    """The value of a run of decimal digits; past 4300 significant digits,
+    a value above every range (the 64-bit integers included)."""
+    sig = digits.lstrip("0")
+    return int(sig) if len(sig) <= INT_DIGITS else 1 << 64
+
+
+def big_str(digits: str) -> str:
+    """The digits after '#' or '#$' as a decimal number, of any length."""
+    if digits.startswith("$"):
+        old = sys.get_int_max_str_digits()
+        sys.set_int_max_str_digits(0)
+        try:
+            return str(int(digits[1:], 16))
+        finally:
+            sys.set_int_max_str_digits(old)
+    return digits.lstrip("0") or "0"
 
 
 def is_letter(c: str) -> bool:
