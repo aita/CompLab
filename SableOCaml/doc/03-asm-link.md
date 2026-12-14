@@ -1,0 +1,241 @@
+# 3. アセンブラ、リンカ、ドライバ — `lib/asm/` と `bin/`
+
+この章は、SableOCaml の後ろ半分を説明します。バックエンド（[2章](index.md)）が出したアセンブリの
+文字列を、RISC-V の ELF ファイルにして qemu で動かすまでです。
+
+| ファイル | 中身 |
+|---|---|
+| `lib/asm/isa.ml` | 6 つの命令形式の符号化、命令の表、`li` の展開、`auipc` の組の分け方 |
+| `lib/asm/decode.ml` | 逆向き：32 ビットの語から命令へ。小さな RV64 のモデル（テスト用） |
+| `lib/asm/assembler.ml` | 2 パスのアセンブラ。テキストから再配置可能なオブジェクト（`obj`）へ |
+| `lib/asm/linker.ml` | 配置（`place`）、記号、再配置（`patch`）、静的な ELF の書き出し |
+| `lib/asm/dynamic.ml` | 動的リンク：`-shared` の ET_DYN、動的な実行形式、GOT/PLT、`.dynamic`、SysV ハッシュ |
+| `lib/asm/elfbuf.ml`, `elfread.ml` | ELF を書くためのバイト列、読むための小さな解析器 |
+| `lib/asm/toolchain.ml` | ランタイムのオブジェクト、静的・動的リンクの手順、qemu での実行 |
+| `lib/asm/runtime_files.ml` | **生成物**。`runtime/*.s` を OCaml の文字列にしたもの（dune の規則） |
+| `bin/sablec.ml` | コンパイラのコマンドライン |
+| `bin/sableas.ml` | アセンブラとリンカだけのコマンド（`python3 -m sable.asm` と同じ引数） |
+
+元にしたのは Python の Sable の `sable/asm/`（`isa.py`, `assembler.py`, `linker.py`, `dynamic.py`）と
+`sable/__main__.py`, `sable/compiler.py` です。設計は Sable の
+[13章](../../Sable/doc/13-asm.md)と[付録 B](../../Sable/doc/B-units-dynlink.md)のとおりなので、ここでは
+**OCaml に移すときに決めたこと**と、**Python とバイト単位で同じにするために気をつけたこと**を中心に書きます。
+
+---
+
+## 1. 目標：Python と同じバイト列
+
+この部分の正しさの基準は、同じ `.s` から Python と**同じバイト列**のファイルを書くことです。
+実行形式だけでなく、共有ライブラリ、動的ローダ `ld-sable.so` も含みます。だから、Python の実装の
+「たまたまの選択」も全て写しています。たとえば次のようなものです。
+
+- 記号表（`.symtab`）の並び。Python は `dict` の挿入順に記号を集め、番地で**安定に**並べ替えます。
+  同じ名前の局所記号が別のオブジェクトにあれば、後のものを `名前.i` に改名します。大域記号が後から
+  来たときは、前の位置のまま値だけが上書きされます。OCaml では挿入順を保つ小さな表
+  `Linker.Otable` を作り、`List.stable_sort` で並べます。
+- `.dynsym` の並び。まず未定義の記号を「再配置に初めて現れた順」に、次に（共有ライブラリなら）
+  定義した大域記号を `(番地, 名前)` の順に置きます。
+- `.rela.dyn` は `R_RISCV_RELATIVE` を先に、それぞれの中は番地の順（GNU ld と同じ）です。
+- 使わない PLT0（遅延束縛用の 32 バイト。`ebreak` で埋める）と、`.plt` を指す `STT_SECTION` の
+  局所記号。どちらも `objdump` が PLT のスタブに `<名前@plt>` を付けられるようにするためのものです。
+
+## 2. 整数の幅
+
+OCaml の `int` は 63 ビットです。命令の語（32 ビット）、番地、ファイルのオフセットはこれで足ります。
+足りないのは `li` の値と `.dword` の数だけなので、そこだけ `Int64` を使います。
+
+### `li` の上半分
+
+`isa.py` の `li_sequence` は、64 ビットの値 `v` から下 12 ビット `lo`（符号付き）を除き、
+`hi = (v - lo) >> 12` を再帰で作ります。Python の整数は桁あふれしないので、`v` が `2^63` に近く
+`lo` が負のとき、`v - lo` は `2^63` 以上の正の数になり、`hi` は正です。
+
+`Int64` で同じ式を書くと `v - lo` があふれて負になり、結果が変わってしまいます。そこで、
+`v - lo` の下 12 ビットが 0 であることを使って、あふれない形に直しました。
+
+```ocaml
+let hi = ref (add (shift_right v 12) (if lo < 0 then 1L else 0L)) in
+```
+
+面白いことに、GNU as は 64 ビットで**あふれる方**の計算をしています。`v` が `2^63` から 2048 以内で
+下 12 ビットが `0x800` 以上のとき（例：`0x7ffffffffffff800`）、GNU は `addiw a0, zero, -1` ;
+`slli a0, a0, 63` ; `addi a0, a0, -2048`、Sable は `addiw a0, zero, 1` ; `slli` ; `addi` と書きます。
+`1 << 63` と `-1 << 63` は同じ値なので、どちらも正しい答えです。Sable の 13 章は「GNU as と
+一致する」と書いていますが、この範囲だけは一致しません（§6 のテストはこの範囲を除いて比べています）。
+SableOCaml は Python に合わせています。
+
+もう 1 つ、GNU as は `li zero, -2147483648` に `lui zero, 0x80000` の後ろに `sext.w zero, zero` を
+付けます。`zero` に書く `li` に意味はないので、これもテストから外しました。
+
+### 数の読み方
+
+被演算子の数は Python の `int(s, 0)` と同じに読みます（`0x` の 16 進、符号、先頭が 0 の 10 進数は誤り）。
+64 ビットを超える数は 2^64 を法として折り返し（`.dword` と `li` は Python でもそうなる）、即値として
+使うときは範囲の検査で誤りになるように、`int` に入らない数は `max_int` にします。
+
+## 3. アセンブラ
+
+`assembler.ml` は `assembler.py` を 1 行ずつ写したものです。違うのは表し方だけです。
+
+- 節は `.text`, `.rodata`, `.data`, `.bss` の 4 つに固定なので、番号（0〜3）で持ちます。
+  パス 1 は節ごとの `Buffer` に命令の大きさだけの 0 を足し、パス 2 の前に `Bytes` にして
+  符号化した語を書き込みます。
+- 正規表現は使いません。ラベル（`[A-Za-z_.$][\w.$]*` か数字の並びの後に `:`）、数、`off(reg)` は
+  手で書いた小さな関数で読みます。正規表現のライブラリに依存しないためです。
+- 数字のラベル `1:` は `.L1.k` に改名し、`1f` / `1b` をパス 1 の終わりに置き換えます。
+- 誤りは `Asm_error (行, 文)` で、文は Python の `AsmError` と同じです。
+
+## 4. 静的リンカ
+
+`linker.ml` の `place` は、節の名前の並びと、リンカ自身が作る節の `(大きさ, 境界)` を受け取り、
+節を順に置きます。並びの中の `"|"` は「ここから次のページ（同じページ内オフセット）」の印です。
+静的リンクの並びは `[.text; .rodata; |; .data; .bss]` で、`.text` はファイルの `0xb0`
+（番地 `0x100b0`）から始まります。動的リンクも同じ `place` を使い、並びと合成した節を変えるだけです。
+
+`symbols` は輸出された記号と記号表を作り、`lookup` は「自分のオブジェクトのラベル、なければ
+他のオブジェクトの輸出」を引き、`patch` は 1 つの参照の即値の欄だけを書き換えます。範囲を外れれば
+`Link_error "... is out of reach from 0x...: ..."` です。
+
+## 5. 動的リンク
+
+`dynamic.ml` は付録 B §2 と Python の `dynamic.py` のとおりです。処理は 4 段です。
+
+1. **どの参照が他のファイルへ行くか。** 番地 0 で仮に配置して `lookup` で引き、見つからない記号を
+   集めます。`CALL`/`JAL` は PLT へ、`PCREL` は GOT へ、`BRANCH` は誤りです。`PCREL` の 2 語目が
+   `addi` でなければ（`la` 以外の参照なら）誤りにします。実行形式では、未定義の記号は `DT_NEEDED`
+   のどれかが定義していなければなりません（`read_shared` が `.so` の `.dynsym` から読みます）。
+2. **大きさを決める。** `.dynsym`、`.dynstr`、`.hash`（`nbucket` は記号数以上の最小の素数）、
+   `.rela.dyn`、`.rela.plt`、`.plt`、`.dynamic`、`.got` の大きさがここで決まるので、
+   本当の配置ができます。実行形式は `0x10000`、共有ライブラリは 0 が基準で、プログラムヘッダは
+   実行形式が 5 つ（`PT_PHDR`, `PT_INTERP`, 2 つの `PT_LOAD`, `PT_DYNAMIC`）、共有ライブラリが 3 つです。
+3. **再配置。** 同じファイルの中は静的リンクと同じに埋め、共有ライブラリの中の `ABS64` には
+   `R_RISCV_RELATIVE` を足します。他のファイルへの `CALL` はスタブへ、`PCREL` は `addi` を
+   `ld` に書き換えて GOT の欄を指させ（`(w2 land lnot 0x707F) lor 0x3003`：opcode を LOAD、funct3 を 3 に）、
+   `ABS64` には `R_RISCV_64` を出します。動的再配置は書き込める `.data` の中にしか置けません。
+4. **リンカ自身の節を書く。** PLT のスタブは 16 バイトで、GNU と同じ形です。
+
+```
+auipc t3, %pcrel_hi(GOT の欄)
+ld    t3, %pcrel_lo(GOT の欄)(t3)
+jalr  t1, t3, 0
+nop
+```
+
+遅延束縛はしないので、`DT_FLAGS = DF_BIND_NOW`, `DT_FLAGS_1 = DF_1_NOW` です。ローダは手書きの
+`runtime/ldsable.s`（Sable のものをそのまま写したもの）で、SableOCaml 自身はローダを書きません。
+
+### ランタイムを埋め込む
+
+`runtime/` には `crt0.s`（`_start`）、`rt.s`（ランタイム、`libsablert.so` になる）、`ldsable.s`
+（`ld-sable.so` になる）があります。これらはコンパイラ自身のコードではなく**目的のコード**なので、
+Sable の `sable/runtime/` から写して置いています。`lib/asm/dune` の規則が、この 3 つのファイルを
+OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runtime_files.ml` を作ります。
+だから `sablec` は 1 つの実行ファイルで完結し、実行時にファイルを探しません。
+
+`Toolchain` は Python の `compiler.py` と同じ手順を持ちます。
+
+| 関数 | すること |
+|---|---|
+| `link_own program` | プログラム、`crt0.s`、`rt.s` の 3 つのオブジェクトを静的にリンク |
+| `link_units programs` | プログラムと各ユニット（別々のオブジェクト）、`crt0.s`、`rt.s` を静的にリンク |
+| `shared_runtime name` | `libsablert.so` か `ld-sable.so`（プロセスの中で 1 回だけ作る） |
+| `link_dynamic` | 実行形式の隣に `libsablert.so`、各 `lib<unit>.so`、`ld-sable.so` と実行形式を書く |
+| `run_exe` | qemu で動かし、標準出力と終了コードを返す |
+
+ランタイムのオブジェクトはアセンブルを 1 回だけにして取っておきます。リンカはオブジェクトを
+書き換えない（各節を新しいバッファに写してから再配置する）ので、何度使っても構いません。
+
+## 6. ドライバ `sablec`
+
+`bin/sablec.ml` は `python3 -m sable` と同じ引数を受け付けます。
+
+| 引数 | 意味 |
+|---|---|
+| `prog.pas`（または `.json` の Quad） | ソース |
+| `-o out.s` | アセンブリの出力先（既定はソースの隣の `.s`） |
+| `-O` / `-O0` | SSA の最適化あり（既定）／なし。同時には指定できない |
+| `--regalloc irc\|naive`, `--k N` | レジスタ割り付け。`N` は 9..25（外れると Python と同じ文で終了コード 2） |
+| `--dump quad,ssa,opt,dessa,asm,alloc`, `--stats` | 各段の出力、各パスの統計（標準エラー） |
+| `--interp` | Quad の解釈系で実行（ユニットは 1 つのモジュールにまとめてから） |
+| `--exe FILE`, `--run` | 実行形式を書く／書いて qemu で動かす |
+| `-c`, `-I DIR` | 1 ファイルだけをコンパイル、ユニットを探すディレクトリ |
+| `--dynamic`, `--dynamic-linker PATH`, `-rpath DIR` | 動的リンク、`PT_INTERP`、`DT_RUNPATH` の追加 |
+| `--toolchain gnu`, `--emit-quad JSON` | GNU as/ld でリンク、Quad を JSON で書く |
+
+ユニットを使うプログラムは、使う全てのユニットと一緒にコンパイルし、ユニットごとの `.s` を
+プログラムの `.s` の隣に書きます。`--exe` は静的リンク、`--dynamic` はユニットごとの共有ライブラリに
+します。`-c` はファイル 1 つだけを、ランタイム抜きの `.s` にします。
+
+`--viz`, `--cert`, `--verify`, `--serve` は Python にしかありません（可視化と Lean の証明書は
+Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ...`、終了コード 2）は Python と同じ
+文面にしてあります。
+
+## 7. テスト
+
+| テスト | 何を確かめるか |
+|---|---|
+| `test/asm/test_asm.ml` | QCheck の性質（下） |
+| `test/asm/test_dynrun.ml` | ランダムな共有ライブラリ群を qemu で動かす。ローダの誤り |
+| `test/e2e/test_e2e.ml` | 全ての例題を `sablec` で全ての構成でコンパイルし、qemu で動かす |
+| `test/e2e/test_interop.ml` | Python の作った `.so` と OCaml の作った実行形式を混ぜて動かす |
+| `test/identity/compare.sh` | Python とのバイト単位の比較（開発用。dune のテストではない） |
+
+### 性質テスト（QCheck）
+
+- **`li_sequence` は値を作る。** 境界の値、乱数の 64 ビット値、`a << s` の形の値について、
+  `Decode.run_words` が語の列を小さな RV64 のモデルで実行し、レジスタの値が元の値と等しいことを
+  見ます（5000 個）。アセンブラの `li` が `li_sequence` と同じ語を書くことも確かめます。
+- **符号化と復号は逆。** あらゆる形式の乱数の命令について `decode (encode i) = Some i`（20000 個）と、
+  命令の文字列をアセンブルすると `encode i` になること。
+- **GNU as と同じ `.text`。** ランダムなプログラム（ブロックごとのラベル、分岐、`j`, `jal`, `call`,
+  `tail`, `lla`, 擬似命令、`li`）を GNU `as -march=rv64im -mno-relax` と `ld --no-relax`、
+  SableOCaml でそれぞれアセンブル・リンクし、`.text` をバイト単位で比べます（100 個、1 つが数百命令）。
+  GNU の binutils がなければ飛ばします。
+- **静的リンカの不変条件。** 1〜5 個のオブジェクトからなるランダムなプログラム（オブジェクトをまたぐ
+  `call`、`la` で `.data`/`.rodata`/`.bss` を指す、`.dword` で番地を持つ、ランダムな `.p2align`）を
+  リンクし、ELF を読み直して次を確かめます：各 `PT_LOAD` のオフセットと番地がページを法として等しい、
+  RX と RW が同じページを共有しない、全ての節が自分の権限のセグメントの中にある、全ての参照
+  （分岐、`jal`、`auipc` の組、`.dword`）が目的の記号の番地を指す、`.rodata` の記号の所に
+  その中身がある、入口が `_start`。
+- **動的リンカの不変条件。** ランダムな共有ライブラリの列について、`JUMP_SLOT` が全て `.got` の中で
+  未定義の記号を指す、`.rela.dyn` が `RELATIVE`（記号なし）か `R_RISCV_64`（記号あり）だけ、
+  `.hash` で全ての動的記号が引ける、定義した大域記号が全て `.dynsym` にある。
+- **ローダは全ての `JUMP_SLOT` を解決する**（`test_dynrun.ml`）。1〜6 個の共有ライブラリが、前の
+  ライブラリの関数を PLT 経由で呼び、変数を GOT 経由で読み、関数の番地を `.data` に持って
+  （`R_RISCV_64`）間接に呼び、自分の番地も持つ（`R_RISCV_RELATIVE`）ランダムなプログラムを作ります。
+  実行形式は直接呼ぶライブラリだけを `DT_NEEDED` に書くので、残りはライブラリ自身の `DT_NEEDED` を
+  ローダが幅優先にたどって読みます。同じ計算を OCaml のモデルでもして、実行形式は答えが一致したときだけ
+  終了コード 0 で終わります。
+
+### 端から端まで
+
+`test_e2e` は例題（`examples/*.pas` と `examples/units/` のプログラム）ごとに、次の 7 つの構成で
+コンパイルして動かし、`.out` と `.code` に一致することを見ます。
+
+| 構成 | 引数 |
+|---|---|
+| O | `-O`（K=25） |
+| O0 | `-O0` |
+| K9 | `--k 9` |
+| naive | `-O0 --regalloc naive` |
+| interp | `--interp` |
+| dyn-O | `-O --dynamic` |
+| dyn-K9 | `--k 9 --dynamic` |
+
+さらに付録 B §2.6 の 2 つを確かめます。共有ライブラリを作り直すと（interface が同じなら）実行形式を
+リンクし直さずに新しい動作になること、`readelf -h -l -S -d -r --dyn-syms -s` が全てのファイルを警告なしに
+読めること。ジョブは `fork` で CPU の数だけ並べて動かします。
+
+### Python との比較
+
+`test/identity/compare.sh` は、全ての例題と 4 つの構成（`-O`, `-O0`, `--k 9`, naive）について、
+Python と SableOCaml で `.s`、静的な実行形式、動的な実行形式と隣に書かれる全ての `.so` を作り、
+`cmp` で比べます。アセンブラだけ（`sableas` と `python3 -m sable.asm`）、`--shared` の `rt.s` と
+`ldsable.s` も比べます。ユニットを使わない全ての例題で、全てのファイルがバイト単位で一致しました。
+
+`test_interop` は、Python が作った `libsablert.so` と `ld-sable.so`（ユニットがあれば `lib<unit>.so` も）を
+OCaml が作った実行形式の隣に置いて動かし、その逆もします。
+
+---
+
+[目次](index.md)

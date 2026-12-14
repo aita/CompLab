@@ -38,6 +38,8 @@ python3 -m sable --serve                            # the same, as a local app w
 python3 -m sable examples/gcd.pas --dump=quad,ssa,opt,alloc
 python3 -m sable examples/sieve.pas --verify        # check the certificate in Lean
 python3 -m sable examples/gcd.pas --exe gcd         # a static RISC-V executable
+python3 -m sable examples/units/rects.pas --run     # a program and the units it uses
+python3 -m sable -c examples/units/shapes.pas       # one unit alone, to shapes.s (-I DIR: where units are)
 python3 -m sable examples/gcd.pas --exe gcd --dynamic --run   # + libsablert.so, ld-sable.so
 python3 -m sable.asm a.s b.s -o a.out               # the assembler and linker on their own
 python3 bench/big.py                                # timings (doc/12-speed.md)
@@ -80,8 +82,11 @@ any dimension, records with `with`, sets (`set of 0..63` is one word, larger
 ones 32 bytes), pointers with `New`, ShortStrings with the string builtins;
 value, `var` and `const` parameters; nested routines with static links;
 `case ... else`, `break`, `continue`, `exit`; short-circuit `and`/`or`;
-`{$R+}` range and nil checks with Turbo Pascal's run-time error numbers. There
-is no Real, no files, no units. [Appendix A](doc/A-language.md) has all of it.
+`{$R+}` range and nil checks with Turbo Pascal's run-time error numbers;
+Turbo Pascal's units (`unit`/`interface`/`implementation`, `uses`, qualified
+names `U.x`), each compiled to its own assembly. There
+is no Real and no files. [Appendix A](doc/A-language.md) has all of it;
+[chapter 14](doc/14-units.md) is about units.
 
 ## The pipeline
 
@@ -105,6 +110,7 @@ configurations and send every certificate to the Lean checker.
 |---|---|
 | `sable/lexer.py`, `parser.py` | tokens; one function per grammar rule |
 | `sable/semant.py`, `types.py` | scopes, types, constants, escape analysis |
+| `sable/driver.py` | units: finding them, reading each interface once, a module each |
 | `sable/quad.py`, `lower.py`, `quadinterp.py` | the IR, lowering, the interpreter |
 | `sable/ssa/` | dominators, SSA construction and destruction |
 | `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |

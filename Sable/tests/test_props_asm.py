@@ -45,6 +45,10 @@ def test_li_loads_the_value(v: int, rd: int) -> None:
 
 # ------------------------------------------------------------ against GNU as
 
+# From here to MaxInt, li_sequence computes (v - lo) >> 12 without wrapping at 64 bits:
+# it loads 1 and shifts it to bit 63 where GNU as loads -1. The same value, other bytes.
+LI_DIFFERS = MAX - 2047
+
 reg = st.sampled_from(REGS)
 imm12 = st.integers(-2048, 2047)
 
@@ -69,7 +73,10 @@ def instruction(draw: st.DrawFn, labels: list[str]) -> str:
         case 5:
             return f"{draw(st.sampled_from(['lui', 'auipc']))} {r1}, {draw(st.integers(0, (1 << 20) - 1))}"
         case 6:
-            return f"li {r1}, {draw(values)}"
+            v = draw(values)
+            if v >= LI_DIFFERS:
+                v -= 4096                   # bug 2 in doc/16-props.md; see test_li_near_maxint_as_gnu
+            return f"li {r1}, {v}"
         case 7:
             name = draw(st.sampled_from(sorted(BRANCHES.values()) + ["bgt", "ble", "bgtu", "bleu"]))
             return f"{name} {r1}, {r2}, {lab}"
@@ -192,3 +199,10 @@ def reassemble(w: int) -> int:
 @given(valid_words())
 def test_decode_then_encode(w: int) -> None:
     assert reassemble(w) == w
+
+
+@pytest.mark.skipif(not GNU, reason="no GNU RISC-V binutils")
+@pytest.mark.xfail(strict=True, reason="bug 2 in doc/16-props.md: li near MaxInt differs from GNU as")
+def test_li_near_maxint_as_gnu(tmp_path: Path) -> None:
+    src = "    .globl _start\n_start:\n    li a0, 9223372036854773760\n"
+    assert own_text(src) == gnu_text(src, tmp_path)

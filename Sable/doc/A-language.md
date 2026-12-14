@@ -39,8 +39,8 @@ begin
 end.
 ```
 
-- `program` の後の `(input, output)` のような並びと、`uses` 節は、読みますが意味を持ちません。
-  ユニットはありません。
+- `program` の後の `(input, output)` のような並びは、読みますが意味を持ちません。
+- `uses` 節は使うユニットを並べます（§11）。
 - 宣言部には `const`・`type`・`var` の節と手続き・関数を、何度でも、どの順にでも並べられます。
   名前は宣言より後でしか使えません（`^名前` だけは例外。§3）。
 - `end.` の後ろは読みません。
@@ -60,12 +60,12 @@ end.
 
 1 文字の文字列（`'a'`、`#65`）は `Char` 型です。
 
-**予約語**（38 語）
+**予約語**（41 語）
 
 ```
-and array begin case const div do downto else end for forward function if in
-mod nil not of or packed procedure program record repeat set shl shr string
-then to type until uses var while with xor
+and array begin case const div do downto else end for forward function if
+implementation in interface mod nil not of or packed procedure program record
+repeat set shl shr string then to type unit until uses var while with xor
 ```
 
 `True`・`False`・`MaxInt`・`Integer`・`WriteLn` などは予約語ではなく、あらかじめ宣言された名前です。
@@ -410,7 +410,8 @@ exit=106
 **ないもの**
 
 - 実数（`Real` 型、`/`、浮動小数点のリテラル）
-- ファイルと `Text`（入出力は標準入出力だけ）、ユニット（`uses` は無視）
+- ファイルと `Text`（入出力は標準入出力だけ）
+- ユニットの implementation の `uses` 節、`.tpu` のような中間ファイル（§11）
 - `goto` と `label`、可変部のあるレコード、手続き型の変数と引数、開いた配列引数
 - `Concat`（`+` を使う）。`Insert`・`Delete`・`Val`・`FillChar`・`Move`・`Random`・`Include`・`Exclude`
   なども、§7 の表にないものはありません
@@ -438,6 +439,95 @@ v2.pas:2:17: 'end' expected but 'case' found
 （順に、`var x: Real`、`Concat('a', 'b')`、`x := / 2`、引数 9 個の手続き、配列を返す関数、
 `String[300]`、`9223372036854775808`、`array[Integer]`、`set of Integer`、`array[1..10000000] of Integer`、
 可変部のあるレコード、を書いたものです。）
+
+---
+
+## 11. ユニット
+
+プログラムを複数のファイルに分けられます。仕様は[付録 B](B-units-dynlink.md) の §1、実装は
+[14 章](14-units.md)です。
+
+```
+unit 名前 ;
+interface
+[ uses 名前, ... ; ]
+定数・型・変数の宣言と、手続き・関数の見出し（本体なし）
+implementation
+宣言部（手続き・関数の本体はここ）
+[ begin 文 ; ... ] end.
+```
+
+```pascal
+unit Stack;                       { stack.pas }
+
+interface
+
+const Max = 100;
+type  Item = Integer;
+var   Depth: Integer;
+procedure Push(x: Item);
+function  Pop: Item;
+
+implementation
+
+var store: array[1..Max] of Item; { 外からは見えない }
+
+procedure Push(x: Item);          { interface の見出しを字句まで同じに繰り返す }
+begin
+  Depth := Depth + 1; store[Depth] := x
+end;
+
+function Pop: Item;
+begin
+  Pop := store[Depth]; Depth := Depth - 1
+end;
+
+begin                             { 初期化部（なくてもよい） }
+  Depth := 0
+end.
+```
+
+```pascal
+program Main;
+uses Stack;
+begin
+  Push(3); Push(4); WriteLn(Pop, ' ', Stack.Depth)
+end.
+```
+
+```
+$ python3 -m sable main.pas --run
+4 1
+```
+
+- **ファイル**：ユニット `Stack` は `stack.pas`（名前を小文字にしたもの）に書きます。`uses` を書いた
+  ソースと同じディレクトリ、次に `-I DIR` で与えたディレクトリの順に探します。
+- **見えるもの**：`uses A, B` で、A と B の interface が宣言した名前が見えます。後に書いた B の名前が A の
+  同じ名前を隠し、自分の宣言は両方を隠します。implementation の宣言と、A が `uses` しているユニットの
+  名前は見えません。
+- **修飾名**：`Stack.Depth`、`Stack.Push(3)`、`var s: Stack.Item` のように、ユニット名で修飾しても書け
+  ます。ユニット名が局所変数などに隠されていれば、`Stack.x` はただのフィールド参照です。
+- **見出し**：interface の手続き・関数は、implementation に、引数の名前・渡し方・型の名前まで同じ見出しで
+  本体を書きます。本体がなければ誤りです。
+- **変数**：ユニットの最上位の変数は、主プログラムの変数と同じく 0 で始まり、常にメモリにあります。
+- **初期化**：主プログラムの本体の前に、使うユニットの初期化部が走ります。各ユニットは、自分の使う
+  ユニットの後に、1 回だけ初期化されます（ダイヤモンド型に使われても 1 回）。
+- **型**：同じユニットの型は、どのユニットから見ても同じ 1 つの型です。
+- **コンパイル**：`python3 -m sable main.pas --run` は使うユニットを全てコンパイルし、ユニットごとの
+  `.s` を書いてからリンクします。`python3 -m sable -c stack.pas` はユニット 1 つだけをコンパイルします。
+
+**誤り**（実際のメッセージ）
+
+```
+stack.pas:3:11: 'Push' is declared in the interface but not implemented
+b.pas:3:6: circular unit reference: A -> B -> A
+q.pas:2:6: unit 'Queue' not found
+q.pas:2:6: queue.pas declares unit 'Foo', not 'Queue'
+r.pas:4:11: 'Stack.store' is not declared
+```
+
+（順に、interface の `Push` の本体がない、A と B が互いに `uses` している、`queue.pas` がない、
+`queue.pas` が `unit Foo` と書いている、implementation の変数を外から読んだ、ものです。）
 
 ---
 
