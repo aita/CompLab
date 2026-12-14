@@ -41,6 +41,7 @@ class Options:
     k: int = 25
     dumps: set[str] = field(default_factory=set)
     trace: bool = False
+    target: str = "riscv64"         # or "aarch64", "x86_64" (sable/target/)
 
 
 @dataclass(slots=True)
@@ -73,6 +74,8 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     code: dict[str, list[R.Instr]] = {}
     colours: dict[str, dict[int, int]] = {}
     trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
+    from .target import get as get_target
+    tg = get_target(opt.target)
 
     for f in m.functions:
         st: dict[str, Any] = {}
@@ -106,33 +109,32 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             cert["pcopies"] = destruct(f)
             tidy(f)
             dumps["dessa"].append(Q.show_function(f))
-        instrs = select(f, [r for r in R.CALLEE if r in R.colours(opt.k)] if opt.regalloc == "irc" else [])
-        dumps["asm"].append("\n".join(R.format_instr(i) for i in instrs))
+        instrs = tg.select(f, [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else [])
+        dumps["asm"].append("\n".join(tg.format_instr(i) for i in instrs))
         if opt.regalloc == "naive":
             from . import naive
-            code[f.name] = naive.allocate(f, instrs)
+            code[f.name] = naive.allocate(f, instrs, tg)
             colours[f.name] = {}
             from .regalloc import certificate
-            cert["regalloc"] = certificate(code[f.name], {}, R.colours(25))
+            cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax))
         else:
             from .regalloc import allocate
             if trace is not None:
-                ftrace["select"] = [R.format_instr(i) for i in instrs]
-            res = allocate(f, instrs, opt.k, snapshots=opt.trace)
+                ftrace["select"] = [tg.format_instr(i) for i in instrs]
+            res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg)
             code[f.name], colours[f.name] = res.code, res.colour
             cert["regalloc"] = res.cert
             st.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
             if trace is not None:
                 from .trace import regalloc_trace
-                ftrace["regalloc"] = regalloc_trace(instrs, res)
-        dumps["alloc"].append("\n".join(R.format_instr(i, colours[f.name]) for i in code[f.name]))
+                ftrace["regalloc"] = regalloc_trace(instrs, res, tg)
+        dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name]) for i in code[f.name]))
         stats[f.name] = st
         certs.append(cert)
         if trace is not None:
             trace["functions"].append(ftrace)
-    program = emit_module(m, code, colours, runtime=False)
-    from .emit import runtime_source
-    asm = program + runtime_source()
+    program = emit_module(m, code, colours, runtime=False, target=tg)
+    asm = program + tg.runtime_source()
     return Output(asm, program, {"version": 1, "functions": certs},
                   {k: "\n\n".join(v) for k, v in dumps.items() if v}, stats, trace)
 

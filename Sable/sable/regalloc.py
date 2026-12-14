@@ -36,6 +36,7 @@ from . import quad as Q
 from .assem import Instr, LabelI, MoveI, Oper
 from .liveness import liveness, successors
 from .naive import new_spill_slot
+from .target import Target, default as default_target
 
 INF = 1 << 60
 
@@ -464,7 +465,9 @@ class IRC:
         self.assign_colors()
 
 
-def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int]) -> list[Instr]:
+def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int],
+            target: Target | None = None) -> list[Instr]:
+    t_ = target or default_target()
     slot = {t: new_spill_slot(f) for t in spilled}
     out: list[Instr] = []
     for i in code:
@@ -482,7 +485,7 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
         src = [new(t) if t in slot else t for t in R.uses(i)]
         for t in R.uses(i):
             if t in slot:
-                out.append(Oper("ld `d0, {off}(`s0)", [ren[t]], [R.FP], slot=slot[t]))
+                out.append(t_.spill_load(ren[t], slot[t]))
         dst = [new(t) if t in slot else t for t in R.defs(i)]
         if isinstance(i, MoveI):
             out.append(MoveI(i.asm, dst[0], src[0]))
@@ -490,13 +493,16 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
             out.append(Oper(i.asm, dst, src, i.jumps, i.slot))
         for t in R.defs(i):
             if t in slot:
-                out.append(Oper("sd `s0, {off}(`s1)", [], [ren[t], R.FP], slot=slot[t]))
+                out.append(t_.spill_store(ren[t], slot[t]))
     return out
 
 
-def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = True) -> Result:
-    """Colour ``code`` with ``k`` registers; ``snapshots`` keeps each round's graph for the visualiser."""
-    colours = R.colours(k)
+def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = True,
+             target: Target | None = None) -> Result:
+    """Colour ``code`` with ``k`` registers of ``target`` (RISC-V by default);
+    ``snapshots`` keeps each round's graph for the visualiser."""
+    target = target or default_target()
+    colours = target.colours(k)
     fresh: set[int] = set()
     events: list[Event] = []
     spilled_all: list[int] = []
@@ -514,7 +520,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         if rounds > 20:
             raise RuntimeError(f"{f.name}: register allocation does not converge")
         spilled_all += irc.spilled
-        code = rewrite(f, code, irc.spilled, fresh)
+        code = rewrite(f, code, irc.spilled, fresh, target)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
     res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
     res.cert = certificate(code, colour, colours)

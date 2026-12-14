@@ -14,6 +14,7 @@ from . import quad as Q
 from .liveness import liveness
 from .regalloc import Result, apply_colour
 from .ssa.dom import DomInfo
+from .target import Target
 
 
 def dom_trace(f: Q.Function, d: DomInfo) -> dict[str, Any]:
@@ -31,7 +32,8 @@ def dom_trace(f: Q.Function, d: DomInfo) -> dict[str, Any]:
     }
 
 
-def regalloc_trace(selected: list[R.Instr], res: Result) -> dict[str, Any]:
+def regalloc_trace(selected: list[R.Instr], res: Result, target: Target | None = None) -> dict[str, Any]:
+    fmt = R.format_instr if target is None else target.format_instr
     rounds: list[dict[str, Any]] = []
     for ev in res.events:
         if ev.kind == "round":
@@ -47,11 +49,11 @@ def regalloc_trace(selected: list[R.Instr], res: Result) -> dict[str, Any]:
         r["graph"] = g
     live = liveness(res.code)
     return {
-        "names": R.NAMES,
+        "names": R.NAMES if target is None else target.regs,
         "rounds": rounds,
-        "code": [R.format_instr(i) for i in res.code],
+        "code": [fmt(i) for i in res.code],
         "live_out": [sorted(s) for s in live],
         "colour": {str(t): c for t, c in res.colour.items()},
-        "final": [R.format_instr(i) for i in apply_colour(res.code, res.colour)],
+        "final": [fmt(i) for i in apply_colour(res.code, res.colour)],
         "spilled": res.spilled,
     }

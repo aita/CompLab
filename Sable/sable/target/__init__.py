@@ -1,0 +1,198 @@
+"""Targets: what the back end needs to know about one machine.
+
+The middle of the compiler never sees a machine. From instruction selection
+on, everything that depends on one is in a ``Target``:
+
+* the registers: their names, and their numbers below 32 (temps 0..31 are the
+  machine's registers, virtual temps start at 32, on every target);
+* the calling convention: argument registers, the result register, the
+  static-link register, which registers a call clobbers and which it keeps,
+  and the order in which the allocator tries colours, cut to K by ``colours``;
+* the instruction selector (Quad IR to ``Oper``/``MoveI`` over temps), and the
+  two instructions the allocators add, a spill load and a spill store;
+* the emitter: prologue, epilogue, frame offsets that do not fit;
+* the run-time library (``runtime/<target>/crt0.s`` and ``rt.s``);
+* how to assemble, link and run the result.
+
+The register allocator, liveness and the certificates know nothing else:
+register numbers are just numbers below 32. Number 0 is never a colour on
+any target, because the Lean checker requires the allocatable registers to
+be in 1..31 (on RISC-V x0 is ``zero``; on AArch64 temp 0 is ``xzr`` and
+temp n is x(n-1); on x86-64 temp 0 is not a register at all).
+
+``get(name)`` returns the one instance of each target.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from importlib import resources
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from ..assem import Instr, LabelI, Oper, defs, uses
+
+if TYPE_CHECKING:
+    from .. import quad as Q
+
+NAMES = ("riscv64", "aarch64", "x86_64")
+
+
+class Target:
+    """The description of one machine. The subclasses fill in the fields and
+    the methods; nothing here is specific to a machine."""
+
+    name: str
+    regs: list[str]                 # 32 names; regs[t] for temp t < 32
+    wide: dict[str, list[str]] = {}  # other widths: e.g. "b" -> byte names (x86), "w" -> 32-bit (AArch64)
+    zero: int | None                # a register that reads 0, if the machine has one
+    fp: int                         # the frame pointer
+    args: list[int]                 # argument registers, in order
+    ret: int                        # the result register
+    link: int                       # the static link, on a call to a nested routine
+    temps: list[int]                # caller-saved registers that are not arguments
+    callee: list[int]               # callee-saved registers the allocator may use
+    kmin: int = 9
+    k_reason: str = ""
+    naive_scratch: list[int]        # the naive allocator's three registers
+    move_asm: str
+    comment: str = "#"
+
+    # ------------------------------------------------------------- registers
+
+    @property
+    def caller(self) -> list[int]:
+        """The registers a call clobbers: what a call instruction defines."""
+        return self.temps + self.args
+
+    @property
+    def allocatable(self) -> list[int]:
+        """The order in which the allocator tries colours: caller-saved first, the
+        arguments from the last one down, callee-saved last (they cost a save)."""
+        return self.temps + list(reversed(self.args)) + self.callee
+
+    @property
+    def kmax(self) -> int:
+        return len(self.allocatable)
+
+    def colours(self, k: int) -> list[int]:
+        """The first ``k`` colours: every argument register always, then the
+        temps, then the callee-saved registers, in the allocatable order."""
+        alloc = self.allocatable
+        if k >= len(alloc):
+            return list(alloc)
+        if k < self.kmin:
+            raise ValueError(f"K must be at least {self.kmin}: {self.k_reason}")
+        rest = (self.temps + self.callee)[:k - len(self.args)]
+        return [r for r in alloc if r in self.args or r in rest]
+
+    def k_error(self) -> str:
+        """What the command line says when --k is out of range."""
+        return f"--k must be between {self.kmin} and {self.kmax} on {self.name}: {self.k_reason}"
+
+    def reg_name(self, t: int, colour: dict[int, int] | None = None, width: str = "") -> str:
+        if t >= 32:
+            if colour is None or t not in colour:
+                return f"%{t}" + (f".{width}" if width else "")
+            t = colour[t]
+        return self.wide[width][t] if width else self.regs[t]
+
+    _SUB = re.compile(r"`([sd])(\d+)(?:\.([a-z]))?")
+
+    def format_instr(self, i: Instr, colour: dict[int, int] | None = None) -> str:
+        """An instruction as text: ```d0`` and ```s1`` become register names; a
+        suffix ``.b``, ``.w`` names the register at another width."""
+        if isinstance(i, LabelI):
+            return f"{i.label}:"
+        d, s = defs(i), uses(i)
+
+        def sub(m: re.Match[str]) -> str:
+            lst = d if m.group(1) == "d" else s
+            return self.reg_name(lst[int(m.group(2))], colour, m.group(3) or "")
+
+        return "    " + self._SUB.sub(sub, i.asm)
+
+    # ----------------------------------------------------------- back end
+
+    def select(self, f: Q.Function, callee_saved: list[int]) -> list[Instr]:
+        raise NotImplementedError
+
+    def spill_load(self, r: int, slot: int) -> Oper:
+        raise NotImplementedError
+
+    def spill_store(self, r: int, slot: int) -> Oper:
+        raise NotImplementedError
+
+    def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
+                      offsets: dict[int, int], globl: bool = False) -> list[str]:
+        raise NotImplementedError
+
+    prelude: list[str] = ["    .text"]
+
+    def runtime_source(self, name: str | None = None) -> str:
+        """``runtime/<name>/crt0.s`` and ``rt.s`` together, or one of them."""
+        if name is None:
+            return self.runtime_source("crt0.s") + self.runtime_source("rt.s")
+        return resources.files("sable").joinpath("runtime", self.name, name).read_text()
+
+    # ----------------------------------------------- assembling and running
+
+    def tools(self) -> tuple[str, str, list[str]]:
+        """The assembler, the linker, and the command that runs an executable
+        (empty: run it directly)."""
+        raise NotImplementedError
+
+    def available(self) -> bool:
+        as_, ld, run = self.tools()
+        return all(shutil.which(c) is not None for c in [as_, ld, *run[:1]])
+
+    def link(self, asms: list[str], exe: Path) -> None:
+        """GNU as on each file, ld on the objects; the first file holds the runtime."""
+        as_, ld, _ = self.tools()
+        with tempfile.TemporaryDirectory() as tmp:
+            objs = []
+            for k, asm in enumerate(asms):
+                s, o = Path(tmp) / f"m{k}.s", Path(tmp) / f"m{k}.o"
+                s.write_text(asm)
+                subprocess.run([as_, "-o", str(o), str(s)], check=True)
+                objs.append(str(o))
+            subprocess.run([ld, *self.ld_flags, "-o", str(exe), *objs], check=True)
+
+    ld_flags: list[str] = []
+
+    def run(self, exe: Path, stdin: bytes) -> tuple[bytes, int]:
+        _, _, run = self.tools()
+        p = subprocess.run([*run, str(exe)], input=stdin, capture_output=True, timeout=60)
+        return p.stdout, p.returncode
+
+
+def host_runs(machine: str, qemu: str) -> list[str]:
+    """Run directly on a ``machine`` host, under ``qemu`` elsewhere."""
+    return [] if os.uname().machine == machine else [qemu]
+
+
+_targets: dict[str, Target] = {}
+
+
+def get(name: str = "riscv64") -> Target:
+    if name not in _targets:
+        if name == "riscv64":
+            from .riscv64 import RiscV64
+            _targets[name] = RiscV64()
+        elif name == "aarch64":
+            from .aarch64 import AArch64
+            _targets[name] = AArch64()
+        elif name == "x86_64":
+            from .x86_64 import X86_64
+            _targets[name] = X86_64()
+        else:
+            raise ValueError(f"unknown target {name!r}: one of {', '.join(NAMES)}")
+    return _targets[name]
+
+
+def default() -> Target:
+    return get("riscv64")
