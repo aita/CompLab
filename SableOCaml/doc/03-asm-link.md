@@ -231,13 +231,16 @@ Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ..
 ユニット版と同じ出力になることを確かめます。さらに付録 B §2.6 の 2 つを確かめます。共有ライブラリを作り直すと（interface が同じなら）実行形式を
 リンクし直さずに新しい動作になること、`readelf -h -l -S -d -r --dyn-syms -s` が全てのファイルを警告なしに
 読めること。ジョブは `fork` で CPU の数だけ並べて動かします。
+AArch64 と x86-64 の 5 つの構成（`--target` 付きの `-O`、`-O0`、`--k 9`、`-O0` と `-O` の naive）も
+同じジョブとして動かします（[4 章](04-targets.md)）。
 
 ### Python との比較
 
 `test/identity/compare.sh` は、全ての例題と 4 つの構成（`-O`, `-O0`, `--k 9`, naive）について、
 Python と SableOCaml で `.s`、静的な実行形式、動的な実行形式と隣に書かれる全ての `.so` を作り、
 `cmp` で比べます。アセンブラだけ（`sableas` と `python3 -m sable.asm`）、`--shared` の `rt.s` と
-`ldsable.s` も比べます。ユニットを使う例題も含めて、比べた 493 個のファイルが全てバイト単位で一致しました。
+`ldsable.s` も比べます。ユニットを使う例題も含めて、比べた 646 個のファイルが全てバイト単位で一致しました。
+AArch64 と x86-64 の比較は [4 章](04-targets.md) にあります。
 
 `test_interop` は、Python が作った `libsablert.so` と `ld-sable.so`（ユニットがあれば `lib<unit>.so` も）を
 OCaml が作った実行形式の隣に置いて動かし、その逆もします。
