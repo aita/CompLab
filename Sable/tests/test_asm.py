@@ -85,3 +85,19 @@ def test_runs_with_own_toolchain(tmp_path: Path) -> None:
     exe.write_bytes(link_own(out.program))
     exe.chmod(0o755)
     assert run_exe(exe, b"") == ((EX / "words.out").read_bytes(), 0)
+
+
+@pytest.mark.parametrize("line, msg", [
+    (".align -1", "bad alignment: -1"), (".align 64", "bad alignment: 64"), (".align 99", "bad alignment: 99"),
+    (".balign 0", "bad alignment: 0"), (".balign 3", "bad alignment: 3"),
+    (".zero -1", "bad size: -1"), (".zero 99999999999999999999", "bad size: 99999999999999999999"),
+    (".zero 268435457", "bad size: 268435457"), (".bss\n.zero 1099511627777", "bad size: 1099511627777")])
+def test_absurd_directives_are_errors(line: str, msg: str) -> None:
+    """No OverflowError or MemoryError: an AsmError with the line."""
+    with pytest.raises(AsmError, match=msg):
+        assemble(".data\n" + line + "\n")
+
+
+def test_directive_limits_accepted() -> None:
+    obj = assemble(".data\n.align 16\n.balign 65536\n.zero 16\n.bss\n.zero 1099511627776\n")
+    assert obj.align[".data"] == 65536 and obj.bss_size == 1 << 40

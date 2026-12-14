@@ -138,3 +138,24 @@ def test_run_timeout_keeps_the_output(tmp_path: Path, monkeypatch: pytest.Monkey
     out, err = capsysbinary.readouterr()
     assert out == b"so far\n"
     assert err.endswith(b"sable: the program did not finish in 60 s\n")
+
+
+def test_read_at_end_of_input_is_runtime_error_106() -> None:
+    """Read(n) with nothing left: Runtime error 106, as the machine code, not a ValueError."""
+    _, m = front("program P; var i: Integer; begin WriteLn(1); Read(i); WriteLn(i) end.")
+    r = run(m, b"")
+    assert (r.output, r.code) == (b"1\nRuntime error 106\n", 106)
+    assert (run(m, b"  \n").output, run(m, b"7").output) == (b"1\nRuntime error 106\n", b"1\n7\n")
+
+
+@pytest.mark.parametrize("lit, msg", [("9" * 4301, "integer constant out of range"),
+                                      ("#" + "7" * 4400, "character code " + "7" * 4400 + " is out of range"),
+                                      ("#$" + "f" * 3600, r"character code 1\d{4334} is out of range")])
+def test_literals_past_4300_digits(lit: str, msg: str) -> None:
+    """Past Python's int()/str() limit of 4300 digits: the usual diagnostics, not a ValueError."""
+    from sable.source import CompileError
+    with pytest.raises(CompileError, match=msg):
+        front(f"program P; begin WriteLn({lit}) end.")
+    # leading zeros do not count
+    _, m = front("program P; begin WriteLn(" + "0" * 5000 + "7, #" + "0" * 5000 + "65) end.")
+    assert run(m, b"").output == b"7A\n"
