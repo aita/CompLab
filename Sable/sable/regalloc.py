@@ -76,9 +76,45 @@ def loop_depth(code: list[Instr]) -> list[int]:
     return depth
 
 
+class MinSet:
+    """A set of temps that also hands out its smallest member quickly.
+
+    Simplify always takes the smallest node, so the order of the whole run does not
+    depend on how Python orders a set; ``min`` over the set each time made it quadratic.
+    The heap may hold numbers that have left the set (or the same number twice): they
+    are skipped when they come to the top.
+    """
+
+    def __init__(self) -> None:
+        self.items: set[int] = set()
+        self.heap: list[int] = []
+
+    def add(self, n: int) -> None:
+        if n not in self.items:
+            self.items.add(n)
+            heapq.heappush(self.heap, n)
+
+    def discard(self, n: int) -> None:
+        self.items.discard(n)
+
+    def __contains__(self, n: object) -> bool:
+        return n in self.items
+
+    def __bool__(self) -> bool:
+        return bool(self.items)
+
+    def pop_min(self) -> int:
+        while True:
+            n = heapq.heappop(self.heap)
+            if n in self.items:
+                self.items.remove(n)
+                return n
+
+
 class IRC:
     def __init__(self, code: list[Instr], colours: list[int], no_spill: set[int],
-                 events: list[Event]) -> None:
+                 events: list[Event], snapshots: bool = True) -> None:
+        self.snapshots = snapshots
         self.code = code
         self.colours = colours
         self.K = len(colours)
@@ -89,7 +125,7 @@ class IRC:
 
         self.precolored: set[int] = set()
         self.initial: set[int] = set()
-        self.simplify_wl: set[int] = set()
+        self.simplify_wl = MinSet()
         self.freeze_wl: set[int] = set()
         self.spill_wl: set[int] = set()
         # Lower bounds of the spill priorities of the nodes in spill_wl; see select_spill.
@@ -190,8 +226,7 @@ class IRC:
         self.initial.clear()
 
     def simplify(self) -> None:
-        n = min(self.simplify_wl)
-        self.simplify_wl.remove(n)
+        n = self.simplify_wl.pop_min()
         self.stack.append(n)
         self.on_stack.add(n)
         self.ev.append(Event("simplify", n))
@@ -369,7 +404,8 @@ class IRC:
 
     def run(self) -> None:
         self.build(liveness(self.code))
-        self.snap = self.snapshot()
+        if self.snapshots:
+            self.snap = self.snapshot()
         self.make_worklist()
         while self.simplify_wl or self.worklist_moves or self.freeze_wl or self.spill_wl:
             if self.simplify_wl:
@@ -413,7 +449,8 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
     return out
 
 
-def allocate(f: Q.Function, code: list[Instr], k: int = 25) -> Result:
+def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = True) -> Result:
+    """Colour ``code`` with ``k`` registers; ``snapshots`` keeps each round's graph for the visualiser."""
     colours = R.colours(k)
     fresh: set[int] = set()
     events: list[Event] = []
@@ -423,9 +460,10 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25) -> Result:
     while True:
         rounds += 1
         events.append(Event("round", note=str(rounds)))
-        irc = IRC(code, colours, set(fresh), events)
+        irc = IRC(code, colours, set(fresh), events, snapshots)
         irc.run()
-        graphs.append(irc.snap)
+        if snapshots:
+            graphs.append(irc.snap)
         if not irc.spilled:
             break
         if rounds > 20:
