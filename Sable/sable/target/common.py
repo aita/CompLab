@@ -43,6 +43,11 @@ class BaseSelector:
         self.f = f
         self.tune = tune
         self.flip: set[int] = set()
+        self.homes: dict[int, int] = {}                     # loop block -> preheader (-O)
+        self.room: dict[int, int | None] = {}               # preheader -> how many constants
+        self.cur = -1                                       # the block being selected
+        self.consts: dict[tuple[int, int], int] = {}        # (preheader, value) -> temp
+        self.pending: dict[int, list[tuple[int, int]]] = {}  # preheader -> [(value, temp)]
         self.out: list[Instr] = []
         self.callee_saved = callee_saved
         self.saves: list[tuple[int, int]] = []
@@ -68,9 +73,24 @@ class BaseSelector:
             return o
         if o.value == 0 and self.t.zero is not None:
             return self.t.zero
-        r = self.tmp()
-        self.li(r, o.value)
-        return r
+        return self.const(o.value)
+
+    def const(self, v: int) -> int:
+        """A register that holds ``v``: in a loop at -O, one built in the preheader
+        (inserted there by ``run`` at the end); otherwise a fresh temp."""
+        pre = self.homes.get(self.cur)
+        if pre is not None and (pre, v) not in self.consts:
+            room = self.room[pre]
+            if room is not None and len(self.pending.get(pre, [])) >= room:
+                pre = None
+        if pre is None:
+            r = self.tmp()
+            self.li(r, v)
+            return r
+        if (pre, v) not in self.consts:
+            self.consts[pre, v] = self.tmp()
+            self.pending.setdefault(pre, []).append((v, self.consts[pre, v]))
+        return self.consts[pre, v]
 
     def to(self, d: int, o: Operand) -> None:
         if isinstance(o, Imm):
@@ -87,6 +107,9 @@ class BaseSelector:
             order = layout(f)
         else:
             order, self.flip = rotated_layout(f)
+            if self.tune.hoist:
+                from ..cfg import hoist_homes
+                self.homes, self.room = hoist_homes(f, self.tune.saved)
         self.out.append(LabelI(f"{f.name}:", f.name))
         for s in self.callee_saved:
             x = self.tmp()
@@ -98,14 +121,25 @@ class BaseSelector:
             self.quad(Q.Load(p, t.fp, 8 * i, 8))
         if f.link is not None:
             self.mv(f.link, t.link)
+        pres = set(self.homes.values())
+        at: dict[int, int] = {}
         for k, b in enumerate(order):
             nxt = order[k + 1] if k + 1 < len(order) else None
             blk = f.blocks[b]
             lab = block_label(f, b)
             self.out.append(LabelI(f"{lab}:", lab))
+            self.cur = b
             for q in blk.body:
                 self.quad(q)
+            if b in pres:
+                at[b] = len(self.out)
             self.term(blk.term, nxt, b)
+        for p in sorted(at, key=lambda p: -at[p]):          # the constants, before each preheader's jump
+            out, self.out = self.out, []
+            for v, x in self.pending.get(p, []):
+                self.li(x, v)
+            out[at[p]:at[p]] = self.out
+            self.out = out
         return self.out
 
     def call(self, d: int | None, fn: str, args: list[Operand], lk: Operand | None) -> None:

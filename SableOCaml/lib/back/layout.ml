@@ -147,3 +147,75 @@ let rotated_layout (f : function_) : block_id list * (block_id, unit) Hashtbl.t 
     go order;
     (order, flip)
   end
+
+module IS = Set.Make (Int)
+
+(** The temps live at the end of each block (out of SSA). *)
+let live_out (f : function_) : (block_id, IS.t) Hashtbl.t =
+  let use = Hashtbl.create 16 and kill = Hashtbl.create 16 in
+  List.iter
+    (fun (b : block) ->
+      let u = ref IS.empty and d = ref IS.empty in
+      List.iter
+        (fun q ->
+          List.iter (fun t -> if not (IS.mem t !d) then u := IS.add t !u) (uses q);
+          List.iter (fun t -> d := IS.add t !d) (defs q))
+        b.body;
+      List.iter (fun t -> if not (IS.mem t !d) then u := IS.add t !u) (term_uses b.term);
+      Hashtbl.replace use b.id !u;
+      Hashtbl.replace kill b.id !d)
+    (blocks f);
+  let live_in = Hashtbl.create 16 and out = Hashtbl.create 16 in
+  List.iter (fun (b : block) -> Hashtbl.replace live_in b.id IS.empty; Hashtbl.replace out b.id IS.empty) (blocks f);
+  let order = List.rev (Cfg.reachable f) in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter
+      (fun b ->
+        let o = List.fold_left (fun acc s -> IS.union acc (Hashtbl.find live_in s)) IS.empty (successors (block f b).term) in
+        let i = IS.union (Hashtbl.find use b) (IS.diff o (Hashtbl.find kill b)) in
+        if not (IS.equal o (Hashtbl.find out b) && IS.equal i (Hashtbl.find live_in b)) then begin
+          Hashtbl.replace out b o;
+          Hashtbl.replace live_in b i;
+          changed := true
+        end)
+      order
+  done;
+  out
+
+(** Where a constant used in a loop is built once (doc/21-backopt.md §2), and
+    how many constants each such preheader may build ([None]: any number). *)
+let hoist_homes (f : function_) (saved : int) : (block_id, block_id) Hashtbl.t * (block_id, int option) Hashtbl.t =
+  let preds = predecessors f in
+  let homes = Hashtbl.create 16 and room = Hashtbl.create 8 in
+  let lo = ref None in
+  List.iter
+    (fun (h, body) ->
+      let outside = List.filter (fun p -> not (Hashtbl.mem body p)) (Hashtbl.find preds h) in
+      match outside with
+      | [ pre ] when (match (block f pre).term with Jump { target } -> target = h | _ -> false) ->
+        let across = ref (-1) in
+        Hashtbl.iter
+          (fun b () ->
+            let blk = block f b in
+            if List.exists (function Call _ -> true | _ -> false) blk.body then begin
+              let lo =
+                match !lo with
+                | Some l -> l
+                | None -> let l = live_out f in lo := Some l; l
+              in
+              let live = ref (IS.union (Hashtbl.find lo b) (IS.of_list (term_uses blk.term))) in
+              List.iter
+                (fun q ->
+                  live := IS.diff !live (IS.of_list (defs q));
+                  (match q with Call _ -> across := max !across (IS.cardinal !live) | _ -> ());
+                  live := IS.union !live (IS.of_list (uses q)))
+                (List.rev blk.body)
+            end)
+          body;
+        Hashtbl.replace room pre (if !across < 0 then None else Some (max 0 (saved - !across)));
+        Hashtbl.iter (fun b () -> if !across < 0 || not (Hashtbl.mem homes b) then Hashtbl.replace homes b pre) body
+      | _ -> ())
+    (natural_loops f);
+  (homes, room)

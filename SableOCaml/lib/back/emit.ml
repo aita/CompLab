@@ -13,7 +13,9 @@ let needs_frame (f : function_) (code : instr list) =
   || List.exists
        (function
          | Oper { asm; dst; src; _ } ->
-           (String.length asm >= 5 && String.sub asm 0 5 = "call ") || List.mem fp src || List.mem fp dst
+           (String.length asm >= 5 && String.sub asm 0 5 = "call ")
+           || (String.length asm >= 4 && String.sub asm 0 4 = "jal ")
+           || List.mem fp src || List.mem fp dst
          | Move { dst; src; _ } -> dst = fp || src = fp
          | Label _ -> false)
        code

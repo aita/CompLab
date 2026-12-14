@@ -33,6 +33,11 @@ type selector = {
   long : bool;
   tune : Target.tuning option;
   mutable flip : (block_id, unit) Hashtbl.t;
+  mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
+  mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
+  mutable cur : block_id;  (** the block being selected *)
+  consts : (block_id * int64, int) Hashtbl.t;  (** (preheader, value) -> temp *)
+  pending : (block_id, (int64 * int) list) Hashtbl.t;  (** preheader -> [(value, temp)], reversed *)
 }
 
 let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
@@ -41,10 +46,30 @@ let mv s d src = if d <> src then emit s (Move { asm = "mv `d0, `s0"; dst = d; s
 let tmp s = new_temp s.f
 
 (** An operand in a register: zero for 0, otherwise li into a fresh temp. *)
+let const s v =
+  let pre =
+    match Hashtbl.find_opt s.homes s.cur with
+    | Some pre when not (Hashtbl.mem s.consts (pre, v)) -> (
+      match Hashtbl.find s.room pre with
+      | Some room when List.length (try Hashtbl.find s.pending pre with Not_found -> []) >= room -> None
+      | _ -> Some pre)
+    | x -> x
+  in
+  match pre with
+  | None -> let t = tmp s in op s ("li `d0, " ^ i64 v) [ t ] []; t
+  | Some pre ->
+    (match Hashtbl.find_opt s.consts (pre, v) with
+     | Some t -> t
+     | None ->
+       let t = tmp s in
+       Hashtbl.replace s.consts (pre, v) t;
+       Hashtbl.replace s.pending pre ((v, t) :: (try Hashtbl.find s.pending pre with Not_found -> []));
+       t)
+
 let reg s = function
   | Temp t -> t
   | Imm 0L -> zero
-  | Imm v -> let t = tmp s in op s ("li `d0, " ^ i64 v) [ t ] []; t
+  | Imm v -> const s v
 
 let to_ s d = function Imm v -> op s ("li `d0, " ^ i64 v) [ d ] [] | Temp t -> mv s d t
 
@@ -113,6 +138,13 @@ let rec quad s q =
   | Load { dst; base; off; width } ->
     let ins = if width = 1 then "lbu" else "ld" in
     if fits12i off then op s (Printf.sprintf "%s `d0, %d(`s0)" ins off) [ dst ] [ base ]
+    else if s.tune <> None then begin
+      (* the offset may be a hoisted constant *)
+      let c = const s (Int64.of_int off) in
+      let t = tmp s in
+      op s "add `d0, `s0, `s1" [ t ] [ base; c ];
+      op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
+    end
     else begin
       let t = tmp s in
       op s (Printf.sprintf "li `d0, %d" off) [ t ] [];
@@ -123,6 +155,12 @@ let rec quad s q =
     let ins = if width = 1 then "sb" else "sd" in
     let sr = reg s src in
     if fits12i off then op s (Printf.sprintf "%s `s0, %d(`s1)" ins off) [] [ sr; base ]
+    else if s.tune <> None then begin
+      let c = const s (Int64.of_int off) in
+      let t = tmp s in
+      op s "add `d0, `s0, `s1" [ t ] [ base; c ];
+      op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
+    end
     else begin
       let t = tmp s in
       op s (Printf.sprintf "li `d0, %d" off) [ t ] [];
@@ -148,7 +186,9 @@ let rec quad s q =
         end)
       xs;
     (match link with Some lk -> to_ s t2 lk; used := !used @ [ t2 ] | None -> ());
-    op s ("call " ^ fn) caller !used;
+    (* -O: jal (±1 MiB) to a routine of this module that is not exported *)
+    let near = match s.tune with Some t -> List.mem fn t.near | None -> false in
+    op s ((if near then "jal " else "call ") ^ fn) caller !used;
     Option.iter (fun d -> mv s d (List.hd args)) dst
   | Check { code; rel; a; b } ->
     let ra = reg s a in
@@ -193,7 +233,15 @@ let run s =
   let order =
     match s.tune with
     | None -> Cfg.layout f
-    | Some _ -> let order, flip = Layout.rotated_layout f in s.flip <- flip; order
+    | Some tune ->
+      let order, flip = Layout.rotated_layout f in
+      s.flip <- flip;
+      if tune.hoist then begin
+        let homes, room = Layout.hoist_homes f tune.saved in
+        s.homes <- homes;
+        s.room <- room
+      end;
+      order
   in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
   List.iter
@@ -206,6 +254,9 @@ let run s =
   (* the caller stored the ninth and later at its sp: our fp *)
   List.iteri (fun i p -> if i >= 8 then quad s (Load { dst = p; base = fp; off = 8 * (i - 8); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t2) f.link;
+  let pres = Hashtbl.create 8 in
+  Hashtbl.iter (fun _ p -> Hashtbl.replace pres p ()) s.homes;
+  let at = Hashtbl.create 8 in
   let rec go = function
     | [] -> ()
     | b :: rest ->
@@ -213,18 +264,31 @@ let run s =
       let blk = block f b in
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
+      s.cur <- b;
       List.iter (quad s) blk.body;
+      if Hashtbl.mem pres b then Hashtbl.replace at s.count b;
       term s blk.term nxt b;
       go rest
   in
   go order;
-  List.rev s.out
+  (* the constants, before each preheader's jump *)
+  let out = List.rev s.out in
+  let ins k =
+    match Hashtbl.find_opt at k with
+    | Some p -> List.rev_map (fun (v, t) -> oper ("li `d0, " ^ i64 v) [ t ] []) (try Hashtbl.find s.pending p with Not_found -> [])
+    | None -> []
+  in
+  List.concat (List.mapi (fun k i -> ins k @ [ i ]) out) @ ins (List.length out)
 
 let select (f : function_) (callee_saved : int list) tune : instr list =
-  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Hashtbl.create 1 } in
+  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Hashtbl.create 1;
+                  homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+                  pending = Hashtbl.create 8 } in
   let out = run (mk false) in
   if List.length out > 900 then run (mk true) else out
 
 (** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
 let select_long (f : function_) (callee_saved : int list) tune : instr list =
-  run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Hashtbl.create 1 }
+  run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Hashtbl.create 1;
+        homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+        pending = Hashtbl.create 8 }

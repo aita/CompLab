@@ -77,7 +77,8 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     from .target import get as get_target
     tg = get_target(opt.target)
     from .target import Tuning
-    tune = Tuning() if opt.optimize else None
+    callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
+    tune = Tuning(near=near_routines(m), saved=len(callee)) if opt.optimize else None
     if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
         from .opt.promote import Promotion
         promotion = Promotion(m)
@@ -115,7 +116,6 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             cert["pcopies"] = destruct(f)
             tidy(f)
             dumps["dessa"].append(Q.show_function(f))
-        callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
         slots = dict(f.slots)
         # Short conditional branches unless the code, allocated, is too long for
         # them (RISC-V's reach ±4 KiB): then select again with long ones, and
@@ -282,6 +282,19 @@ def checker() -> Path | None:
         return Path(env)
     p = Path(__file__).resolve().parent.parent / "lean" / ".lake" / "build" / "bin" / "sable-check"
     return p if p.exists() else None
+
+
+def near_routines(m: Q.Module) -> frozenset[str]:
+    """The routines a RISC-V call reaches with ``jal`` (±1 MiB) at -O
+    (doc/21-backopt.md §2): this module's own, except those it exports (a
+    unit's interface, which a shared library may bind elsewhere), provided the
+    module's code is surely shorter than 1 MiB — counted generously, at 64
+    bytes for each operand of each quad and 64 for the quad itself."""
+    size = sum(64 * (len(Q.operands(q)) + 1) for f in m.functions
+               for b in f.blocks.values() for q in [*b.body, b.term])
+    if size >= 1 << 20:
+        return frozenset()
+    return frozenset(f.name for f in m.functions if f.name not in m.exports)
 
 
 def deepcopy_module(m: Q.Module) -> Q.Module:

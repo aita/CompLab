@@ -31,6 +31,11 @@ type sel = {
   mutable saves : (int * int) list;
   tune : Target.tuning option;
   mutable flip : (block_id, unit) Hashtbl.t;  (** -O: branches to their else, jumping to their then *)
+  mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
+  mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
+  mutable cur : block_id;  (** the block being selected *)
+  consts : (block_id * int64, int) Hashtbl.t;  (** (preheader, value) -> temp *)
+  pending : (block_id, (int64 * int) list) Hashtbl.t;  (** preheader -> [(value, temp)], reversed *)
   (* the machine's own parts *)
   li : sel -> int -> int64 -> unit;
   store_arg : sel -> int -> operand -> unit;
@@ -49,10 +54,30 @@ let mv s d src = if d <> src then emit s (Move { asm = s.t.move_asm; dst = d; sr
 
 (** An operand in a register: the zero register for 0 if there is one,
     otherwise a fresh temp. *)
+let const s v =
+  let pre =
+    match Hashtbl.find_opt s.homes s.cur with
+    | Some pre when not (Hashtbl.mem s.consts (pre, v)) -> (
+      match Hashtbl.find s.room pre with
+      | Some room when List.length (try Hashtbl.find s.pending pre with Not_found -> []) >= room -> None
+      | _ -> Some pre)
+    | x -> x
+  in
+  match pre with
+  | None -> let r = tmp s in s.li s r v; r
+  | Some pre ->
+    (match Hashtbl.find_opt s.consts (pre, v) with
+     | Some t -> t
+     | None ->
+       let t = tmp s in
+       Hashtbl.replace s.consts (pre, v) t;
+       Hashtbl.replace s.pending pre ((v, t) :: (try Hashtbl.find s.pending pre with Not_found -> []));
+       t)
+
 let reg s = function
   | Temp t -> t
   | Imm 0L when s.t.zero <> None -> Option.get s.t.zero
-  | Imm v -> let r = tmp s in s.li s r v; r
+  | Imm v -> const s v
 
 let to_ s d = function Imm v -> s.li s d v | Temp t -> mv s d t
 
@@ -96,7 +121,15 @@ let run s =
   let order =
     match s.tune with
     | None -> Cfg.layout f
-    | Some _ -> let order, flip = Layout.rotated_layout f in s.flip <- flip; order
+    | Some tune ->
+      let order, flip = Layout.rotated_layout f in
+      s.flip <- flip;
+      if tune.hoist then begin
+        let homes, room = Layout.hoist_homes f tune.saved in
+        s.homes <- homes;
+        s.room <- room
+      end;
+      order
   in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
   List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; mv s x r) s.callee_saved;
@@ -104,6 +137,9 @@ let run s =
   (* the caller stored the ninth and later at its sp: our fp *)
   List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = 8 * (i - 8); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t.link) f.link;
+  let pres = Hashtbl.create 8 in
+  Hashtbl.iter (fun _ p -> Hashtbl.replace pres p ()) s.homes;
+  let at = Hashtbl.create 8 in
   let rec go = function
     | [] -> ()
     | b :: rest ->
@@ -111,12 +147,28 @@ let run s =
       let blk = block f b in
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
+      s.cur <- b;
       List.iter (s.quad s) blk.body;
+      if Hashtbl.mem pres b then Hashtbl.replace at s.count b;
       term s blk.term nxt b;
       go rest
   in
   go order;
-  List.rev s.out
+  (* the constants, before each preheader's jump *)
+  let out = List.rev s.out in
+  let ins k =
+    match Hashtbl.find_opt at k with
+    | Some p ->
+      let saved = s.out and count = s.count in
+      s.out <- [];
+      List.iter (fun (v, x) -> s.li s x v) (List.rev (try Hashtbl.find s.pending p with Not_found -> []));
+      let l = List.rev s.out in
+      s.out <- saved;
+      s.count <- count;
+      l
+    | None -> []
+  in
+  List.concat (List.mapi (fun k i -> ins k @ [ i ]) out) @ ins (List.length out)
 
 (** [emit_function]'s loop, common to AArch64 and x86-64: [prologue] after
     the routine's label when framed, [epilogue] before ret, [frame_offset]

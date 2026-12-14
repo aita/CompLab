@@ -39,7 +39,7 @@ def needs_frame(f: Q.Function, code: list[Instr]) -> bool:
     if f.slots:
         return True
     for i in code:
-        if isinstance(i, Oper) and (i.asm.startswith("call ") or R.FP in i.src or R.FP in i.dst):
+        if isinstance(i, Oper) and (i.asm.startswith(("call ", "jal ")) or R.FP in i.src or R.FP in i.dst):
             return True
         if isinstance(i, MoveI) and R.FP in (i.src, i.dst):
             return True

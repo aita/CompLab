@@ -147,6 +147,74 @@ def natural_loops(f: Q.Function) -> list[tuple[int, set[int]]]:
     return sorted(((h, body[h]) for h in headers), key=lambda l: len(l[1]))
 
 
+def live_out(f: Q.Function) -> dict[int, set[int]]:
+    """The temps live at the end of each block (out of SSA)."""
+    use: dict[int, set[int]] = {}
+    kill: dict[int, set[int]] = {}
+    for b in f.blocks.values():
+        u: set[int] = set()
+        d: set[int] = set()
+        for q in [*b.body, b.term]:
+            u |= {t for t in Q.uses(q) if t not in d}
+            d |= set(Q.defs(q))
+        use[b.id], kill[b.id] = u, d
+    live_in: dict[int, set[int]] = {b: set() for b in f.blocks}
+    out: dict[int, set[int]] = {b: set() for b in f.blocks}
+    order = reachable(f)[::-1]
+    changed = True
+    while changed:
+        changed = False
+        for b in order:
+            o: set[int] = set()
+            for s in Q.successors(f.blocks[b].term):
+                o |= live_in[s]
+            i = use[b] | (o - kill[b])
+            if o != out[b] or i != live_in[b]:
+                out[b], live_in[b] = o, i
+                changed = True
+    return out
+
+
+def hoist_homes(f: Q.Function, saved: int) -> tuple[dict[int, int], dict[int, int | None]]:
+    """Where a constant used in a loop is built once (doc/21-backopt.md §2): for
+    every block of a loop, the preheader of the outermost loop that contains it,
+    has one — the one block outside the loop that enters it, by a jump — and
+    makes no call; for a block of no such loop, the innermost loop's preheader.
+
+    Also, for each such preheader, how many constants it may build: any number
+    if its loop makes no call; otherwise the constant lives across the call in
+    a callee-saved register, so only as many as the ``saved`` callee-saved
+    registers leave after the temps live across the loop's calls (a constant
+    spilled would cost more than building it at each use)."""
+    preds = Q.predecessors(f)
+    homes: dict[int, int] = {}
+    room: dict[int, int | None] = {}
+    lo: dict[int, set[int]] | None = None
+    for h, body in natural_loops(f):                  # innermost first: the outer loops win
+        outside = [p for p in preds[h] if p not in body]
+        if len(outside) != 1 or not jumps_to(f.blocks[outside[0]].term, h):
+            continue
+        pre = outside[0]
+        across = -1                                   # the most temps live across one call
+        for b in sorted(body):
+            blk = f.blocks[b]
+            if not any(isinstance(q, Q.Call) for q in blk.body):
+                continue
+            if lo is None:
+                lo = live_out(f)
+            live = set(lo[b]) | set(Q.uses(blk.term))
+            for q in reversed(blk.body):
+                live -= set(Q.defs(q))
+                if isinstance(q, Q.Call):
+                    across = max(across, len(live))
+                live |= set(Q.uses(q))
+        room[pre] = None if across < 0 else max(0, saved - across)
+        for b in body:
+            if across < 0 or b not in homes:         # a loop with a call: only its own blocks
+                homes[b] = pre
+    return homes, room
+
+
 def jumps_to(t: Q.Term, h: int) -> bool:
     return isinstance(t, Q.Jump) and t.target == h
 

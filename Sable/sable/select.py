@@ -50,6 +50,11 @@ class Selector:
         self.f = f
         self.tune = tune
         self.flip: set[int] = set()
+        self.homes: dict[int, int] = {}                     # loop block -> preheader (-O)
+        self.room: dict[int, int | None] = {}               # preheader -> how many constants
+        self.cur = -1                                       # the block being selected
+        self.consts: dict[tuple[int, int], int] = {}        # (preheader, value) -> temp
+        self.pending: dict[int, list[tuple[int, int]]] = {}  # preheader -> [(value, temp)]
         self.out: list[Instr] = []
         self.callee_saved = callee_saved
         self.saves: list[tuple[int, int]] = []
@@ -72,9 +77,24 @@ class Selector:
             return o
         if o.value == 0:
             return R.ZERO
-        t = self.tmp()
-        self.op(f"li `d0, {o.value}", [t], [])
-        return t
+        return self.const(o.value)
+
+    def const(self, v: int) -> int:
+        """A register that holds ``v``: in a loop at -O, one built in the preheader
+        (inserted there by ``run`` at the end); otherwise li into a fresh temp."""
+        pre = self.homes.get(self.cur)
+        if pre is not None and (pre, v) not in self.consts:
+            room = self.room[pre]
+            if room is not None and len(self.pending.get(pre, [])) >= room:
+                pre = None
+        if pre is None:
+            t = self.tmp()
+            self.op(f"li `d0, {v}", [t], [])
+            return t
+        if (pre, v) not in self.consts:
+            self.consts[pre, v] = self.tmp()
+            self.pending.setdefault(pre, []).append((v, self.consts[pre, v]))
+        return self.consts[pre, v]
 
     def to(self, d: int, o: Operand) -> None:
         if isinstance(o, Imm):
@@ -91,6 +111,9 @@ class Selector:
         else:
             from .cfg import rotated_layout
             order, self.flip = rotated_layout(f)
+            if self.tune.hoist:
+                from .cfg import hoist_homes
+                self.homes, self.room = hoist_homes(f, self.tune.saved)
         self.out.append(LabelI(f"{f.name}:", f.name))
         for s in self.callee_saved:
             t = self.tmp()
@@ -102,14 +125,21 @@ class Selector:
             self.quad(Q.Load(p, R.FP, 8 * i, 8))
         if f.link is not None:
             self.mv(f.link, R.T2)
+        pres = set(self.homes.values())
+        at: dict[int, int] = {}
         for k, b in enumerate(order):
             nxt = order[k + 1] if k + 1 < len(order) else None
             blk = f.blocks[b]
             lab = block_label(f, b)
             self.out.append(LabelI(f"{lab}:", lab))
+            self.cur = b
             for q in blk.body:
                 self.quad(q)
+            if b in pres:
+                at[b] = len(self.out)
             self.term(blk.term, nxt, b)
+        for p in sorted(at, key=lambda p: -at[p]):          # the constants, before each preheader's jump
+            self.out[at[p]:at[p]] = [Oper(f"li `d0, {v}", [t], []) for v, t in self.pending.get(p, [])]
         return self.out
 
     def quad(self, q: Q.Quad) -> None:
@@ -122,6 +152,11 @@ class Selector:
                 ins = "lbu" if w == 1 else "ld"
                 if fits12(o):
                     self.op(f"{ins} `d0, {o}(`s0)", [d], [b])
+                elif self.tune is not None:                 # the offset may be a hoisted constant
+                    c = self.const(o)
+                    t = self.tmp()
+                    self.op("add `d0, `s0, `s1", [t], [b, c])
+                    self.op(f"{ins} `d0, 0(`s0)", [d], [t])
                 else:
                     t = self.tmp()
                     self.op(f"li `d0, {o}", [t], [])
@@ -132,6 +167,11 @@ class Selector:
                 sr = self.reg(s)
                 if fits12(o):
                     self.op(f"{ins} `s0, {o}(`s1)", [], [sr, b])
+                elif self.tune is not None:
+                    c = self.const(o)
+                    t = self.tmp()
+                    self.op("add `d0, `s0, `s1", [t], [b, c])
+                    self.op(f"{ins} `s0, 0(`s1)", [], [sr, t])
                 else:
                     t = self.tmp()
                     self.op(f"li `d0, {o}", [t], [])
@@ -155,7 +195,9 @@ class Selector:
                 if lk is not None:
                     self.to(R.T2, lk)
                     used.append(R.T2)
-                self.op(f"call {fn}", list(R.CALLER), used)
+                # -O: jal (±1 MiB) to a routine of this module that is not exported
+                near = self.tune is not None and fn in self.tune.near
+                self.op(f"{'jal' if near else 'call'} {fn}", list(R.CALLER), used)
                 if d is not None:
                     self.mv(d, R.ARGS[0])
             case Q.Check(code=c, rel=r, a=a, b=b):

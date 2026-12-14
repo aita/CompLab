@@ -20,9 +20,14 @@ type colour = (int, int) Hashtbl.t
 
 (** What -O asks of instruction selection and the emitter (doc/21-backopt.md);
     at -O0 the selectors are given [None]. *)
-type tuning = { rotate : bool  (** loops rotated in the block order (Layout) *) }
+type tuning = {
+  rotate : bool;  (** loops rotated in the block order (Layout) *)
+  hoist : bool;  (** constants a loop builds in a register, built before it *)
+  near : string list;  (** routines a call reaches directly (RISC-V jal) *)
+  saved : int;  (** callee-saved registers the allocator may use *)
+}
 
-let default_tuning = { rotate = true }
+let default_tuning = { rotate = true; hoist = true; near = []; saved = 0 }
 
 type t = {
   name : string;
