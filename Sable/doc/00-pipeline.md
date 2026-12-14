@@ -631,7 +631,10 @@ G.a:
 **走らせる。** `--run` はアセンブルとリンクをして `qemu-riscv64` で走らせます。`--interp` は Quad IR を
 Python の解釈実行器（`quadinterp.py`）で走らせます。解釈実行器は Quad IR の意味の基準で、テスト
 （`tests/test_examples.py`）は全ての例題を、全てのパスの後で解釈実行して同じ出力になることを
-確かめています。
+確かめています。解釈実行が 5000 万ステップで終わらなければ、そこまでの出力の後に
+`sable: --interp: stopped after 50000000 steps` と書いて終了コード 124 で、`nil` の参照外しのような
+誤った番地やスタックのあふれなら `sable: --interp: 理由` と書いて 245 で終わります（機械語が SIGSEGV で
+終わったときの `--run` と同じ）。`--run` は 60 秒で打ち切ります（`sable: the program did not finish in 60 s`、124）。
 
 ```
 $ python3 -m sable examples/tour.pas --interp
