@@ -131,9 +131,9 @@ let rec stmt sc st d ind : string =
     | 1 -> "Inc(" ^ designator sc st Int ^ (if chance st 2 then ", " ^ e Int else "") ^ ")"
     | 2 -> (match sc.procs with [] -> assign () | l -> call sc st 1 (let n, ps = pick st l in (n, ps, Int)))
     | 3 -> "Str(" ^ e Int ^ ", s)"
-    | 4 -> "New(p); p^.n := " ^ e Int ^ "; Dispose(p)"
+    | 4 -> "begin New(p); p^.n := " ^ e Int ^ "; Dispose(p) end"
     | 5 when sc.loop -> pick st [ "Break"; "Continue" ]
-    | 6 -> "Read(i, c); ReadLn"
+    | 6 -> "begin Read(i, c); ReadLn end"
     | _ -> assign ()
   else
     match rint st 9 with
