@@ -1,0 +1,512 @@
+"""The parser: one function per grammar rule, recursive descent, LL(1).
+
+The grammar has exactly two LL(1) conflicts and both are resolved here the
+way Turbo Pascal resolves them:
+
+  1. at the end of ``if e then s`` an ``else`` always belongs to that ``if``
+     (the innermost one), also inside a ``case`` arm;
+  2. at the start of a type a ``(`` always begins an enumeration.
+
+Whether a name is a variable, a function or a type is not decided here: the
+designator rule reads all of them and the semantic analysis looks them up.
+"""
+
+from __future__ import annotations
+
+from . import ast as A
+from .lexer import K, Token, lex
+from .source import CompileError, Pos
+
+REL_OPS = ("=", "<>", "<", "<=", ">", ">=")
+ADD_OPS = ("+", "-")
+ADD_WORDS = ("or", "xor")
+MUL_OPS = ("*",)
+MUL_WORDS = ("div", "mod", "and", "shl", "shr")
+
+
+class Parser:
+    def __init__(self, text: str) -> None:
+        self.toks = [t for t in lex(text)]
+        self.i = 0
+        self.rcheck = False
+        self.skip_directives()
+
+    # ----------------------------------------------------------- token stream
+
+    @property
+    def tok(self) -> Token:
+        return self.toks[self.i]
+
+    def skip_directives(self) -> None:
+        while self.toks[self.i].kind is K.DIRECTIVE:
+            text = str(self.toks[self.i].value).upper()
+            for part in text.split(","):
+                part = part.strip()
+                if part in ("R+", "R-"):
+                    self.rcheck = part == "R+"
+            self.i += 1
+
+    def advance(self) -> Token:
+        t = self.toks[self.i]
+        if t.kind is not K.EOF:
+            self.i += 1
+        self.skip_directives()
+        return t
+
+    def fail(self, msg: str, pos: Pos | None = None) -> CompileError:
+        return CompileError([(pos or self.tok.pos, msg)])
+
+    def at_kw(self, *words: str) -> bool:
+        return self.tok.kind is K.KEYWORD and self.tok.value in words
+
+    def at_sym(self, *syms: str) -> bool:
+        return self.tok.kind is K.SYM and self.tok.value in syms
+
+    def kw(self, word: str) -> Token:
+        if not self.at_kw(word):
+            raise self.fail(f"'{word}' expected but {self.tok} found")
+        return self.advance()
+
+    def sym(self, s: str) -> Token:
+        if not self.at_sym(s):
+            raise self.fail(f"'{s}' expected but {self.tok} found")
+        return self.advance()
+
+    def ident(self) -> A.Name:
+        t = self.tok
+        if t.kind is not K.IDENT:
+            raise self.fail(f"identifier expected but {t} found")
+        self.advance()
+        return A.Name(t.pos, str(t.value), t.text)
+
+    def ident_list(self) -> tuple[A.Name, ...]:
+        names = [self.ident()]
+        while self.at_sym(","):
+            self.advance()
+            names.append(self.ident())
+        return tuple(names)
+
+    # ---------------------------------------------------------------- program
+
+    def program(self) -> A.Program:
+        p = self.kw("program").pos
+        name = self.ident()
+        if self.at_sym("("):
+            self.advance()
+            self.ident_list()
+            self.sym(")")
+        self.sym(";")
+        if self.at_kw("uses"):
+            self.advance()
+            self.ident_list()
+            self.sym(";")
+        block = self.block()
+        self.sym(".")
+        return A.Program(p, name.text, block)
+
+    def block(self) -> A.Block:
+        p = self.tok.pos
+        decls: list[A.Decl] = []
+        while True:
+            if self.at_kw("const"):
+                self.advance()
+                decls.append(self.const_decl())
+                while self.tok.kind is K.IDENT:
+                    decls.append(self.const_decl())
+            elif self.at_kw("type"):
+                self.advance()
+                decls.append(self.type_decl())
+                while self.tok.kind is K.IDENT:
+                    decls.append(self.type_decl())
+            elif self.at_kw("var"):
+                self.advance()
+                decls.append(self.var_decl())
+                while self.tok.kind is K.IDENT:
+                    decls.append(self.var_decl())
+            elif self.at_kw("procedure", "function"):
+                decls.append(self.routine())
+            else:
+                break
+        return A.Block(p, tuple(decls), self.compound())
+
+    def const_decl(self) -> A.ConstDecl:
+        name = self.ident()
+        if self.at_sym(":"):
+            self.advance()
+            ty = self.type_()
+            self.sym("=")
+            init = self.typed_const()
+            self.sym(";")
+            return A.ConstDecl(name.pos, name, ty, init)
+        self.sym("=")
+        value = self.expr()
+        self.sym(";")
+        return A.ConstDecl(name.pos, name, None, value)
+
+    def typed_const(self) -> A.Init:
+        if self.at_sym("("):
+            # A parenthesised list, or a parenthesised scalar expression:
+            # look past the first element for a comma.
+            save = self.i
+            p = self.advance().pos
+            first = self.typed_const()
+            if self.at_sym(","):
+                items = [first]
+                while self.at_sym(","):
+                    self.advance()
+                    items.append(self.typed_const())
+                self.sym(")")
+                return A.InitList(p, tuple(items))
+            if self.at_sym(")") and isinstance(first, A.InitList):
+                self.advance()
+                return A.InitList(p, (first,))
+            self.i = save
+        return self.expr()
+
+    def type_decl(self) -> A.TypeDecl:
+        name = self.ident()
+        self.sym("=")
+        ty = self.type_()
+        self.sym(";")
+        return A.TypeDecl(name.pos, name, ty)
+
+    def var_decl(self) -> A.VarDecl:
+        names = self.ident_list()
+        self.sym(":")
+        ty = self.type_()
+        self.sym(";")
+        return A.VarDecl(names[0].pos, names, ty)
+
+    # ------------------------------------------------------------------ types
+
+    def type_(self) -> A.TypeExpr:
+        p = self.tok.pos
+        if self.at_kw("string"):
+            self.advance()
+            if self.at_sym("["):
+                self.advance()
+                n = self.expr()
+                self.sym("]")
+                return A.TString(p, n)
+            return A.TString(p, None)
+        if self.at_kw("packed"):
+            self.advance()
+            if not self.at_kw("array"):
+                raise self.fail("'array' expected after 'packed'")
+        if self.at_kw("array"):
+            self.advance()
+            self.sym("[")
+            dims = [self.simple_type()]
+            while self.at_sym(","):
+                self.advance()
+                dims.append(self.simple_type())
+            self.sym("]")
+            self.kw("of")
+            elem = self.type_()
+            for d in reversed(dims):
+                elem = A.TArray(p, d, elem)
+            return elem
+        if self.at_kw("record"):
+            self.advance()
+            fields: list[tuple[tuple[A.Name, ...], A.TypeExpr]] = []
+            if self.tok.kind is K.IDENT:
+                names = self.ident_list()
+                self.sym(":")
+                fields.append((names, self.type_()))
+                while self.at_sym(";"):
+                    self.advance()
+                    if self.tok.kind is K.IDENT:
+                        names = self.ident_list()
+                        self.sym(":")
+                        fields.append((names, self.type_()))
+            self.kw("end")
+            return A.TRecord(p, tuple(fields))
+        if self.at_kw("set"):
+            self.advance()
+            self.kw("of")
+            return A.TSet(p, self.simple_type())
+        if self.at_sym("^"):
+            self.advance()
+            return A.TPointer(p, self.ident().id)
+        return self.simple_type()
+
+    def simple_type(self) -> A.TypeExpr:
+        p = self.tok.pos
+        if self.at_sym("("):                     # conflict 2: always an enumeration
+            self.advance()
+            names = self.ident_list()
+            self.sym(")")
+            return A.TEnum(p, names)
+        lo = self.simple_expr()
+        if self.at_sym(".."):
+            self.advance()
+            return A.TSubrange(p, lo, self.simple_expr())
+        if isinstance(lo, A.Name):
+            return A.TName(p, lo.id)
+        raise self.fail("type expected", p)
+
+    # --------------------------------------------------------------- routines
+
+    def routine(self) -> A.Routine:
+        is_fn = self.advance().value == "function"
+        name = self.ident()
+        params: list[A.Param] = []
+        if self.at_sym("("):
+            self.advance()
+            params.append(self.param_group())
+            while self.at_sym(";"):
+                self.advance()
+                params.append(self.param_group())
+            self.sym(")")
+        result: A.TypeExpr | None = None
+        if is_fn:
+            self.sym(":")
+            result = self.type_ref()
+        self.sym(";")
+        body: A.Block | None
+        if self.tok.kind is K.IDENT and self.tok.value == "forward":
+            self.advance()
+            body = None
+        else:
+            body = self.block()
+        self.sym(";")
+        return A.Routine(name.pos, name, tuple(params), result, body)
+
+    def param_group(self) -> A.Param:
+        p = self.tok.pos
+        mode = "val"
+        if self.at_kw("var", "const"):
+            mode = str(self.advance().value)
+        names = self.ident_list()
+        self.sym(":")
+        return A.Param(p, mode, names, self.type_ref())
+
+    def type_ref(self) -> A.TypeExpr:
+        p = self.tok.pos
+        if self.at_kw("string"):
+            self.advance()
+            return A.TString(p, None)
+        return A.TName(p, self.ident().id)
+
+    # ------------------------------------------------------------- statements
+
+    def compound(self) -> A.Compound:
+        p = self.kw("begin").pos
+        stmts = self.stmt_seq()
+        self.kw("end")
+        return A.Compound(p, stmts)
+
+    def stmt_seq(self) -> tuple[A.Stmt, ...]:
+        stmts = [self.stmt()]
+        while self.at_sym(";"):
+            self.advance()
+            stmts.append(self.stmt())
+        return tuple(s for s in stmts if not isinstance(s, A.Empty))
+
+    def stmt(self) -> A.Stmt:
+        t = self.tok
+        p = t.pos
+        if t.kind is K.IDENT:
+            target = self.designator()
+            if self.at_sym(":="):
+                rc = self.rcheck
+                self.advance()
+                return A.Assign(p, target, self.expr(), rc)
+            return A.CallStmt(p, target)
+        if self.at_kw("begin"):
+            return self.compound()
+        if self.at_kw("if"):
+            self.advance()
+            cond = self.expr()
+            self.kw("then")
+            then = self.stmt()
+            else_: A.Stmt | None = None
+            if self.at_kw("else"):                # conflict 1: the innermost if takes it
+                self.advance()
+                else_ = self.stmt()
+            return A.If(p, cond, then, else_)
+        if self.at_kw("case"):
+            return self.case()
+        if self.at_kw("while"):
+            self.advance()
+            cond = self.expr()
+            self.kw("do")
+            return A.While(p, cond, self.stmt())
+        if self.at_kw("repeat"):
+            self.advance()
+            body = self.stmt_seq()
+            self.kw("until")
+            return A.Repeat(p, body, self.expr())
+        if self.at_kw("for"):
+            self.advance()
+            var = self.ident()
+            self.sym(":=")
+            lo = self.expr()
+            if self.at_kw("to", "downto"):
+                down = self.advance().value == "downto"
+            else:
+                raise self.fail("'to' or 'downto' expected")
+            hi = self.expr()
+            self.kw("do")
+            return A.For(p, var, lo, hi, down, self.stmt())
+        if self.at_kw("with"):
+            self.advance()
+            recs = [self.designator()]
+            while self.at_sym(","):
+                self.advance()
+                recs.append(self.designator())
+            self.kw("do")
+            return A.With(p, tuple(recs), self.stmt())
+        return A.Empty(p)
+
+    def case(self) -> A.Case:
+        p = self.kw("case").pos
+        e = self.expr()
+        self.kw("of")
+        arms = [self.case_arm()]
+        while self.at_sym(";"):
+            self.advance()
+            if not self.at_kw("else", "end"):
+                arms.append(self.case_arm())
+        else_: tuple[A.Stmt, ...] | None = None
+        if self.at_kw("else"):
+            self.advance()
+            else_ = self.stmt_seq()
+        self.kw("end")
+        return A.Case(p, e, tuple(arms), else_)
+
+    def case_arm(self) -> A.CaseArm:
+        p = self.tok.pos
+        labels = [self.case_label()]
+        while self.at_sym(","):
+            self.advance()
+            labels.append(self.case_label())
+        self.sym(":")
+        return A.CaseArm(p, tuple(labels), self.stmt())
+
+    def case_label(self) -> tuple[A.Expr, A.Expr | None]:
+        lo = self.expr()
+        if self.at_sym(".."):
+            self.advance()
+            return (lo, self.expr())
+        return (lo, None)
+
+    # ------------------------------------------------------------ expressions
+
+    def expr(self) -> A.Expr:
+        left = self.simple_expr()
+        if self.at_sym(*REL_OPS) or self.at_kw("in"):
+            t = self.advance()
+            return A.Binary(t.pos, str(t.value), left, self.simple_expr())
+        return left
+
+    def simple_expr(self) -> A.Expr:
+        p = self.tok.pos
+        sign: str | None = None
+        if self.at_sym("+", "-"):
+            sign = str(self.advance().value)
+        e = self.term()
+        if sign is not None:
+            e = A.Unary(p, sign, e)
+        while self.at_sym(*ADD_OPS) or self.at_kw(*ADD_WORDS):
+            t = self.advance()
+            e = A.Binary(t.pos, str(t.value), e, self.term())
+        return e
+
+    def term(self) -> A.Expr:
+        e = self.factor()
+        while self.at_sym(*MUL_OPS) or self.at_kw(*MUL_WORDS):
+            t = self.advance()
+            e = A.Binary(t.pos, str(t.value), e, self.factor())
+        return e
+
+    def factor(self) -> A.Expr:
+        t = self.tok
+        p = t.pos
+        if t.kind is K.INT:
+            self.advance()
+            assert isinstance(t.value, int)
+            return A.IntLit(p, t.value)
+        if t.kind is K.STRING:
+            self.advance()
+            return A.StrLit(p, str(t.value))
+        if self.at_kw("nil"):
+            self.advance()
+            return A.NilLit(p)
+        if t.kind is K.IDENT:
+            return self.designator()
+        if self.at_sym("("):
+            self.advance()
+            e = self.expr()
+            self.sym(")")
+            return e
+        if self.at_kw("not"):
+            self.advance()
+            return A.Unary(p, "not", self.factor())
+        if self.at_sym("@"):
+            self.advance()
+            return A.AddrOf(p, self.designator())
+        if self.at_sym("["):
+            self.advance()
+            elems: list[tuple[A.Expr, A.Expr | None]] = []
+            if not self.at_sym("]"):
+                elems.append(self.set_elem())
+                while self.at_sym(","):
+                    self.advance()
+                    elems.append(self.set_elem())
+            self.sym("]")
+            return A.SetCons(p, tuple(elems))
+        if self.at_sym("/"):
+            raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
+        raise self.fail(f"expression expected but {t} found")
+
+    def set_elem(self) -> tuple[A.Expr, A.Expr | None]:
+        lo = self.expr()
+        if self.at_sym(".."):
+            self.advance()
+            return (lo, self.expr())
+        return (lo, None)
+
+    def designator(self) -> A.Expr:
+        e: A.Expr = self.ident()
+        while True:
+            p = self.tok.pos
+            if self.at_sym("."):
+                self.advance()
+                e = A.Field(p, e, self.ident().id)
+            elif self.at_sym("["):
+                rc = self.rcheck
+                self.advance()
+                e = A.Index(p, e, self.expr(), rc)
+                while self.at_sym(","):
+                    self.advance()
+                    e = A.Index(p, e, self.expr(), rc)
+                self.sym("]")
+            elif self.at_sym("^"):
+                self.advance()
+                e = A.Deref(p, e, self.rcheck)
+            elif self.at_sym("("):
+                self.advance()
+                args = [self.arg()]
+                while self.at_sym(","):
+                    self.advance()
+                    args.append(self.arg())
+                self.sym(")")
+                e = A.Call(p, e, tuple(args))
+            else:
+                return e
+
+    def arg(self) -> A.Arg:
+        p = self.tok.pos
+        e = self.expr()
+        width: A.Expr | None = None
+        if self.at_sym(":"):
+            self.advance()
+            width = self.expr()
+        return A.Arg(p, e, width)
+
+
+def parse(text: str) -> A.Program:
+    p = Parser(text)
+    prog = p.program()
+    return prog

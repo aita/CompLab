@@ -1,0 +1,193 @@
+"""The lexer: characters to tokens.
+
+Identifiers and reserved words are case-insensitive, so both are folded to
+lower case here and the original spelling is kept for messages. A comment
+that starts with ``{$`` is a compiler directive and becomes a token of its
+own; the parser consumes directives wherever they appear.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum, auto
+
+from .source import CompileError, Pos
+
+
+class K(Enum):
+    IDENT = auto()
+    INT = auto()
+    STRING = auto()      # 'abc'#13'x' — the value is the decoded text
+    DIRECTIVE = auto()   # {$R+} — the value is "R+"
+    KEYWORD = auto()     # the value is the word, lower case
+    SYM = auto()         # the value is the symbol
+    EOF = auto()
+
+
+KEYWORDS = frozenset("""
+and array begin case const div do downto else end for forward function if in
+mod nil not of or packed procedure program record repeat set shl shr string
+then to type until uses var while with xor
+""".split())
+
+# Longest first, so that maximal munch is a plain scan of this list.
+SYMBOLS = (":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
+           "(", ")", "[", "]", ",", ";", ":", ".", "^", "@")
+
+
+@dataclass(frozen=True, slots=True)
+class Token:
+    kind: K
+    value: str | int
+    text: str
+    pos: Pos
+
+    def is_(self, kind: K, value: str | int | None = None) -> bool:
+        return self.kind is kind and (value is None or self.value == value)
+
+    def __str__(self) -> str:
+        return "end of file" if self.kind is K.EOF else repr(self.text)
+
+
+class Lexer:
+    def __init__(self, text: str) -> None:
+        self.s = text
+        self.i = 0
+        self.line = 1
+        self.col = 1
+
+    def pos(self) -> Pos:
+        return Pos(self.line, self.col)
+
+    def peek(self, k: int = 0) -> str:
+        j = self.i + k
+        return self.s[j] if j < len(self.s) else ""
+
+    def advance(self, n: int = 1) -> str:
+        out = self.s[self.i:self.i + n]
+        for ch in out:
+            if ch == "\n":
+                self.line += 1
+                self.col = 1
+            else:
+                self.col += 1
+        self.i += n
+        return out
+
+    def fail(self, pos: Pos, msg: str) -> CompileError:
+        return CompileError([(pos, msg)])
+
+    def tokens(self) -> list[Token]:
+        out: list[Token] = []
+        while True:
+            t = self.next()
+            out.append(t)
+            if t.kind is K.EOF:
+                return out
+
+    def next(self) -> Token:
+        while True:
+            self.skip_space()
+            p = self.pos()
+            c = self.peek()
+            if c == "{" or (c == "(" and self.peek(1) == "*"):
+                d = self.comment()
+                if d is not None:
+                    return Token(K.DIRECTIVE, d, "{$" + d + "}", p)
+                continue
+            break
+        start = self.i
+        if c == "":
+            return Token(K.EOF, "", "", p)
+        if c.isalpha() or c == "_":
+            while self.peek().isalnum() or self.peek() == "_":
+                self.advance()
+            text = self.s[start:self.i]
+            low = text.lower()
+            return Token(K.KEYWORD if low in KEYWORDS else K.IDENT, low, text, p)
+        if c.isdigit():
+            while self.peek().isdigit():
+                self.advance()
+            # "1..10" must not swallow the first dot
+            return Token(K.INT, int(self.s[start:self.i]), self.s[start:self.i], p)
+        if c == "$":
+            self.advance()
+            h = self.i
+            while self.peek() and self.peek() in "0123456789abcdefABCDEF":
+                self.advance()
+            if h == self.i:
+                raise self.fail(p, "hexadecimal digits expected after '$'")
+            return Token(K.INT, int(self.s[h:self.i], 16), self.s[start:self.i], p)
+        if c == "'" or c == "#":
+            return Token(K.STRING, self.string(p), self.s[start:self.i], p)
+        for sym in SYMBOLS:
+            if self.s.startswith(sym, self.i):
+                self.advance(len(sym))
+                return Token(K.SYM, sym, sym, p)
+        raise self.fail(p, f"unexpected character {c!r}")
+
+    def skip_space(self) -> None:
+        while self.peek() and self.peek() in " \t\r\n\f":
+            self.advance()
+
+    def comment(self) -> str | None:
+        """Skip a comment; return the directive text if it was one."""
+        p = self.pos()
+        if self.peek() == "{":
+            self.advance()
+            close = "}"
+        else:
+            self.advance(2)
+            close = "*)"
+        body = self.i
+        while not self.s.startswith(close, self.i):
+            if self.i >= len(self.s):
+                raise self.fail(p, "unterminated comment")
+            self.advance()
+        text = self.s[body:self.i]
+        self.advance(len(close))
+        if text.startswith("$"):
+            return text[1:].strip()
+        return None
+
+    def string(self, p: Pos) -> str:
+        """'it''s' and #13#10 pieces written next to each other make one string."""
+        out: list[str] = []
+        while True:
+            if self.peek() == "'":
+                self.advance()
+                while True:
+                    ch = self.peek()
+                    if ch == "" or ch == "\n":
+                        raise self.fail(p, "unterminated string")
+                    self.advance()
+                    if ch == "'":
+                        if self.peek() == "'":
+                            self.advance()
+                            out.append("'")
+                            continue
+                        break
+                    out.append(ch)
+            elif self.peek() == "#":
+                self.advance()
+                d = self.i
+                if self.peek() == "$":
+                    self.advance()
+                    while self.peek() and self.peek() in "0123456789abcdefABCDEF":
+                        self.advance()
+                    code = int(self.s[d + 1:self.i] or "x", 16)
+                else:
+                    while self.peek().isdigit():
+                        self.advance()
+                    if d == self.i:
+                        raise self.fail(p, "character code expected after '#'")
+                    code = int(self.s[d:self.i])
+                if code > 255:
+                    raise self.fail(p, f"character code {code} is out of range")
+                out.append(chr(code))
+            else:
+                return "".join(out)
+
+
+def lex(text: str) -> list[Token]:
+    return Lexer(text).tokens()

@@ -1,0 +1,1012 @@
+"""Semantic analysis: scopes, types, constants, and escape analysis.
+
+The result is a set of side tables keyed by AST nodes (``Info``). The AST is
+not changed. Errors are collected, not raised one at a time: an expression
+with an error gets ``ErrorT``, which is compatible with everything, so that
+one mistake does not cascade into a page of messages.
+
+Escape analysis (Appel 6.2, FindEscape) is done on the fly: a variable
+escapes, and must live in memory, if it is used from a routine other than
+the one that declares it, if its address is taken (``@x`` or passing it to
+a ``var`` parameter), or if it is an aggregate. Everything else lives in a
+temp and is subject to SSA and register allocation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from . import ast as A
+from . import types as T
+from .source import CompileError, Pos
+from .types import PType
+
+# ------------------------------------------------------------------- symbols
+
+
+@dataclass(eq=False, slots=True)
+class VarSym:
+    name: str
+    type: PType
+    level: int
+    kind: str                     # "local", "param", "result", "typedconst"
+    mode: str = "val"             # for params: "val", "var", "const"
+    escapes: bool = False
+    init: A.Init | None = None    # for typed constants
+    owner: RoutineSym | None = None
+
+    @property
+    def is_ref(self) -> bool:
+        """Holds the address of the value rather than the value."""
+        return self.kind == "param" and (self.mode == "var" or (
+            self.mode == "const" and not T.is_scalar(self.type)))
+
+
+@dataclass(eq=False, slots=True)
+class RoutineSym:
+    name: str
+    label: str
+    level: int
+    parent: RoutineSym | None
+    params: list[VarSym] = field(default_factory=list)
+    result: PType | None = None
+    result_var: VarSym | None = None
+    locals: list[VarSym] = field(default_factory=list)
+    nested: list[RoutineSym] = field(default_factory=list)
+    decl: A.Routine | None = None
+    body: A.Compound | None = None
+    defined: bool = False
+    pos: Pos = field(default_factory=lambda: Pos(0, 0))
+
+    @property
+    def has_link(self) -> bool:
+        return self.level >= 2
+
+    @property
+    def returns_string(self) -> bool:
+        return isinstance(self.result, T.StringT)
+
+
+@dataclass(eq=False, slots=True)
+class ConstSym:
+    name: str
+    type: PType
+    value: int | str | A.SetCons      # a set constant is kept as its constructor
+
+
+@dataclass(eq=False, slots=True)
+class TypeSym:
+    name: str
+    type: PType
+
+
+@dataclass(eq=False, slots=True)
+class BuiltinSym:
+    name: str
+
+
+@dataclass(eq=False, slots=True)
+class WithField:
+    """A field name made visible by ``with``: the record's address is in a temp."""
+    with_stmt: A.With
+    index: int                    # which of the with's records
+    offset: int
+    type: PType
+
+
+type Symbol = VarSym | RoutineSym | ConstSym | TypeSym | BuiltinSym | WithField
+
+BUILTINS = """write writeln read readln inc dec ord chr succ pred low high length
+copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit""".split()
+
+
+@dataclass(slots=True)
+class Info:
+    """Everything the analysis learned, keyed by AST node."""
+    types: dict[A.Expr, PType] = field(default_factory=dict)
+    refs: dict[A.Name, Symbol] = field(default_factory=dict)
+    consts: dict[A.Expr, int | str] = field(default_factory=dict)
+    calls: dict[A.Expr, RoutineSym | BuiltinSym] = field(default_factory=dict)
+    set_ctx: dict[A.SetCons, T.SetT] = field(default_factory=dict)
+    with_types: dict[A.With, list[T.RecordT]] = field(default_factory=dict)
+    for_vars: dict[A.For, VarSym] = field(default_factory=dict)
+    routines: list[RoutineSym] = field(default_factory=list)
+    main: RoutineSym | None = None
+    globals: list[VarSym] = field(default_factory=list)   # in .bss or .data
+
+
+class Scope:
+    def __init__(self, parent: Scope | None, routine: RoutineSym | None) -> None:
+        self.parent = parent
+        self.routine = routine
+        self.names: dict[str, Symbol] = {}
+
+    def lookup(self, name: str) -> Symbol | None:
+        s: Scope | None = self
+        while s is not None:
+            if name in s.names:
+                return s.names[name]
+            s = s.parent
+        return None
+
+
+def ordinal_value(v: int | str) -> int:
+    return ord(v) if isinstance(v, str) else v
+
+
+class Checker:
+    def __init__(self) -> None:
+        self.info = Info()
+        self.errors: list[tuple[Pos, str]] = []
+        self.routine: RoutineSym | None = None
+        self.loops = 0
+        self.labels: set[str] = set()
+        top = Scope(None, None)
+        for name, t in [("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE),
+                        ("char", T.CHAR), ("boolean", T.BOOLEAN)]:
+            top.names[name] = TypeSym(name, t)
+        top.names["false"] = ConstSym("false", T.BOOLEAN, 0)
+        top.names["true"] = ConstSym("true", T.BOOLEAN, 1)
+        top.names["maxint"] = ConstSym("maxint", T.INTEGER, T.INT_MAX)
+        top.names["maxlongint"] = ConstSym("maxlongint", T.INTEGER, T.INT_MAX)
+        for b in BUILTINS:
+            top.names[b] = BuiltinSym(b)
+        self.scope = top
+
+    def err(self, pos: Pos, msg: str) -> PType:
+        self.errors.append((pos, msg))
+        return T.ERROR
+
+    # ------------------------------------------------------------- program
+
+    def program(self, prog: A.Program) -> Info:
+        main = RoutineSym("main", "sable_main", 0, None, pos=prog.pos)
+        self.info.main = main
+        self.info.routines.append(main)
+        self.routine = main
+        self.scope = Scope(self.scope, main)
+        self.block(prog.block, main)
+        main.body = prog.block.body
+        for r in self.info.routines:
+            if not r.defined and r is not main:
+                self.err(r.pos, f"forward routine '{r.name}' is never defined")
+        if self.errors:
+            raise CompileError(sorted(self.errors, key=lambda e: (e[0].line, e[0].col)))
+        return self.info
+
+    def block(self, b: A.Block, r: RoutineSym) -> None:
+        pending: list[tuple[T.PointerT, str, Pos]] = []
+        for d in b.decls:
+            match d:
+                case A.ConstDecl():
+                    self.const_decl(d, r)
+                case A.TypeDecl():
+                    t = self.type_expr(d.type, d.name.text, pending)
+                    self.declare(d.name, TypeSym(d.name.id, t))
+                case A.VarDecl():
+                    t = self.type_expr(d.type, "", pending)
+                    for n in d.names:
+                        v = VarSym(n.id, t, r.level, "local", owner=r,
+                                   escapes=not T.is_scalar(t))
+                        self.declare(n, v)
+                        r.locals.append(v)
+                case A.Routine():
+                    self.resolve_pointers(pending)
+                    self.routine_decl(d, r)
+        self.resolve_pointers(pending)
+        self.routine = r
+        self.compound(b.body)
+
+    def resolve_pointers(self, pending: list[tuple[T.PointerT, str, Pos]]) -> None:
+        for p, name, pos in pending:
+            sym = self.scope.lookup(name)
+            if isinstance(sym, TypeSym):
+                p.target = sym.type
+            else:
+                self.err(pos, f"type '{name}' in '^{name}' is not declared")
+                p.target = T.ERROR
+        pending.clear()
+
+    def declare(self, name: A.Name, sym: Symbol) -> None:
+        if name.id in self.scope.names and not (
+                isinstance(sym, RoutineSym) and isinstance(self.scope.names[name.id], RoutineSym)):
+            self.err(name.pos, f"'{name.text}' is already declared in this scope")
+        self.scope.names[name.id] = sym
+
+    def const_decl(self, d: A.ConstDecl, r: RoutineSym) -> None:
+        if d.type is None:
+            assert not isinstance(d.value, A.InitList)
+            t = self.expr(d.value)
+            if isinstance(d.value, A.SetCons) and isinstance(t, T.SetT):
+                if not all(x in self.info.consts and (y is None or y in self.info.consts)
+                           for x, y in d.value.elems):
+                    self.err(d.value.pos, "constant expression expected")
+                self.declare(d.name, ConstSym(d.name.id, t, d.value))
+                return
+            v = self.info.consts.get(d.value)
+            if v is None:
+                self.err(d.value.pos, "constant expression expected")
+                v = 0
+            self.declare(d.name, ConstSym(d.name.id, t, v))
+            return
+        t = self.type_expr(d.type, "", [])
+        self.check_init(d.value, t)
+        v = VarSym(d.name.id, t, 0, "typedconst", escapes=True, init=d.value, owner=r)
+        self.declare(d.name, v)
+        self.info.globals.append(v)
+
+    def check_init(self, init: A.Init, t: PType) -> None:
+        if isinstance(init, A.InitList):
+            if not isinstance(t, T.ArrayT):
+                self.err(init.pos, "a parenthesised list initialises only an array")
+                return
+            lo, hi = T.bounds(t.index)
+            if len(init.items) != hi - lo + 1:
+                self.err(init.pos, f"{hi - lo + 1} values expected, {len(init.items)} given")
+            for it in init.items:
+                self.check_init(it, t.elem)
+            return
+        et = self.expr(init)
+        if init not in self.info.consts:
+            self.err(init.pos, "constant expression expected")
+        elif not T.assignable(t, et):
+            self.err(init.pos, f"cannot initialise {T.show(t)} with {T.show(et)}")
+
+    def routine_decl(self, d: A.Routine, parent: RoutineSym) -> None:
+        prev = self.scope.names.get(d.name.id)
+        if isinstance(prev, RoutineSym) and not prev.defined and prev.level == parent.level + 1:
+            r = prev                  # the body of a forward declaration
+        else:
+            label = "P." + d.name.text if parent.level == 0 else f"{parent.label}.{d.name.text}"
+            r = RoutineSym(d.name.id, label,
+                           parent.level + 1, parent, decl=d, pos=d.pos)
+            self.declare(d.name, r)
+            parent.nested.append(r)
+            self.info.routines.append(r)
+            for g in d.params:
+                t = self.type_expr(g.type, "", [])
+                for n in g.names:
+                    v = VarSym(n.id, t, r.level, "param", g.mode, owner=r)
+                    v.escapes = not v.is_ref and not T.is_scalar(t)   # copied into the frame
+                    r.params.append(v)
+            if d.result is not None:
+                rt = self.type_expr(d.result, "", [])
+                if not (T.is_scalar(rt) or isinstance(rt, T.StringT)):
+                    self.err(d.result.pos, "a function returns a scalar, a pointer or a string")
+                r.result = rt
+                r.result_var = VarSym(d.name.id, rt, r.level, "result", owner=r,
+                                      escapes=isinstance(rt, T.StringT))
+            if len(r.params) + (1 if r.returns_string else 0) > 8:
+                self.err(d.pos, "at most 8 parameters (Sable passes them all in a0..a7)")
+        if d.body is None:
+            return
+        if r.defined:
+            self.err(d.pos, f"'{d.name.text}' is already defined")
+            return
+        r.defined = True
+        r.decl = d
+        outer_scope, outer_routine = self.scope, self.routine
+        self.scope = Scope(self.scope, r)
+        self.routine = r
+        for v in r.params:
+            self.scope.names[v.name] = v
+        self.block(d.body, r)
+        r.body = d.body.body
+        self.scope, self.routine = outer_scope, outer_routine
+
+    # ---------------------------------------------------------------- types
+
+    def type_expr(self, te: A.TypeExpr, name: str, pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
+        match te:
+            case A.TName(name=n):
+                sym = self.scope.lookup(n)
+                if isinstance(sym, TypeSym):
+                    return sym.type
+                return self.err(te.pos, f"'{n}' is not a type")
+            case A.TString(length=None):
+                return T.STRING
+            case A.TString(length=e):
+                assert e is not None
+                self.expr(e)
+                n = self.info.consts.get(e)
+                if not isinstance(n, int) or not 1 <= n <= 255:
+                    return self.err(te.pos, "string length must be a constant in 1..255")
+                return T.StringT(n)
+            case A.TEnum(names=names):
+                et = T.EnumT(name, [n.text for n in names])
+                for k, n in enumerate(names):
+                    self.declare(n, ConstSym(n.id, et, k))
+                return et
+            case A.TSubrange(lo=lo, hi=hi):
+                lt, ht = self.expr(lo), self.expr(hi)
+                lv, hv = self.info.consts.get(lo), self.info.consts.get(hi)
+                if lv is None or hv is None:
+                    return self.err(te.pos, "subrange bounds must be constants")
+                if not T.same_ordinal_family(lt, ht):
+                    return self.err(te.pos, "subrange bounds have different types")
+                a, b = ordinal_value(lv), ordinal_value(hv)
+                if a > b:
+                    return self.err(te.pos, "empty subrange")
+                return T.SubrangeT(T.base_of(lt), a, b, name)
+            case A.TArray(index=ix, elem=el):
+                it = self.type_expr(ix, "", pending)
+                et = self.type_expr(el, "", pending)
+                if isinstance(it, T.ErrorT) or isinstance(et, T.ErrorT):
+                    return T.ERROR
+                if not T.is_ordinal(it) or isinstance(it, T.IntT):
+                    return self.err(ix.pos, "array index must be a bounded ordinal type")
+                lo, hi = T.bounds(it)
+                if (hi - lo + 1) * T.size_of(et) > 1 << 26:
+                    return self.err(te.pos, "array is too large")
+                return T.ArrayT(it, et, name)
+            case A.TRecord(fields=groups):
+                rec = T.RecordT(name=name)
+                off = 0
+                for names, fte in groups:
+                    ft = self.type_expr(fte, "", pending)
+                    if isinstance(ft, T.ErrorT):
+                        continue
+                    a = T.align_of(ft)
+                    for n in names:
+                        off = (off + a - 1) // a * a
+                        if n.id in rec.fields:
+                            self.err(n.pos, f"duplicate field '{n.text}'")
+                        rec.fields[n.id] = (off, ft)
+                        off += T.size_of(ft)
+                a = T.align_of(rec)
+                rec.size = max(1, (off + a - 1) // a * a)
+                return rec
+            case A.TSet(base=b):
+                bt = self.type_expr(b, "", pending)
+                if isinstance(bt, T.ErrorT):
+                    return bt
+                if not T.is_ordinal(bt):
+                    return self.err(te.pos, "set base must be an ordinal type")
+                lo, hi = T.bounds(bt)
+                if lo < 0 or hi > 255:
+                    return self.err(te.pos, "set elements must have ordinal values in 0..255")
+                return T.SetT(bt, name)
+            case A.TPointer(target=tn):
+                sym = self.scope.lookup(tn)
+                if isinstance(sym, TypeSym):
+                    return T.PointerT(sym.type, name)
+                p = T.PointerT(None, name)
+                pending.append((p, tn, te.pos))
+                return p
+        return self.err(te.pos, "bad type")
+
+    # ------------------------------------------------------------- statements
+
+    def compound(self, c: A.Compound) -> None:
+        for s in c.stmts:
+            self.stmt(s)
+
+    def stmt(self, s: A.Stmt) -> None:
+        match s:
+            case A.Assign(target=tgt, value=val):
+                tt = self.lvalue(tgt, s)
+                vt = self.expr(val, tt)
+                if not T.assignable(tt, vt):
+                    self.err(s.pos, f"cannot assign {T.show(vt)} to {T.show(tt)}")
+            case A.CallStmt(call=c):
+                t = self.expr(c, stmt=True)
+                if c in self.info.calls and isinstance(self.info.calls[c], RoutineSym):
+                    pass
+                elif c not in self.info.calls:
+                    self.err(s.pos, "a statement must be an assignment or a procedure call")
+                _ = t
+            case A.Compound():
+                self.compound(s)
+            case A.If(cond=c, then=th, else_=el):
+                self.condition(c)
+                self.stmt(th)
+                if el is not None:
+                    self.stmt(el)
+            case A.While(cond=c, body=b):
+                self.condition(c)
+                self.loops += 1
+                self.stmt(b)
+                self.loops -= 1
+            case A.Repeat(body=b, cond=c):
+                self.loops += 1
+                for x in b:
+                    self.stmt(x)
+                self.loops -= 1
+                self.condition(c)
+            case A.For(var=v, lo=lo, hi=hi, body=b):
+                sym = self.scope.lookup(v.id)
+                self.info.refs[v] = sym if sym is not None else ConstSym("?", T.ERROR, 0)
+                vt: PType = T.ERROR
+                if not isinstance(sym, VarSym) or sym.kind == "typedconst" or sym.is_ref:
+                    self.err(v.pos, "the control variable must be a simple variable")
+                elif not T.is_ordinal(sym.type):
+                    self.err(v.pos, "the control variable must be of an ordinal type")
+                else:
+                    vt = sym.type
+                    self.info.for_vars[s] = sym
+                    self.touch(sym, v.pos)
+                for e in (lo, hi):
+                    et = self.expr(e, vt)
+                    if not T.assignable(vt, et):
+                        self.err(e.pos, f"bound of type {T.show(et)} for a {T.show(vt)} variable")
+                self.loops += 1
+                self.stmt(b)
+                self.loops -= 1
+            case A.Case(expr=e, arms=arms, else_=el):
+                et = self.expr(e)
+                if not T.is_ordinal(et) and not isinstance(et, T.ErrorT):
+                    self.err(e.pos, "case selector must be ordinal")
+                seen: list[tuple[int, int]] = []
+                for arm in arms:
+                    for lo, hi in arm.labels:
+                        a = self.case_label(lo, et)
+                        b = self.case_label(hi, et) if hi is not None else a
+                        for (c, d) in seen:
+                            if a <= d and c <= b:
+                                self.err(lo.pos, "duplicate case label")
+                        seen.append((a, b))
+                    self.stmt(arm.body)
+                if el is not None:
+                    for x in el:
+                        self.stmt(x)
+            case A.With(records=recs, body=b):
+                outer = self.scope
+                self.scope = Scope(self.scope, self.routine)
+                rts: list[T.RecordT] = []
+                for k, r in enumerate(recs):
+                    rt = self.expr(r)
+                    if not isinstance(rt, T.RecordT):
+                        if not isinstance(rt, T.ErrorT):
+                            self.err(r.pos, "with needs a record")
+                        rts.append(T.RecordT())
+                        continue
+                    self.address_taken(r)
+                    rts.append(rt)
+                    for fname, (off, ft) in rt.fields.items():
+                        self.scope.names[fname] = WithField(s, k, off, ft)
+                self.info.with_types[s] = rts
+                self.stmt(b)
+                self.scope = outer
+            case A.Empty():
+                pass
+
+    def case_label(self, e: A.Expr, sel: PType) -> int:
+        t = self.expr(e)
+        v = self.info.consts.get(e)
+        if v is None:
+            self.err(e.pos, "case label must be a constant")
+            return 0
+        if not T.same_ordinal_family(t, sel) and not isinstance(sel, T.ErrorT):
+            self.err(e.pos, f"case label of type {T.show(t)} for a {T.show(sel)} selector")
+        return ordinal_value(v)
+
+    def condition(self, e: A.Expr) -> None:
+        t = self.expr(e)
+        if not isinstance(T.base_of(t), (T.BoolT, T.ErrorT)):
+            self.err(e.pos, f"Boolean expected, {T.show(t)} found")
+
+    def lvalue(self, e: A.Expr, s: A.Stmt | None = None) -> PType:
+        if isinstance(e, A.Name):
+            sym = self.scope.lookup(e.id)
+            # Assigning to a function's own name sets its result, also from inside nested routines.
+            if isinstance(sym, RoutineSym) and sym.result_var is not None and self.inside(sym):
+                self.info.refs[e] = sym.result_var
+                self.touch(sym.result_var, e.pos)
+                self.info.types[e] = sym.result_var.type
+                return sym.result_var.type
+            if isinstance(sym, ConstSym) or isinstance(sym, RoutineSym):
+                return self.err(e.pos, f"cannot assign to '{e.text}'")
+        t = self.expr(e)
+        if not self.is_designator(e):
+            return self.err(e.pos, "cannot assign to this expression")
+        return t
+
+    def inside(self, r: RoutineSym) -> bool:
+        x = self.routine
+        while x is not None:
+            if x is r:
+                return True
+            x = x.parent
+        return False
+
+    def is_designator(self, e: A.Expr) -> bool:
+        match e:
+            case A.Name():
+                return isinstance(self.info.refs.get(e), (VarSym, WithField))
+            case A.Field(base=b) | A.Index(base=b):
+                return isinstance(self.info.types.get(b), T.StringT) or self.is_designator(b) or isinstance(b, (A.Deref, A.Call))
+            case A.Deref():
+                return True
+        return False
+
+    def touch(self, v: VarSym, pos: Pos) -> None:
+        """A use of a variable: if from another routine, it escapes."""
+        if self.routine is not None and v.owner is not None and v.owner is not self.routine \
+                and v.kind != "typedconst":
+            v.escapes = True
+
+    def address_taken(self, e: A.Expr) -> None:
+        """The address of the designator's root variable is needed."""
+        while True:
+            match e:
+                case A.Name():
+                    sym = self.info.refs.get(e)
+                    if isinstance(sym, VarSym) and not sym.is_ref:
+                        sym.escapes = True
+                    return
+                case A.Field(base=b) | A.Index(base=b):
+                    if isinstance(self.info.types.get(b), (T.PointerT,)):
+                        return
+                    e = b
+                case _:
+                    return
+
+    # ------------------------------------------------------------ expressions
+
+    def expr(self, e: A.Expr, want: PType | None = None, stmt: bool = False) -> PType:
+        t = self.expr_(e, want, stmt)
+        self.info.types[e] = t
+        return t
+
+    def const(self, e: A.Expr, v: int | str) -> None:
+        self.info.consts[e] = v
+
+    def expr_(self, e: A.Expr, want: PType | None, stmt: bool) -> PType:
+        match e:
+            case A.IntLit(value=v):
+                if v > T.INT_MAX:
+                    return self.err(e.pos, "integer constant out of range")
+                self.const(e, v)
+                return T.INTEGER
+            case A.StrLit(value=s):
+                self.const(e, s)
+                if len(s) == 1:
+                    return T.CHAR
+                return T.StringT(max(len(s), 1))
+            case A.NilLit():
+                return T.NIL
+            case A.Name():
+                return self.name(e, stmt)
+            case A.Field(base=b, name=f):
+                bt = self.expr(b)
+                if isinstance(bt, T.ErrorT):
+                    return bt
+                if not isinstance(bt, T.RecordT):
+                    return self.err(e.pos, f"'{T.show(bt)}' has no fields")
+                if f not in bt.fields:
+                    return self.err(e.pos, f"no field '{f}'")
+                return bt.fields[f][1]
+            case A.Index(base=b, index=ix):
+                bt = self.expr(b)
+                it = self.expr(ix)
+                if isinstance(bt, T.ErrorT):
+                    return bt
+                if isinstance(bt, T.StringT):
+                    if not isinstance(T.base_of(it), (T.IntT, T.ErrorT)):
+                        self.err(ix.pos, "string index must be an integer")
+                    return T.CHAR
+                if not isinstance(bt, T.ArrayT):
+                    return self.err(e.pos, f"'{T.show(bt)}' cannot be indexed")
+                if not T.assignable(bt.index, it):
+                    self.err(ix.pos, f"index of type {T.show(it)} for {T.show(bt.index)}")
+                v = self.info.consts.get(ix)
+                if v is not None:
+                    lo, hi = T.bounds(bt.index)
+                    if not lo <= ordinal_value(v) <= hi:
+                        self.err(ix.pos, "constant index out of range")
+                return bt.elem
+            case A.Deref(base=b):
+                bt = self.expr(b)
+                if isinstance(bt, T.ErrorT):
+                    return bt
+                if not isinstance(bt, T.PointerT) or bt.target is None:
+                    return self.err(e.pos, f"'{T.show(bt)}' is not a pointer")
+                return bt.target
+            case A.Call():
+                return self.call(e, stmt)
+            case A.Unary(op=op, operand=x):
+                xt = self.expr(x, want)
+                xv = self.info.consts.get(x)
+                if isinstance(xt, T.ErrorT):
+                    return xt
+                if op == "not":
+                    if isinstance(T.base_of(xt), T.BoolT):
+                        if xv is not None:
+                            self.const(e, 1 - ordinal_value(xv))
+                        return T.BOOLEAN
+                    if isinstance(T.base_of(xt), T.IntT):
+                        if isinstance(xv, int):
+                            self.const(e, ~xv)
+                        return T.INTEGER
+                    return self.err(e.pos, f"'not' on {T.show(xt)}")
+                if not isinstance(T.base_of(xt), T.IntT):
+                    return self.err(e.pos, f"'{op}' on {T.show(xt)}")
+                if isinstance(xv, int):
+                    self.const(e, wrap(-xv if op == "-" else xv))
+                return T.INTEGER
+            case A.Binary():
+                return self.binary(e, want)
+            case A.SetCons(elems=elems):
+                base: PType | None = None
+                allconst = True
+                for lo, hi in elems:
+                    for x in (lo, hi):
+                        if x is None:
+                            continue
+                        xt = self.expr(x)
+                        if not T.is_ordinal(xt) and not isinstance(xt, T.ErrorT):
+                            self.err(x.pos, "set elements must be ordinal")
+                        elif base is None or isinstance(base, T.ErrorT):
+                            base = T.base_of(xt)
+                        elif not T.same_ordinal_family(base, xt):
+                            self.err(x.pos, "set elements of different types")
+                        if x not in self.info.consts:
+                            allconst = False
+                _ = allconst
+                if isinstance(want, T.SetT):
+                    st = want
+                else:
+                    st = T.SetT(T.SubrangeT(base, 0, 255) if base is not None and not isinstance(base, (T.ErrorT, T.EnumT, T.BoolT)) else (base or T.ERROR))
+                self.info.set_ctx[e] = st
+                return st
+            case A.AddrOf(operand=x):
+                xt = self.expr(x)
+                if not self.is_designator(x):
+                    return self.err(e.pos, "'@' needs a variable")
+                self.address_taken(x)
+                return T.PointerT(xt)
+        return self.err(e.pos, "bad expression")
+
+    def binary(self, e: A.Binary, want: PType | None) -> PType:
+        op = e.op
+        lt = self.expr(e.left, want if op in ("+", "-", "*") else None)
+        if op == "in":
+            rt = self.expr(e.right)
+        else:
+            rt = self.expr(e.right, lt if isinstance(lt, T.SetT) else None)
+            if isinstance(rt, T.SetT) and isinstance(e.left, A.SetCons):
+                lt = self.expr(e.left, rt)
+        lv, rv = self.info.consts.get(e.left), self.info.consts.get(e.right)
+        if isinstance(lt, T.ErrorT) or isinstance(rt, T.ErrorT):
+            return T.ERROR
+        lb, rb = T.base_of(lt), T.base_of(rt)
+        if op == "in":
+            if not isinstance(rt, T.SetT):
+                return self.err(e.pos, "'in' needs a set on the right")
+            if not T.same_ordinal_family(lt, rt.base) and not isinstance(rt.base, T.ErrorT):
+                return self.err(e.pos, f"{T.show(lt)} is not an element type of {T.show(rt)}")
+            return T.BOOLEAN
+        if op in ("=", "<>", "<", "<=", ">", ">="):
+            if T.is_ordinal(lt) and T.is_ordinal(rt):
+                if not T.same_ordinal_family(lt, rt):
+                    return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
+                if lv is not None and rv is not None:
+                    a, b = ordinal_value(lv), ordinal_value(rv)
+                    self.const(e, int({"=": a == b, "<>": a != b, "<": a < b, "<=": a <= b,
+                                       ">": a > b, ">=": a >= b}[op]))
+                return T.BOOLEAN
+            if is_stringish(lt) and is_stringish(rt):
+                return T.BOOLEAN
+            if isinstance(lt, (T.PointerT, T.NilT)) and isinstance(rt, (T.PointerT, T.NilT)) and op in ("=", "<>"):
+                return T.BOOLEAN
+            if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("=", "<>", "<=", ">="):
+                return T.BOOLEAN
+            return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
+        if op in ("and", "or", "xor") and isinstance(lb, T.BoolT) and isinstance(rb, T.BoolT):
+            if lv is not None and rv is not None:
+                a, b = ordinal_value(lv), ordinal_value(rv)
+                self.const(e, {"and": a & b, "or": a | b, "xor": a ^ b}[op])
+            return T.BOOLEAN
+        if op == "+" and is_stringish(lt) and is_stringish(rt) and (
+                isinstance(lt, T.StringT) or isinstance(rt, T.StringT)
+                or isinstance(e.left, A.StrLit) or isinstance(e.right, A.StrLit)):
+            if isinstance(lv, str) and isinstance(rv, str):
+                self.const(e, lv + rv)
+            return T.STRING
+        if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
+            return lt
+        if isinstance(lb, T.IntT) and isinstance(rb, T.IntT) and op in (
+                "+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"):
+            if isinstance(lv, int) and isinstance(rv, int):
+                v = fold(op, lv, rv)
+                if v is None:
+                    return self.err(e.pos, "division by zero in a constant expression")
+                self.const(e, v)
+            return T.INTEGER
+        return self.err(e.pos, f"operator '{op}' on {T.show(lt)} and {T.show(rt)}")
+
+    def name(self, e: A.Name, stmt: bool) -> PType:
+        sym = self.scope.lookup(e.id)
+        if sym is None:
+            return self.err(e.pos, f"'{e.text}' is not declared")
+        self.info.refs[e] = sym
+        match sym:
+            case VarSym():
+                self.touch(sym, e.pos)
+                return sym.type
+            case ConstSym(value=v, type=t):
+                if not isinstance(v, A.SetCons):
+                    self.const(e, v)
+                return t
+            case WithField(type=t):
+                return t
+            case TypeSym():
+                return self.err(e.pos, f"type '{e.text}' used as a value")
+            case RoutineSym():
+                self.info.calls[e] = sym
+                return self.check_args(e, sym, (), stmt)
+            case BuiltinSym():
+                self.info.calls[e] = sym
+                return self.builtin(e, sym.name, (), stmt)
+        return T.ERROR
+
+    def call(self, e: A.Call, stmt: bool) -> PType:
+        if not isinstance(e.fn, A.Name):
+            return self.err(e.pos, "only a routine can be called")
+        sym = self.scope.lookup(e.fn.id)
+        if sym is None:
+            return self.err(e.pos, f"'{e.fn.text}' is not declared")
+        self.info.refs[e.fn] = sym
+        if isinstance(sym, RoutineSym):
+            self.info.calls[e] = sym
+            return self.check_args(e, sym, e.args, stmt)
+        if isinstance(sym, BuiltinSym):
+            self.info.calls[e] = sym
+            return self.builtin(e, sym.name, e.args, stmt)
+        if isinstance(sym, TypeSym) and len(e.args) == 1:
+            # A type cast between ordinal types, e.g. Char(65) or Color(2).
+            at = self.expr(e.args[0].expr)
+            if T.is_ordinal(sym.type) and (T.is_ordinal(at) or isinstance(at, T.ErrorT)):
+                v = self.info.consts.get(e.args[0].expr)
+                if v is not None:
+                    self.const(e, ordinal_value(v))
+                self.info.calls[e] = BuiltinSym("cast")
+                return sym.type
+        return self.err(e.pos, f"'{e.fn.text}' is not a routine")
+
+    def check_args(self, e: A.Expr, r: RoutineSym, args: tuple[A.Arg, ...], stmt: bool) -> PType:
+        if r.result is None and not stmt:
+            return self.err(e.pos, f"procedure '{r.name}' used as a value")
+        if len(args) != len(r.params):
+            self.err(e.pos, f"'{r.name}' takes {len(r.params)} arguments, {len(args)} given")
+        for a, p in zip(args, r.params):
+            if a.width is not None:
+                self.err(a.pos, "a width is allowed only in Write")
+            at = self.expr(a.expr, p.type)
+            if p.mode == "var":
+                if not self.is_designator(a.expr):
+                    self.err(a.pos, "a var argument must be a variable")
+                elif not same_for_var(p.type, at):
+                    self.err(a.pos, f"var argument of type {T.show(at)} for {T.show(p.type)}")
+                self.address_taken(a.expr)
+            elif not T.assignable(p.type, at):
+                self.err(a.pos, f"argument of type {T.show(at)} for {T.show(p.type)}")
+            elif p.mode == "const" and not T.is_scalar(p.type) and self.is_designator(a.expr):
+                self.address_taken(a.expr)
+        return r.result if r.result is not None else T.ERROR
+
+    def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...], stmt: bool) -> PType:
+        def arity(lo: int, hi: int) -> bool:
+            if not lo <= len(args) <= hi:
+                self.err(e.pos, f"{name} takes {lo}..{hi} arguments" if lo != hi else f"{name} takes {lo} argument(s)")
+                return False
+            return True
+
+        def no_width() -> None:
+            for a in args:
+                if a.width is not None:
+                    self.err(a.pos, "a width is allowed only in Write")
+
+        procs = ("write", "writeln", "read", "readln", "inc", "dec", "str", "halt",
+                 "new", "dispose", "break", "continue", "exit")
+        if name in procs and not stmt:
+            return self.err(e.pos, f"'{name}' is a procedure")
+        if name not in procs and stmt:
+            self.err(e.pos, f"'{name}' is a function; its value is unused")
+        if name in ("write", "writeln"):
+            for a in args:
+                t = self.expr(a.expr)
+                if not (T.is_ordinal(t) and not isinstance(T.base_of(t), T.EnumT)) and not is_stringish(t) \
+                        and not isinstance(t, T.ErrorT):
+                    self.err(a.pos, f"cannot write a {T.show(t)}")
+                if a.width is not None:
+                    wt = self.expr(a.width)
+                    if not isinstance(T.base_of(wt), (T.IntT, T.ErrorT)):
+                        self.err(a.width.pos, "width must be an integer")
+            return T.ERROR
+        no_width()
+        if name in ("read", "readln"):
+            for a in args:
+                t = self.expr(a.expr)
+                if not self.is_designator(a.expr):
+                    self.err(a.pos, "Read needs variables")
+                elif not isinstance(T.base_of(t), (T.IntT, T.CharT, T.ErrorT)) and not isinstance(t, T.StringT):
+                    self.err(a.pos, f"cannot read a {T.show(t)}")
+                self.address_taken(a.expr)
+            return T.ERROR
+        if name in ("break", "continue"):
+            arity(0, 0)
+            if self.loops == 0:
+                self.err(e.pos, f"{name} outside a loop")
+            return T.ERROR
+        if name == "exit":
+            arity(0, 0)
+            return T.ERROR
+        if name in ("inc", "dec"):
+            if arity(1, 2):
+                t = self.expr(args[0].expr)
+                if not self.is_designator(args[0].expr) or not T.is_ordinal(t) and not isinstance(t, T.ErrorT):
+                    self.err(args[0].pos, f"{name} needs an ordinal variable")
+                if len(args) == 2:
+                    nt = self.expr(args[1].expr)
+                    if not isinstance(T.base_of(nt), (T.IntT, T.ErrorT)):
+                        self.err(args[1].pos, "the step must be an integer")
+            return T.ERROR
+        if name == "halt":
+            if arity(0, 1) and args:
+                self.expr(args[0].expr)
+            return T.ERROR
+        if name in ("new", "dispose"):
+            if arity(1, 1):
+                t = self.expr(args[0].expr)
+                if not isinstance(t, (T.PointerT, T.ErrorT)) or not self.is_designator(args[0].expr):
+                    self.err(args[0].pos, f"{name} needs a pointer variable")
+            return T.ERROR
+        if name == "str":
+            if arity(2, 2):
+                t = self.expr(args[0].expr)
+                if not isinstance(T.base_of(t), (T.IntT, T.ErrorT)):
+                    self.err(args[0].pos, "Str converts an integer")
+                st = self.expr(args[1].expr)
+                if not isinstance(st, (T.StringT, T.ErrorT)) or not self.is_designator(args[1].expr):
+                    self.err(args[1].pos, "Str needs a string variable")
+                self.address_taken(args[1].expr)
+            return T.ERROR
+        if name == "sizeof":
+            if arity(1, 1):
+                a = args[0].expr
+                if isinstance(a, A.Name) and isinstance(self.scope.lookup(a.id), TypeSym):
+                    sym = self.scope.lookup(a.id)
+                    assert isinstance(sym, TypeSym)
+                    self.const(e, T.size_of(sym.type))
+                else:
+                    self.const(e, T.size_of(self.expr(a)))
+            return T.INTEGER
+        if name in ("low", "high"):
+            if arity(1, 1):
+                a = args[0].expr
+                sym = self.scope.lookup(a.id) if isinstance(a, A.Name) else None
+                t = sym.type if isinstance(sym, TypeSym) else self.expr(a)
+                if isinstance(t, T.ArrayT):
+                    t = t.index
+                if isinstance(t, T.StringT):
+                    self.const(e, 0 if name == "low" else t.maxlen)
+                    return T.INTEGER
+                if not T.is_ordinal(t):
+                    return self.err(e.pos, f"{name} of {T.show(t)}")
+                lo, hi = T.bounds(t)
+                self.const(e, lo if name == "low" else hi)
+                return t
+            return T.ERROR
+        if not arity(1, 3 if name == "copy" else 2 if name == "pos" else 1):
+            return T.ERROR
+        t = self.expr(args[0].expr)
+        v = self.info.consts.get(args[0].expr)
+        if isinstance(t, T.ErrorT):
+            return t
+        b = T.base_of(t)
+        if name == "ord":
+            if not T.is_ordinal(t):
+                return self.err(e.pos, "Ord needs an ordinal")
+            if v is not None:
+                self.const(e, ordinal_value(v))
+            return T.INTEGER
+        if name == "chr":
+            if not isinstance(b, T.IntT):
+                return self.err(e.pos, "Chr needs an integer")
+            if isinstance(v, int):
+                self.const(e, chr(v & 255))
+            return T.CHAR
+        if name in ("succ", "pred"):
+            if not T.is_ordinal(t):
+                return self.err(e.pos, f"{name} needs an ordinal")
+            if v is not None:
+                nv = ordinal_value(v) + (1 if name == "succ" else -1)
+                self.const(e, chr(nv) if isinstance(b, T.CharT) and 0 <= nv <= 255 else nv)
+            return t
+        if name in ("abs", "sqr"):
+            if not isinstance(b, T.IntT):
+                return self.err(e.pos, f"{name} needs an integer")
+            if isinstance(v, int):
+                self.const(e, wrap(abs(v) if name == "abs" else v * v))
+            return T.INTEGER
+        if name == "odd":
+            if not isinstance(b, T.IntT):
+                return self.err(e.pos, "Odd needs an integer")
+            if isinstance(v, int):
+                self.const(e, v & 1)
+            return T.BOOLEAN
+        if name == "upcase":
+            if not isinstance(b, T.CharT):
+                return self.err(e.pos, "UpCase needs a Char")
+            if isinstance(v, str):
+                self.const(e, v.upper() if "a" <= v <= "z" else v)
+            return T.CHAR
+        if name == "length":
+            if not is_stringish(t):
+                return self.err(e.pos, "Length needs a string")
+            if isinstance(v, str):
+                self.const(e, len(v))
+            return T.INTEGER
+        if name == "copy":
+            if len(args) != 3:
+                return self.err(e.pos, "Copy takes 3 arguments")
+            if not is_stringish(t):
+                self.err(e.pos, "Copy needs a string")
+            for a in args[1:]:
+                at = self.expr(a.expr)
+                if not isinstance(T.base_of(at), (T.IntT, T.ErrorT)):
+                    self.err(a.pos, "Copy's position and count are integers")
+            return T.STRING
+        if name == "pos":
+            if len(args) != 2:
+                return self.err(e.pos, "Pos takes 2 arguments")
+            st = self.expr(args[1].expr)
+            if not is_stringish(t) or not is_stringish(st):
+                self.err(e.pos, "Pos needs strings")
+            return T.INTEGER
+        return self.err(e.pos, f"unknown builtin {name}")
+
+
+def same_for_var(p: PType, a: PType) -> bool:
+    """A var argument must have the parameter's type (strings of any length pass)."""
+    if p is a or isinstance(a, T.ErrorT):
+        return True
+    if isinstance(p, T.StringT) and isinstance(a, T.StringT):
+        return True
+    return T.is_ordinal(p) and T.is_ordinal(a) and T.same_ordinal_family(p, a) \
+        and T.bounds(p) == T.bounds(a) and T.size_of(p) == T.size_of(a)
+
+
+def is_stringish(t: PType) -> bool:
+    return isinstance(t, (T.StringT, T.CharT)) or (isinstance(t, T.SubrangeT) and isinstance(T.base_of(t), T.CharT))
+
+
+def wrap(v: int) -> int:
+    v &= (1 << 64) - 1
+    return v - (1 << 64) if v >> 63 else v
+
+
+def fold(op: str, a: int, b: int) -> int | None:
+    match op:
+        case "+":
+            return wrap(a + b)
+        case "-":
+            return wrap(a - b)
+        case "*":
+            return wrap(a * b)
+        case "div":
+            if b == 0:
+                return None
+            q = abs(a) // abs(b)
+            return wrap(q if (a < 0) == (b < 0) else -q)
+        case "mod":
+            if b == 0:
+                return None
+            r = abs(a) % abs(b)
+            return wrap(r if a >= 0 else -r)
+        case "and":
+            return a & b
+        case "or":
+            return a | b
+        case "xor":
+            return a ^ b
+        case "shl":
+            return wrap(a << (b & 63))
+        case "shr":
+            return wrap((a & ((1 << 64) - 1)) >> (b & 63))
+    return None
+
+
+def check(prog: A.Program) -> Info:
+    return Checker().program(prog)
