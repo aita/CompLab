@@ -44,8 +44,6 @@ from hypothesis import strategies as st
 # Bugs this generator found and now steers around, so that the properties keep
 # looking for new ones. Remove a name once the bug is fixed (doc/16-props.md §5).
 KNOWN_BUGS = {
-    "empty-set-compare",      # bug 1: '[] = []' crashes lower
-    "succ-pred-fold",         # bug 3: Pred(MinInt) folds to -2^63 - 1, unwrapped
     "naive-long-branch",      # bug 4: -O0 --regalloc=naive, a conditional branch out of reach
 }
 

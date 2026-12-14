@@ -127,7 +127,11 @@ def bounds(t: PType) -> tuple[int, int]:
 
 
 def is_small_set(t: SetT) -> bool:
-    """A set of at most 64 elements numbered from 0 lives in one register."""
+    """A set of at most 64 elements numbered from 0 lives in one register.
+
+    ``[]`` compared with ``[]`` has no element type at all; it is the empty small set."""
+    if isinstance(t.base, ErrorT):
+        return True
     lo, hi = bounds(t.base)
     return lo >= 0 and hi <= 63
 
