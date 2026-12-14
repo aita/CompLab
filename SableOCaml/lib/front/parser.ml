@@ -20,7 +20,20 @@ let fresh () = incr counter; !counter
 let mk_e p d = { eid = fresh (); epos = p; e = d }
 let mk_s p d = { sid = fresh (); spos = p; s = d }
 
-type st = { toks : token array; mutable i : int; mutable rcheck : bool }
+(* Limits that keep every recursive pass well inside its stack (Python's
+   MAX_DEPTH and MAX_HEIGHT): the nesting of statements, expressions, types
+   and routines while parsing, and the height of an expression's tree (a long
+   chain like 1 + x + x + ... is a tree as deep as it is long). *)
+let max_depth = 256
+let max_height = 1000
+
+type st = {
+  toks : token array;
+  mutable i : int;
+  mutable rcheck : bool;
+  mutable depth : int;   (* the nesting now *)
+  mutable h : int;       (* the height of the expression parsed last *)
+}
 
 let tok st = st.toks.(st.i)
 
@@ -47,6 +60,17 @@ let advance st =
   t
 
 let fail ?pos st msg = error (match pos with Some p -> p | None -> (tok st).pos) msg
+
+let enter st =
+  st.depth <- st.depth + 1;
+  if st.depth > max_depth then raise (fail st "too deeply nested")
+
+let leave st = st.depth <- st.depth - 1
+
+(* The height of a new node; too high is an error at the node. *)
+let grow st h p =
+  if h > max_height then raise (fail ~pos:p st "expression too complex");
+  h
 
 let at_kw st words = match (tok st).tok with KEYWORD w -> List.mem w words | _ -> false
 let at_sym st syms = match (tok st).tok with SYM s -> List.mem s syms | _ -> false
@@ -78,13 +102,21 @@ let real_div = "'/' is real division, and Sable has no Real; use 'div'"
 (* ------------------------------------------------------------ expressions *)
 
 let rec expr st : expr =
+  enter st;
   let left = simple_expr st in
-  if at_sym st [ "="; "<>"; "<"; "<="; ">"; ">=" ] || at_kw st [ "in" ] then begin
-    let t = advance st in
-    let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
-    mk_e t.pos (Binary (op, left, simple_expr st))
-  end
-  else left
+  let e =
+    if at_sym st [ "="; "<>"; "<"; "<="; ">"; ">=" ] || at_kw st [ "in" ] then begin
+      let t = advance st in
+      let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
+      let h = st.h in
+      let r = simple_expr st in
+      st.h <- grow st (max h st.h + 1) t.pos;
+      mk_e t.pos (Binary (op, left, r))
+    end
+    else left
+  in
+  leave st;
+  e
 
 and simple_expr st =
   let p = (tok st).pos in
@@ -92,12 +124,19 @@ and simple_expr st =
     if at_sym st [ "+"; "-" ] then (match (advance st).tok with SYM s -> Some s | _ -> None) else None
   in
   let e = term st in
-  let e = match sign with Some s -> mk_e p (Unary (s, e)) | None -> e in
+  let e =
+    match sign with
+    | Some s -> st.h <- grow st (st.h + 1) p; mk_e p (Unary (s, e))
+    | None -> e
+  in
   let rec go e =
     if at_sym st [ "+"; "-" ] || at_kw st [ "or"; "xor" ] then begin
       let t = advance st in
       let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
-      go (mk_e t.pos (Binary (op, e, term st)))
+      let h = st.h in
+      let r = term st in
+      st.h <- grow st (max h st.h + 1) t.pos;
+      go (mk_e t.pos (Binary (op, e, r)))
     end
     else e
   in
@@ -108,7 +147,10 @@ and term st =
     if at_sym st [ "*" ] || at_kw st [ "div"; "mod"; "and"; "shl"; "shr" ] then begin
       let t = advance st in
       let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
-      go (mk_e t.pos (Binary (op, e, factor st)))
+      let h = st.h in
+      let r = factor st in
+      st.h <- grow st (max h st.h + 1) t.pos;
+      go (mk_e t.pos (Binary (op, e, r)))
     end
     else e
   in
@@ -120,9 +162,9 @@ and factor st =
   let t = tok st in
   let p = t.pos in
   match t.tok with
-  | INT v -> ignore (advance st); mk_e p (IntLit v)
-  | STRING s -> ignore (advance st); mk_e p (StrLit s)
-  | KEYWORD "nil" -> ignore (advance st); mk_e p NilLit
+  | INT v -> ignore (advance st); st.h <- 1; mk_e p (IntLit v)
+  | STRING s -> ignore (advance st); st.h <- 1; mk_e p (StrLit s)
+  | KEYWORD "nil" -> ignore (advance st); st.h <- 1; mk_e p NilLit
   | IDENT _ -> designator st
   | SYM "(" ->
       (* factor = "(" expr {"," expr} ")": one expression is a parenthesised
@@ -130,85 +172,154 @@ and factor st =
       ignore (advance st);
       let e = expr st in
       if at_sym st [ "," ] then begin
+        let h = ref st.h in
         let rec go acc =
-          if at_sym st [ "," ] then (ignore (advance st); go (expr st :: acc)) else List.rev acc
+          if at_sym st [ "," ] then begin
+            ignore (advance st);
+            let x = expr st in
+            h := max !h st.h;
+            go (x :: acc)
+          end
+          else List.rev acc
         in
         let items = go [ e ] in
         ignore (sym st ")");
+        st.h <- grow st (!h + 1) p;
         mk_e p (InitList items)
       end
       else (ignore (sym st ")"); e)
-  | KEYWORD "not" -> ignore (advance st); mk_e p (Unary ("not", factor st))
-  | SYM "@" -> ignore (advance st); mk_e p (AddrOf (designator st))
+  | KEYWORD "not" ->
+      ignore (advance st);
+      enter st;
+      let x = factor st in
+      leave st;
+      st.h <- grow st (st.h + 1) p;
+      mk_e p (Unary ("not", x))
+  | SYM "@" ->
+      ignore (advance st);
+      let d = designator st in
+      st.h <- grow st (st.h + 1) p;
+      mk_e p (AddrOf d)
   | SYM "[" ->
       ignore (advance st);
+      let h = ref 0 in
       let elems =
         if at_sym st [ "]" ] then []
         else begin
           let first = set_elem st in
+          h := st.h;
           let rec go acc =
-            if at_sym st [ "," ] then (ignore (advance st); go (set_elem st :: acc)) else List.rev acc
+            if at_sym st [ "," ] then begin
+              ignore (advance st);
+              let x = set_elem st in
+              h := max !h st.h;
+              go (x :: acc)
+            end
+            else List.rev acc
           in
           go [ first ]
         end
       in
       ignore (sym st "]");
+      st.h <- grow st (!h + 1) p;
       mk_e p (SetCons elems)
   | SYM "/" -> raise (fail st real_div)
   | _ -> raise (fail st (Printf.sprintf "expression expected but %s found" (show_token t)))
 
+(* Sets st.h to the higher of the two expressions. *)
 and set_elem st =
   let lo = expr st in
-  if at_sym st [ ".." ] then (ignore (advance st); (lo, Some (expr st))) else (lo, None)
+  if at_sym st [ ".." ] then begin
+    ignore (advance st);
+    let h = st.h in
+    let hi = expr st in
+    st.h <- max h st.h;
+    (lo, Some hi)
+  end
+  else (lo, None)
 
 and designator st =
   let n = ident st in
   let e = mk_e n.npos (Name n) in
+  let h = ref 1 in
   let rec go e =
     let p = (tok st).pos in
     if at_sym st [ "." ] then begin
       ignore (advance st);
       let f = ident st in
-      go (mk_e p (Field (e, f.id, f.text)))
+      let e = mk_e p (Field (e, f.id, f.text)) in
+      h := grow st (!h + 1) p;
+      go e
     end
     else if at_sym st [ "[" ] then begin
       let rc = st.rcheck in
       ignore (advance st);
-      let e = ref (mk_e p (Index (e, expr st, rc))) in
+      let ix = expr st in
+      let e = ref (mk_e p (Index (e, ix, rc))) in
+      h := grow st (max !h st.h + 1) p;
       while at_sym st [ "," ] do
         ignore (advance st);
-        e := mk_e p (Index (!e, expr st, rc))
+        let ix = expr st in
+        e := mk_e p (Index (!e, ix, rc));
+        h := grow st (max !h st.h + 1) p
       done;
       ignore (sym st "]");
       go !e
     end
     else if at_sym st [ "^" ] then begin
       ignore (advance st);
-      go (mk_e p (Deref (e, st.rcheck)))
+      let e = mk_e p (Deref (e, st.rcheck)) in
+      h := grow st (!h + 1) p;
+      go e
     end
     else if at_sym st [ "(" ] then begin
       ignore (advance st);
       let first = arg st in
+      let ha = ref st.h in
       let rec args acc =
-        if at_sym st [ "," ] then (ignore (advance st); args (arg st :: acc)) else List.rev acc
+        if at_sym st [ "," ] then begin
+          ignore (advance st);
+          let a = arg st in
+          ha := max !ha st.h;
+          args (a :: acc)
+        end
+        else List.rev acc
       in
       let a = args [ first ] in
       ignore (sym st ")");
-      go (mk_e p (Call (e, a)))
+      let e = mk_e p (Call (e, a)) in
+      h := grow st (max !h !ha + 1) p;
+      go e
     end
-    else e
+    else (st.h <- !h; e)
   in
   go e
 
+(* Sets st.h to the higher of the expression and its width. *)
 and arg st =
   let p = (tok st).pos in
   let e = expr st in
-  let width = if at_sym st [ ":" ] then (ignore (advance st); Some (expr st)) else None in
+  let width =
+    if at_sym st [ ":" ] then begin
+      ignore (advance st);
+      let h = st.h in
+      let w = expr st in
+      st.h <- max h st.h;
+      Some w
+    end
+    else None
+  in
   { apos = p; aexpr = e; width }
 
 (* ------------------------------------------------------------------ types *)
 
 let rec type_ st : type_expr =
+  enter st;
+  let t = type_inner st in
+  leave st;
+  t
+
+and type_inner st : type_expr =
   let p = (tok st).pos in
   if at_kw st [ "string" ] then begin
     ignore (advance st);
@@ -325,6 +436,12 @@ and stmt_seq st =
   List.filter (fun s -> s.s <> Empty) (go [ first ])
 
 and stmt st : stmt =
+  enter st;
+  let s = stmt_inner st in
+  leave st;
+  s
+
+and stmt_inner st : stmt =
   let t = tok st in
   let p = t.pos in
   match t.tok with
@@ -474,7 +591,15 @@ let heading st =
 let rec routine st =
   let name, params, result = heading st in
   ignore (sym st ";");
-  let body = if at_kw st [ "forward" ] then (ignore (advance st); None) else Some (block st) in
+  let body =
+    if at_kw st [ "forward" ] then (ignore (advance st); None)
+    else begin
+      enter st;
+      let b = block st in
+      leave st;
+      Some b
+    end
+  in
   ignore (sym st ";");
   Routine { rpos = name.npos; rname = name; params; result; rbody = body }
 
@@ -512,6 +637,11 @@ and block st : block =
   let ds = decls st in
   { bpos = p; decls = ds; body = compound st }
 
+(* Nothing may follow the final '.'. *)
+let eof st =
+  if (tok st).tok <> EOF then
+    raise (fail st (Printf.sprintf "end of file expected but %s found" (show_token (tok st))))
+
 let uses_clause st =
   ignore (advance st);
   let names = ident_list st in
@@ -530,6 +660,7 @@ let program st : program =
   let uses = if at_kw st [ "uses" ] then uses_clause st else [] in
   let b = block st in
   ignore (sym st ".");
+  eof st;
   { ppos_ = p; pname = name.text; uses; block = b }
 
 (* The interface: constants, types, variables and routine headings. *)
@@ -581,10 +712,11 @@ let unit_ ?(iface_only = false) st : unit_ =
     else (ignore (kw st "end"); None)
   in
   ignore (sym st ".");
+  eof st;
   { upos = p; uname = name; iuses; intf; impl; init }
 
 let make text =
-  let st = { toks = Array.of_list (lex text); i = 0; rcheck = false } in
+  let st = { toks = Array.of_list (lex text); i = 0; rcheck = false; depth = 0; h = 0 } in
   skip_directives st;
   st
 

@@ -282,6 +282,23 @@ GNU の `as` に渡す 1 つのファイル（`Output.asm`）には、`runtime_s
 `__rt_write_str`、`__rt_write_char`、`__rt_write_bool`（`TRUE`/`FALSE`）で、どれも第 2 引数の
 幅に合わせて `__rt_pad` が空白を詰めます。
 
+```
+__rt_pad:                       # a0 = length of the text, a1 = field width
+    ...
+    sub s1, a1, a0
+    bge a0, a1, 2f              # no room: compare, as width - length may overflow
+1:  li a0, 32
+    call __rt_putc
+    addi s1, s1, -1
+    bgtz s1, 1b
+2:  ...
+```
+
+詰める数は「幅 − 長さ」ですが、空白が要るかどうかは引き算の結果でなく、長さと幅を**比べて**
+決めます。`WriteLn(5:w)` の `w` が −2⁶³ のような大きな負の数だと、引き算が桁あふれして大きな正の数に
+なり、空白を出し続けてしまうからです（以前はそうなっていました。`examples/widthmin.pas`）。
+長さ < 幅なら長さは 0 以上なので、引き算はあふれません。
+
 ### 入力
 
 `__rt_peekc` と `__rt_getc` が 4096 バイトの `__rt_inbuf` を `read` で満たしながら 1 バイトずつ返します。
@@ -343,7 +360,7 @@ __rt_fail:                      # print "Runtime error N" and exit with N
 | 203 | Heap overflow error | `__rt_new` |
 | 204 | Invalid pointer operation | `Check`（`nil` の参照） |
 
-[7章 §6](07-select.md)の検査が `j __rt_error201` で飛んでくる先がここです。"Runtime error N" と
+[7章 §6](07-select.md)の検査が `call __rt_error201` で飛んでくる先がここです（戻らないので `ra` は使いません）。"Runtime error N" と
 改行を出し、N を終了コードにして終わります。
 
 ```

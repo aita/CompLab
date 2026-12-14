@@ -39,6 +39,9 @@ let symbols =
 
 let show_token t = if t.tok = EOF then "end of file" else py_repr t.text
 
+(* A character in a message: Python's repr up to U+00FF, U+XXXX above. *)
+let show_char c = if c <= 255 then py_repr_cps [ c ] else Printf.sprintf "U+%04X" c
+
 (* ------------------------------------------------------------ numbers *)
 
 let int_max = Int64.max_int
@@ -175,6 +178,8 @@ let string_lit st p : string =
       let rec inner () =
         let ch = peek st 0 in
         if ch = -1 || ch = 10 then raise (error p "unterminated string");
+        if ch > 255 then
+          raise (error p (Printf.sprintf "character %s cannot be in a string (codes 0..255 only)" (show_char ch)));
         advance st 1;
         if ch = 39 then begin
           if peek st 0 = 39 then (advance st 1; add 39; inner ())
@@ -209,6 +214,7 @@ let string_lit st p : string =
     end
   in
   loop ();
+  if Buffer.length out > 255 then raise (error p "string constant longer than 255 characters");
   Buffer.contents out
 
 let rec next st : token =
@@ -249,7 +255,7 @@ let rec next st : token =
     else
       match List.find_opt (starts_with st) symbols with
       | Some sym -> advance st (String.length sym); { tok = SYM sym; text = sym; pos = p }
-      | None -> raise (error p ("unexpected character " ^ py_repr_cps [ c ]))
+      | None -> raise (error p ("unexpected character " ^ show_char c))
   end
 
 let lex_cps (s : int array) : token list =
