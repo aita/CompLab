@@ -124,7 +124,7 @@ def li_sequence(rd: int, v: int, top: bool = True) -> list[int]:
             out.append(i_type(0x1B, 0, rd, rd, lo))
         return out
     lo = sext(v, 12)
-    hi = (v - lo) >> 12
+    hi = sext(v - lo, 64) >> 12          # wraps like GNU as near 2^63
     s = 0
     while not hi & 1:
         hi >>= 1

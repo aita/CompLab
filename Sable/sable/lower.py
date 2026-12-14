@@ -847,6 +847,10 @@ class FnLower:
                 argv.append(self.string_addr(a.expr))
             elif not T.is_scalar(p.type):
                 argv.append(self.as_temp(self.value(a.expr)))
+            elif width(p.type) == 1 and T.size_of(self.ty(a.expr)) != 1:
+                # Passing a value parameter is an assignment: a wider value wraps to the byte.
+                v = self.value(a.expr)
+                argv.append(Imm(v.value & 255) if isinstance(v, Imm) else self.bin(Op.AND, v, Imm(255)))
             else:
                 argv.append(self.value(a.expr))
         link: Operand | None = None

@@ -1070,7 +1070,7 @@ class Checker:
             if not T.is_ordinal(t):
                 return self.err(e.pos, f"{name} needs an ordinal")
             if v is not None:
-                nv = ordinal_value(v) + (1 if name == "succ" else -1)
+                nv = wrap(ordinal_value(v) + (1 if name == "succ" else -1))
                 self.const(e, chr(nv) if isinstance(b, T.CharT) and 0 <= nv <= 255 else nv)
             return t
         if name in ("abs", "sqr"):

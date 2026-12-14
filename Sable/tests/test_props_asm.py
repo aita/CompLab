@@ -202,7 +202,6 @@ def test_decode_then_encode(w: int) -> None:
 
 
 @pytest.mark.skipif(not GNU, reason="no GNU RISC-V binutils")
-@pytest.mark.xfail(strict=True, reason="bug 2 in doc/16-props.md: li near MaxInt differs from GNU as")
 def test_li_near_maxint_as_gnu(tmp_path: Path) -> None:
     src = "    .globl _start\n_start:\n    li a0, 9223372036854773760\n"
     assert own_text(src) == gnu_text(src, tmp_path)

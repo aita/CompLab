@@ -597,6 +597,11 @@ partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM 
         argv := argv.push (.temp (← stringAddr a.expr))
       else if !ts.isScalar P.type then
         argv := argv.push (.temp (← asTemp (← value a.expr)))
+      else if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
+        -- 値引数を渡すのは代入：広い値はバイトに回す
+        match ← value a.expr with
+        | .imm n => argv := argv.push (imm (n % 256))
+        | v => argv := argv.push (.temp (← bin .and v (imm 255)))
       else
         argv := argv.push (← value a.expr)
     let mut link : Option Operand := none
