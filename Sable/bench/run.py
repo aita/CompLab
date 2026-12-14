@@ -466,6 +466,12 @@ def classify(pc: int, text: dict[int, str]) -> str:
     return "alu"
 
 
+def reuse_or_build(build: Any, src: Path, cfg: str, work: Path) -> Path:
+    """The riscv64 executable a previous run left in --workdir, or a new one."""
+    exe = work / f"{src.stem}.{cfg}.riscv64"
+    return exe if exe.exists() else build(src, cfg, "riscv64", work)
+
+
 def breakdown(names: list[str], work: Path, out: Path) -> None:
     """Executed riscv64 instructions of Sable -O and gcc -O2 by class (the small inputs; start-up
     included, about 300 instructions for Sable and 2,000 for glibc)."""
@@ -476,7 +482,7 @@ def breakdown(names: list[str], work: Path, out: Path) -> None:
         res[name] = {}
         for cfg, build in (("O", build_sable), ("gcc-O2", build_gcc)):
             src = PROGS / (f"{name}.pas" if cfg in SABLE else f"c/{name}.c")
-            exe = build(src, cfg, "riscv64", work)
+            exe = reuse_or_build(build, src, cfg, work)
             n, pcs, text, _ = profile(exe, PROGS / f"{name}.small.in", work)
             cats: Counter[str] = Counter()
             for pc, k in pcs.items():
@@ -492,7 +498,7 @@ def hot(name: str, work: Path, top: int = 40) -> None:
     """The hottest instructions of Sable -O and gcc -O2 on riscv64, with the small input."""
     for cfg, build in (("O", build_sable), ("gcc-O2", build_gcc)):
         src = PROGS / (f"{name}.pas" if cfg in SABLE else f"c/{name}.c")
-        exe = build(src, cfg, "riscv64", work)
+        exe = reuse_or_build(build, src, cfg, work)
         n, pcs, text, where = profile(exe, PROGS / f"{name}.small.in", work)
         funcs: Counter[str] = Counter()
         for pc, k in pcs.items():

@@ -67,7 +67,9 @@ let compare_ s d op_ a b =
     let ins = if unsigned then "sltu" else "slt" in
     let target = if op_ = LT || op_ = LTU then d else tmp s in
     (match b with
-     | Imm v when fits12 v -> let ra = reg s a in op s (ins ^ "i `d0, `s0, " ^ i64 v) [ target ] [ ra ]
+     | Imm v when fits12 v ->
+       let ra = reg s a in
+       op s ((if unsigned then "sltiu" else "slti") ^ " `d0, `s0, " ^ i64 v) [ target ] [ ra ]
      | _ -> let ra = reg s a in let rb = reg s b in op s (ins ^ " `d0, `s0, `s1") [ target ] [ ra; rb ]);
     if target <> d then op s "xori `d0, `s0, 1" [ d ] [ target ]
 

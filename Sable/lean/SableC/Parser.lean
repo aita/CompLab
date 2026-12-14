@@ -16,11 +16,18 @@ structure PState where
   i : Nat := 0
   rcheck : Bool := false
   nextId : Nat := 0          -- 節の通し番号
+  depth : Nat := 0           -- いまの入れ子の深さ（maxDepth まで）
+  h : Nat := 0               -- 最後に読んだ式の木の高さ（maxHeight まで）
 
 abbrev ParseM := StateT PState (Except Diag)
 
 namespace Parser
 open A
+
+/-- 再帰する段（ここ、意味解析、下降）がスタックに収まるための上限（Python の `MAX_DEPTH`、`MAX_HEIGHT`）：
+    文・式・型・手続きの入れ子の深さと、式の木の高さ（1 + x + x + ... の長い鎖も木としては深い）。 -/
+def maxDepth : Nat := 256
+def maxHeight : Nat := 1000
 
 def relOps : List String := ["=", "<>", "<", "<=", ">", ">="]
 def addOps : List String := ["+", "-"]
@@ -54,6 +61,20 @@ def advance : ParseM Token := do
 
 def fail {α} (msg : String) (pos : Option Pos := none) : ParseM α := do
   throw (pos.getD (← tok).pos, msg)
+
+def enter : ParseM Unit := do
+  modify fun st => { st with depth := st.depth + 1 }
+  if (← get).depth > maxDepth then fail "too deeply nested"
+
+def leave : ParseM Unit := modify fun st => { st with depth := st.depth - 1 }
+
+/-- 新しい節の高さ。高すぎればその節の位置で誤り。 -/
+def grow (h : Nat) (p : Pos) : ParseM Nat := do
+  if h > maxHeight then fail "expression too complex" (some p)
+  return h
+
+def getH : ParseM Nat := return (← get).h
+def setH (h : Nat) : ParseM Unit := modify fun st => { st with h := h }
 
 def atKw (words : List String) : ParseM Bool := do
   let t ← tok
@@ -89,11 +110,17 @@ partial def identList : ParseM (List Name) := do
 mutual
 
 partial def expr : ParseM Expr := do
+  enter
   let left ← simpleExpr
   if (← atSym relOps) || (← atKw ["in"]) then
     let t ← advance
+    let h ← getH
     let r ← simpleExpr
-    return .binary (← fresh) t.pos t.strVal left r
+    let e : Expr := .binary (← fresh) t.pos t.strVal left r
+    setH (← grow (max h (← getH) + 1) t.pos)
+    leave
+    return e
+  leave
   return left
 
 partial def simpleExpr : ParseM Expr := do
@@ -104,18 +131,23 @@ partial def simpleExpr : ParseM Expr := do
   let mut e ← term
   if let some s := sign then
     e := .unary (← fresh) p s e
+    setH (← grow ((← getH) + 1) p)
   while (← atSym addOps) || (← atKw addWords) do
     let t ← advance
+    let h ← getH
     let r ← term
     e := .binary (← fresh) t.pos t.strVal e r
+    setH (← grow (max h (← getH) + 1) t.pos)
   return e
 
 partial def term : ParseM Expr := do
   let mut e ← factor
   while (← atSym mulOps) || (← atKw mulWords) do
     let t ← advance
+    let h ← getH
     let r ← factor
     e := .binary (← fresh) t.pos t.strVal e r
+    setH (← grow (max h (← getH) + 1) t.pos)
   if ← atSym ["/"] then
     fail "'/' is real division, and Sable has no Real; use 'div'"
   return e
@@ -126,12 +158,15 @@ partial def factor : ParseM Expr := do
   if t.kind == .int then
     let _ ← advance
     let v := match t.value with | .int v => v | _ => 0
+    setH 1
     return .intLit (← fresh) p v
   if t.kind == .string then
     let _ ← advance
+    setH 1
     return .strLit (← fresh) p t.strVal
   if ← atKw ["nil"] then
     let _ ← advance
+    setH 1
     return .nilLit (← fresh) p
   if t.kind == .ident then
     return ← designator
@@ -141,83 +176,110 @@ partial def factor : ParseM Expr := do
     let e ← expr
     if ← atSym [","] then
       let mut items := #[e]
+      let mut h ← getH
       while ← atSym [","] do
         let _ ← advance
         items := items.push (← expr)
+        h := max h (← getH)
       let _ ← sym ")"
+      setH (← grow (h + 1) p)
       return .initList (← fresh) p items.toList
     let _ ← sym ")"
     return e
   if ← atKw ["not"] then
     let _ ← advance
+    enter
     let x ← factor
+    leave
+    setH (← grow ((← getH) + 1) p)
     return .unary (← fresh) p "not" x
   if ← atSym ["@"] then
     let _ ← advance
     let x ← designator
+    setH (← grow ((← getH) + 1) p)
     return .addrOf (← fresh) p x
   if ← atSym ["["] then
     let _ ← advance
     let mut elems := #[]
+    let mut h := 0
     unless ← atSym ["]"] do
       elems := elems.push (← setElem)
+      h ← getH
       while ← atSym [","] do
         let _ ← advance
         elems := elems.push (← setElem)
+        h := max h (← getH)
     let _ ← sym "]"
+    setH (← grow (h + 1) p)
     return .setCons (← fresh) p elems.toList
   if ← atSym ["/"] then
     fail "'/' is real division, and Sable has no Real; use 'div'"
   fail s!"expression expected but {t.describe} found"
 
+/-- h は二つの式の高い方。 -/
 partial def setElem : ParseM (Expr × Option Expr) := do
   let lo ← expr
   if ← atSym [".."] then
     let _ ← advance
-    return (lo, some (← expr))
+    let h ← getH
+    let hi ← expr
+    setH (max h (← getH))
+    return (lo, some hi)
   return (lo, none)
 
 partial def designator : ParseM Expr := do
   let nm ← ident
   let mut e : Expr := .name (← fresh) nm.pos nm
+  let mut h := 1
   repeat
     let p := (← tok).pos
     if ← atSym ["."] then
       let _ ← advance
       let f ← ident
       e := .field (← fresh) p e f.id
+      h ← grow (h + 1) p
     else if ← atSym ["["] then
       let rc := (← get).rcheck
       let _ ← advance
       let ix ← expr
       e := .index (← fresh) p e ix rc
+      h ← grow (max h (← getH) + 1) p
       while ← atSym [","] do
         let _ ← advance
         let ix ← expr
         e := .index (← fresh) p e ix rc
+        h ← grow (max h (← getH) + 1) p
       let _ ← sym "]"
     else if ← atSym ["^"] then
       let _ ← advance
       e := .deref (← fresh) p e (← get).rcheck
+      h ← grow (h + 1) p
     else if ← atSym ["("] then
       let _ ← advance
       let mut args := #[← arg]
+      let mut ha ← getH
       while ← atSym [","] do
         let _ ← advance
         args := args.push (← arg)
+        ha := max ha (← getH)
       let _ ← sym ")"
       e := .call (← fresh) p e args.toList
+      h ← grow (max h ha + 1) p
     else
       break
+  setH h
   return e
 
+/-- h は式と幅の高い方。 -/
 partial def arg : ParseM Arg := do
   let p := (← tok).pos
   let e ← expr
   let mut width := none
   if ← atSym [":"] then
     let _ ← advance
+    let h ← getH
     width := some (← expr)
+    setH (max h (← getH))
   return .mk p e width
 
 end
@@ -240,7 +302,15 @@ def simpleType : ParseM TypeExpr := do
   | .name _ _ nm => return .tname p nm.id
   | _ => fail "type expected" (some p)
 
+mutual
+
 partial def type_ : ParseM TypeExpr := do
+  enter
+  let t ← typeInner
+  leave
+  return t
+
+partial def typeInner : ParseM TypeExpr := do
   let p := (← tok).pos
   if ← atKw ["string"] then
     let _ ← advance
@@ -290,6 +360,8 @@ partial def type_ : ParseM TypeExpr := do
     return .tpointer p (← ident).id
   simpleType
 
+end
+
 def typeRef : ParseM TypeExpr := do
   let p := (← tok).pos
   if ← atKw ["string"] then
@@ -315,6 +387,12 @@ partial def stmtSeq : ParseM (List Stmt) := do
   return stmts.toList.filter fun s => match s with | .empty _ => false | _ => true
 
 partial def stmt : ParseM Stmt := do
+  enter
+  let s ← stmtInner
+  leave
+  return s
+
+partial def stmtInner : ParseM Stmt := do
   let t ← tok
   let p := t.pos
   if t.kind == .ident then
@@ -489,7 +567,11 @@ partial def routine : ParseM Decl := do
   let _ ← sym ";"
   let body ← if ← atKw ["forward"] then do
       let _ ← advance; pure none
-    else some <$> block
+    else do
+      enter
+      let b ← block
+      leave
+      pure (some b)
   let _ ← sym ";"
   return .routine name.pos name params.toList result body
 
@@ -509,6 +591,9 @@ def program : ParseM Program := do
     let _ ← sym ";"
   let b ← block
   let _ ← sym "."
+  -- '.' の後には何も書けない
+  let t ← tok
+  if t.kind != .eof then fail s!"end of file expected but {t.describe} found"
   return ⟨p, name.text, b⟩
 
 end Parser

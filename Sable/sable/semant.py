@@ -907,8 +907,8 @@ class Checker:
                 or isinstance(e.left, A.StrLit) or isinstance(e.right, A.StrLit)):
             if isinstance(lv, str) and isinstance(rv, str):
                 if len(lv) + len(rv) > 255:
-                    return self.err(e.pos, "string constant longer than 255 characters")
-                self.const(e, lv + rv)
+                    self.err(e.pos, "string constant longer than 255 characters")
+                self.const(e, (lv + rv)[:255])
             return T.STRING
         if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
             # A set in memory on either side makes the result one: no element is lost.

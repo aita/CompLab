@@ -55,6 +55,8 @@ structure RoutineSym where
   body : Option (List A.Stmt) := none
   defined : Bool := false
   pos : Pos := ⟨0, 0⟩
+  /-- 宣言したときの見出し（引数と結果）：forward の後の本体と比べる。 -/
+  head : List A.Param × Option A.TypeExpr := ([], none)
   deriving Inhabited
 
 /-- 定数記号の値。集合の定数はその構成子（式）のまま持つ。 -/
@@ -215,11 +217,13 @@ def setHead (name : String) (s : Sym) : CM Unit :=
     | h :: rest => { st with scope := h.insert name s :: rest }
     | [] => { st with scope := [HashMap.empty.insert name s] }
 
-def isRoutineSym : Sym → Bool | .routine _ => true | _ => false
-
 def declare (name : Name) (sym : Sym) : CM Unit := do
   if let some prev ← headHas name.id then
-    unless isRoutineSym sym && isRoutineSym prev do
+    -- 手続きが続けてよいのは自分の見出し（forward）だけ：本体のあるものには続けない
+    let ok ← match sym, prev with
+      | .routine _, .routine pr => return !(← getR pr).defined
+      | _, _ => pure false
+    unless ok do
       err_ name.pos s!"'{name.text}' is already declared in this scope"
   setHead name.id sym
 

@@ -34,13 +34,40 @@ def symbols : List String :=
   [":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
    "(", ")", "[", "]", ",", ";", ":", ".", "^", "@"]
 
-/-- Python の `repr(str)` の簡易版（メッセージ用）。 -/
+/-- 2 桁か 4 桁か 8 桁の 16 進（小文字）。 -/
+def hexDigits (width n : Nat) : String :=
+  let ds := (Nat.toDigits 16 n).asString
+  "".pushn '0' (width - ds.length) ++ ds
+
+/-- Python の `str.isprintable`（メッセージに出る文字の範囲で十分なだけ）。 -/
+def printable (c : Nat) : Bool :=
+  if c < 0x20 || c == 0x7f then false
+  else if c < 0x7f then true
+  else if c ≤ 0xA0 || c == 0xAD then false
+  else if c == 0x1680 || (0x2000 ≤ c && c ≤ 0x200F) || (0x2028 ≤ c && c ≤ 0x202F)
+          || (0x205F ≤ c && c ≤ 0x206F) || c == 0x3000 || c == 0xFEFF
+          || (0xD800 ≤ c && c ≤ 0xDFFF) || (0xFFF9 ≤ c && c ≤ 0xFFFB) then false
+  else true
+
+/-- Python の `repr(str)`（メッセージ用）：引用符の選び方、\\ と \t \n \r、印字できない文字の \xNN。 -/
 def pyRepr (s : String) : String :=
-  if s.contains '\'' && !s.contains '"' then "\"" ++ s ++ "\""
-  else
-    let body := s.foldl (fun acc c =>
-      if c == '\'' then acc ++ "\\'" else if c == '\\' then acc ++ "\\\\" else acc.push c) ""
-    "'" ++ body ++ "'"
+  let q := if s.contains '\'' && !s.contains '"' then '"' else '\''
+  let body := s.foldl (fun acc c =>
+    let n := c.toNat
+    if c == q || c == '\\' then (acc.push '\\').push c
+    else if c == '\t' then acc ++ "\\t"
+    else if c == '\n' then acc ++ "\\n"
+    else if c == '\r' then acc ++ "\\r"
+    else if printable n then acc.push c
+    else if n < 0x100 then acc ++ "\\x" ++ hexDigits 2 n
+    else if n < 0x10000 then acc ++ "\\u" ++ hexDigits 4 n
+    else acc ++ "\\U" ++ hexDigits 8 n) ""
+  (String.singleton q ++ body).push q
+
+/-- メッセージでの一文字：U+00FF までは Python の repr、その上は U+XXXX。 -/
+def showChar (c : Char) : String :=
+  if c.toNat ≤ 255 then pyRepr (String.singleton c)
+  else "U+" ++ (hexDigits 4 c.toNat).toUpper
 
 namespace Token
 def strVal (t : Token) : String := match t.value with | .str s => s | .int v => toString v
@@ -132,6 +159,7 @@ partial def string (p : Pos) : LexM String := do
         match ch with
         | none | some '\n' => fail p "unterminated string"
         | some c =>
+          if c.toNat > 255 then fail p s!"character {showChar c} cannot be in a string (codes 0..255 only)"
           advance
           if c == '\'' then
             if (← peek) == some '\'' then
@@ -155,6 +183,7 @@ partial def string (p : Pos) : LexM String := do
       out := out.push (Char.ofNat code)
     else
       break
+  if out.length > 255 then fail p "string constant longer than 255 characters"
   return out
 
 partial def next : LexM Token := do
@@ -192,7 +221,7 @@ partial def next : LexM Token := do
       if ← startsWith sym then
         advance sym.length
         return ⟨.sym, .str sym, sym, p⟩
-    fail p s!"unexpected character {pyRepr (String.singleton c)}"
+    fail p s!"unexpected character {showChar c}"
 
 partial def tokens : LexM (Array Token) := do
   let mut out := #[]
@@ -204,7 +233,11 @@ partial def tokens : LexM (Array Token) := do
 
 end Lexer
 
+/-- 改行は LF、CR LF、CR のどれでもよい（Python の universal newlines と同じ）。 -/
+def normalizeNewlines (text : String) : String :=
+  (text.replace "\r\n" "\n").replace "\r" "\n"
+
 def lex (text : String) : Except Diag (Array Token) :=
-  (Lexer.tokens.run { s := text.toList.toArray }).map (·.1)
+  (Lexer.tokens.run { s := (normalizeNewlines text).toList.toArray }).map (·.1)
 
 end SableC
