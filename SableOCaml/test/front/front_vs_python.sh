@@ -57,6 +57,8 @@ if [ -d "$here/units" ]; then
   for dir in "$here"/units/*/; do
     n=$(basename "$dir"); inc=()
     [ -d "$dir/inc" ] && inc=(-I "$dir/inc")
+    if [ -f "$dir/args" ]; then for a in $(cat "$dir/args"); do
+      if [ "$a" == "-I" ]; then inc+=(-I); else inc+=("$dir$a"); fi; done; fi
     diag_same "unit-$n" "$dir/main.pas" "${inc[@]}"
   done
 fi
