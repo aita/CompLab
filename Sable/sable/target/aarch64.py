@@ -6,7 +6,9 @@ wants colours in 1..31). ``sp`` is not a temp: only the emitter writes it.
 
 The convention is AAPCS64's, simplified the way RISC-V's is:
 
-* arguments in x0..x7, the result in x0;
+* arguments in x0..x7, the result in x0; the ninth and later on the stack,
+  at [sp], [sp, #8], ... before the call and [x29], [x29, #8], ... in the
+  callee (``common``);
 * the static link in x18. GCC passes a nested function's static chain in
   x18 too. On Linux x18 is an ordinary caller-saved register (it is the
   "platform register" only on Darwin and Windows), so, like t2 on RISC-V,
@@ -116,6 +118,14 @@ def mov_imm(v: int, d: str = "`d0") -> list[str]:
 class Selector(BaseSelector):
     def li(self, d: int, v: int) -> None:
         self.op("\n    ".join(mov_imm(v)), [d], [])
+
+    def store_arg(self, off: int, a: Operand) -> None:
+        # sp is not a temp: it is written into the template
+        if off < 32768:
+            self.op(f"str `s0, [sp, #{off}]", [], [self.reg(a)])
+        else:
+            self.op("\n    ".join(mov_imm(off, "x16")) + "\n    add x16, sp, x16\n    str `s0, [x16]",
+                    [], [self.reg(a)])
 
     def call_asm(self, fn: str) -> str:
         return f"bl {fn}"

@@ -7,7 +7,9 @@ left is choosing immediate forms where the operand fits in 12 bits and
 materialising it with ``li`` where it does not.
 
 The procedure-entry and -exit conventions are also made explicit here, as
-Appel does: parameters are moved out of a0..a7 into temps, the callee-saved
+Appel does: parameters are moved out of a0..a7 into temps (the ninth and
+later are loaded from the caller's outgoing area, at fp, fp+8, ...; the
+caller stores them at its sp, sp+8, ... before it fills a0..a7), the callee-saved
 registers are moved into temps at entry and back at exit (so that the
 allocator decides whether to keep them or save them), and a call is one
 instruction that reads the argument registers and writes every caller-saved
@@ -82,8 +84,10 @@ class Selector:
             t = self.tmp()
             self.saves.append((s, t))
             self.mv(t, s)
-        for i, p in enumerate(f.params):
+        for i, p in enumerate(f.params[:8]):
             self.mv(p, R.ARGS[i])
+        for i, p in enumerate(f.params[8:]):       # the caller stored them at its sp: our fp
+            self.quad(Q.Load(p, R.FP, 8 * i, 8))
         if f.link is not None:
             self.mv(f.link, R.T2)
         for k, b in enumerate(order):
@@ -131,7 +135,9 @@ class Selector:
                 self.op(f"la `d0, {n}", [d], [])
             case Q.Call(dst=d, fn=fn, args=args, link=lk):
                 used = []
-                for i, a in enumerate(args):
+                for i, a in enumerate(args[8:]):   # past the eighth: at sp, sp+8, ...
+                    self.quad(Q.Store(R.SP, 8 * i, a, 8))
+                for i, a in enumerate(args[:8]):
                     self.to(R.ARGS[i], a)
                     used.append(R.ARGS[i])
                 if lk is not None:
