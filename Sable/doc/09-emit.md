@@ -10,7 +10,7 @@
 | `sable/quadinterp.py` の `frame_layout` | 枠のオフセット。インタプリタと共有 |
 | `sable/runtime/rt.s` | RISC-V で手書きしたランタイム（入出力、文字列、集合、ヒープ、実行時エラー） |
 | `sable/runtime.py` | 同じランタイムを Python で書いたもの（インタプリタ用） |
-| `sable/compiler.py` の `link`, `run_exe` | `as`、`ld --no-relax`、qemu |
+| `sable/compiler.py` の `link_own`, `link`, `run_exe` | Sable 自身のアセンブラとリンカ（`sable/asm/`）、または GNU の `as` と `ld --no-relax`、そして qemu |
 
 ---
 
@@ -348,7 +348,10 @@ $ echo $?
 
 ## 6. アセンブル、リンク、実行
 
-`--run` は `compiler.link` と `compiler.run_exe` を呼びます。
+`--run` は実行ファイルを作ってから `compiler.run_exe` で動かします。実行ファイルを作る道具は
+2 つあり、`--toolchain` で選びます。既定の `sable` は Sable 自身のアセンブラとリンカ（`sable/asm/`、
+`compiler.link_own`）で、`gnu` は GNU の `as` と `ld` です（`compiler.link`）。どちらでも
+`examples/gcd.pas` は同じ出力になりました。以下は `gnu` の場合の話です。
 
 ```python
 subprocess.run([as_, "-o", str(o), str(s)], check=True)
