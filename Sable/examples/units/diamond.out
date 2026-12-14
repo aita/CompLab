@@ -1,0 +1,7 @@
+init Base
+init Left
+init Right
+init Top
+main: Base Left Right Top
+Base initialised 1 time(s)
+11 11 22

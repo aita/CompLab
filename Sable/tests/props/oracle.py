@@ -1,0 +1,72 @@
+"""What the program properties compare: the interpreter after each stage.
+
+``each_pass`` is the sequence of tests/test_examples.py's
+``test_each_pass_keeps_meaning``: lowered, SSA, every scalar and loop pass
+in the order ``optimize`` runs them, and out of SSA, with ``check_ssa`` after
+every pass in SSA form.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+
+from hypothesis import reject
+
+from sable import quad as Q
+from sable.cfg import tidy
+from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, optimize, sccp
+from sable.quadinterp import OutOfFuel, run
+from sable.ssa.build import build, check_ssa
+from sable.ssa.destruct import destruct
+
+PASSES: list[Callable[[Q.Function], object]] = [
+    sccp, copyprop, dvnt, copyprop, dce, loops, sccp, copyprop, dvnt, copyprop, dce, addrfold, dce]
+
+# Interpreter steps a generated program may take. Programs that need more are
+# rejected (Hypothesis draws another): they are slow, not wrong.
+FUEL = 300_000
+
+
+def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
+    """Call ``same(stage)`` after lowering and after every stage of the middle end."""
+    same("lowered")
+    for f in m.functions:
+        tidy(f)
+        build(f)
+        check_ssa(f)
+    same("ssa")
+    for p in PASSES:
+        for f in m.functions:
+            p(f)
+            check_ssa(f)
+        same(getattr(p, "__name__", str(p)))
+    for f in m.functions:
+        destruct(f)
+        tidy(f)
+        assert all(not b.phis for b in f.blocks.values())
+    same("out of ssa")
+
+
+def optimise(m: Q.Module) -> None:
+    """What ``compile_module`` does at -O before instruction selection."""
+    for f in m.functions:
+        tidy(f)
+        build(f)
+        optimize(f)
+        destruct(f)
+        tidy(f)
+
+
+def reference(m: Q.Module, stdin: bytes = b"") -> tuple[bytes, int]:
+    """The interpreter on freshly lowered code; rejects a program that runs too long."""
+    try:
+        r = run(m, stdin, fuel=FUEL)
+    except OutOfFuel:
+        reject()
+    return r.output, r.code
+
+
+def interp(m: Q.Module, stdin: bytes = b"") -> tuple[bytes, int]:
+    # optimised code takes fewer steps; the margin is for the odd pass that adds some
+    r = run(m, stdin, fuel=4 * FUEL)
+    return r.output, r.code

@@ -1,3 +1,27 @@
 (library
  (name sable_asm)
+ (libraries unix)
  (flags (:standard -w +a-4-9-40-41-42-44-45-70)))
+
+; The hand-written target code (runtime, start-up code, dynamic loader),
+; embedded in the compiler as OCaml strings.
+(rule
+ (target runtime_files.ml)
+ (deps
+  (:crt0 %{project_root}/runtime/crt0.s)
+  (:rt %{project_root}/runtime/rt.s)
+  (:ld %{project_root}/runtime/ldsable.s))
+ (action
+  (with-stdout-to
+   %{target}
+   (progn
+    (echo "(* generated from runtime/*.s by lib/asm/dune *)\n")
+    (echo "let crt0 = {sable_runtime|")
+    (cat %{crt0})
+    (echo "|sable_runtime}\n")
+    (echo "let rt = {sable_runtime|")
+    (cat %{rt})
+    (echo "|sable_runtime}\n")
+    (echo "let ldsable = {sable_runtime|")
+    (cat %{ld})
+    (echo "|sable_runtime}\n")))))

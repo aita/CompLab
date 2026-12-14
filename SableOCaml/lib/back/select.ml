@@ -1,0 +1,206 @@
+(* Instruction selection: Quad IR to RISC-V instructions over temps (port of
+   Sable/sable/select.py). *)
+
+open Sable_ir
+open Quad
+open Assem
+
+let branch = function
+  | EQ -> "beq" | NE -> "bne" | LT -> "blt" | GE -> "bge" | LE -> "ble" | GT -> "bgt"
+  | LTU -> "bltu" | GEU -> "bgeu" | LEU -> "bleu" | GTU -> "bgtu"
+  | o -> invalid_arg ("branch " ^ spelling o)
+
+let alu = function
+  | ADD -> "add" | SUB -> "sub" | MUL -> "mul" | DIV -> "div" | REM -> "rem" | AND -> "and" | OR -> "or"
+  | XOR -> "xor" | SHL -> "sll" | SHR -> "srl" | SAR -> "sra"
+  | o -> invalid_arg ("alu " ^ spelling o)
+
+let alu_imm = function
+  | ADD -> Some "addi" | AND -> Some "andi" | OR -> Some "ori" | XOR -> Some "xori" | SHL -> Some "slli"
+  | SHR -> Some "srli" | SAR -> Some "srai" | _ -> None
+
+let fits12 v = Int64.compare v (-2048L) >= 0 && Int64.compare v 2048L < 0
+let fits12i v = -2048 <= v && v < 2048
+let block_label (f : function_) b = Printf.sprintf ".L%s.B%d" f.name b
+let i64 = Int64.to_string
+
+type selector = {
+  f : function_;
+  mutable out : instr list;  (* reversed *)
+  mutable count : int;
+  callee_saved : int list;
+  mutable saves : (int * int) list;
+  long : bool;
+}
+
+let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
+let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
+let mv s d src = if d <> src then emit s (Move { asm = "mv `d0, `s0"; dst = d; src })
+let tmp s = new_temp s.f
+
+(** An operand in a register: zero for 0, otherwise li into a fresh temp. *)
+let reg s = function
+  | Temp t -> t
+  | Imm 0L -> zero
+  | Imm v -> let t = tmp s in op s ("li `d0, " ^ i64 v) [ t ] []; t
+
+let to_ s d = function Imm v -> op s ("li `d0, " ^ i64 v) [ d ] [] | Temp t -> mv s d t
+
+let compare_ s d op_ a b =
+  let op_, a, b = match op_ with GT | GTU | LE | LEU -> (swap op_, b, a) | _ -> (op_, a, b) in
+  match op_ with
+  | EQ | NE ->
+    let ra = reg s a in
+    let x =
+      match b with
+      | Imm 0L -> ra
+      | _ ->
+        let x = tmp s in
+        (match b with
+         | Imm v when fits12 v -> op s ("xori `d0, `s0, " ^ i64 v) [ x ] [ ra ]
+         | _ -> let rb = reg s b in op s "xor `d0, `s0, `s1" [ x ] [ ra; rb ]);
+        x
+    in
+    op s (if op_ = EQ then "seqz `d0, `s0" else "snez `d0, `s0") [ d ] [ x ]
+  | _ ->
+    let unsigned = op_ = LTU || op_ = GEU in
+    let ins = if unsigned then "sltu" else "slt" in
+    let target = if op_ = LT || op_ = LTU then d else tmp s in
+    (match b with
+     | Imm v when fits12 v -> let ra = reg s a in op s (ins ^ "i `d0, `s0, " ^ i64 v) [ target ] [ ra ]
+     | _ -> let ra = reg s a in let rb = reg s b in op s (ins ^ " `d0, `s0, `s1") [ target ] [ ra; rb ]);
+    if target <> d then op s "xori `d0, `s0, 1" [ d ] [ target ]
+
+let binop s d op_ a b =
+  let a, b =
+    match a, b with
+    | Imm _, Temp _ when List.mem op_ [ ADD; AND; OR; XOR; MUL; EQ; NE ] -> (b, a)
+    | _ -> (a, b)
+  in
+  if is_rel op_ then compare_ s d op_ a b
+  else
+    let done_ =
+      match b with
+      | Imm v ->
+        if op_ = SUB && fits12 (Int64.neg v) && v <> Int64.min_int then begin
+          let ra = reg s a in
+          op s ("addi `d0, `s0, " ^ i64 (Int64.neg v)) [ d ] [ ra ];
+          true
+        end else (
+          match alu_imm op_ with
+          | Some ins when op_ = SHL || op_ = SHR || op_ = SAR || fits12 v ->
+            let v = if op_ = SHL || op_ = SHR || op_ = SAR then Int64.logand v 63L else v in
+            let ra = reg s a in
+            op s (ins ^ " `d0, `s0, " ^ i64 v) [ d ] [ ra ];
+            true
+          | _ -> false)
+      | Temp _ -> false
+    in
+    if not done_ then begin
+      let ra = reg s a in
+      let rb = reg s b in
+      op s (alu op_ ^ " `d0, `s0, `s1") [ d ] [ ra; rb ]
+    end
+
+let quad s q =
+  match q with
+  | Bin { dst; op = op_; a; b } -> binop s dst op_ a b
+  | Copy { dst; src } -> to_ s dst src
+  | Load { dst; base; off; width } ->
+    let ins = if width = 1 then "lbu" else "ld" in
+    if fits12i off then op s (Printf.sprintf "%s `d0, %d(`s0)" ins off) [ dst ] [ base ]
+    else begin
+      let t = tmp s in
+      op s (Printf.sprintf "li `d0, %d" off) [ t ] [];
+      op s "add `d0, `s0, `s1" [ t ] [ base; t ];
+      op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
+    end
+  | Store { base; off; src; width } ->
+    let ins = if width = 1 then "sb" else "sd" in
+    let sr = reg s src in
+    if fits12i off then op s (Printf.sprintf "%s `s0, %d(`s1)" ins off) [] [ sr; base ]
+    else begin
+      let t = tmp s in
+      op s (Printf.sprintf "li `d0, %d" off) [ t ] [];
+      op s "add `d0, `s0, `s1" [ t ] [ base; t ];
+      op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
+    end
+  | FrameAddr { dst; slot; base } -> (
+    let base = match base with None -> fp | Some b -> b in
+    match slot with
+    | None -> op s "addi `d0, `s0, 0" [ dst ] [ base ]
+    | Some sl -> op s ~slot:sl "addi `d0, `s0, {off}" [ dst ] [ base ])
+  | Addr { dst; sym } -> op s ("la `d0, " ^ sym) [ dst ] []
+  | Call { dst; fn; args = xs; link } ->
+    let used = ref [] in
+    List.iteri
+      (fun i a ->
+        let r = List.nth args i in
+        to_ s r a;
+        used := !used @ [ r ])
+      xs;
+    (match link with Some lk -> to_ s t2 lk; used := !used @ [ t2 ] | None -> ());
+    op s ("call " ^ fn) caller !used;
+    Option.iter (fun d -> mv s d (List.hd args)) dst
+  | Check { code; rel; a; b } ->
+    let ra = reg s a in
+    let rb = reg s b in
+    op s (Printf.sprintf "%s `s0, `s1, 1f\n    j __rt_error%d\n1:" (branch rel) code) [] [ ra; rb ]
+  | Phi _ -> failwith "φ reached instruction selection"
+
+let term s t nxt =
+  let f = s.f in
+  match t with
+  | Jump { target } ->
+    if Some target <> nxt then
+      let l = block_label f target in
+      op s ~jumps:[ l ] ("j " ^ l) [] []
+  | Branch { rel; a; b; then_; else_ } ->
+    let rel, th, el = if Some then_ = nxt then (negate rel, else_, then_) else (rel, then_, else_) in
+    let ra = reg s a in
+    let rb = reg s b in
+    let lt = block_label f th and le = block_label f el in
+    let fall = if Some el = nxt then le else lt ^ ".f" ^ string_of_int s.count in
+    if s.long then
+      op s ~jumps:[ lt; fall ] (Printf.sprintf "%s `s0, `s1, 1f\n    j %s\n1:" (branch (negate rel)) lt) [] [ ra; rb ]
+    else op s ~jumps:[ lt; fall ] (Printf.sprintf "%s `s0, `s1, %s" (branch rel) lt) [] [ ra; rb ];
+    if Some el <> nxt then begin
+      emit s (Label { asm = fall ^ ":"; label = fall });
+      op s ~jumps:[ le ] ("j " ^ le) [] []
+    end
+  | Ret { value } ->
+    Option.iter (fun v -> to_ s (List.hd args) v) value;
+    List.iter (fun (r, t) -> mv s r t) s.saves;
+    let src = (if value <> None then [ List.hd args ] else []) @ List.map fst s.saves in
+    op s ~jumps:[] "ret" [] src
+
+let run s =
+  let f = s.f in
+  let order = Cfg.layout f in
+  emit s (Label { asm = f.name ^ ":"; label = f.name });
+  List.iter
+    (fun r ->
+      let t = tmp s in
+      s.saves <- s.saves @ [ (r, t) ];
+      mv s t r)
+    s.callee_saved;
+  List.iteri (fun i p -> mv s p (List.nth args i)) f.params;
+  Option.iter (fun l -> mv s l t2) f.link;
+  let rec go = function
+    | [] -> ()
+    | b :: rest ->
+      let nxt = match rest with n :: _ -> Some n | [] -> None in
+      let blk = block f b in
+      let lab = block_label f b in
+      emit s (Label { asm = lab ^ ":"; label = lab });
+      List.iter (quad s) blk.body;
+      term s blk.term nxt;
+      go rest
+  in
+  go order;
+  List.rev s.out
+
+let select (f : function_) (callee_saved : int list) : instr list =
+  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long } in
+  let out = run (mk false) in
+  if List.length out > 900 then run (mk true) else out

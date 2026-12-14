@@ -18,12 +18,13 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from . import assem as R
 from . import quad as Q
 from .cfg import tidy
-from .driver import front
+from .driver import Part, front, front_file
 from .emit import emit_module
 from .select import select
 
@@ -55,6 +56,14 @@ class Output:
 def compile_source(text: str, opt: Options) -> Output:
     _, m = front(text)
     return compile_module(m, opt)
+
+
+def compile_program(path: Path, opt: Options, include: Sequence[Path] = (),
+                    full: bool = True) -> list[tuple[Part, Output]]:
+    """A source file with the units it uses (appendix B §1.4): one Output per
+    module, the file's own first, then each unit after the units it uses.
+    Each is compiled on its own, as ``-c`` would compile it."""
+    return [(p, compile_module(p.module, opt)) for p in front_file(path, include, full)]
 
 
 def compile_module(m: Q.Module, opt: Options) -> Output:
@@ -136,17 +145,96 @@ def toolchain() -> tuple[str, str, str]:
     return prefix + "as", prefix + "ld", run
 
 
-_runtime_object: "Object | None" = None
+_runtime_objects: "dict[str, Object]" = {}
+_runtime_libs: dict[str, bytes] = {}
+
+
+def runtime_object(name: str) -> "Object":
+    """``runtime/<name>`` (crt0.s, rt.s, ldsable.s), assembled once per process."""
+    from .asm import assemble
+    from .emit import runtime_source
+    if name not in _runtime_objects:
+        _runtime_objects[name] = assemble(runtime_source(name))
+    return _runtime_objects[name]
 
 
 def link_own(program: str) -> bytes:
-    """Our assembler and linker: the program and the runtime as two objects."""
+    """Our assembler and linker: the program, crt0.s and rt.s as three objects."""
     from .asm import assemble, link as link_objects
-    from .emit import runtime_source
-    global _runtime_object
-    if _runtime_object is None:
-        _runtime_object = assemble(runtime_source())
-    return link_objects([assemble(program), _runtime_object])
+    return link_objects([assemble(program), runtime_object("crt0.s"), runtime_object("rt.s")])
+
+
+def shared_runtime(name: str) -> bytes:
+    """libsablert.so (from rt.s) or ld-sable.so (from ldsable.s), linked once per process."""
+    from .asm import link as link_objects
+    from .asm.dynamic import Dynamic
+    if name not in _runtime_libs:
+        if name == "libsablert.so":
+            dyn = Dynamic(shared=True, soname=name)
+            _runtime_libs[name] = link_objects([runtime_object("rt.s")], dyn=dyn)
+        else:
+            assert name == "ld-sable.so"
+            dyn = Dynamic(shared=True, soname=name, runpath=[])     # needs nothing
+            _runtime_libs[name] = link_objects([runtime_object("ldsable.s")], dyn=dyn)
+    return _runtime_libs[name]
+
+
+def link_dynamic(program: str, exe: Path, uses: Sequence[str] = (),
+                 units: Sequence[tuple[str, str, Sequence[str]]] = (),
+                 interp: str | None = None, rpath: Sequence[str] = ()) -> list[Path]:
+    """Our assembler and linker, dynamically (appendix B §2). ``units`` are
+    (name, assembly, the units it uses), each after the units it uses; the
+    program uses ``uses``. Writes into exe's directory: exe, libsablert.so,
+    lib<unit>.so for each unit, and ld-sable.so unless ``interp`` names
+    another loader. Without ``interp``, PT_INTERP is the absolute path of that
+    ld-sable.so. Returns the files written."""
+    from .asm import assemble, link as link_objects
+    from .asm.dynamic import Dynamic, SharedLib, read_shared
+    out = exe.parent
+    written: list[Path] = []
+
+    def write(path: Path, data: bytes) -> None:
+        path.write_bytes(data)
+        path.chmod(0o755)
+        written.append(path)
+    rt_bytes = shared_runtime("libsablert.so")
+    write(out / "libsablert.so", rt_bytes)
+    rt = read_shared(rt_bytes, "libsablert.so")
+    runpath = ["$ORIGIN", *rpath]
+    libs: dict[str, SharedLib] = {}
+    for name, asm, used in units:
+        soname = f"lib{name.lower()}.so"
+        dyn = Dynamic(shared=True, needed=[libs[u.lower()] for u in used] + [rt], runpath=runpath, soname=soname)
+        data = link_objects([assemble(asm)], dyn=dyn)
+        write(out / soname, data)
+        libs[name.lower()] = read_shared(data, soname)
+    loader = out / "ld-sable.so"
+    if interp is None or Path(interp).resolve() == loader.resolve():
+        write(loader, shared_runtime("ld-sable.so"))
+    dyn = Dynamic(needed=[libs[u.lower()] for u in uses] + [rt], runpath=runpath,
+                  interp=interp or str(loader.resolve()))
+    write(exe, link_objects([assemble(program), runtime_object("crt0.s")], dyn=dyn))
+    return written
+
+
+def link_units(programs: list[str]) -> bytes:
+    """Our assembler and linker, statically: each module (the program and its
+    units, without the runtime) assembled on its own, then crt0.s and rt.s."""
+    from .asm import assemble, link as link_objects
+    return link_objects([assemble(p) for p in programs] + [runtime_object("crt0.s"), runtime_object("rt.s")])
+
+
+def link_many(asms: list[str], exe: Path) -> None:
+    """GNU as on each file, ld on the objects (the first file holds the runtime)."""
+    as_, ld, _ = toolchain()
+    with tempfile.TemporaryDirectory() as tmp:
+        objs = []
+        for k, asm in enumerate(asms):
+            s, o = Path(tmp) / f"m{k}.s", Path(tmp) / f"m{k}.o"
+            s.write_text(asm)
+            subprocess.run([as_, "-o", str(o), str(s)], check=True)
+            objs.append(str(o))
+        subprocess.run([ld, "--no-relax", "-o", str(exe), *objs], check=True)
 
 
 def link(asm: str, exe: Path) -> None:

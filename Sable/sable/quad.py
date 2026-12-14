@@ -287,6 +287,7 @@ class Module:
     functions: list[Function]
     data: list[Data]
     main: str
+    exports: list[str] = field(default_factory=list)   # labels made .globl (a unit's interface)
 
 
 # ---------------------------------------------------------------- utilities

@@ -1,0 +1,1042 @@
+(* Lowering: the checked AST to Quad IR, one Function per routine
+   (Sable/sable/lower.py).
+
+   Appel's chapter 7 without the trees: a condition is never turned into a
+   value unless a value is wanted; [cond e t f] emits branches to the two
+   blocks it is given, and and/or/not only rearrange those targets.
+
+   Where a variable lives was decided by the escape analysis:
+     - in a temp (Reg)          scalars used only by their own routine;
+     - in a frame slot (Frame)  everything else declared in a routine;
+     - in static data (Global)  everything else declared in the main program,
+                                every variable at the top of a unit, typed constants;
+     - behind a pointer (Ref)   var parameters, const aggregates and the
+                                hidden result of a string function. *)
+
+open Ast
+open Types
+open Semant
+module Q = Sable_ir.Quad
+module Odict = Sable_ir.Odict
+
+type loc = Reg of Q.temp | Frame of int * int (* slot, level *) | Global of string | Ref of loc
+
+let rel_op = function
+  | "=" -> Some Q.EQ | "<>" -> Some Q.NE | "<" -> Some Q.LT | "<=" -> Some Q.LE | ">" -> Some Q.GT
+  | ">=" -> Some Q.GE | _ -> None
+
+let is_rel op = rel_op op <> None
+let rel op = match rel_op op with Some r -> r | None -> assert false
+
+let arith = function
+  | "+" -> Q.ADD | "-" -> Q.SUB | "*" -> Q.MUL | "and" -> Q.AND | "or" -> Q.OR | "xor" -> Q.XOR
+  | "shl" -> Q.SHL | "shr" -> Q.SHR | op -> failwith ("arith " ^ op)
+
+let imm n = Q.Imm n
+let imm_i n = Q.Imm (Int64.of_int n)
+let width t = if size_of t = 1 then 1 else 8
+
+(* ---------------------------------------------------------- module state *)
+
+type ms = {
+  info : info;
+  mutable data : Q.data list;                       (* reversed *)
+  strings : (string, string) Hashtbl.t;
+  mutable nstrings : int;
+  slots : (int, Q.slot) Hashtbl.t;
+  mutable slot_owner : (int * routine_sym) list;   (* reversed *)
+  var_slot : (int, int) Hashtbl.t;                  (* vid -> slot *)
+  link_slot : (int, int) Hashtbl.t;                 (* rid -> slot *)
+  mutable next_slot : int;
+  prefix : string;                                  (* "U$" in unit U *)
+}
+
+let new_slot ms (owner : routine_sym) size align name =
+  let s = ms.next_slot in
+  ms.next_slot <- s + 1;
+  Hashtbl.replace ms.slots s { Q.size; align; name };
+  ms.slot_owner <- (s, owner) :: ms.slot_owner;
+  s
+
+let add_data ms d = ms.data <- d :: ms.data
+
+let string_label ms (s : string) =
+  match Hashtbl.find_opt ms.strings s with
+  | Some l -> l
+  | None ->
+      let label = Printf.sprintf "%sS.%d" ms.prefix ms.nstrings in
+      ms.nstrings <- ms.nstrings + 1;
+      Hashtbl.replace ms.strings s label;
+      let n = String.length s in
+      add_data ms
+        { Q.label; dsize = n + 1; dalign = 1;
+          init = Some (String.make 1 (Char.chr (n land 255)) ^ s); readonly = true };
+      label
+
+(* G.x and C.k in the main program; U$x and U$C.k in unit U. *)
+let global_label (v : var_sym) =
+  let unit = match v.vowner with Some o -> o.runit | None -> "" in
+  let pre = if unit <> "" then unit ^ "$" else "" in
+  if v.vkind <> Typedconst then (if unit <> "" then pre ^ v.vname else "G." ^ v.vname)
+  else
+    (* a typed constant belongs to its routine: two routines may each have their own k *)
+    match v.vowner with
+    | None -> pre ^ "C." ^ v.vname
+    | Some o when o.level = 0 -> pre ^ "C." ^ v.vname
+    | Some o ->
+        let skip = if unit <> "" then String.length pre else 2 in
+        Printf.sprintf "%sC.%s.%s" pre (String.sub o.label skip (String.length o.label - skip)) v.vname
+
+let le64 (n : int64) =
+  String.init 8 (fun k -> Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical n (8 * k)) 255L)))
+
+let rec encode_init (info : info) (init : expr) (t : ty) : string =
+  match init.e, t with
+  | InitList items, TArray { elem; _ } -> String.concat "" (List.map (fun x -> encode_init info x elem) items)
+  | _ -> (
+      let v = Hashtbl.find info.consts init.eid in
+      match t with
+      | TString { maxlen } ->
+          let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) in
+          let raw = if String.length s > maxlen then String.sub s 0 maxlen else s in
+          let b = String.make 1 (Char.chr (String.length raw)) ^ raw in
+          b ^ String.make (maxlen + 1 - String.length b) '\000'
+      | _ ->
+          let n = ordinal_value v in
+          if size_of t = 1 then String.make 1 (Char.chr (Int64.to_int (Int64.logand n 255L))) else le64 n)
+
+(* ------------------------------------------------------------ functions *)
+
+type fl = {
+  ms : ms;
+  r : routine_sym;
+  f : Q.function_;
+  mutable cur : Q.block;
+  bodies : (int, Q.quad list ref) Hashtbl.t;       (* reversed bodies, by block *)
+  loc : (int, loc) Hashtbl.t;                       (* vid -> loc *)
+  mutable loops : (int * int) list;                 (* (break target, continue target) *)
+  exit : Q.block;
+  withs : (int * int, Q.temp) Hashtbl.t;
+  mutable result_ptr : Q.temp option;
+}
+
+let info fl = fl.ms.info
+
+let emit fl q =
+  let l =
+    match Hashtbl.find_opt fl.bodies fl.cur.id with
+    | Some l -> l
+    | None -> let l = ref [] in Hashtbl.replace fl.bodies fl.cur.id l; l
+  in
+  l := q :: !l
+
+let tmp fl = Q.new_temp fl.f
+let new_block fl = Q.new_block fl.f
+
+(* Terminate the current block; code after it goes into a fresh, unreachable one. *)
+let end_ fl t =
+  fl.cur.term <- t;
+  fl.cur <- new_block fl
+
+let start fl b = fl.cur <- b
+
+let jump_to fl (b : Q.block) =
+  fl.cur.term <- Q.Jump { target = b.id };
+  fl.cur <- b
+
+let end_to fl (b : Q.block) =
+  fl.cur.term <- Q.Jump { target = b.id };
+  fl.cur <- new_block fl
+
+let bin fl op a b =
+  let d = tmp fl in
+  emit fl (Q.Bin { dst = d; op; a; b });
+  d
+
+let as_temp fl (o : Q.operand) =
+  match o with
+  | Q.Temp t -> t
+  | Q.Imm _ ->
+      let d = tmp fl in
+      emit fl (Q.Copy { dst = d; src = o });
+      d
+
+let call fl ?(result = true) ?link fn args =
+  let d = if result then Some (tmp fl) else None in
+  emit fl (Q.Call { dst = d; fn; args; link });
+  fl.f.has_calls <- true;
+  d
+
+let rt fl fn args = match call fl ("__rt_" ^ fn) args with Some d -> d | None -> assert false
+let rt_proc fl fn args = ignore (call fl ~result:false ("__rt_" ^ fn) args)
+
+let slot_addr ?base fl slot =
+  let d = tmp fl in
+  emit fl (Q.FrameAddr { dst = d; slot = Some slot; base });
+  d
+
+let temp_slot fl size align name =
+  let s = new_slot fl.ms fl.r size align name in
+  Odict.replace fl.f.slots s (Hashtbl.find fl.ms.slots s);
+  slot_addr fl s
+
+let ty fl (e : expr) = Hashtbl.find (info fl).types e.eid
+let ty_opt fl (e : expr) = Hashtbl.find_opt (info fl).types e.eid
+let const_opt fl (e : expr) = Hashtbl.find_opt (info fl).consts e.eid
+let unaliased fl (e : expr) = match Hashtbl.find_opt (info fl).alias e.eid with Some n -> n | None -> e
+let tw = Q.Temp
+
+(* ------------------------------------------------------------ variables *)
+
+let var_loc fl (v : var_sym) : loc =
+  match Hashtbl.find_opt fl.loc v.vid with
+  | Some l -> l
+  | None ->
+      if v.vkind = Typedconst || (match v.vowner with Some o -> o.level = 0 | None -> false) then
+        Global (global_label v)
+      else (
+        match Hashtbl.find_opt fl.ms.var_slot v.vid, v.vowner with
+        | Some s, Some o ->
+            if is_ref v || (v.vkind = Result && returns_string o) then Ref (Frame (s, o.level))
+            else Frame (s, o.level)
+        | _ -> failwith ("no location for " ^ v.vname))
+
+(* The frame pointer of the enclosing routine at [level] (None: our own). *)
+let frame_of fl level : Q.temp option =
+  if level = fl.r.level then None
+  else begin
+    let fp = ref (match fl.f.link with Some l -> l | None -> assert false) in
+    let r = ref (match fl.r.parent with Some p -> p | None -> assert false) in
+    while !r.level > level do
+      let d = tmp fl in
+      let a = slot_addr ~base:!fp fl (Hashtbl.find fl.ms.link_slot !r.rid) in
+      emit fl (Q.Load { dst = d; base = a; off = 0; width = 8 });
+      fp := d;
+      r := (match !r.parent with Some p -> p | None -> assert false)
+    done;
+    Some !fp
+  end
+
+let loc_addr fl (l : loc) : Q.temp =
+  match l with
+  | Global label ->
+      let d = tmp fl in
+      emit fl (Q.Addr { dst = d; sym = label });
+      d
+  | Frame (slot, level) -> (
+      match frame_of fl level with Some b -> slot_addr ~base:b fl slot | None -> slot_addr fl slot)
+  | _ -> assert false
+
+let ref_ptr fl (l : loc) : Q.temp =
+  match l with
+  | Ref (Reg t) -> t
+  | Ref p ->
+      let d = tmp fl in
+      let a = loc_addr fl p in
+      emit fl (Q.Load { dst = d; base = a; off = 0; width = 8 });
+      d
+  | _ -> assert false
+
+let var_place fl (v : var_sym) : Q.temp * int =
+  match var_loc fl v with
+  | Ref _ as l -> (ref_ptr fl l, 0)
+  | Reg _ -> failwith (v.vname ^ " lives in a register and has no address")
+  | l -> (loc_addr fl l, 0)
+
+let read_var fl (v : var_sym) : Q.operand =
+  match var_loc fl v with
+  | Reg t -> Q.Temp t
+  | _ ->
+      let b, o = var_place fl v in
+      if not (is_scalar v.vty) then Q.Temp b
+      else begin
+        let d = tmp fl in
+        emit fl (Q.Load { dst = d; base = b; off = o; width = width v.vty });
+        Q.Temp d
+      end
+
+(* --------------------------------------------------------------- places *)
+
+let scale fl (k : Q.operand) es : Q.operand =
+  if es = 1 then k
+  else if es land (es - 1) = 0 then begin
+    let rec bl n = if n = 0 then 0 else 1 + bl (n lsr 1) in
+    Q.Temp (bin fl Q.SHL k (imm_i (bl es - 1)))
+  end
+  else Q.Temp (bin fl Q.MUL k (imm_i es))
+
+let rec place fl (e : expr) : Q.temp * int =
+  let e = unaliased fl e in
+  match e.e with
+  | Name _ -> (
+      match Hashtbl.find (info fl).refs e.eid with
+      | SWithField { with_id; windex; woffset; _ } -> (Hashtbl.find fl.withs (with_id, windex), woffset)
+      | SVar v -> var_place fl v
+      | _ -> failwith "place of a name that is not a variable")
+  | Field (b, n, _) -> (
+      match ty fl b with
+      | TRecord { fields; _ } ->
+          let base, off = place fl b in
+          (base, off + fst (List.assoc n fields))
+      | _ -> assert false)
+  | Index (b, ix, rc) -> (
+      let bt = ty fl b in
+      let base, off = place fl b in
+      let lo, hi, es =
+        match bt with
+        | TString { maxlen } -> (0L, Int64.of_int maxlen, 1)
+        | TArray { index; elem; _ } -> let lo, hi = bounds index in (lo, hi, size_of elem)
+        | _ -> assert false
+      in
+      match const_opt fl ix with
+      | Some v -> (base, off + (Int64.to_int (Int64.sub (ordinal_value v) lo) * es))
+      | None ->
+          let i = value fl ix in
+          let k, lo_off =
+            if rc then begin
+              let k = if lo <> 0L then Q.Temp (bin fl Q.SUB i (imm lo)) else i in
+              emit fl (Q.Check { code = 201; rel = Q.LEU; a = k; b = imm (Int64.sub hi lo) });
+              (k, 0)
+            end
+            else (i, Int64.to_int lo * es)
+          in
+          let scaled = scale fl k es in
+          (bin fl Q.ADD (tw base) scaled, off - lo_off))
+  | Deref (b, rc) ->
+      let p = as_temp fl (value fl b) in
+      if rc then emit fl (Q.Check { code = 204; rel = Q.NE; a = tw p; b = imm 0L });
+      (p, 0)
+  | _ ->
+      (* an aggregate value that is not a variable (a string function's result, a literal) *)
+      (as_temp fl (value fl e), 0)
+
+and address fl (e : expr) : Q.temp =
+  let b, o = place fl e in
+  if o = 0 then b else bin fl Q.ADD (tw b) (imm_i o)
+
+and is_reg fl (e : expr) : Q.temp option =
+  let e = unaliased fl e in
+  match e.e with
+  | Name _ -> (
+      match Hashtbl.find_opt (info fl).refs e.eid with
+      | Some (SVar v) -> (match var_loc fl v with Reg t -> Some t | _ -> None)
+      | _ -> None)
+  | _ -> None
+
+(* Assign a scalar value to a designator. *)
+and store fl (target : expr) (v : Q.operand) (t : ty) =
+  match is_reg fl target with
+  | Some r ->
+      (* a one-byte variable kept in a register wraps like the byte in memory would *)
+      if width t = 1 && (match v with Q.Imm _ -> false | _ -> true) then
+        emit fl (Q.Bin { dst = r; op = Q.AND; a = v; b = imm 255L })
+      else emit fl (Q.Copy { dst = r; src = v })
+  | None ->
+      let b, o = place fl target in
+      emit fl (Q.Store { base = b; off = o; src = v; width = width t })
+
+and range_check fl (v : Q.operand) (t : ty) =
+  match t with
+  | TSub _ | TEnum _ ->
+      let lo, hi = bounds t in
+      let k = if lo <> 0L then Q.Temp (bin fl Q.SUB v (imm lo)) else v in
+      emit fl (Q.Check { code = 201; rel = Q.LEU; a = k; b = imm (Int64.sub hi lo) })
+  | _ -> ()
+
+(* ----------------------------------------------------------- conditions *)
+
+and cond fl (e : expr) (t : int) (f : int) =
+  match const_opt fl e with
+  | Some v -> end_ fl (Q.Jump { target = (if ordinal_value v <> 0L then t else f) })
+  | None -> (
+      let is_bool x = match base_of (ty fl x) with TBool -> true | _ -> false in
+      match e.e with
+      | Unary ("not", x) when is_bool x -> cond fl x f t
+      | Binary ("and", l, r) when is_bool l ->
+          let mid = new_block fl in
+          cond fl l mid.id f;
+          start fl mid;
+          cond fl r t f
+      | Binary ("or", l, r) when is_bool l ->
+          let mid = new_block fl in
+          cond fl l t mid.id;
+          start fl mid;
+          cond fl r t f
+      | Binary (op, l, r) when is_rel op -> (
+          let lt = ty fl l and rt_ = ty fl r in
+          match lt, rt_ with
+          | _ when is_scalar lt && is_scalar rt_ && (match lt with TSet _ -> false | _ -> true) ->
+              let a = value fl l in
+              let b = value fl r in
+              end_ fl (Q.Branch { rel = rel op; a; b; then_ = t; else_ = f })
+          | TSet _, TSet _ -> set_compare fl op l r t f
+          | _ ->
+              (* strings (a Char on either side becomes a one-character string) *)
+              let a = string_addr fl l in
+              let b = string_addr fl r in
+              let c = rt fl "str_cmp" [ tw a; tw b ] in
+              end_ fl (Q.Branch { rel = rel op; a = tw c; b = imm 0L; then_ = t; else_ = f }))
+      | Binary ("in", l, r) -> in_ fl l r t f
+      | _ ->
+          let x = value fl e in
+          end_ fl (Q.Branch { rel = Q.NE; a = x; b = imm 0L; then_ = t; else_ = f }))
+
+and set_compare fl op l r t f =
+  let op, l, r = if op = ">=" then ("<=", r, l) else (op, l, r) in
+  let st = ty fl l in
+  let a = value fl l in
+  let b = value fl r in
+  if is_small_set st then begin
+    let a, b =
+      if op = "<=" then
+        (* a <= b  <=>  a and not b = 0 *)
+        (Q.Temp (bin fl Q.AND a (tw (bin fl Q.XOR b (imm (-1L))))), imm 0L)
+      else (a, b)
+    in
+    end_ fl (Q.Branch { rel = (if op = "<>" then Q.NE else Q.EQ); a; b; then_ = t; else_ = f })
+  end
+  else begin
+    let k = rt fl (if op = "<=" then "set_le" else "set_eq") [ a; b ] in
+    end_ fl (Q.Branch { rel = (if op = "<>" then Q.EQ else Q.NE); a = tw k; b = imm 0L; then_ = t; else_ = f })
+  end
+
+and in_ fl l r t f =
+  let st = ty fl r in
+  let r = unaliased fl r in
+  let r =
+    match r.e with
+    | Name _ -> (
+        match Hashtbl.find_opt (info fl).refs r.eid with
+        | Some (SConst { cvalue = CSet cons; _ }) -> cons
+        | _ -> r)
+    | _ -> r
+  in
+  let has x = Hashtbl.mem (info fl).consts x.eid in
+  match r.e with
+  | SetCons elems when List.for_all (fun (x, y) -> has x && (match y with None -> true | Some y -> has y)) elems ->
+      (* a constant constructor: a chain of comparisons, as Turbo Pascal does it *)
+      let x = as_temp fl (value fl l) in
+      List.iter
+        (fun (lo, hi) ->
+          let nxt = new_block fl in
+          let a = ordinal_value (Hashtbl.find (info fl).consts lo.eid) in
+          (match hi with
+           | None -> fl.cur.term <- Q.Branch { rel = Q.EQ; a = tw x; b = imm a; then_ = t; else_ = nxt.id }
+           | Some hi ->
+               let b = ordinal_value (Hashtbl.find (info fl).consts hi.eid) in
+               let k = if a <> 0L then Q.Temp (bin fl Q.SUB (tw x) (imm a)) else tw x in
+               fl.cur.term <-
+                 (if Int64.compare b a >= 0 then
+                    Q.Branch { rel = Q.LEU; a = k; b = imm (Int64.sub b a); then_ = t; else_ = nxt.id }
+                  else Q.Jump { target = nxt.id }));
+          start fl nxt)
+        elems;
+      end_ fl (Q.Jump { target = f })
+  | _ ->
+      if is_small_set st then begin
+        let s = value fl r in
+        let x = as_temp fl (value fl l) in
+        let inrange = new_block fl in
+        end_ fl (Q.Branch { rel = Q.LTU; a = tw x; b = imm 64L; then_ = inrange.id; else_ = f });
+        start fl inrange;
+        let bit = bin fl Q.AND (tw (bin fl Q.SHR s (tw x))) (imm 1L) in
+        end_ fl (Q.Branch { rel = Q.NE; a = tw bit; b = imm 0L; then_ = t; else_ = f })
+      end
+      else begin
+        let s = value fl r in
+        let x = value fl l in
+        let k = rt fl "set_in" [ x; s ] in
+        end_ fl (Q.Branch { rel = Q.NE; a = tw k; b = imm 0L; then_ = t; else_ = f })
+      end
+
+(* ---------------------------------------------------------- expressions *)
+
+(* A scalar's value, or an aggregate's address. *)
+and value ?(want_result = true) fl (e : expr) : Q.operand =
+  match const_opt fl e, ty_opt fl e with
+  | Some v, Some t ->
+      let is_str = match t with TString _ -> true | _ -> false in
+      if is_str || (match v with CStr s -> String.length s <> 1 | CInt _ -> false) then begin
+        let a = tmp fl in
+        let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) in
+        emit fl (Q.Addr { dst = a; sym = string_label fl.ms s });
+        Q.Temp a
+      end
+      else imm (ordinal_value v)
+  | _ -> (
+      let e = unaliased fl e in
+      match e.e with
+      | Name n -> (
+          let sym = Hashtbl.find (info fl).refs e.eid in
+          if Hashtbl.mem (info fl).calls e.eid then call_expr fl e [] want_result
+          else
+            match sym with
+            | SVar v -> read_var fl v
+            | SWithField _ -> load_place fl e
+            | SConst { cvalue = CSet cons; _ } -> set_cons fl cons
+            | _ -> failwith ("unexpected name " ^ n.id))
+      | Field _ | Index _ | Deref _ -> load_place fl e
+      | Call (_, args) -> call_expr fl e args want_result
+      | NilLit -> imm 0L
+      | Unary (op, x) ->
+          let xv = value fl x in
+          if op = "-" then Q.Temp (bin fl Q.SUB (imm 0L) xv)
+          else if op = "+" then xv
+          else if (match base_of (ty fl x) with TBool -> true | _ -> false) then Q.Temp (bin fl Q.XOR xv (imm 1L))
+          else Q.Temp (bin fl Q.XOR xv (imm (-1L)))
+      | Binary (op, l, r) -> binary fl e op l r
+      | SetCons _ -> set_cons fl e
+      | AddrOf x -> Q.Temp (address fl x)
+      | _ -> failwith "cannot lower this expression")
+
+and load_place fl (e : expr) : Q.operand =
+  let t = ty fl e in
+  let b, o = place fl e in
+  if not (is_scalar t) then (if o = 0 then Q.Temp b else Q.Temp (bin fl Q.ADD (tw b) (imm_i o)))
+  else begin
+    let d = tmp fl in
+    emit fl (Q.Load { dst = d; base = b; off = o; width = width t });
+    Q.Temp d
+  end
+
+and as_bool fl (e : expr) : Q.operand =
+  let d = tmp fl in
+  let bt = new_block fl in
+  let bf = new_block fl in
+  let join = new_block fl in
+  cond fl e bt.id bf.id;
+  start fl bt;
+  emit fl (Q.Copy { dst = d; src = imm 1L });
+  end_to fl join;
+  start fl bf;
+  emit fl (Q.Copy { dst = d; src = imm 0L });
+  jump_to fl join;
+  Q.Temp d
+
+and binary fl e op l r : Q.operand =
+  let lt = ty fl l and rt_ = ty fl r in
+  let rest = ty fl e in
+  let scalar_cmp = is_scalar lt && is_scalar rt_ && (match lt with TSet _ -> false | _ -> true) in
+  if (match base_of rest with TBool -> true | _ -> false)
+     && (List.mem op [ "and"; "or"; "in" ] || (is_rel op && not scalar_cmp))
+  then as_bool fl e
+  else if is_rel op then begin
+    let a = value fl l in
+    let b = value fl r in
+    Q.Temp (bin fl (rel op) a b)
+  end
+  else
+    match rest with
+    | TString _ ->
+        let a = string_addr fl l in
+        let b = string_addr fl r in
+        let dst = temp_slot fl 256 1 "concat" in
+        rt_proc fl "str_concat" [ tw dst; tw a; tw b ];
+        Q.Temp dst
+    | TSet _ ->
+        let a = value fl l in
+        let b = value fl r in
+        if is_small_set rest then begin
+          if op = "+" then Q.Temp (bin fl Q.OR a b)
+          else if op = "*" then Q.Temp (bin fl Q.AND a b)
+          else Q.Temp (bin fl Q.AND a (tw (bin fl Q.XOR b (imm (-1L)))))
+        end
+        else begin
+          let dst = temp_slot fl 32 8 "set" in
+          rt_proc fl (match op with "+" -> "set_union" | "*" -> "set_inter" | _ -> "set_diff") [ tw dst; a; b ];
+          Q.Temp dst
+        end
+    | _ ->
+        let a = value fl l in
+        let b = value fl r in
+        if op = "div" || op = "mod" then begin
+          emit fl (Q.Check { code = 200; rel = Q.NE; a = b; b = imm 0L });
+          Q.Temp (bin fl (if op = "div" then Q.DIV else Q.REM) a b)
+        end
+        else Q.Temp (bin fl (arith op) a b)
+
+and set_cons fl (e : expr) : Q.operand =
+  let st = Hashtbl.find (info fl).set_ctx e.eid in
+  let elems = match e.e with SetCons el -> el | _ -> assert false in
+  if is_small_set st then begin
+    let acc = ref (imm 0L) in
+    List.iter
+      (fun (lo, hi) ->
+        let a = value fl lo in
+        let m =
+          match hi with
+          | None -> bin fl Q.SHL (imm 1L) a
+          | Some hi ->
+              let b = value fl hi in
+              let x = bin fl Q.SHL (imm (-1L)) a in
+              let y = bin fl Q.SHR (imm (-1L)) (tw (bin fl Q.SUB (imm 63L) b)) in
+              bin fl Q.AND (tw x) (tw y)
+        in
+        acc := Q.Temp (bin fl Q.OR !acc (tw m)))
+      elems;
+    !acc
+  end
+  else begin
+    let dst = temp_slot fl 32 8 "set" in
+    rt_proc fl "memzero" [ tw dst; imm 32L ];
+    List.iter
+      (fun (lo, hi) ->
+        let a = value fl lo in
+        match hi with
+        | None -> rt_proc fl "set_range" [ tw dst; a; a ]
+        | Some hi -> let b = value fl hi in rt_proc fl "set_range" [ tw dst; a; b ])
+      elems;
+    Q.Temp dst
+  end
+
+and string_addr fl (e : expr) : Q.temp =
+  match ty fl e with
+  | TString _ -> as_temp fl (value fl e)
+  | _ ->
+      (* a Char where a string is wanted: a one-character string in the frame *)
+      let c = value fl e in
+      let d = temp_slot fl 2 1 "char" in
+      emit fl (Q.Store { base = d; off = 0; src = imm 1L; width = 1 });
+      emit fl (Q.Store { base = d; off = 1; src = c; width = 1 });
+      d
+
+(* --------------------------------------------------------------- calls *)
+
+and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
+  ignore want_result;
+  match Hashtbl.find (info fl).calls e.eid with
+  | CBuiltin name -> builtin fl e name args
+  | CRoutine r ->
+      let result = if returns_string r then Some (temp_slot fl 256 1 "result") else None in
+      let argv = ref (match result with Some t -> [ tw t ] | None -> []) in
+      let rec zip a p =
+        match a, p with
+        | a :: ar, p :: pr ->
+            let v =
+              if p.vmode = Var then tw (address fl a.aexpr)
+              else if is_string p.vty then tw (string_addr fl a.aexpr)
+              else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
+              else value fl a.aexpr
+            in
+            argv := v :: !argv;
+            zip ar pr
+        | _ -> ()
+      in
+      argv := List.rev !argv;
+      zip args r.params;
+      let argv = List.rev !argv in
+      let link =
+        if has_link r then begin
+          let parent = match r.parent with Some p -> p | None -> assert false in
+          match frame_of fl parent.level with
+          | Some fp -> Some (tw fp)
+          | None ->
+              let fp = tmp fl in
+              emit fl (Q.FrameAddr { dst = fp; slot = None; base = None });
+              Some (tw fp)
+        end
+        else None
+      in
+      match result with
+      | Some res ->
+          ignore (call fl ~result:false ?link r.label argv);
+          tw res
+      | None -> (
+          match call fl ~result:(r.result_ty <> None) ?link r.label argv with
+          | Some d -> tw d
+          | None -> imm 0L)
+
+and builtin fl (e : expr) name (args : arg list) : Q.operand =
+  let x = match args with a :: _ -> Some a.aexpr | [] -> None in
+  let xx () = match x with Some x -> x | None -> assert false in
+  let argn k = (List.nth args k).aexpr in
+  match name with
+  | "write" | "writeln" ->
+      List.iter
+        (fun a ->
+          let t = ty fl a.aexpr in
+          let w = match a.width with Some w -> value fl w | None -> imm 0L in
+          match t with
+          | TString _ -> let s = string_addr fl a.aexpr in rt_proc fl "write_str" [ tw s; w ]
+          | _ -> (
+              match base_of t with
+              | TChar -> let v = value fl a.aexpr in rt_proc fl "write_char" [ v; w ]
+              | TBool -> let v = value fl a.aexpr in rt_proc fl "write_bool" [ v; w ]
+              | _ -> let v = value fl a.aexpr in rt_proc fl "write_int" [ v; w ]))
+        args;
+      if name = "writeln" then rt_proc fl "writeln" [];
+      imm 0L
+  | "read" | "readln" ->
+      List.iter
+        (fun a ->
+          let t = ty fl a.aexpr in
+          match t with
+          | TString { maxlen } ->
+              let ad = address fl a.aexpr in
+              rt_proc fl "read_str" [ tw ad; imm_i maxlen ]
+          | _ ->
+              let v = rt fl (match base_of t with TChar -> "read_char" | _ -> "read_int") [] in
+              store fl a.aexpr (tw v) t)
+        args;
+      if name = "readln" then rt_proc fl "readln" [];
+      imm 0L
+  | "inc" | "dec" ->
+      let x = xx () in
+      let t = ty fl x in
+      let step = if List.length args = 2 then value fl (argn 1) else imm 1L in
+      let op = if name = "inc" then Q.ADD else Q.SUB in
+      (match is_reg fl x with
+       | Some r -> store fl x (tw (bin fl op (tw r) step)) t
+       | None ->
+           let b, o = place fl x in
+           let old = tmp fl in
+           emit fl (Q.Load { dst = old; base = b; off = o; width = width t });
+           let nv = bin fl op (tw old) step in
+           emit fl (Q.Store { base = b; off = o; src = tw nv; width = width t }));
+      imm 0L
+  | "break" | "continue" ->
+      let brk, cont = List.hd fl.loops in
+      end_ fl (Q.Jump { target = (if name = "break" then brk else cont) });
+      imm 0L
+  | "exit" -> end_ fl (Q.Jump { target = fl.exit.id }); imm 0L
+  | "halt" ->
+      let v = match x with Some x -> value fl x | None -> imm 0L in
+      rt_proc fl "halt" [ v ];
+      imm 0L
+  | "new" -> (
+      let x = xx () in
+      match ty fl x with
+      | TPointer { target = Some tt; _ } as pt ->
+          let p = rt fl "new" [ imm_i (size_of tt) ] in
+          store fl x (tw p) pt;
+          imm 0L
+      | _ -> assert false)
+  | "dispose" -> imm 0L
+  | "str" -> (
+      let x = xx () in
+      match ty fl (argn 1) with
+      | TString { maxlen } ->
+          let v = value fl x in
+          let ad = address fl (argn 1) in
+          rt_proc fl "int_str" [ v; tw ad; imm_i maxlen ];
+          imm 0L
+      | _ -> assert false)
+  | "ord" | "chr" | "cast" -> value fl (xx ())
+  | "succ" | "pred" -> tw (bin fl (if name = "succ" then Q.ADD else Q.SUB) (value fl (xx ())) (imm 1L))
+  | "abs" ->
+      let v = value fl (xx ()) in
+      let s = bin fl Q.SAR v (imm 63L) in
+      tw (bin fl Q.SUB (tw (bin fl Q.XOR v (tw s))) (tw s))
+  | "sqr" ->
+      let v = as_temp fl (value fl (xx ())) in
+      tw (bin fl Q.MUL (tw v) (tw v))
+  | "odd" -> tw (bin fl Q.AND (value fl (xx ())) (imm 1L))
+  | "upcase" -> let v = value fl (xx ()) in tw (rt fl "upcase" [ v ])
+  | "length" -> (
+      let x = xx () in
+      match ty fl x with
+      | TString _ ->
+          let d = tmp fl in
+          let a = string_addr fl x in
+          emit fl (Q.Load { dst = d; base = a; off = 0; width = 1 });
+          tw d
+      | _ -> imm 1L)
+  | "copy" ->
+      let x = xx () in
+      let dst = temp_slot fl 256 1 "copy" in
+      let s = string_addr fl x in
+      let p = value fl (argn 1) in
+      let n = value fl (argn 2) in
+      rt_proc fl "str_copy" [ tw dst; tw s; p; n ];
+      tw dst
+  | "pos" ->
+      let a = string_addr fl (xx ()) in
+      let b = string_addr fl (argn 1) in
+      tw (rt fl "str_pos" [ tw a; tw b ])
+  | _ -> raise (Source.error e.epos (Printf.sprintf "builtin %s not lowered" name))
+
+(* ------------------------------------------------------------ statements *)
+
+let rec stmt fl (s : stmt) =
+  match s.s with
+  | Assign (tgt, v, rc) -> assign fl tgt v rc
+  | CallStmt c -> ignore (value ~want_result:false fl c)
+  | Compound ss -> List.iter (stmt fl) ss
+  | If (c, th, el) -> (
+      let bt = new_block fl in
+      let join = new_block fl in
+      let bf = match el with Some _ -> new_block fl | None -> join in
+      cond fl c bt.id bf.id;
+      start fl bt;
+      stmt fl th;
+      match el with
+      | None -> jump_to fl join
+      | Some el ->
+          end_to fl join;
+          start fl bf;
+          stmt fl el;
+          jump_to fl join)
+  | While (c, b) ->
+      let test = new_block fl in
+      let body = new_block fl in
+      let done_ = new_block fl in
+      jump_to fl test;
+      cond fl c body.id done_.id;
+      start fl body;
+      fl.loops <- (done_.id, test.id) :: fl.loops;
+      stmt fl b;
+      fl.loops <- List.tl fl.loops;
+      jump_to fl test;
+      start fl done_
+  | Repeat (b, c) ->
+      let body = new_block fl in
+      let test = new_block fl in
+      let done_ = new_block fl in
+      jump_to fl body;
+      fl.loops <- (done_.id, test.id) :: fl.loops;
+      List.iter (stmt fl) b;
+      fl.loops <- List.tl fl.loops;
+      jump_to fl test;
+      cond fl c done_.id body.id;
+      start fl done_
+  | For (var, lo, hi, down, body) -> for_ fl s var lo hi down body
+  | Case (e, arms, el) -> case fl e arms el
+  | With (recs, b) ->
+      List.iteri (fun k r -> Hashtbl.replace fl.withs (s.sid, k) (address fl r)) recs;
+      stmt fl b
+  | Empty -> ()
+
+and assign fl tgt v rc =
+  let tt = ty fl tgt in
+  match tt with
+  | TString { maxlen } ->
+      let src = string_addr fl v in
+      let a = address fl tgt in
+      rt_proc fl "str_assign" [ tw a; imm_i maxlen; tw src ]
+  | _ when is_scalar tt ->
+      let x = value fl v in
+      if rc then range_check fl x tt;
+      store fl tgt x tt
+  | _ ->
+      let src = as_temp fl (value fl v) in
+      let a = address fl tgt in
+      rt_proc fl "memcpy" [ tw a; tw src; imm_i (size_of tt) ]
+
+and for_ fl s var lo hi down body =
+  let v = Hashtbl.find (info fl).for_vars s.sid in
+  let lo = value fl lo in
+  let hi = value fl hi in
+  let hi =
+    match hi with
+    | Q.Temp t ->
+        (* the bound is evaluated once *)
+        let d = tmp fl in
+        emit fl (Q.Copy { dst = d; src = Q.Temp t });
+        Q.Temp d
+    | _ -> hi
+  in
+  store fl var lo v.vty;
+  let bbody = new_block fl in
+  let step = new_block fl in
+  let incr = new_block fl in
+  let done_ = new_block fl in
+  let i = value fl var in
+  fl.cur.term <- Q.Branch { rel = (if down then Q.LT else Q.GT); a = i; b = hi; then_ = done_.id; else_ = bbody.id };
+  start fl bbody;
+  fl.loops <- (done_.id, step.id) :: fl.loops;
+  stmt fl body;
+  fl.loops <- List.tl fl.loops;
+  jump_to fl step;
+  let i = value fl var in
+  fl.cur.term <- Q.Branch { rel = Q.EQ; a = i; b = hi; then_ = done_.id; else_ = incr.id };
+  start fl incr;
+  store fl var (tw (bin fl (if down then Q.SUB else Q.ADD) i (imm 1L))) v.vty;
+  fl.cur.term <- Q.Jump { target = bbody.id };
+  start fl done_
+
+and case fl e arms el =
+  let sel = as_temp fl (value fl e) in
+  let done_ = new_block fl in
+  List.iter
+    (fun arm ->
+      let body = new_block fl in
+      let nxt = new_block fl in
+      let n = List.length arm.labels in
+      List.iteri
+        (fun k (lo, hi) ->
+          let miss = if k = n - 1 then nxt else new_block fl in
+          let a = ordinal_value (Hashtbl.find (info fl).consts lo.eid) in
+          (match hi with
+           | None -> fl.cur.term <- Q.Branch { rel = Q.EQ; a = tw sel; b = imm a; then_ = body.id; else_ = miss.id }
+           | Some hi ->
+               let b = ordinal_value (Hashtbl.find (info fl).consts hi.eid) in
+               let t = if a <> 0L then Q.Temp (bin fl Q.SUB (tw sel) (imm a)) else tw sel in
+               fl.cur.term <- Q.Branch { rel = Q.LEU; a = t; b = imm (Int64.sub b a); then_ = body.id; else_ = miss.id });
+          start fl miss)
+        arm.labels;
+      start fl body;
+      stmt fl arm.body;
+      fl.cur.term <- Q.Jump { target = done_.id };
+      start fl nxt)
+    arms;
+  (match el with Some ss -> List.iter (stmt fl) ss | None -> ());
+  jump_to fl done_
+
+(* -------------------------------------------------------------- routine *)
+
+(* The start of sable_main or U$init (appendix B §1.6):
+     if U$inited <> 0 then return;  U$inited := 1;     (U$init only)
+     V$init for each unit V in uses, in the order written *)
+let init_units fl =
+  let i = info fl in
+  if i.unit <> "" then begin
+    let flag = tmp fl in
+    emit fl (Q.Addr { dst = flag; sym = i.unit ^ "$inited" });
+    let done_ = tmp fl in
+    emit fl (Q.Load { dst = done_; base = flag; off = 0; width = 1 });
+    let first = new_block fl in
+    fl.cur.term <- Q.Branch { rel = Q.NE; a = tw done_; b = imm 0L; then_ = fl.exit.id; else_ = first.id };
+    start fl first;
+    emit fl (Q.Store { base = flag; off = 0; src = imm 1L; width = 1 })
+  end;
+  List.iter (fun label -> ignore (call fl ~result:false label [])) i.inits
+
+let run ms (r : routine_sym) : Q.function_ =
+  let f = Q.mk_function ~name:r.label ~params:[] ~entry:0 ~next_temp:32 ~next_block:0 () in
+  let cur = Q.new_block f in
+  f.entry <- cur.id;
+  let exit = Q.new_block f in
+  let fl =
+    { ms; r; f; cur; bodies = Hashtbl.create 64; loc = Hashtbl.create 32; loops = []; exit;
+      withs = Hashtbl.create 8; result_ptr = None }
+  in
+  List.iter (fun (s, owner) -> if owner == r then Odict.replace f.slots s (Hashtbl.find ms.slots s))
+    (List.rev ms.slot_owner);
+  if has_link r then begin
+    let l = tmp fl in
+    f.link <- Some l;
+    match Hashtbl.find_opt ms.link_slot r.rid with
+    | Some s -> let a = slot_addr fl s in emit fl (Q.Store { base = a; off = 0; src = tw l; width = 8 })
+    | None -> ()
+  end;
+  if returns_string r then begin
+    let p = tmp fl in
+    fl.result_ptr <- Some p;
+    f.params <- f.params @ [ p ]
+  end;
+  List.iter
+    (fun (p : var_sym) ->
+      let pt = tmp fl in
+      f.params <- f.params @ [ pt ];
+      if is_ref p then begin
+        match Hashtbl.find_opt ms.var_slot p.vid with
+        | Some s ->
+            let a = slot_addr fl s in
+            emit fl (Q.Store { base = a; off = 0; src = tw pt; width = 8 });
+            Hashtbl.replace fl.loc p.vid (Ref (Frame (s, r.level)))
+        | None -> Hashtbl.replace fl.loc p.vid (Ref (Reg pt))
+      end
+      else
+        match Hashtbl.find_opt ms.var_slot p.vid with
+        | Some s ->
+            Hashtbl.replace fl.loc p.vid (Frame (s, r.level));
+            let dst = slot_addr fl s in
+            if is_scalar p.vty then emit fl (Q.Store { base = dst; off = 0; src = tw pt; width = width p.vty })
+            else (
+              match p.vty with
+              | TString { maxlen } -> rt_proc fl "str_assign" [ tw dst; imm_i maxlen; tw pt ]
+              | _ -> rt_proc fl "memcpy" [ tw dst; tw pt; imm_i (size_of p.vty) ])
+        | None -> Hashtbl.replace fl.loc p.vid (Reg pt))
+    r.params;
+  let locals = r.locals @ (match r.result_var with Some v -> [ v ] | None -> []) in
+  List.iter
+    (fun (v : var_sym) ->
+      if v.vkind = Result && returns_string r then begin
+        let s = Hashtbl.find ms.var_slot v.vid in
+        let rp = match fl.result_ptr with Some p -> p | None -> assert false in
+        let a = slot_addr fl s in
+        emit fl (Q.Store { base = a; off = 0; src = tw rp; width = 8 });
+        Hashtbl.replace fl.loc v.vid (Ref (Frame (s, r.level)));
+        (* the caller's buffer starts as the empty string *)
+        emit fl (Q.Store { base = rp; off = 0; src = imm 0L; width = 1 })
+      end
+      else if r.level = 0 && v.escapes then Hashtbl.replace fl.loc v.vid (Global (global_label v))
+      else
+        match Hashtbl.find_opt ms.var_slot v.vid with
+        | Some s ->
+            Hashtbl.replace fl.loc v.vid (Frame (s, r.level));
+            let a = slot_addr fl s in
+            if size_of v.vty <= 8 && is_scalar v.vty then
+              emit fl (Q.Store { base = a; off = 0; src = imm 0L; width = width v.vty })
+            else rt_proc fl "memzero" [ tw a; imm_i (size_of v.vty) ]
+        | None ->
+            let t = tmp fl in
+            Hashtbl.replace fl.loc v.vid (Reg t);
+            emit fl (Q.Copy { dst = t; src = imm 0L })   (* locals start as zero (a Sable rule) *))
+    locals;
+  List.iter (fun g -> Hashtbl.replace fl.loc g.vid (Global (global_label g))) ms.info.globals;
+  (match ms.info.main with Some m when m == r -> init_units fl | _ -> ());
+  (match r.body with Some b -> stmt fl b | None -> assert false);
+  jump_to fl exit;
+  (match r.result_var with
+   | Some rv when not (returns_string r) -> exit.term <- Q.Ret { value = Some (read_var fl rv) }
+   | _ -> exit.term <- Q.Ret { value = None });
+  List.iter
+    (fun (b : Q.block) ->
+      match Hashtbl.find_opt fl.bodies b.id with Some l -> b.body <- List.rev !l | None -> ())
+    (Q.blocks f);
+  f
+
+(* ---------------------------------------------------------------- module *)
+
+type lowered = { m : Q.module_; exports : string list }
+
+let lower_ex (info : info) : lowered =
+  let ms =
+    { info; data = []; strings = Hashtbl.create 16; nstrings = 0; slots = Hashtbl.create 32; slot_owner = [];
+      var_slot = Hashtbl.create 32; link_slot = Hashtbl.create 8; next_slot = 1;
+      prefix = (if info.unit <> "" then info.unit ^ "$" else "") }
+  in
+  (* Every escaping variable gets its storage before any routine is lowered,
+     because nested routines must know the slots of their parents. *)
+  List.iter
+    (fun (r : routine_sym) ->
+      List.iter
+        (fun (v : var_sym) ->
+          if v.vkind = Param && is_ref v then begin
+            if v.escapes then Hashtbl.replace ms.var_slot v.vid (new_slot ms r 8 8 v.vname)
+          end
+          else if r.level = 0 then begin
+            if v.escapes then
+              add_data ms
+                { Q.label = global_label v; dsize = size_of v.vty; dalign = max (align_of v.vty) 8; init = None;
+                  readonly = false }
+          end
+          else if v.escapes || (v.vkind = Result && returns_string r) then begin
+            if v.vkind = Result && returns_string r then Hashtbl.replace ms.var_slot v.vid (new_slot ms r 8 8 "result")
+            else Hashtbl.replace ms.var_slot v.vid (new_slot ms r (size_of v.vty) (align_of v.vty) v.vname)
+          end)
+        (r.locals @ r.params @ (match r.result_var with Some v -> [ v ] | None -> []));
+      if has_link r && r.nested <> [] then Hashtbl.replace ms.link_slot r.rid (new_slot ms r 8 8 "link"))
+    info.routines;
+  List.iter
+    (fun (v : var_sym) ->
+      let init = match v.vinit with Some i -> i | None -> assert false in
+      add_data ms
+        { Q.label = global_label v; dsize = size_of v.vty; dalign = max (align_of v.vty) 8;
+          init = Some (encode_init info init v.vty); readonly = false })
+    info.globals;
+  let main = match info.main with Some m -> m | None -> assert false in
+  let exports =
+    if info.unit <> "" then begin
+      (* the one-byte flag that makes U$init run once (appendix B §1.6) *)
+      add_data ms { Q.label = info.unit ^ "$inited"; dsize = 1; dalign = 1; init = None; readonly = false };
+      main.label
+      :: List.map (function ExRoutine r -> r.label | ExVar v -> global_label v) info.exports
+    end
+    else []
+  in
+  let funcs = List.map (run ms) info.routines in
+  { m = { Q.functions = funcs; data = List.rev ms.data; main = main.label }; exports }
+
+let lower info = (lower_ex info).m

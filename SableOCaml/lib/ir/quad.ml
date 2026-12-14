@@ -1,0 +1,303 @@
+(* Quad IR: three-address code in a control-flow graph of basic blocks.
+   A port of Sable/sable/quad.py.
+
+   Every operand is an atom, a temp or an immediate.  Every block ends in
+   exactly one terminator, and a Branch names both of its targets.
+
+   Immediates are [int64]: values are 64-bit two's complement, as on RV64.
+   Temps, block ids, slot ids, offsets and sizes are OCaml [int]s.
+
+   Instructions are variants with inline records whose fields are mutable,
+   since the Python passes update instructions in place.  Instructions are
+   compared by physical identity (Python uses [eq=False] dataclasses). *)
+
+type temp = int
+type block_id = int
+type slot_id = int
+
+type operand = Temp of temp | Imm of int64
+
+type op =
+  | ADD | SUB | MUL | DIV | REM | AND | OR | XOR | SHL | SHR | SAR
+  | EQ | NE | LT | LE | GT | GE | LTU | LEU | GTU | GEU
+
+let all_ops =
+  [ ADD; SUB; MUL; DIV; REM; AND; OR; XOR; SHL; SHR; SAR;
+    EQ; NE; LT; LE; GT; GE; LTU; LEU; GTU; GEU ]
+
+let spelling = function
+  | ADD -> "+" | SUB -> "-" | MUL -> "*" | DIV -> "div" | REM -> "rem"
+  | AND -> "and" | OR -> "or" | XOR -> "xor" | SHL -> "shl" | SHR -> "shr"
+  | SAR -> "sar" | EQ -> "==" | NE -> "!=" | LT -> "<" | LE -> "<="
+  | GT -> ">" | GE -> ">=" | LTU -> "<u" | LEU -> "<=u" | GTU -> ">u"
+  | GEU -> ">=u"
+
+let op_of_spelling s = List.find_opt (fun o -> spelling o = s) all_ops
+
+(* The position of the op in Python's [Op] enum, used where Python orders by it. *)
+let op_index o =
+  let rec go i = function [] -> assert false | x :: r -> if x = o then i else go (i + 1) r in
+  go 0 all_ops
+
+let rels = [ EQ; NE; LT; LE; GT; GE; LTU; LEU; GTU; GEU ]
+let is_rel o = List.mem o rels
+
+let negate = function
+  | EQ -> NE | NE -> EQ | LT -> GE | GE -> LT | LE -> GT | GT -> LE
+  | LTU -> GEU | GEU -> LTU | LEU -> GTU | GTU -> LEU
+  | o -> invalid_arg ("Quad.negate " ^ spelling o)
+
+let swap = function
+  | EQ -> EQ | NE -> NE | LT -> GT | GT -> LT | LE -> GE | GE -> LE
+  | LTU -> GTU | GTU -> LTU | LEU -> GEU | GEU -> LEU
+  | o -> invalid_arg ("Quad.swap " ^ spelling o)
+
+let of_bool b = if b then 1L else 0L
+
+(** The meaning of every binary operator, as RV64 computes it. *)
+let evaluate op (a : int64) (b : int64) : int64 =
+  match op with
+  | ADD -> Int64.add a b
+  | SUB -> Int64.sub a b
+  | MUL -> Int64.mul a b
+  | DIV ->
+    if b = 0L then -1L
+    else if a = Int64.min_int && b = -1L then a
+    else Int64.div a b
+  | REM ->
+    if b = 0L then a
+    else if a = Int64.min_int && b = -1L then 0L
+    else Int64.rem a b
+  | AND -> Int64.logand a b
+  | OR -> Int64.logor a b
+  | XOR -> Int64.logxor a b
+  | SHL -> Int64.shift_left a (Int64.to_int b land 63)
+  | SHR -> Int64.shift_right_logical a (Int64.to_int b land 63)
+  | SAR -> Int64.shift_right a (Int64.to_int b land 63)
+  | EQ -> of_bool (a = b)
+  | NE -> of_bool (a <> b)
+  | LT -> of_bool (Int64.compare a b < 0)
+  | LE -> of_bool (Int64.compare a b <= 0)
+  | GT -> of_bool (Int64.compare a b > 0)
+  | GE -> of_bool (Int64.compare a b >= 0)
+  | LTU -> of_bool (Int64.unsigned_compare a b < 0)
+  | LEU -> of_bool (Int64.unsigned_compare a b <= 0)
+  | GTU -> of_bool (Int64.unsigned_compare a b > 0)
+  | GEU -> of_bool (Int64.unsigned_compare a b >= 0)
+
+(* --------------------------------------------------------- instructions *)
+
+(** A φ: its arguments are ordered like a Python dict (predecessor -> value). *)
+type phi = { mutable pdst : temp; mutable pargs : (block_id * operand) list }
+
+type quad =
+  | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
+  | Copy of { mutable dst : temp; mutable src : operand }
+  | Load of { mutable dst : temp; mutable base : temp; mutable off : int; mutable width : int }
+  | Store of { mutable base : temp; mutable off : int; mutable src : operand; mutable width : int }
+  (** The address of a frame slot.  With [base] None, of the current frame;
+      otherwise [base] holds the frame pointer of an enclosing routine.
+      With [slot] None, the frame pointer itself. *)
+  | FrameAddr of { mutable dst : temp; mutable slot : slot_id option; mutable base : temp option }
+  | Addr of { mutable dst : temp; mutable sym : string }
+  | Call of { mutable dst : temp option; mutable fn : string; mutable args : operand list;
+              mutable link : operand option }
+  (** Trap with run-time error [code] unless [a rel b]. *)
+  | Check of { mutable code : int; mutable rel : op; mutable a : operand; mutable b : operand }
+  | Phi of phi
+
+type term =
+  | Branch of { mutable rel : op; mutable a : operand; mutable b : operand;
+                mutable then_ : block_id; mutable else_ : block_id }
+  | Jump of { mutable target : block_id }
+  | Ret of { mutable value : operand option }
+
+type block = {
+  id : block_id;
+  mutable phis : phi list;
+  mutable body : quad list;
+  mutable term : term;
+}
+
+type slot = { size : int; align : int; name : string }
+
+type function_ = {
+  name : string;
+  mutable params : temp list;
+  mutable link : temp option;
+  mutable entry : block_id;
+  blocks : (block_id, block) Odict.t;
+  slots : (slot_id, slot) Odict.t;
+  mutable next_temp : int;
+  mutable next_block : int;
+  mutable has_calls : bool;
+  loop_depth : (block_id, int) Hashtbl.t;
+}
+
+type data = {
+  label : string;
+  dsize : int;
+  dalign : int;
+  init : string option;  (** None: zero-initialised (.bss) *)
+  readonly : bool;
+}
+
+type module_ = { functions : function_ list; data : data list; main : string }
+
+(* -------------------------------------------------------- constructors *)
+
+let mk_block id = { id; phis = []; body = []; term = Ret { value = None } }
+
+let mk_function ?(link = None) ?(has_calls = false) ~name ~params ~entry ~next_temp ~next_block
+    () =
+  { name; params; link; entry; blocks = Odict.create (); slots = Odict.create ();
+    next_temp; next_block; has_calls; loop_depth = Hashtbl.create 16 }
+
+let new_temp f =
+  let t = f.next_temp in
+  f.next_temp <- t + 1;
+  t
+
+let new_block f =
+  let b = mk_block f.next_block in
+  f.next_block <- f.next_block + 1;
+  Odict.replace f.blocks b.id b;
+  b
+
+let block f id = Odict.find f.blocks id
+let blocks f = Odict.values f.blocks
+
+(* ------------------------------------------------------------ utilities *)
+
+let successors = function
+  | Branch { then_; else_; _ } -> if then_ <> else_ then [ then_; else_ ] else [ then_ ]
+  | Jump { target } -> [ target ]
+  | Ret _ -> []
+
+(** Predecessors of every block, in the order of [f.blocks]. *)
+let predecessors f : (block_id, block_id list) Hashtbl.t =
+  let preds = Hashtbl.create 16 in
+  let bs = blocks f in
+  List.iter (fun b -> Hashtbl.replace preds b.id []) bs;
+  List.iter
+    (fun b ->
+      List.iter
+        (fun s -> Hashtbl.replace preds s (b.id :: (try Hashtbl.find preds s with Not_found -> [])))
+        (successors b.term))
+    bs;
+  Hashtbl.filter_map_inplace (fun _ l -> Some (List.rev l)) preds;
+  preds
+
+let operands = function
+  | Bin { a; b; _ } | Check { a; b; _ } -> [ a; b ]
+  | Copy { src; _ } -> [ src ]
+  | Load { base; _ } -> [ Temp base ]
+  | Store { base; src; _ } -> [ Temp base; src ]
+  | FrameAddr { base; _ } -> (match base with None -> [] | Some b -> [ Temp b ])
+  | Addr _ -> []
+  | Call { args; link; _ } -> args @ (match link with None -> [] | Some l -> [ l ])
+  | Phi p -> List.map snd p.pargs
+
+let term_operands = function
+  | Branch { a; b; _ } -> [ a; b ]
+  | Jump _ -> []
+  | Ret { value } -> (match value with None -> [] | Some v -> [ v ])
+
+let temps_of ops = List.filter_map (function Temp t -> Some t | Imm _ -> None) ops
+let uses q = temps_of (operands q)
+let term_uses t = temps_of (term_operands t)
+
+let defs = function
+  | Bin { dst; _ } | Copy { dst; _ } | Load { dst; _ } | FrameAddr { dst; _ } | Addr { dst; _ } ->
+    [ dst ]
+  | Phi p -> [ p.pdst ]
+  | Call { dst; _ } -> (match dst with None -> [] | Some d -> [ d ])
+  | Store _ | Check _ -> []
+
+let def q = match defs q with [ d ] -> Some d | _ -> None
+
+(** Replace every operand x by f x, in place.  A base address must stay a
+    temp: where f gives an immediate for one, the base is left as it was. *)
+let map_operands f q =
+  let base t = match f (Temp t) with Temp r -> r | Imm _ -> t in
+  match q with
+  | Bin r -> let a = f r.a in let b = f r.b in r.a <- a; r.b <- b
+  | Check r -> let a = f r.a in let b = f r.b in r.a <- a; r.b <- b
+  | Copy r -> r.src <- f r.src
+  | Load r -> r.base <- base r.base
+  | Store r -> let b = base r.base in let s = f r.src in r.base <- b; r.src <- s
+  | FrameAddr ({ base = Some b; _ } as r) -> r.base <- Some (base b)
+  | FrameAddr _ | Addr _ -> ()
+  | Call r ->
+    r.args <- List.map f r.args;
+    (match r.link with Some l -> r.link <- Some (f l) | None -> ())
+  | Phi p -> p.pargs <- List.map (fun (k, v) -> (k, f v)) p.pargs
+
+let map_term_operands f t =
+  match t with
+  | Branch r -> let a = f r.a in let b = f r.b in r.a <- a; r.b <- b
+  | Jump _ -> ()
+  | Ret ({ value = Some v } as r) -> r.value <- Some (f v)
+  | Ret _ -> ()
+
+(** No effect but defining its destination: may be removed if unused, moved if invariant. *)
+let is_pure = function
+  | Bin _ | Copy _ | FrameAddr _ | Addr _ | Phi _ -> true
+  | Load _ | Store _ | Call _ | Check _ -> false
+
+(* Small helpers on φ arguments (ordered like a Python dict). *)
+let phi_get p k = List.assoc k p.pargs
+let phi_set p k v =
+  if List.mem_assoc k p.pargs then p.pargs <- List.map (fun (k', v') -> if k' = k then (k, v) else (k', v')) p.pargs
+  else p.pargs <- p.pargs @ [ (k, v) ]
+let phi_remove p k = p.pargs <- List.remove_assoc k p.pargs
+
+(* ------------------------------------------------------------- printing *)
+
+let show_operand = function Imm v -> Int64.to_string v | Temp t -> "%" ^ string_of_int t
+
+let show_quad q =
+  let s = show_operand in
+  match q with
+  | Bin { dst; op; a; b } -> Printf.sprintf "%%%d = %s %s %s" dst (s a) (spelling op) (s b)
+  | Copy { dst; src } -> Printf.sprintf "%%%d = %s" dst (s src)
+  | Load { dst; base; off; width } -> Printf.sprintf "%%%d = load%d [%%%d + %d]" dst width base off
+  | Store { base; off; src; width } -> Printf.sprintf "store%d [%%%d + %d] = %s" width base off (s src)
+  | FrameAddr { dst; slot; base } ->
+    let where = match base with None -> "fp" | Some b -> "%" ^ string_of_int b in
+    Printf.sprintf "%%%d = frameaddr %s" dst where
+    ^ (match slot with None -> "" | Some sl -> Printf.sprintf " slot%d" sl)
+  | Addr { dst; sym } -> Printf.sprintf "%%%d = addr %s" dst sym
+  | Call { dst; fn; args; link } ->
+    let lk = match link with None -> "" | Some l -> " link " ^ s l in
+    let call = Printf.sprintf "call %s(%s)%s" fn (String.concat ", " (List.map s args)) lk in
+    (match dst with None -> call | Some d -> Printf.sprintf "%%%d = %s" d call)
+  | Check { code; rel; a; b } -> Printf.sprintf "check%d %s %s %s" code (s a) (spelling rel) (s b)
+  | Phi { pdst; pargs } ->
+    Printf.sprintf "%%%d = \xcf\x86(%s)" pdst
+      (String.concat ", " (List.map (fun (k, v) -> Printf.sprintf "B%d: %s" k (s v)) pargs))
+
+let show_term t =
+  let s = show_operand in
+  match t with
+  | Branch { rel; a; b; then_; else_ } ->
+    Printf.sprintf "if %s %s %s goto B%d else B%d" (s a) (spelling rel) (s b) then_ else_
+  | Jump { target } -> Printf.sprintf "jump B%d" target
+  | Ret { value = None } -> "ret"
+  | Ret { value = Some v } -> "ret " ^ s v
+
+let show_function f =
+  let buf = Buffer.create 1024 in
+  Buffer.add_string buf
+    (Printf.sprintf "function %s(%s)" f.name
+       (String.concat ", " (List.map (fun p -> "%" ^ string_of_int p) f.params)));
+  (match f.link with None -> () | Some l -> Buffer.add_string buf (Printf.sprintf " link %%%d" l));
+  List.iter
+    (fun b ->
+      Buffer.add_string buf (Printf.sprintf "\nB%d:" b.id);
+      let line x = Buffer.add_string buf ("\n    " ^ x) in
+      List.iter (fun p -> line (show_quad (Phi p))) b.phis;
+      List.iter (fun q -> line (show_quad q)) b.body;
+      line (show_term b.term))
+    (blocks f);
+  Buffer.contents buf
