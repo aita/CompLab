@@ -5,7 +5,7 @@ description = "A Turbo-Pascal-like language compiled to RISC-V, with SSA, iterat
 requires-python = ">=3.12"
 
 [tool.setuptools.package-data]
-sable = ["runtime/rt.s", "viz/viewer.html"]
+sable = ["runtime/crt0.s", "runtime/rt.s", "runtime/ldsable.s", "viz/viewer.html"]
 
 [tool.mypy]
 strict = true
@@ -15,3 +15,6 @@ files = ["sable"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "slow: expensive properties (qemu, many compilations); deselect with -m 'not slow'",
+]

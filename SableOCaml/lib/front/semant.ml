@@ -313,8 +313,11 @@ let rec expr ?want ?(stmt = false) c (e : expr) : ty =
   Hashtbl.replace c.info.types a.eid t;
   if a != e then begin
     Hashtbl.replace c.info.types e.eid t;
-    match Hashtbl.find_opt c.info.consts a.eid with
-    | Some v -> Hashtbl.replace c.info.consts e.eid v
+    (match Hashtbl.find_opt c.info.consts a.eid with
+     | Some v -> Hashtbl.replace c.info.consts e.eid v
+     | None -> ());
+    match Hashtbl.find_opt c.info.calls a.eid with
+    | Some v -> Hashtbl.replace c.info.calls e.eid v
     | None -> ()
   end;
   t

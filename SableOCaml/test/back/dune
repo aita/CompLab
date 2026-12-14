@@ -7,5 +7,14 @@
 
 (test
  (name test_back)
- (modules test_back gen)
+ (modules test_back quadgen)
  (libraries sable_ir sable_back qcheck-core qcheck-core.runner))
+
+; genquad DIR N [SEED]: random Quad modules as JSON, for oracle.py --json
+(executable
+ (name genquad)
+ (modules genquad quadgen_copy)
+ (libraries sable_ir sable_back qcheck-core))
+
+(rule
+ (copy quadgen.ml quadgen_copy.ml))

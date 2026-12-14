@@ -37,8 +37,8 @@ let match_mem text =
     let rest = String.sub text (sp + 1) (String.length text - sp - 1) in
     if List.mem ins [ "ld"; "lbu"; "sd"; "sb" ] && String.length rest = String.length "`d0, {off}(`s0)"
        && rest.[0] = '`' && (rest.[1] = 's' || rest.[1] = 'd')
-       && String.sub rest 2 13 = "0, {off}(`s" && rest.[15] >= '0' && rest.[15] <= '9' && rest.[16] = ')'
-    then Some (ins, rest.[1], rest.[15])
+       && String.sub rest 2 11 = "0, {off}(`s" && rest.[13] >= '0' && rest.[13] <= '9' && rest.[14] = ')'
+    then Some (ins, rest.[1], rest.[13])
     else None
 
 let emit_function (f : function_) (code : instr list) (colour : (int, int) Hashtbl.t) (offsets : (int, int) Hashtbl.t) =

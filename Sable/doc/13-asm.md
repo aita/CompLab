@@ -5,11 +5,15 @@
 Python です。コンパイラが出す RV64IM の部分集合だけを扱い、静的にリンクした ELF64 の実行ファイルを
 書きます。`--run` と `--exe` は既定でこちらを使います。
 
+共有ライブラリと動的リンク（`--dynamic`、`asm/dynamic.py`）は [15章](15-dynlink.md) で扱います。
+この章のリンカの配置・記号・命令の書き換えは、そのまま動的リンクでも使います。
+
 | ファイル | 中身 |
 |---|---|
 | `sable/asm/isa.py` | 6 つの命令形式の符号化、命令の表、`li` の展開 |
 | `sable/asm/assembler.py` | 2 パスのアセンブラ。テキストから再配置可能なオブジェクト（`Object`）へ |
 | `sable/asm/linker.py` | 配置、記号の解決、再配置、ELF の書き出し |
+| `sable/asm/dynamic.py` | 共有ライブラリと動的な実行ファイル（[15章](15-dynlink.md)） |
 | `sable/asm/__main__.py` | `python3 -m sable.asm a.s -o a.out` |
 
 ---
@@ -38,7 +42,9 @@ $ qemu-riscv64 ./gcd.one
 | `--toolchain sable` | 既定。`compiler.link_own` |
 | `--toolchain gnu` | GNU の `as` と `ld --no-relax`（`compiler.link`、[9章 §6](09-emit.md)） |
 
-`compiler.link_own` は、プログラムとランタイムを**別々のオブジェクト**としてリンクします。
+`compiler.link_own` は、プログラムとランタイムを**別々のオブジェクト**としてリンクします
+（今はランタイムが `crt0.s` と `rt.s` の 2 つに分かれていて、オブジェクトは 3 つです。
+[9章 §5](09-emit.md)、[15章 §8](15-dynlink.md)）。下はその前の形です。
 
 ```python
 _runtime_object: "Object | None" = None
@@ -286,7 +292,8 @@ PAGE = 0x1000
 ### 再配置の計算
 
 全ての参照は PC 相対です。`off = 記号のアドレス − 命令のアドレス` を計算し、命令の即値の欄だけを
-書き換えます（他の欄はマスクで残します）。
+書き換えます（他の欄はマスクで残します）。この計算は関数 `patch` にまとめてあり、動的リンク（[15章](15-dynlink.md)）も
+同じものを使います。
 
 ```python
 if r.kind == "BRANCH":
@@ -345,7 +352,8 @@ imm[20] = 1、imm[10:1] = `0x3f2`、imm[11] = 1、imm[19:12] = `0xff` で、`rd 
 `write_elf` は、ELF ヘッダ、2 つのプログラムヘッダ、ロードされる像（ヘッダから `.data` の終わりまで）、
 記号表と文字列表、8 つの節ヘッダを書きます。動的セクションもインタプリタ（`PT_INTERP`）もない、
 静的な実行ファイルです。カーネル（あるいは qemu）は 2 つの `LOAD` セグメントを写像して、`_start` へ
-飛ぶだけです。`gcd` の実行ファイルを `readelf -h -l -S` で見ます。
+飛ぶだけです。
+（`PT_INTERP` と `.dynamic` を持つ動的な実行ファイルは [15章 §3](15-dynlink.md) にあります。）`gcd` の実行ファイルを `readelf -h -l -S` で見ます。
 
 ```
 ELF Header:
@@ -466,4 +474,4 @@ Sable では `addi t0, t0, -1720`、GNU では `addi t0, t0, -1728` でした。
 
 ---
 
-[← 12. 速さ](12-speed.md) ／ [目次](index.md)
+[← 12. 速さ](12-speed.md) ／ [目次](index.md) ／ [15. 動的リンク →](15-dynlink.md)

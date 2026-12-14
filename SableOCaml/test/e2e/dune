@@ -1,0 +1,23 @@
+; End-to-end: every example through bin/sablec.exe in every configuration,
+; run under qemu-riscv64 (skipped when qemu is not installed).
+(test
+ (name test_e2e)
+ (modules test_e2e)
+ (libraries unix)
+ (deps
+  %{exe:../../bin/sablec.exe}
+  (source_tree ../../examples))
+ (action
+  (run %{test} %{exe:../../bin/sablec.exe} ../../examples)))
+
+; Against the Python Sable: its libraries under our executables and back
+; (skipped when Python or the Sable checkout is not found: SABLE_PY_DIR).
+(test
+ (name test_interop)
+ (modules test_interop)
+ (libraries unix)
+ (deps
+  %{exe:../../bin/sablec.exe}
+  (source_tree ../../examples))
+ (action
+  (run %{test} %{exe:../../bin/sablec.exe} ../../examples)))

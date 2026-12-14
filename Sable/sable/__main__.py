@@ -81,6 +81,7 @@ def main(argv: list[str] | None = None) -> int:
             from .driver import front_file, merge
             parts = front_file(src, [Path(d) for d in a.include], full=not a.compile_only)
             alone = a.compile_only or parts[0].is_unit
+            parts = parts[:1] if alone else parts
             if parts[0].is_unit and (a.run or a.exe or a.interp):
                 ap.error(f"{src} is a unit: compile the program that uses it")
             m = parts[0].module if len(parts) == 1 else merge([p.module for p in parts])

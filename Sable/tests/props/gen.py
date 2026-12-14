@@ -782,7 +782,7 @@ class Gen:
 
     def fuel(self) -> Expr:
         if self.frame.routine is None:
-            return Lit(INT, self.int_(0, 2))
+            return Lit(INT, 1 + self.int_(0, 2) if self.chance(90) else 0)
         return Bin("-", Var("d", INT), Lit(INT, 1), INT)
 
     def expr(self, ty: Ty, d: int) -> Expr:
@@ -1099,7 +1099,7 @@ class Gen:
         added = [VarInfo(n, t, v.assignable) for n, t in v.ty.fields]
         fr.vars += added
         body = self.stmts(d - 1, 1, 3)
-        del fr.vars[len(fr.vars) - len(added):]
+        fr.vars = [x for x in fr.vars if not any(x is a for a in added)]
         return With(Var(v.name, v.ty), body)
 
     # --------------------------------------------------------------- routines
