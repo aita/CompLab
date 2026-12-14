@@ -399,4 +399,6 @@ let () =
   let unit_ok = out_of_reach () in
   if not unit_ok then (prerr_endline "FAIL: a far branch is not reported out of reach"; exit 1);
   exit (QCheck_base_runner.run_tests ~verbose:true
-          [ li_computes; li_assembles; roundtrip; text_form; same_as_gnu; static_invariants; dynamic_invariants ])
+          ([ li_computes; li_assembles; roundtrip; text_form ]
+           @ (if have_gnu () then [ same_as_gnu ] else (print_endline "GNU binutils not found: skipped"; []))
+           @ [ static_invariants; dynamic_invariants ]))
