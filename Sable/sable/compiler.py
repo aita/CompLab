@@ -76,6 +76,9 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
     from .target import get as get_target
     tg = get_target(opt.target)
+    if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
+        from .opt.promote import Promotion
+        promotion = Promotion(m)
 
     for f in m.functions:
         st: dict[str, Any] = {}
@@ -91,6 +94,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             from .ssa.build import build, ssa_cert
             from .ssa.destruct import destruct
             from .ssa.dom import dom_cert, dominators
+            promotion.rewrite(f)
             d = build(f)
             if trace is not None:
                 from .trace import dom_trace
@@ -109,25 +113,35 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             cert["pcopies"] = destruct(f)
             tidy(f)
             dumps["dessa"].append(Q.show_function(f))
-        instrs = tg.select(f, [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else [])
+        callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
+        slots = dict(f.slots)
+        # Short conditional branches unless the code, allocated, is too long for
+        # them (RISC-V's reach ±4 KiB): then select again with long ones, and
+        # allocate again, without the spill slots of the first try.
+        for long_branches in (False, True):
+            instrs = tg.select(f, callee, long_branches)
+            if opt.regalloc == "naive":
+                from . import naive
+                code[f.name] = naive.allocate(f, instrs, tg)
+                colours[f.name] = {}
+                from .regalloc import certificate
+                cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax))
+            else:
+                from .regalloc import allocate
+                if trace is not None:
+                    ftrace["select"] = [tg.format_instr(i) for i in instrs]
+                res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg)
+                code[f.name], colours[f.name] = res.code, res.colour
+                cert["regalloc"] = res.cert
+                st.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
+                if trace is not None:
+                    from .trace import regalloc_trace
+                    ftrace["regalloc"] = regalloc_trace(instrs, res, tg)
+            if long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
+                break
+            f.slots.clear()
+            f.slots.update(slots)
         dumps["asm"].append("\n".join(tg.format_instr(i) for i in instrs))
-        if opt.regalloc == "naive":
-            from . import naive
-            code[f.name] = naive.allocate(f, instrs, tg)
-            colours[f.name] = {}
-            from .regalloc import certificate
-            cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax))
-        else:
-            from .regalloc import allocate
-            if trace is not None:
-                ftrace["select"] = [tg.format_instr(i) for i in instrs]
-            res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg)
-            code[f.name], colours[f.name] = res.code, res.colour
-            cert["regalloc"] = res.cert
-            st.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
-            if trace is not None:
-                from .trace import regalloc_trace
-                ftrace["regalloc"] = regalloc_trace(instrs, res, tg)
         dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name]) for i in code[f.name]))
         stats[f.name] = st
         certs.append(cert)

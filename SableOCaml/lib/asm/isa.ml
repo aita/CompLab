@@ -122,8 +122,8 @@ let rec li_sequence ?(top = true) rd (v : int64) : int list =
     u_type 0x37 rd hi :: (if lo <> 0 then [ i_type 0x1B 0 rd rd lo ] else [])
   end else begin
     let lo = sext (to_int (logand v 0xFFFL)) 12 in
-    (* (v - lo) >> 12, computed without overflowing 64 bits *)
-    let hi = ref (add (shift_right v 12) (if lo < 0 then 1L else 0L)) in
+    (* (v - lo) wrapped to 64 bits, then >> 12: GNU as's value near 2^63 *)
+    let hi = ref (shift_right (sub v (of_int lo)) 12) in
     let s = ref 0 in
     while logand !hi 1L = 0L do
       hi := shift_right !hi 1;

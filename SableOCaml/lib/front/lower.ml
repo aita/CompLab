@@ -619,6 +619,11 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
               if p.vmode = Var then tw (address fl a.aexpr)
               else if is_string p.vty then tw (string_addr fl a.aexpr)
               else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
+              else if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
+                (* passing a value parameter is an assignment: a wider value wraps to the byte *)
+                match value fl a.aexpr with
+                | Q.Imm n -> imm (Int64.logand n 255L)
+                | v -> tw (bin fl Q.AND v (imm 255L))
               else value fl a.aexpr
             in
             argv := v :: !argv;

@@ -19,6 +19,7 @@ from sable import quad as Q
 from sable.cfg import tidy
 from sable.compiler import Options, checker, compile_source, link, run_exe
 from sable.driver import front
+from sable.opt.promote import promote
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, sccp
 from sable.quadinterp import run
 from sable.ssa.build import build, check_ssa
@@ -47,6 +48,9 @@ def test_each_pass_keeps_meaning(name: str) -> None:
     same("lowered")
     for f in m.functions:
         tidy(f)
+    promote(m)
+    same("promote")
+    for f in m.functions:
         build(f)
         check_ssa(f)
     same("ssa")
