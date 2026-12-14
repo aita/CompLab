@@ -358,6 +358,8 @@ class Promotion:
                     bases.add(q.base)
                     if ndefs[q.dst] == 1:
                         fa[q.dst] = q
+                elif isinstance(q, Q.Call) and isinstance(q.link, int):
+                    bases.add(q.link)
         key: dict[int, tuple[int, ...]] = {f.link: ()}
         changed = True
         while changed:
