@@ -1,9 +1,9 @@
 """What the program properties compare: the interpreter after each stage.
 
 ``each_pass`` is the sequence of tests/test_examples.py's
-``test_each_pass_keeps_meaning``: lowered, SSA, every scalar and loop pass
-in the order ``optimize`` runs them, and out of SSA, with ``check_ssa`` after
-every pass in SSA form.
+``test_each_pass_keeps_meaning``: lowered, tail recursion and inlining, SSA,
+every scalar and loop pass in the order ``optimize`` runs them, and out of
+SSA, with ``check_ssa`` after every pass in SSA form.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from hypothesis import reject
 
 from sable import quad as Q
 from sable.cfg import tidy
+from sable.opt.inline import inline_module
 from sable.opt.promote import Promotion
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, optimize, sccp
 from sable.quadinterp import OutOfFuel, run
@@ -31,6 +32,10 @@ FUEL = 300_000
 def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
     """Call ``same(stage)`` after lowering and after every stage of the middle end."""
     same("lowered")
+    for f in m.functions:
+        tidy(f)
+    inline_module(m)
+    same("inline")
     promotion = Promotion(m)
     for f in m.functions:
         tidy(f)
@@ -54,6 +59,9 @@ def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
 
 def optimise(m: Q.Module) -> None:
     """What ``compile_module`` does at -O before instruction selection."""
+    for f in m.functions:
+        tidy(f)
+    inline_module(m)
     promotion = Promotion(m)
     for f in m.functions:
         tidy(f)

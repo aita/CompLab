@@ -78,6 +78,12 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     tg = get_target(opt.target)
     from .target import Tuning
     callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
+    calls: dict[str, tuple[int, int]] = {}
+    if opt.optimize:            # tail recursion and inlining (doc/21-backopt.md §5)
+        from .opt.inline import inline_module
+        for f in m.functions:
+            tidy(f)
+        calls = inline_module(m)
     tune = Tuning(near=near_routines(m), saved=len(callee)) if opt.optimize else None
     if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
         from .opt.promote import Promotion
@@ -106,6 +112,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                 ftrace["ssa"] = Q.show_function(f)
             dumps["ssa"].append(Q.show_function(f))
             before = sum(len(b.body) + len(b.phis) for b in f.blocks.values())
+            st["tail"], st["inlined"] = calls[f.name]
             st.update(optimize(f))
             st["quads"] = (before, sum(len(b.body) + len(b.phis) for b in f.blocks.values()))
             dumps["opt"].append(Q.show_function(f))
