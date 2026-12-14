@@ -66,7 +66,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
            for them (RISC-V's reach ±4 KiB): then select again with long ones,
            and allocate again, without the spill slots of the first try. *)
         let rec attempt long =
-          let instrs = target.select f callee long in
+          let instrs = target.select f callee long (if optimize then Some Target.default_tuning else None) in
           let final, colour, irc =
             match regalloc with
             | `Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)

@@ -18,6 +18,12 @@ open Assem
 
 type colour = (int, int) Hashtbl.t
 
+(** What -O asks of instruction selection and the emitter (doc/21-backopt.md);
+    at -O0 the selectors are given [None]. *)
+type tuning = { rotate : bool  (** loops rotated in the block order (Layout) *) }
+
+let default_tuning = { rotate = true }
+
 type t = {
   name : string;
   regs : string array;  (** 32 names: regs.(t) for temp t < 32 *)
@@ -35,8 +41,8 @@ type t = {
   move_asm : string;
   prelude : string list;
   format : colour option -> instr -> string;
-  select : Quad.function_ -> int list -> bool -> instr list;
-      (** [select f callee_saved long_branches] *)
+  select : Quad.function_ -> int list -> bool -> tuning option -> instr list;
+      (** [select f callee_saved long_branches tuning] *)
   out_of_reach : Quad.function_ -> instr list -> colour -> bool;
       (** whether a short conditional branch in the allocated code may not reach
           its target: then the function is selected again with long branches *)

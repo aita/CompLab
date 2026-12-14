@@ -38,7 +38,7 @@ from __future__ import annotations
 from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
-from . import Target, host_runs
+from . import Target, Tuning, host_runs
 from .common import BaseSelector, globl_line, needs_frame
 
 HW = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{n}" for n in range(8, 16)]
@@ -240,8 +240,9 @@ class X86_64(Target):
     move_asm = "mov `d0, `s0"
     prelude = ["    .intel_syntax noprefix", "    .text"]
 
-    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False) -> list[Instr]:
-        return Selector(self, f, callee_saved).run()
+    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
+               tune: Tuning | None = None) -> list[Instr]:
+        return Selector(self, f, callee_saved, tune).run()
 
     def spill_load(self, r: int, slot: int) -> Oper:
         return Oper("mov `d0, qword ptr [`s0{off}]", [r], [RBP], slot=slot)

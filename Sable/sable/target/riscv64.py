@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 
 from .. import assem as R
 from ..assem import Instr, MoveI, Oper
-from . import Target
+from . import Target, Tuning
 
 if TYPE_CHECKING:
     from .. import quad as Q
@@ -72,11 +72,12 @@ class RiscV64(Target):
     def format_instr(self, i: Instr, colour: dict[int, int] | None = None) -> str:
         return R.format_instr(i, colour)
 
-    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False) -> list[Instr]:
+    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
+               tune: Tuning | None = None) -> list[Instr]:
         from ..select import Selector, select
         if long_branches:
-            return Selector(f, callee_saved, True).run()
-        return select(f, callee_saved)      # long branches past 900 instructions, before allocation
+            return Selector(f, callee_saved, True, tune).run()
+        return select(f, callee_saved, tune)      # long branches past 900 instructions, before allocation
 
     def out_of_reach(self, f: Q.Function, code: list[Instr], colour: dict[int, int]) -> bool:
         """A conditional branch reaches ±4 KiB, 1024 instructions: a function

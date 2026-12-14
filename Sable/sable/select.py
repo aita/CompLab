@@ -18,10 +18,15 @@ register.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from . import assem as R
 from . import quad as Q
 from .assem import Instr, LabelI, MoveI, Oper
 from .quad import Imm, Op, Operand
+
+if TYPE_CHECKING:
+    from .target import Tuning
 
 BRANCH = {Op.EQ: "beq", Op.NE: "bne", Op.LT: "blt", Op.GE: "bge", Op.LE: "ble", Op.GT: "bgt",
           Op.LTU: "bltu", Op.GEU: "bgeu", Op.LEU: "bleu", Op.GTU: "bgtu"}
@@ -40,8 +45,11 @@ def block_label(f: Q.Function, b: int) -> str:
 
 
 class Selector:
-    def __init__(self, f: Q.Function, callee_saved: list[int], long_branches: bool) -> None:
+    def __init__(self, f: Q.Function, callee_saved: list[int], long_branches: bool,
+                 tune: Tuning | None = None) -> None:
         self.f = f
+        self.tune = tune
+        self.flip: set[int] = set()
         self.out: list[Instr] = []
         self.callee_saved = callee_saved
         self.saves: list[tuple[int, int]] = []
@@ -78,7 +86,11 @@ class Selector:
 
     def run(self) -> list[Instr]:
         f = self.f
-        order = layout_order(f)
+        if self.tune is None:
+            order = layout_order(f)
+        else:
+            from .cfg import rotated_layout
+            order, self.flip = rotated_layout(f)
         self.out.append(LabelI(f"{f.name}:", f.name))
         for s in self.callee_saved:
             t = self.tmp()
@@ -97,7 +109,7 @@ class Selector:
             self.out.append(LabelI(f"{lab}:", lab))
             for q in blk.body:
                 self.quad(q)
-            self.term(blk.term, nxt)
+            self.term(blk.term, nxt, b)
         return self.out
 
     def quad(self, q: Q.Quad) -> None:
@@ -197,14 +209,15 @@ class Selector:
         if target != d:                                   # GE: not LT
             self.op("xori `d0, `s0, 1", [d], [target])
 
-    def term(self, t: Q.Term, nxt: int | None) -> None:
+    def term(self, t: Q.Term, nxt: int | None, here: int = -1) -> None:
         f = self.f
         match t:
             case Q.Jump(target=tg):
                 if tg != nxt:
                     self.op(f"j {block_label(f, tg)}", [], [], [block_label(f, tg)])
             case Q.Branch(rel=r, a=a, b=b, then=th, else_=el):
-                if th == nxt:                    # fall into then: branch on the negation
+                if th == nxt or (el != nxt and here in self.flip):
+                    # fall into then, or (-O) jump to the colder then: branch on the negation
                     r, th, el = Q.NEGATE[r], el, th
                 ra, rb = self.reg(a), self.reg(b)
                 lt, le = block_label(f, th), block_label(f, el)
@@ -232,8 +245,8 @@ def layout_order(f: Q.Function) -> list[int]:
     return layout(f)
 
 
-def select(f: Q.Function, callee_saved: list[int]) -> list[Instr]:
-    out = Selector(f, callee_saved, False).run()
+def select(f: Q.Function, callee_saved: list[int], tune: Tuning | None = None) -> list[Instr]:
+    out = Selector(f, callee_saved, False, tune).run()
     if len(out) > 900:        # a conditional branch reaches only ±4 KiB
-        out = Selector(f, callee_saved, True).run()
+        out = Selector(f, callee_saved, True, tune).run()
     return out

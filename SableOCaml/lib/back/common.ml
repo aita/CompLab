@@ -29,6 +29,8 @@ type sel = {
   mutable count : int;  (* List.length out *)
   callee_saved : int list;
   mutable saves : (int * int) list;
+  tune : Target.tuning option;
+  mutable flip : (block_id, unit) Hashtbl.t;  (** -O: branches to their else, jumping to their then *)
   (* the machine's own parts *)
   li : sel -> int -> int64 -> unit;
   store_arg : sel -> int -> operand -> unit;
@@ -63,7 +65,7 @@ let call s d fn (args : operand list) lk =
   op s (s.call_asm fn) (Target.caller t) !used;
   Option.iter (fun d -> mv s d t.ret) d
 
-let term s tm nxt =
+let term s tm nxt here =
   let f = s.f and t = s.t in
   match tm with
   | Jump { target } ->
@@ -71,7 +73,11 @@ let term s tm nxt =
       let l = block_label f target in
       op s ~jumps:[ l ] (s.jump_asm l) [] []
   | Branch { rel; a; b; then_; else_ } ->
-    let rel, th, el = if Some then_ = nxt then (negate rel, else_, then_) else (rel, then_, else_) in
+    let rel, th, el =
+      (* fall into then, or (-O) jump to the colder then: branch on the negation *)
+      if Some then_ = nxt || (Some else_ <> nxt && Hashtbl.mem s.flip here) then (negate rel, else_, then_)
+      else (rel, then_, else_)
+    in
     let lt = block_label f th and le = block_label f el in
     let fall = if Some el = nxt then le else lt ^ ".f" ^ string_of_int s.count in
     s.branch s rel a b lt [ lt; fall ];
@@ -87,7 +93,11 @@ let term s tm nxt =
 
 let run s =
   let f = s.f and t = s.t in
-  let order = Cfg.layout f in
+  let order =
+    match s.tune with
+    | None -> Cfg.layout f
+    | Some _ -> let order, flip = Layout.rotated_layout f in s.flip <- flip; order
+  in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
   List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; mv s x r) s.callee_saved;
   List.iteri (fun i p -> if i < 8 then mv s p (List.nth t.args i)) f.params;
@@ -102,7 +112,7 @@ let run s =
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
       List.iter (s.quad s) blk.body;
-      term s blk.term nxt;
+      term s blk.term nxt b;
       go rest
   in
   go order;

@@ -76,6 +76,8 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
     from .target import get as get_target
     tg = get_target(opt.target)
+    from .target import Tuning
+    tune = Tuning() if opt.optimize else None
     if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
         from .opt.promote import Promotion
         promotion = Promotion(m)
@@ -119,7 +121,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         # them (RISC-V's reach ±4 KiB): then select again with long ones, and
         # allocate again, without the spill slots of the first try.
         for long_branches in (False, True):
-            instrs = tg.select(f, callee, long_branches)
+            instrs = tg.select(f, callee, long_branches, tune)
             if opt.regalloc == "naive":
                 from . import naive
                 code[f.name] = naive.allocate(f, instrs, tg)

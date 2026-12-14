@@ -22,9 +22,11 @@ end)
 let inf = 1 lsl 60
 
 (** The loop nesting depth of every instruction, from the natural loops of
-    the instruction graph: a jump from [k] back to an earlier label [h] is a
-    loop only if [h] dominates [k]; its body is every instruction that reaches
-    [k] without passing [h], plus [h]. *)
+    the instruction graph: an edge from [k] to a label [h] that goes back to
+    the stack of a depth-first walk is a loop only if [h] dominates [k] (a
+    rotated loop, doc/21-backopt.md §1, goes back by falling through into its
+    header); its body is every instruction that reaches [k] without passing
+    [h], plus [h]. *)
 let loop_depth (code : instr array) : int array =
   let succ = Liveness.successors code in
   let n = Array.length code in
@@ -44,15 +46,33 @@ let loop_depth (code : instr array) : int array =
     done;
     seen
   in
+  (* the edges back to an instruction on the stack of a depth-first walk:
+     every back edge is one, whatever the order of the code *)
+  let retreating = Hashtbl.create 16 in
+  if n > 0 then begin
+    let state = Array.make n 0 in
+    let succ_a = Array.map Array.of_list succ in
+    let stack = ref [ (0, 0) ] in
+    state.(0) <- 1;
+    while !stack <> [] do
+      let x, k = List.hd !stack in
+      stack := List.tl !stack;
+      if k < Array.length succ_a.(x) then begin
+        stack := (x, k + 1) :: !stack;
+        let m = succ_a.(x).(k) in
+        if state.(m) = 0 then begin state.(m) <- 1; stack := (m, 0) :: !stack end
+        else if state.(m) = 1 then Hashtbl.replace retreating (x, m) ()
+      end
+      else state.(x) <- 2
+    done
+  end;
   let depth = Array.make n 0 in
   let avoid = Hashtbl.create 16 in
   Array.iteri
     (fun k ss ->
-      match code.(k) with
-      | Oper _ ->
         List.iter
           (fun h ->
-            if h <= k && (match code.(h) with Label _ -> true | _ -> false) then begin
+            if Hashtbl.mem retreating (k, h) && (match code.(h) with Label _ -> true | _ -> false) then begin
               let av =
                 match Hashtbl.find_opt avoid h with
                 | Some a -> a
@@ -73,8 +93,7 @@ let loop_depth (code : instr array) : int array =
                 Hashtbl.iter (fun x () -> depth.(x) <- depth.(x) + 1) body
               end
             end)
-          ss
-      | _ -> ())
+          ss)
     succ;
   depth
 
