@@ -9,13 +9,13 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .compiler import STAGES, Options, checker, compile_source, link, run_exe
+from .compiler import STAGES, Options, checker, compile_module, link, run_exe
 from .source import CompileError
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="sable", description="A Turbo-Pascal-like language to RISC-V (RV64IM).")
-    ap.add_argument("source")
+    ap.add_argument("source", nargs="?", help="a .pas program, or Quad IR as .json (from --emit-quad)")
     ap.add_argument("-o", dest="output", help="write assembly here (default: next to the source, .s)")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("-O", dest="optimize", action="store_true", default=True, help="SSA optimisations (default)")
@@ -29,8 +29,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify", action="store_true", help="check the certificate with the Lean checker")
     ap.add_argument("--run", action="store_true", help="assemble, link and run under qemu-riscv64")
     ap.add_argument("--interp", action="store_true", help="run the Quad IR in the interpreter instead")
+    ap.add_argument("--emit-quad", metavar="JSON", help="write the Quad IR, as lowered, as JSON (lean/QUAD.md)")
+    ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
+    ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args(argv)
 
+    if a.serve:
+        from .viz.server import serve
+        return serve(Path(a.source) if a.source else None, a.port)
+    if a.source is None:
+        ap.error("a source file is required")
     src = Path(a.source)
     text = src.read_text()
     dumps = {s for s in a.dump.split(",") if s}
@@ -38,14 +46,21 @@ def main(argv: list[str] | None = None) -> int:
     if bad:
         ap.error(f"unknown stage(s) {', '.join(sorted(bad))}")
     try:
-        if a.interp:
-            from .driver import front
-            from .quadinterp import run
+        from .driver import front
+        if src.suffix == ".json":
+            from .quadjson import read_module
+            m = read_module(json.loads(text))
+        else:
             _, m = front(text)
+        if a.emit_quad:
+            from .quadjson import module_json
+            Path(a.emit_quad).write_text(json.dumps(module_json(m)))
+        if a.interp:
+            from .quadinterp import run
             r = run(m, sys.stdin.buffer.read())
             sys.stdout.buffer.write(r.output)
             return r.code
-        out = compile_source(text, Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None))
+        out = compile_module(m, Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None))
     except CompileError as e:
         for p, msg in e.diags:
             print(f"{src}:{p}: {msg}", file=sys.stderr)

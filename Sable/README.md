@@ -11,7 +11,9 @@ coalescing. Two things are added to the usual shape:
   and optimisation, the CFG with its dominator tree and dominance frontiers,
   liveness, and the register allocator step by step — simplify, coalesce,
   freeze, spill, select — on the interference graph, with the reason for each
-  step.
+  step. `--serve` runs the same viewer as a local web application with an
+  editor: change the program, press Ctrl+Enter, and every tab shows the new
+  compilation, and the program's output from the interpreter.
 - **A checker in Lean.** The Python is not trusted. Each stage that decides
   something checkable writes it into a certificate, and `lean/` holds a checker
   with proofs that what it accepts is right: that the dominator tree's
@@ -25,6 +27,7 @@ The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
 ```
 python3 -m sable examples/queens.pas --run          # compile, assemble, run under qemu
 python3 -m sable examples/queens.pas --viz q.html   # and look at what happened
+python3 -m sable --serve                            # the same, as a local app with an editor
 python3 -m sable examples/gcd.pas --dump=quad,ssa,opt,alloc
 python3 -m sable examples/sieve.pas --verify        # check the certificate in Lean
 

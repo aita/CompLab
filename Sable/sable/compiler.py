@@ -50,6 +50,10 @@ class Output:
 
 def compile_source(text: str, opt: Options) -> Output:
     _, m = front(text)
+    return compile_module(m, opt)
+
+
+def compile_module(m: Q.Module, opt: Options) -> Output:
     dumps: dict[str, list[str]] = {s: [] for s in STAGES}
     stats: dict[str, dict[str, Any]] = {}
     certs: list[dict[str, Any]] = []
