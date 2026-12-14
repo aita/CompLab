@@ -180,12 +180,13 @@ let is_stringish t =
   | TSub _ -> (match base_of t with TChar -> true | _ -> false)
   | _ -> false
 
-(* A var argument must have the parameter's type (strings of any length pass). *)
+(* A var argument must have the parameter's type. A string variable passes if
+   it is at least as long as the parameter's type: the callee may write that many. *)
 let same_for_var p a =
   if p == a || is_error a then true
   else
     match p, a with
-    | TString _, TString _ -> true
+    | TString { maxlen = pm }, TString { maxlen = am } -> am >= pm
     | _ ->
         is_ordinal p && is_ordinal a && same_ordinal_family p a && bounds p = bounds a
         && size_of p = size_of a
@@ -232,7 +233,9 @@ let has_const c (e : expr) = Hashtbl.mem c.info.consts e.eid
 let declare c (n : name) sym =
   (match names_find c.scope.names n.id with
    | Some prev ->
-       let both_routines = (match sym, prev with SRoutine _, SRoutine _ -> true | _ -> false) in
+       (* A routine may follow its own heading (forward, or in a unit's interface), not a body. *)
+       let both_routines =
+         (match sym, prev with SRoutine _, SRoutine pr -> not pr.defined | _ -> false) in
        if not both_routines then err_ c n.npos (Printf.sprintf "'%s' is already declared in this scope" n.text)
    | None -> ());
   names_set c.scope.names n.id sym
@@ -284,12 +287,27 @@ and is_designator c (e : expr) =
   let e = unaliased c e in
   match e.e with
   | Name _ -> (match Hashtbl.find_opt c.info.refs e.eid with Some (SVar _ | SWithField _) -> true | _ -> false)
-  | Field (b, _, _) | Index (b, _, _) ->
-      (match Hashtbl.find_opt c.info.types b.eid with Some (TString _) -> true | _ -> false)
-      || is_designator c b
-      || (match b.e with Deref _ | Call _ -> true | _ -> false)
+  | Field (b, _, _) | Index (b, _, _) -> is_designator c b
   | Deref _ -> true
   | _ -> false
+
+(* The const parameter a designator is part of (cs[1], cr.f), if any;
+   through a pointer (cp^.f) it is not the parameter that changes. *)
+let rec const_root c (e : expr) : name option =
+  let e = unaliased c e in
+  match e.e with
+  | Name n -> (
+      match Hashtbl.find_opt c.info.refs e.eid with
+      | Some (SVar v) when v.vkind = Param && v.vmode = Const -> Some n
+      | _ -> None)
+  | Field (b, _, _) | Index (b, _, _) -> const_root c b
+  | _ -> None
+
+(* e is about to be changed (Inc, Read, a var argument...): not a const parameter. *)
+let no_const c (e : expr) =
+  match const_root c e with
+  | Some n -> err_ c n.npos (Printf.sprintf "cannot modify the const parameter '%s'" n.text)
+  | None -> ()
 
 (* The address of the designator's root variable is needed. *)
 let rec address_taken c (e : expr) =
@@ -346,19 +364,25 @@ and expr_ c e want stmt : ty =
       let it = expr c ix in
       match bt with
       | TError -> bt
-      | TString _ ->
-          (match base_of it with TInt | TError -> () | _ -> err_ c ix.epos "string index must be an integer");
+      | TString { maxlen } ->
+          (match base_of it with
+           | TInt | TError -> (
+               match get_const c ix with
+               | Some (CInt v) when Int64.compare v 0L < 0 || Int64.compare v (Int64.of_int maxlen) > 0 ->
+                   err_ c ix.epos "constant index out of range"
+               | _ -> ())
+           | _ -> err_ c ix.epos "string index must be an integer");
           TChar
       | TArray { index; elem; _ } ->
           if not (assignable index it) then
             err_ c ix.epos (Printf.sprintf "index of type %s for %s" (show it) (show index));
           (match get_const c ix with
-           | Some v ->
+           | Some v when is_ordinal it ->
                let lo, hi = bounds index in
                let o = ordinal_value v in
                if not (Int64.compare lo o <= 0 && Int64.compare o hi <= 0) then
                  err_ c ix.epos "constant index out of range"
-           | None -> ());
+           | _ -> ());
           elem
       | _ -> err c e.epos (Printf.sprintf "'%s' cannot be indexed" (show bt)))
   | Deref (b, _) -> (
@@ -416,6 +440,26 @@ and expr_ c e want stmt : ty =
             | Some b -> TSet { sbase = TSub { base = b; lo = 0L; hi = 255L; sname = "" }; setname = "" })
       in
       Hashtbl.replace c.info.set_ctx e.eid st;
+      (match st with
+       | TSet { sbase; _ } when not (is_error sbase) ->
+           (* A constant element must be one of the set's (a variable one is dropped). *)
+           let slo, shi = bounds sbase in
+           List.iter
+             (fun (lo, hi) ->
+               List.iter
+                 (fun (x : expr) ->
+                   match get_const c x, Hashtbl.find_opt c.info.types x.eid with
+                   | Some v, Some xt when is_ordinal xt ->
+                       let o = ordinal_value v in
+                       if Int64.compare o slo < 0 || Int64.compare o shi > 0 then begin
+                         let msg = "constant set element out of range" in
+                         (* a constructor may be checked twice *)
+                         if not (List.mem (x.epos, msg) c.errors) then err_ c x.epos msg
+                       end
+                   | _ -> ())
+                 (lo :: (match hi with Some h -> [ h ] | None -> [])))
+             elems
+       | _ -> ());
       st
   | AddrOf x ->
       let xt = expr c x in
@@ -485,7 +529,12 @@ and binary c e op l r want : ty =
             && (is_string lt || is_string rt
                || (match l.e with StrLit _ -> true | _ -> false)
                || (match r.e with StrLit _ -> true | _ -> false)) then begin
-      (match lv, rv with Some (CStr a), Some (CStr b) -> set_const c e (CStr (a ^ b)) | _ -> ());
+      (match lv, rv with
+       | Some (CStr a), Some (CStr b) ->
+           let s = a ^ b in
+           if String.length s > 255 then err_ c e.epos "string constant longer than 255 characters";
+           set_const c e (CStr (if String.length s > 255 then String.sub s 0 255 else s))
+       | _ -> ());
       string255
     end
     else
@@ -546,7 +595,12 @@ and call c e (fn : expr) args stmt : ty =
               let a = (List.hd args).aexpr in
               let at = expr c a in
               if is_ordinal st && (is_ordinal at || is_error at) then begin
-                (match get_const c a with Some v -> set_const c e (CInt (ordinal_value v)) | None -> ());
+                (* a one-byte type keeps the low byte, as Chr does *)
+                (match get_const c a with
+                 | Some v ->
+                     let n = ordinal_value v in
+                     set_const c e (CInt (if size_of st = 1 then Int64.logand n 255L else n))
+                 | None -> ());
                 Hashtbl.replace c.info.calls e.eid (CBuiltin "cast");
                 st
               end
@@ -568,7 +622,8 @@ and check_args c e (r : routine_sym) (args : arg list) stmt : ty =
           if p.vmode = Var then begin
             if not (is_designator c a.aexpr) then err_ c a.apos "a var argument must be a variable"
             else if not (same_for_var p.vty at) then
-              err_ c a.apos (Printf.sprintf "var argument of type %s for %s" (show at) (show p.vty));
+              err_ c a.apos (Printf.sprintf "var argument of type %s for %s" (show at) (show p.vty))
+            else no_const c a.aexpr;
             address_taken c a.aexpr
           end
           else if not (assignable p.vty at) then
@@ -632,7 +687,7 @@ and builtin2 c e name args arity arg : ty =
           if not (is_designator c a.aexpr) then err_ c a.apos "Read needs variables"
           else begin
             match base_of t, t with
-            | (TInt | TChar | TError), _ | _, TString _ -> ()
+            | (TInt | TChar | TError), _ | _, TString _ -> no_const c a.aexpr
             | _ -> err_ c a.apos (Printf.sprintf "cannot read a %s" (show t))
           end;
           address_taken c a.aexpr)
@@ -647,7 +702,8 @@ and builtin2 c e name args arity arg : ty =
       if arity 1 2 then begin
         let t = expr c (arg 0) in
         if (not (is_designator c (arg 0))) || ((not (is_ordinal t)) && not (is_error t)) then
-          err_ c (List.hd args).apos (name ^ " needs an ordinal variable");
+          err_ c (List.hd args).apos (name ^ " needs an ordinal variable")
+        else no_const c (arg 0);
         if n = 2 then begin
           let nt = expr c (arg 1) in
           match base_of nt with
@@ -664,6 +720,7 @@ and builtin2 c e name args arity arg : ty =
         let t = expr c (arg 0) in
         if (match t with TPointer _ | TError -> false | _ -> true) || not (is_designator c (arg 0)) then
           err_ c (List.hd args).apos (name ^ " needs a pointer variable")
+        else if name = "new" then no_const c (arg 0)
       end;
       TError
   | "str" ->
@@ -672,7 +729,8 @@ and builtin2 c e name args arity arg : ty =
         (match base_of t with TInt | TError -> () | _ -> err_ c (List.hd args).apos "Str converts an integer");
         let st = expr c (arg 1) in
         if (match st with TString _ | TError -> false | _ -> true) || not (is_designator c (arg 1)) then
-          err_ c (List.nth args 1).apos "Str needs a string variable";
+          err_ c (List.nth args 1).apos "Str needs a string variable"
+        else no_const c (arg 1);
         address_taken c (arg 1)
       end;
       TError
@@ -829,16 +887,21 @@ let lvalue c (e : expr) : ty =
   | Some t -> t
   | None ->
       let t = expr c e in
-      if not (is_designator c e) then err c e.epos "cannot assign to this expression" else t
+      if not (is_designator c e) then err c e.epos "cannot assign to this expression"
+      else
+        match const_root c e with
+        | Some n -> err c n.npos (Printf.sprintf "cannot assign to the const parameter '%s'" n.text)
+        | None -> t
 
-let case_label c (e : expr) sel : int64 =
+(* The label's value; None if it has none (the error is reported). *)
+let case_label c (e : expr) sel : int64 option =
   let t = expr c e in
   match get_const c e with
-  | None -> err_ c e.epos "case label must be a constant"; 0L
+  | None -> err_ c e.epos "case label must be a constant"; Some 0L
   | Some v ->
       if (not (same_ordinal_family t sel)) && not (is_error sel) then
         err_ c e.epos (Printf.sprintf "case label of type %s for a %s selector" (show t) (show sel));
-      ordinal_value v
+      if is_ordinal t then Some (ordinal_value v) else None
 
 let rec stmt c (s : stmt) =
   match s.s with
@@ -873,7 +936,9 @@ let rec stmt c (s : stmt) =
       let vt =
         match sym with
         | Some (SVar sv) when sv.vkind <> Typedconst && not (is_ref sv) ->
-            if not (is_ordinal sv.vty) then (err_ c n.npos "the control variable must be of an ordinal type"; TError)
+            if sv.vkind = Param && sv.vmode = Const then (
+              err_ c n.npos (Printf.sprintf "cannot modify the const parameter '%s'" n.text); TError)
+            else if not (is_ordinal sv.vty) then (err_ c n.npos "the control variable must be of an ordinal type"; TError)
             else begin
               Hashtbl.replace c.info.for_vars s.sid sv;
               touch c sv;
@@ -900,11 +965,18 @@ let rec stmt c (s : stmt) =
             (fun ((lo : expr), hi) ->
               let a = case_label c lo et in
               let b = match hi with Some h -> case_label c h et | None -> a in
-              List.iter
-                (fun (x, y) ->
-                  if Int64.compare a y <= 0 && Int64.compare x b <= 0 then err_ c lo.epos "duplicate case label")
-                (List.rev !seen);
-              seen := (a, b) :: !seen)
+              match a, b with
+              | Some a, Some b ->
+                  if Int64.compare a b > 0 then err_ c lo.epos "empty range in a case label"
+                  else begin
+                    List.iter
+                      (fun (x, y) ->
+                        if Int64.compare a y <= 0 && Int64.compare x b <= 0 then
+                          err_ c lo.epos "duplicate case label")
+                      (List.rev !seen);
+                    seen := (a, b) :: !seen
+                  end
+              | _ -> ())
             arm.labels;
           stmt c arm.body)
         arms;

@@ -175,8 +175,11 @@ let gnu_link asms exe =
   let prefix = Option.value (Sys.getenv_opt "SABLE_CROSS") ~default:"riscv64-linux-gnu-" in
   let tmp = Filename.temp_file "sablec" "" in
   Sys.remove tmp; Sys.mkdir tmp 0o700;
+  (* Python's link() names the one file prog.s, link_many() names them m<k>.s:
+     the name is the FILE symbol in the executable *)
+  let name k = match asms with [ _ ] -> "prog" | _ -> Printf.sprintf "m%d" k in
   let objs = List.mapi (fun k asm ->
-      let s = Filename.concat tmp (Printf.sprintf "m%d.s" k) and o = Filename.concat tmp (Printf.sprintf "m%d.o" k) in
+      let s = Filename.concat tmp (name k ^ ".s") and o = Filename.concat tmp (name k ^ ".o") in
       write_file s asm;
       if Sys.command (Printf.sprintf "%sas -o %s %s" prefix (Filename.quote o) (Filename.quote s)) <> 0 then
         failwith "GNU as failed";
@@ -223,11 +226,14 @@ let main () =
           let parts = List.map (fun (p : Sable_front.Front.part) ->
               { pname = p.name; is_unit = p.is_unit; uses = p.uses; m = (Sable_front.Front.lowered p).m }) ps in
           let root = List.hd parts in
+          (* a unit, or -c: that one module alone, without the units it uses *)
+          let alone = a.compile_only || root.is_unit in
+          let parts = if alone then [ root ] else parts in
           if root.is_unit && (a.run || a.exe <> None || a.interp) then
             error (Printf.sprintf "%s is a unit: compile the program that uses it" src);
           (* one module for the interpreter; merge changes the modules it is given *)
           let m = lazy (match parts with [ p ] -> p.m | _ -> Sable_front.Front.merge (List.map (fun p -> p.m) parts)) in
-          (parts, a.compile_only || root.is_unit, m)
+          (parts, alone, m)
   in
   Option.iter (fun j -> write_file j (Quadjson.to_string (Lazy.force m))) a.emit_quad;
   if a.interp then begin
