@@ -564,7 +564,9 @@ let interface_decls st =
   go ();
   List.rev !out
 
-let unit_ st : unit_ =
+(* With [iface_only] the parse stops at "implementation": a user of the
+   unit reads no further (Python's iface_only). *)
+let unit_ ?(iface_only = false) st : unit_ =
   let p = (kw st "unit").pos in
   let name = ident st in
   ignore (sym st ";");
@@ -572,6 +574,7 @@ let unit_ st : unit_ =
   let iuses = if at_kw st [ "uses" ] then uses_clause st else [] in
   let intf = interface_decls st in
   ignore (kw st "implementation");
+  if iface_only then { upos = p; uname = name; iuses; intf; impl = []; init = None } else
   let impl = decls st in
   let init =
     if at_kw st [ "begin" ] then Some (compound st)
@@ -587,6 +590,6 @@ let make text =
 
 let parse (text : string) : program = program (make text)
 
-let parse_comp_unit (text : string) : comp_unit =
+let parse_comp_unit ?(iface_only = false) (text : string) : comp_unit =
   let st = make text in
-  if at_kw st [ "unit" ] then Unit (unit_ st) else Program (program st)
+  if at_kw st [ "unit" ] then Unit (unit_ ~iface_only st) else Program (program st)

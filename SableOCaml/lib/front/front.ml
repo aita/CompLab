@@ -78,6 +78,7 @@ type part = {
 (* The units of one compilation, each read once (appendix B §1.2-1.3). *)
 type units = {
   include_ : string list;
+  full : bool;                   (* false: used units are read up to "implementation" *)
   tables : Semant.info;          (* the side tables all modules share *)
   loaded : (string, unit_state) Hashtbl.t;
   mutable order : unit_state list;   (* reversed: each after the units it uses *)
@@ -103,7 +104,7 @@ and load us (n : Ast.name) where : Semant.unit_sym =
         | Some d -> join d fname
         | None -> raise (error n.npos (Printf.sprintf "unit '%s' not found" n.text))
       in
-      let ast = at path (fun () -> Parser.parse_comp_unit (read_file path)) in
+      let ast = at path (fun () -> Parser.parse_comp_unit ~iface_only:(not us.full) (read_file path)) in
       match ast with
       | Ast.Program _ -> raise (error n.npos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
       | Ast.Unit u ->
@@ -134,11 +135,13 @@ let implementation us (u : unit_state) : part =
 
 (* Check and lower a source file: a program with every unit it uses, directly
    or not, or a unit. The first part is the file's own; the units follow,
-   each after the units it uses. *)
-let front_file ?(search = []) (path : string) : part list =
+   each after the units it uses. With [full] false (sablec -c) the units
+   used are read only up to "implementation" and only the file's own part
+   is returned, as Python's front_file(full=False). *)
+let front_file ?(search = []) ?(full = true) (path : string) : part list =
   let path = norm_path path in
   let us =
-    { include_ = List.map norm_path search; tables = Semant.new_info (); loaded = Hashtbl.create 8; order = [];
+    { include_ = List.map norm_path search; full; tables = Semant.new_info (); loaded = Hashtbl.create 8; order = [];
       stack = [] }
   in
   let ast = at path (fun () -> Parser.parse_comp_unit (read_file path)) in
@@ -146,13 +149,13 @@ let front_file ?(search = []) (path : string) : part list =
     match ast with
     | Ast.Unit u ->
         let root = implementation us (interface us u path) in
-        let rest = List.filter (fun x -> x.ast != u) (List.rev us.order) in
+        let rest = if full then List.filter (fun x -> x.ast != u) (List.rev us.order) else [] in
         root :: List.map (implementation us) rest
     | Ast.Program p ->
         let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
         let info = at path (fun () -> Semant.program_with ch p) in
         let root = { name = p.pname; path; is_unit = false; uses = uses_of us p.uses; info; lowered = None } in
-        root :: List.map (implementation us) (List.rev us.order)
+        root :: List.map (implementation us) (if full then List.rev us.order else [])
   in
   List.iter (fun p -> p.lowered <- Some (Lower.lower_ex p.info)) parts;
   parts
@@ -163,8 +166,8 @@ let format_located path ds =
 (* Every module of a program, the program's first and then each unit after
    the units it uses (Python's order), or the diagnostics as Python prints
    them: "path:line:col: message", the path being the file they are in. *)
-let compile_program_ex ~(search : string list) (path : string) : (part list, string) result =
-  match front_file ~search path with
+let compile_program_ex ?(full = true) ~(search : string list) (path : string) : (part list, string) result =
+  match front_file ~search ~full path with
   | parts -> Ok parts
   | exception Located (p, ds) -> Error (format_located p ds)
   | exception Compile_error ds -> Error (format_located (norm_path path) ds)
