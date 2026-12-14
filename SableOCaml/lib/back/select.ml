@@ -102,7 +102,7 @@ let binop s d op_ a b =
       op s (alu op_ ^ " `d0, `s0, `s1") [ d ] [ ra; rb ]
     end
 
-let quad s q =
+let rec quad s q =
   match q with
   | Bin { dst; op = op_; a; b } -> binop s dst op_ a b
   | Copy { dst; src } -> to_ s dst src
@@ -132,12 +132,16 @@ let quad s q =
     | Some sl -> op s ~slot:sl "addi `d0, `s0, {off}" [ dst ] [ base ])
   | Addr { dst; sym } -> op s ("la `d0, " ^ sym) [ dst ] []
   | Call { dst; fn; args = xs; link } ->
+    (* past the eighth: at sp, sp+8, ..., before a0..a7 are filled *)
+    List.iteri (fun i a -> if i >= 8 then quad s (Store { base = sp; off = 8 * (i - 8); src = a; width = 8 })) xs;
     let used = ref [] in
     List.iteri
       (fun i a ->
-        let r = List.nth args i in
-        to_ s r a;
-        used := !used @ [ r ])
+        if i < 8 then begin
+          let r = List.nth args i in
+          to_ s r a;
+          used := !used @ [ r ]
+        end)
       xs;
     (match link with Some lk -> to_ s t2 lk; used := !used @ [ t2 ] | None -> ());
     op s ("call " ^ fn) caller !used;
@@ -184,7 +188,9 @@ let run s =
       s.saves <- s.saves @ [ (r, t) ];
       mv s t r)
     s.callee_saved;
-  List.iteri (fun i p -> mv s p (List.nth args i)) f.params;
+  List.iteri (fun i p -> if i < 8 then mv s p (List.nth args i)) f.params;
+  (* the caller stored the ninth and later at its sp: our fp *)
+  List.iteri (fun i p -> if i >= 8 then quad s (Load { dst = p; base = fp; off = 8 * (i - 8); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t2) f.link;
   let rec go = function
     | [] -> ()
