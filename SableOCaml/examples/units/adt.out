@@ -1,0 +1,7 @@
+(a[b]{c}): balanced
+((]: not balanced
+{[()()]}: balanced
+((): not balanced
+depths: 1 2 2 1 2 1 2 3 3 1 2
+7
+Runtime error 201
