@@ -3,14 +3,19 @@
  (libraries unix)
  (flags (:standard -w +a-4-9-40-41-42-44-45-70)))
 
-; The hand-written target code (runtime, start-up code, dynamic loader),
+; The hand-written target code (runtime, start-up code, dynamic loader; the
+; AArch64 and x86-64 runtimes, which GNU as assembles),
 ; embedded in the compiler as OCaml strings.
 (rule
  (target runtime_files.ml)
  (deps
   (:crt0 %{project_root}/runtime/crt0.s)
   (:rt %{project_root}/runtime/rt.s)
-  (:ld %{project_root}/runtime/ldsable.s))
+  (:ld %{project_root}/runtime/ldsable.s)
+  (:a64crt0 %{project_root}/runtime/aarch64/crt0.s)
+  (:a64rt %{project_root}/runtime/aarch64/rt.s)
+  (:x64crt0 %{project_root}/runtime/x86_64/crt0.s)
+  (:x64rt %{project_root}/runtime/x86_64/rt.s))
  (action
   (with-stdout-to
    %{target}
@@ -24,4 +29,16 @@
     (echo "|sable_runtime}\n")
     (echo "let ldsable = {sable_runtime|")
     (cat %{ld})
+    (echo "|sable_runtime}\n")
+    (echo "let aarch64_crt0 = {sable_runtime|")
+    (cat %{a64crt0})
+    (echo "|sable_runtime}\n")
+    (echo "let aarch64_rt = {sable_runtime|")
+    (cat %{a64rt})
+    (echo "|sable_runtime}\n")
+    (echo "let x86_64_crt0 = {sable_runtime|")
+    (cat %{x64crt0})
+    (echo "|sable_runtime}\n")
+    (echo "let x86_64_rt = {sable_runtime|")
+    (cat %{x64rt})
     (echo "|sable_runtime}\n")))))

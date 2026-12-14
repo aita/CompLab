@@ -105,6 +105,7 @@ is no Real and no files. [Appendix A](doc/A-language.md) has all of it;
 
 ```
 source ─ lexer ─ parser ─ semant ─ lower ──► Quad IR (three-address code, CFG)
+  ─ register promotion of the variables nested routines share (doc/19)
   ─ SSA (Cooper–Harvey–Kennedy dominators, pruned φ, renaming)
   ─ SCCP ─ copy propagation ─ dominator-based value numbering ─ DCE
   ─ loops: preheaders, LICM, range-check elimination, strength reduction

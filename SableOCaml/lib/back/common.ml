@@ -1,0 +1,125 @@
+(* What the selectors of AArch64 and x86-64 share (port of
+   Sable/sable/target/common.py; RISC-V keeps its own selector, select.ml).
+
+   The shape of a routine is Appel's: at entry the callee-saved registers are
+   moved into temps, then the parameters out of the argument registers and
+   the static link out of its register; the blocks follow in the order of
+   [Cfg.layout]; at a return the result goes to the result register and the
+   callee-saved temps go back. A call is one instruction that reads the
+   argument registers it uses and defines every caller-saved register. A
+   conditional branch lists both successors; when neither is the next block
+   the fall-through gets a label of its own (.f, numbered by the length of
+   the output so far). *)
+
+open Sable_ir
+open Quad
+open Assem
+
+let block_label (f : function_) b = Printf.sprintf ".L%s.B%d" f.name b
+
+type sel = {
+  t : Target.t;
+  f : function_;
+  mutable out : instr list;  (* reversed *)
+  mutable count : int;  (* List.length out *)
+  callee_saved : int list;
+  mutable saves : (int * int) list;
+  (* the machine's own parts *)
+  li : sel -> int -> int64 -> unit;
+  call_asm : string -> string;
+  jump_asm : string -> string;
+  quad : sel -> quad -> unit;
+  branch : sel -> op -> operand -> operand -> string -> string list -> unit;
+      (** a conditional branch to the label when a rel b; the list holds both successors *)
+}
+
+let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
+let tmp s = new_temp s.f
+let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
+let mv s d src = if d <> src then emit s (Move { asm = s.t.move_asm; dst = d; src })
+
+(** An operand in a register: the zero register for 0 if there is one,
+    otherwise a fresh temp. *)
+let reg s = function
+  | Temp t -> t
+  | Imm 0L when s.t.zero <> None -> Option.get s.t.zero
+  | Imm v -> let r = tmp s in s.li s r v; r
+
+let to_ s d = function Imm v -> s.li s d v | Temp t -> mv s d t
+
+let call s d fn (args : operand list) lk =
+  let t = s.t in
+  let used = ref [] in
+  List.iteri (fun i a -> let r = List.nth t.args i in to_ s r a; used := !used @ [ r ]) args;
+  (match lk with Some l -> to_ s t.link l; used := !used @ [ t.link ] | None -> ());
+  op s (s.call_asm fn) (Target.caller t) !used;
+  Option.iter (fun d -> mv s d t.ret) d
+
+let term s tm nxt =
+  let f = s.f and t = s.t in
+  match tm with
+  | Jump { target } ->
+    if Some target <> nxt then
+      let l = block_label f target in
+      op s ~jumps:[ l ] (s.jump_asm l) [] []
+  | Branch { rel; a; b; then_; else_ } ->
+    let rel, th, el = if Some then_ = nxt then (negate rel, else_, then_) else (rel, then_, else_) in
+    let lt = block_label f th and le = block_label f el in
+    let fall = if Some el = nxt then le else lt ^ ".f" ^ string_of_int s.count in
+    s.branch s rel a b lt [ lt; fall ];
+    if Some el <> nxt then begin
+      emit s (Label { asm = fall ^ ":"; label = fall });
+      op s ~jumps:[ le ] (s.jump_asm le) [] []
+    end
+  | Ret { value } ->
+    Option.iter (fun v -> to_ s t.ret v) value;
+    List.iter (fun (r, x) -> mv s r x) s.saves;
+    let src = (if value <> None then [ t.ret ] else []) @ List.map fst s.saves in
+    op s ~jumps:[] "ret" [] src
+
+let run s =
+  let f = s.f and t = s.t in
+  let order = Cfg.layout f in
+  emit s (Label { asm = f.name ^ ":"; label = f.name });
+  List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; mv s x r) s.callee_saved;
+  List.iteri (fun i p -> mv s p (List.nth t.args i)) f.params;
+  Option.iter (fun l -> mv s l t.link) f.link;
+  let rec go = function
+    | [] -> ()
+    | b :: rest ->
+      let nxt = match rest with n :: _ -> Some n | [] -> None in
+      let blk = block f b in
+      let lab = block_label f b in
+      emit s (Label { asm = lab ^ ":"; label = lab });
+      List.iter (s.quad s) blk.body;
+      term s blk.term nxt;
+      go rest
+  in
+  go order;
+  List.rev s.out
+
+(** [emit_function]'s loop, common to AArch64 and x86-64: [prologue] after
+    the routine's label when framed, [epilogue] before ret, [frame_offset]
+    fills in a slot's offset. *)
+let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offset globl (f : function_)
+    (code : instr list) (colour : Target.colour) (offsets : (int, int) Hashtbl.t) =
+  let _, size = Quadinterp.frame_layout f in
+  let framed = Target.needs_frame f code t.fp call in
+  let out = ref [ "    .p2align " ^ string_of_int p2align; Target.globl_line f globl ] in
+  let add l = out := l :: !out in
+  let col r = Option.value ~default:r (Hashtbl.find_opt colour r) in
+  List.iter
+    (fun i ->
+      match i with
+      | Label { label; _ } ->
+        add (label ^ ":");
+        if label = f.name && framed then List.iter add (prologue size)
+      | Move { dst; src; _ } -> if col dst <> col src then add (Target.format_instr ~colour t i)
+      | Oper { asm = "ret"; _ } ->
+        if framed then List.iter add epilogue;
+        add "    ret"
+      | Oper { asm; dst; src; slot; _ } ->
+        let text = match slot with None -> asm | Some sl -> frame_offset asm (Hashtbl.find offsets sl) in
+        add (Target.format_instr ~colour t (oper text dst src)))
+    code;
+  List.rev !out
