@@ -112,9 +112,8 @@ def string (s : String) : LM String := do
   let label := s!"S.{st.strings.size}"
   let raw := latin1 s
   let init := ByteArray.mk ((raw.length.toUInt8 :: raw).toArray)
-  set { st with strings := st.strings.insert s label,
-                data := st.data.push { label, size := raw.length + 1, align := 1, init := some init,
-                                       readonly := true } }
+  let d : Data := { label, size := raw.length + 1, align := 1, init := some init, readonly := true }
+  set { st with strings := st.strings.insert s label, data := st.data.push d }
   return label
 
 -- ------------------------------------------------------------------ 出力
@@ -941,9 +940,9 @@ def module : LM Module := do
           modify fun st => { st with varSlot := st.varSlot.insert v s }
       else if R.level == 0 then
         if V.escapes then
-          modify fun st => { st with data := st.data.push
-            { label := globalLabel V, size := (ts.sizeOf V.type).toNat,
-              align := (max (ts.alignOf V.type) 8).toNat, init := none } }
+          let d : Data := { label := globalLabel V, size := (ts.sizeOf V.type).toNat,
+                            align := (max (ts.alignOf V.type) 8).toNat, init := none }
+          modify fun st => { st with data := st.data.push d }
       else if V.escapes || (V.kind == "result" && I.returnsString r) then
         let s ← if V.kind == "result" && I.returnsString r then newSlot r 8 8 "result"
           else newSlot r (ts.sizeOf V.type).toNat (ts.alignOf V.type).toNat V.name
@@ -954,10 +953,10 @@ def module : LM Module := do
   for g in I.globals do
     let V := I.var g
     let some init := V.init | bug "typed constant without a value"
-    modify fun st => { st with data := st.data.push
-      { label := globalLabel V, size := (ts.sizeOf V.type).toNat,
-        align := (max (ts.alignOf V.type) 8).toNat,
-        init := some (ByteArray.mk (encodeInit I init V.type).toArray) } }
+    let d : Data := { label := globalLabel V, size := (ts.sizeOf V.type).toNat,
+                      align := (max (ts.alignOf V.type) 8).toNat,
+                      init := some (ByteArray.mk (encodeInit I init V.type).toArray) }
+    modify fun st => { st with data := st.data.push d }
   let mut funcs := #[]
   for r in I.routines do
     funcs := funcs.push (← run r)

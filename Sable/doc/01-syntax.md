@@ -220,9 +220,8 @@ arg         = expr [ ":" expr ] .
 identList   = ident { "," ident } .
 ```
 
-`routine` の `"forward"` は Lean の `LL1.lean` の文法にもありますが、今の `Parser.routine` は
-`forward` を識別子として探しているので、予約語として切り出された `forward` を受け付けません
-（[付録 A §4](A-language.md#4-宣言)）。
+`routine` の `"forward"` は予約語で、`Parser.routine` は `self.at_kw("forward")` で見分けます。
+`forward` のときは本体を `None` にして返し、名前の突き合わせは意味解析がします。
 
 いくつか、文法の段で決めていることがあります。
 

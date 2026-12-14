@@ -36,6 +36,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args(argv)
+    if not 9 <= a.k <= 25:
+        ap.error("--k must be between 9 and 25: a0..a7 are needed for every call")
 
     if a.serve:
         from .viz.server import serve

@@ -252,7 +252,7 @@ class Parser:
             result = self.type_ref()
         self.sym(";")
         body: A.Block | None
-        if self.tok.kind is K.IDENT and self.tok.value == "forward":
+        if self.at_kw("forward"):
             self.advance()
             body = None
         else:

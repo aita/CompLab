@@ -97,7 +97,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             cert["pcopies"] = destruct(f)
             tidy(f)
             dumps["dessa"].append(Q.show_function(f))
-        instrs = select(f, list(R.CALLEE) if opt.regalloc == "irc" else [])
+        instrs = select(f, [r for r in R.CALLEE if r in R.colours(opt.k)] if opt.regalloc == "irc" else [])
         dumps["asm"].append("\n".join(R.format_instr(i) for i in instrs))
         if opt.regalloc == "naive":
             from . import naive

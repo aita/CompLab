@@ -113,3 +113,41 @@ def test_sequentialize(seed: int) -> None:
         got[d] = val(got, s)
     got.pop(fresh, None)
     assert got == want
+
+
+# ---------------------------------------------------------------- reported bugs
+
+def _errors(src: str) -> str:
+    import pytest
+    from sable.driver import front
+    from sable.source import CompileError
+    with pytest.raises(CompileError) as e:
+        front(src)
+    return str(e.value)
+
+
+def test_forward_declaration() -> None:
+    from sable.driver import front
+    front("program a; procedure p; forward; procedure p; begin end; begin p end.")
+
+
+def test_bad_hex_char() -> None:
+    assert "hexadecimal" in _errors("program a; begin writeln(#$) end.")
+
+
+def test_untyped_aggregate_const() -> None:
+    assert "needs a type" in _errors("program a; const P = (1, 2); begin end.")
+
+
+def test_const_param_not_assignable() -> None:
+    assert "const parameter" in _errors(
+        "program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end.")
+
+
+def test_byte_in_register_wraps() -> None:
+    from sable.driver import front
+    from sable.quadinterp import run
+    src = """program b; {$R-} var x: Byte; i: Integer;
+    begin x := 250; for i := 1 to 10 do x := x + 1; writeln(x); inc(x, 300); writeln(x) end."""
+    _, m = front(src)
+    assert run(m).output == b"4\n48\n"
