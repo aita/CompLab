@@ -65,7 +65,7 @@ CONFIGS = {"O": Options(), "O0-naive": Options(optimize=False, regalloc="naive")
 
 @pytest.mark.slow
 @pytest.mark.skipif(not HAVE_QEMU, reason="no qemu-riscv64")
-@settings(max_examples=examples(12))
+@settings(max_examples=examples(40))
 @given(programs())
 def test_machine_code_agrees_with_interpreter(p: Program) -> None:
     src = p.pascal()
