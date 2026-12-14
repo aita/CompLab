@@ -16,7 +16,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -84,6 +84,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         promotion = Promotion(m)
 
     for f in m.functions:
+        wrap: int | None = None
         st: dict[str, Any] = {}
         cert: dict[str, Any] = {"name": f.name}
         ftrace: dict[str, Any] = {"name": f.name}
@@ -115,13 +116,20 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             cert["ssa"] = ssa_cert(f, d)
             cert["pcopies"] = destruct(f)
             tidy(f)
+            if opt.regalloc == "irc":
+                from .cfg import shrink_wrap
+                wrap = shrink_wrap(f)
             dumps["dessa"].append(Q.show_function(f))
         slots = dict(f.slots)
         # Short conditional branches unless the code, allocated, is too long for
         # them (RISC-V's reach ±4 KiB): then select again with long ones, and
-        # allocate again, without the spill slots of the first try.
-        for long_branches in (False, True):
-            instrs = tg.select(f, callee, long_branches, tune)
+        # allocate again, without the spill slots of the first try. A routine
+        # shrink-wrapped (-O) whose frameless part, allocated, uses the frame
+        # after all (a spill) is selected and allocated again without it.
+        long_branches = False
+        while True:
+            ftune = None if tune is None else replace(tune, wrap=wrap)
+            instrs = tg.select(f, callee, long_branches, ftune)
             if opt.regalloc == "naive":
                 from . import naive
                 code[f.name] = naive.allocate(f, instrs, tg)
@@ -139,8 +147,12 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                 if trace is not None:
                     from .trace import regalloc_trace
                     ftrace["regalloc"] = regalloc_trace(instrs, res, tg)
-            if long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
+            if wrap is not None and not wrap_ok(f, code[f.name], tg.fp):
+                wrap = None
+            elif long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
                 break
+            else:
+                long_branches = True
             f.slots.clear()
             f.slots.update(slots)
         dumps["asm"].append("\n".join(tg.format_instr(i) for i in instrs))
@@ -149,7 +161,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         certs.append(cert)
         if trace is not None:
             trace["functions"].append(ftrace)
-    program = emit_module(m, code, colours, runtime=False, target=tg)
+    program = emit_module(m, code, colours, runtime=False, target=tg, light=opt.optimize)
     asm = program + tg.runtime_source()
     return Output(asm, program, {"version": 1, "functions": certs},
                   {k: "\n\n".join(v) for k, v in dumps.items() if v}, stats, trace)
@@ -282,6 +294,22 @@ def checker() -> Path | None:
         return Path(env)
     p = Path(__file__).resolve().parent.parent / "lean" / ".lake" / "build" / "bin" / "sable-check"
     return p if p.exists() else None
+
+
+def wrap_ok(f: Q.Function, code: list[R.Instr], fp: int) -> bool:
+    """Whether nothing before the frame label of a shrink-wrapped routine uses
+    the frame (cfg.shrink_wrap): no frame pointer, no slot."""
+    from .cfg import frame_label
+    for i in code:
+        if isinstance(i, R.LabelI):
+            if i.label == frame_label(f):
+                return True
+        elif isinstance(i, R.MoveI):
+            if fp in (i.src, i.dst):
+                return False
+        elif i.slot is not None or fp in i.src or fp in i.dst:
+            return False
+    return True
 
 
 def near_routines(m: Q.Module) -> frozenset[str]:

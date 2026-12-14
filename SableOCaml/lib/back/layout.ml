@@ -150,8 +150,8 @@ let rotated_layout (f : function_) : block_id list * (block_id, unit) Hashtbl.t 
 
 module IS = Set.Make (Int)
 
-(** The temps live at the end of each block (out of SSA). *)
-let live_out (f : function_) : (block_id, IS.t) Hashtbl.t =
+(** The temps live at the start and at the end of each block (out of SSA). *)
+let liveness (f : function_) : (block_id, IS.t) Hashtbl.t * (block_id, IS.t) Hashtbl.t =
   let use = Hashtbl.create 16 and kill = Hashtbl.create 16 in
   List.iter
     (fun (b : block) ->
@@ -182,7 +182,9 @@ let live_out (f : function_) : (block_id, IS.t) Hashtbl.t =
         end)
       order
   done;
-  out
+  (live_in, out)
+
+let live_out f = snd (liveness f)
 
 (** Where a constant used in a loop is built once (doc/21-backopt.md §2), and
     how many constants each such preheader may build ([None]: any number). *)
@@ -219,3 +221,70 @@ let hoist_homes (f : function_) (saved : int) : (block_id, block_id) Hashtbl.t *
       | _ -> ())
     (natural_loops f);
   (homes, room)
+
+(** The label where a shrink-wrapped routine sets up its frame. *)
+let frame_label (f : function_) = ".L" ^ f.name ^ ".frame"
+
+(** Prepare a routine for shrink-wrapping (cfg.py's shrink_wrap,
+    doc/21-backopt.md §3): returns the block that sets up the frame. *)
+let shrink_wrap (f : function_) : block_id option =
+  let preds = predecessors f in
+  let entry = block f f.entry in
+  let frameless (b : block) = not (List.exists (function Call _ | FrameAddr _ -> true | _ -> false) b.body) in
+  match entry.term with
+  | Branch t
+    when List.length f.params <= 8 && Hashtbl.find preds f.entry = [] && t.then_ <> t.else_ && frameless entry ->
+    let rec try_ = function
+      | [] -> None
+      | (x, y) :: more -> (
+        let xb = block f x in
+        if Hashtbl.find preds x <> [ f.entry ] || not (frameless xb) then try_ more
+        else
+          let ret =
+            match xb.term with
+            | Jump { target } ->
+              let r = block f target in
+              (match r.term with Ret { value } when r.body = [] -> Some (Ret { value }) | _ -> None)
+            | Ret _ as r -> Some r
+            | Branch _ -> None
+          in
+          match ret with
+          | None -> try_ more
+          | Some ret ->
+            let rest () = List.filter (fun b -> b <> f.entry && b <> x) (Cfg.reachable f) in
+            if List.for_all (fun b -> frameless (block f b)) (rest ()) then None
+            else begin
+              xb.term <- ret;
+              ignore (Cfg.remove_unreachable f);
+              let rest = rest () in
+              let live = IS.elements (Hashtbl.find (fst (liveness f)) y) in
+              let fresh = Hashtbl.create 16 in
+              List.iter (fun v -> Hashtbl.replace fresh v (new_temp f)) live;
+              let fb = new_block f in
+              fb.body <- List.map (fun v -> Copy { dst = Hashtbl.find fresh v; src = Temp v }) live;
+              fb.term <- Jump { target = y };
+              if t.then_ = y then t.then_ <- fb.id else t.else_ <- fb.id;
+              let ren = function Temp v -> Temp (try Hashtbl.find fresh v with Not_found -> v) | o -> o in
+              let rd v = try Hashtbl.find fresh v with Not_found -> v in
+              List.iter
+                (fun b ->
+                  let blk = block f b in
+                  List.iter
+                    (fun q ->
+                      map_operands ren q;
+                      match q with
+                      | Bin r -> r.dst <- rd r.dst
+                      | Copy r -> r.dst <- rd r.dst
+                      | Load r -> r.dst <- rd r.dst
+                      | FrameAddr r -> r.dst <- rd r.dst
+                      | Addr r -> r.dst <- rd r.dst
+                      | Call ({ dst = Some d; _ } as r) -> r.dst <- Some (rd d)
+                      | _ -> ())
+                    blk.body;
+                  map_term_operands ren blk.term)
+                rest;
+              Some fb.id
+            end)
+    in
+    try_ [ (t.then_, t.else_); (t.else_, t.then_) ]
+  | _ -> None

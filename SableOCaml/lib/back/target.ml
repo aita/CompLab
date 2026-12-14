@@ -25,9 +25,10 @@ type tuning = {
   hoist : bool;  (** constants a loop builds in a register, built before it *)
   near : string list;  (** routines a call reaches directly (RISC-V jal) *)
   saved : int;  (** callee-saved registers the allocator may use *)
+  wrap : Quad.block_id option;  (** the block that sets up the frame (Layout.shrink_wrap), per routine *)
 }
 
-let default_tuning = { rotate = true; hoist = true; near = []; saved = 0 }
+let default_tuning = { rotate = true; hoist = true; near = []; saved = 0; wrap = None }
 
 type t = {
   name : string;
@@ -53,8 +54,8 @@ type t = {
           its target: then the function is selected again with long branches *)
   spill_load : int -> int -> instr;  (** [spill_load r slot] *)
   spill_store : int -> int -> instr;
-  emit_function : bool -> Quad.function_ -> instr list -> colour -> (int, int) Hashtbl.t -> string list;
-      (** [emit_function globl f code colour offsets] *)
+  emit_function : bool -> bool -> Quad.function_ -> instr list -> colour -> (int, int) Hashtbl.t -> string list;
+      (** [emit_function globl light f code colour offsets]; [light]: -O's lighter frame, where the machine has one *)
 }
 
 (** The registers a call clobbers. *)

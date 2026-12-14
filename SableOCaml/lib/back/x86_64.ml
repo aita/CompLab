@@ -198,14 +198,14 @@ let rec target : Target.t =
     select =
       (fun f callee_saved _long tune ->
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1;
-                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off; src = a; width = 8 }));
                 call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
     spill_load = (fun r slot -> oper ~slot "mov `d0, qword ptr [`s0{off}]" [ r ] [ rbp ]);
     spill_store = (fun r slot -> oper ~slot "mov qword ptr [`s1{off}], `s0" [] [ r; rbp ]);
     emit_function =
-      (fun globl f code colour offsets ->
+      (fun globl _light f code colour offsets ->
         (* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the
            return address at fp-8, the caller's rbp at fp-16, the slots below *)
         let prologue size =

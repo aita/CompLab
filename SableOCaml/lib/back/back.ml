@@ -52,6 +52,18 @@ let near_routines (m : Quad.module_) : string list =
   if size >= 1 lsl 20 then []
   else List.filter_map (fun (f : Quad.function_) -> if List.mem f.name m.exports then None else Some f.name) m.functions
 
+(** Whether nothing before the frame label of a shrink-wrapped routine uses
+    the frame: no frame pointer, no slot (compiler.py's wrap_ok). *)
+let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
+  let fl = Layout.frame_label f in
+  let rec go = function
+    | [] -> true
+    | Assem.Label { label; _ } :: rest -> label = fl || go rest
+    | Assem.Move { dst; src; _ } :: rest -> not (dst = fp || src = fp) && go rest
+    | Assem.Oper { slot; dst; src; _ } :: rest -> slot = None && not (List.mem fp src || List.mem fp dst) && go rest
+  in
+  go code
+
 let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : output =
   let dumps = Hashtbl.create 8 in
   let dump s text = Hashtbl.replace dumps s (text :: (try Hashtbl.find dumps s with Not_found -> [])) in
@@ -69,6 +81,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
     List.map
       (fun (f : Quad.function_) ->
         let st = ref [] in
+        let wrap = ref None in
         Cfg.tidy f;
         dump "quad" (Quad.show_function f);
         if optimize then begin
@@ -81,6 +94,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
           dump "opt" (Quad.show_function f);
           Ssa_destruct.destruct f;
           Cfg.tidy f;
+          if regalloc = `Irc then wrap := Layout.shrink_wrap f;
           dump "dessa" (Quad.show_function f)
         end;
         let colours_k = Target.colours target k in
@@ -88,9 +102,17 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
         let saved = Odict.bindings f.slots in
         (* Short conditional branches unless the code, allocated, is too long
            for them (RISC-V's reach ±4 KiB): then select again with long ones,
-           and allocate again, without the spill slots of the first try. *)
+           and allocate again, without the spill slots of the first try. A
+           routine shrink-wrapped (-O) whose frameless part, allocated, uses
+           the frame after all (a spill) is selected and allocated again
+           without it. *)
+        let restore () =
+          Odict.clear f.slots;
+          List.iter (fun (s, v) -> Odict.replace f.slots s v) saved
+        in
         let rec attempt long =
-          let instrs = target.select f callee long tune in
+          let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = !wrap }) tune in
+          let instrs = target.select f callee long ftune in
           let final, colour, irc =
             match regalloc with
             | `Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
@@ -98,10 +120,14 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
               let r = Regalloc.allocate ~target f instrs k in
               (r.code, r.colour, Some r)
           in
-          if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
+          if !wrap <> None && not (wrap_ok f final target.fp) then begin
+            wrap := None;
+            restore ();
+            attempt long
+          end
+          else if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
           else begin
-            Odict.clear f.slots;
-            List.iter (fun (s, v) -> Odict.replace f.slots s v) saved;
+            restore ();
             attempt true
           end
         in
@@ -117,7 +143,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
         (f.name, !st))
       m.functions
   in
-  let program = Emit.emit_module ~target m code colours in
+  let program = Emit.emit_module ~light:optimize ~target m code colours in
   let dumps =
     List.filter_map
       (fun s -> Option.map (fun l -> (s, String.concat "\n\n" (List.rev l))) (Hashtbl.find_opt dumps s))

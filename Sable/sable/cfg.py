@@ -149,6 +149,11 @@ def natural_loops(f: Q.Function) -> list[tuple[int, set[int]]]:
 
 def live_out(f: Q.Function) -> dict[int, set[int]]:
     """The temps live at the end of each block (out of SSA)."""
+    return liveness(f)[1]
+
+
+def liveness(f: Q.Function) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    """The temps live at the start and at the end of each block (out of SSA)."""
     use: dict[int, set[int]] = {}
     kill: dict[int, set[int]] = {}
     for b in f.blocks.values():
@@ -172,7 +177,79 @@ def live_out(f: Q.Function) -> dict[int, set[int]]:
             if o != out[b] or i != live_in[b]:
                 out[b], live_in[b] = o, i
                 changed = True
-    return out
+    return live_in, out
+
+
+def frame_label(f: Q.Function) -> str:
+    """The label where a shrink-wrapped routine sets up its frame."""
+    return f".L{f.name}.frame"
+
+
+def shrink_wrap(f: Q.Function) -> int | None:
+    """Prepare a routine for shrink-wrapping (doc/21-backopt.md §3), out of SSA.
+
+    The simple case only: the entry block E has no predecessor, makes no call
+    and takes no frame address, and ends in a branch one of whose successors,
+    X, is entered only from E, does the same, and returns (or jumps to a block
+    that only returns: X gets a return of its own). The other successor Y
+    leads to everything else, which needs the frame (it makes a call or takes
+    a frame address). Then E and X run without a frame: a new block F on the
+    edge to Y is where the frame is set up, and every temp live into Y is
+    copied in F to a new temp, which the blocks after F use instead. The
+    temps of E and X, which live while the callee-saved registers still hold
+    the caller's values, then never share a live range with those of the
+    rest, which live across calls. Returns F, or None.
+    """
+    preds = Q.predecessors(f)
+    entry = f.blocks[f.entry]
+    t = entry.term
+
+    def frameless(b: Q.Block) -> bool:
+        return not any(isinstance(q, (Q.Call, Q.FrameAddr)) for q in b.body)
+
+    if len(f.params) > 8 or preds[f.entry] or not isinstance(t, Q.Branch) or t.then == t.else_ \
+            or not frameless(entry):
+        return None
+    for x, y in ((t.then, t.else_), (t.else_, t.then)):
+        xb = f.blocks[x]
+        if preds[x] != [f.entry] or not frameless(xb):
+            continue
+        ret = xb.term
+        if isinstance(ret, Q.Jump):
+            r = f.blocks[ret.target]
+            if r.body or not isinstance(r.term, Q.Ret):
+                continue
+            ret = Q.Ret(r.term.value)
+        if not isinstance(ret, Q.Ret):
+            continue
+        rest = [b for b in reachable(f) if b not in (f.entry, x)]
+        if all(frameless(f.blocks[b]) for b in rest):
+            return None
+        xb.term = ret
+        remove_unreachable(f)
+        rest = [b for b in reachable(f) if b not in (f.entry, x)]
+        live = sorted(liveness(f)[0][y])
+        new = {v: f.new_temp() for v in live}
+        fb = f.new_block()
+        fb.body = [Q.Copy(new[v], v) for v in live]
+        fb.term = Q.Jump(y)
+        if t.then == y:
+            t.then = fb.id
+        else:
+            t.else_ = fb.id
+
+        def ren(o: Q.Operand) -> Q.Operand:
+            return new.get(o, o) if isinstance(o, int) else o
+        for b in rest:
+            blk = f.blocks[b]
+            for q in [*blk.body, blk.term]:
+                Q.map_operands(q, ren)
+                if isinstance(q, (Q.Bin, Q.Copy, Q.Load, Q.FrameAddr, Q.Addr)):
+                    q.dst = new.get(q.dst, q.dst)
+                elif isinstance(q, Q.Call) and q.dst is not None:
+                    q.dst = new.get(q.dst, q.dst)
+        return fb.id
+    return None
 
 
 def hoist_homes(f: Q.Function, saved: int) -> tuple[dict[int, int], dict[int, int | None]]:

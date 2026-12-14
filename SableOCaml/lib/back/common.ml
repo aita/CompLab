@@ -34,6 +34,7 @@ type sel = {
   mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
   mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
   mutable cur : block_id;  (** the block being selected *)
+  mutable framed : bool;  (** false before a shrink-wrapped frame *)
   consts : (block_id * int64, int) Hashtbl.t;  (** (preheader, value) -> temp *)
   pending : (block_id, (int64 * int) list) Hashtbl.t;  (** preheader -> [(value, temp)], reversed *)
   (* the machine's own parts *)
@@ -112,7 +113,7 @@ let term s tm nxt here =
     end
   | Ret { value } ->
     Option.iter (fun v -> to_ s t.ret v) value;
-    List.iter (fun (r, x) -> mv s r x) s.saves;
+    if s.framed then List.iter (fun (r, x) -> mv s r x) s.saves;
     let src = (if value <> None then [ t.ret ] else []) @ List.map fst s.saves in
     op s ~jumps:[] "ret" [] src
 
@@ -131,8 +132,17 @@ let run s =
       end;
       order
   in
+  let wrap = match s.tune with Some t -> t.wrap | None -> None in
+  let order =
+    match wrap with
+    | None -> order
+    | Some w ->
+      (* shrink-wrapped: the entry, the frameless return, the rest *)
+      let x = match (block f f.entry).term with Branch r -> if r.else_ = w then r.then_ else r.else_ | _ -> assert false in
+      f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
+  in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
-  List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; mv s x r) s.callee_saved;
+  List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; if wrap = None then mv s x r) s.callee_saved;
   List.iteri (fun i p -> if i < 8 then mv s p (List.nth t.args i)) f.params;
   (* the caller stored the ninth and later at its sp: our fp *)
   List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = 8 * (i - 8); width = 8 })) f.params;
@@ -147,6 +157,13 @@ let run s =
       let blk = block f b in
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
+      if Some b = wrap then begin
+        (* the frame is set up here (emit) *)
+        let fl = Layout.frame_label f in
+        emit s (Label { asm = fl ^ ":"; label = fl });
+        s.framed <- true;
+        List.iter (fun (r, x) -> mv s x r) s.saves
+      end;
       s.cur <- b;
       List.iter (s.quad s) blk.body;
       if Hashtbl.mem pres b then Hashtbl.replace at s.count b;
@@ -177,6 +194,9 @@ let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offse
     (code : instr list) (colour : Target.colour) (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
   let framed = Target.needs_frame f code t.fp call in
+  let wrap = Layout.frame_label f in
+  let start = if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap else f.name in
+  let inside = ref false in
   let out = ref [ "    .p2align " ^ string_of_int p2align; Target.globl_line f globl ] in
   let add l = out := l :: !out in
   let col r = Option.value ~default:r (Hashtbl.find_opt colour r) in
@@ -185,10 +205,11 @@ let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offse
       match i with
       | Label { label; _ } ->
         add (label ^ ":");
-        if label = f.name && framed then List.iter add (prologue size)
+        if label = start then inside := true;
+        if label = start && framed then List.iter add (prologue size)
       | Move { dst; src; _ } -> if col dst <> col src then add (Target.format_instr ~colour t i)
       | Oper { asm = "ret"; _ } ->
-        if framed then List.iter add epilogue;
+        if framed && !inside then List.iter add epilogue;
         add "    ret"
       | Oper { asm; dst; src; slot; _ } ->
         let text = match slot with None -> asm | Some sl -> frame_offset asm (Hashtbl.find offsets sl) in

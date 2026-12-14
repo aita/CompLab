@@ -244,14 +244,14 @@ let rec target : Target.t =
     select =
       (fun f callee_saved _long tune ->
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1;
-                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
     spill_load = (fun r slot -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);
     spill_store = (fun r slot -> oper ~slot "str `s0, [`s1, {off}]" [] [ r; fp ]);
     emit_function =
-      (fun globl f code colour offsets ->
+      (fun globl _light f code colour offsets ->
         (* x29 is the stack pointer at entry, the return address at fp-8, the
            caller's fp at fp-16, the slots below *)
         let prologue size =

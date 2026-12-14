@@ -94,9 +94,9 @@ class RiscV64(Target):
         return Oper("sd `s0, {off}(`s1)", [], [r, R.FP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
-                      offsets: dict[int, int], globl: bool = False) -> list[str]:
+                      offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:
         from ..emit import emit_function
-        return emit_function(f, code, colour, offsets, globl)
+        return emit_function(f, code, colour, offsets, globl, light)
 
     def runtime_source(self, name: str | None = None) -> str:
         from ..emit import runtime_source

@@ -251,7 +251,7 @@ class X86_64(Target):
         return Oper("mov qword ptr [`s1{off}], `s0", [], [r, RBP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
-                      offsets: dict[int, int], globl: bool = False) -> list[str]:
+                      offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:
         """The frame has RISC-V's shape: rbp is the stack pointer at entry plus 8
         (call pushed the return address), so the return address is at fp-8,
         the caller's rbp at fp-16 and the slots below; fp and sp stay 16-byte
@@ -259,11 +259,16 @@ class X86_64(Target):
         from ..quadinterp import frame_layout
         _, size = frame_layout(f)
         framed = needs_frame(f, code, RBP, "call ")
+        from ..cfg import frame_label
+        wrap = frame_label(f)
+        start = wrap if any(isinstance(i, LabelI) and i.label == wrap for i in code) else f.name
+        inside = False
         out = [globl_line(f, globl), "    .p2align 4"]
         for i in code:
             if isinstance(i, LabelI):
                 out.append(f"{i.label}:")
-                if i.label == f.name and framed:
+                inside = inside or i.label == start
+                if i.label == start and framed:
                     out += ["    push rbp", "    lea rbp, [rsp+16]"]
                     if size > 16:
                         out.append(f"    sub rsp, {size - 16}")
@@ -274,7 +279,7 @@ class X86_64(Target):
                 out.append(self.format_instr(i, colour))
                 continue
             if i.asm == "ret":
-                if framed:
+                if framed and inside:
                     out += ["    lea rsp, [rbp-16]", "    pop rbp"]
                 out.append("    ret")
                 continue
