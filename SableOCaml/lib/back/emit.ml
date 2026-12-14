@@ -43,9 +43,15 @@ let match_mem text =
     then Some (ins, rest.[1], rest.[13])
     else None
 
-let emit_function ?(globl = false) (f : function_) (code : instr list) (colour : (int, int) Hashtbl.t) (offsets : (int, int) Hashtbl.t) =
+let emit_function ?(globl = false) ?(light = false) (f : function_) (code : instr list) (colour : (int, int) Hashtbl.t) (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
   let framed = needs_frame f code in
+  (* -O: a frame under 2 KiB set up and taken down sp-relative; a shrink-wrapped
+     routine sets it up at its frame label and returns without one before it *)
+  let wrap = Layout.frame_label f in
+  let start = if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap else f.name in
+  let light = light && size < 2048 in
+  let inside = ref false in
   let out = ref [] in
   let add l = out := l :: !out in
   if globl || f.name = "sable_main" then add ("    .globl " ^ f.name);
@@ -57,7 +63,12 @@ let emit_function ?(globl = false) (f : function_) (code : instr list) (colour :
       match i with
       | Label { label; _ } ->
         add (label ^ ":");
-        if label = f.name && framed then begin
+        if label = start then inside := true;
+        if label = start && framed && light then
+          List.iter add
+            [ Printf.sprintf "    addi sp, sp, %d" (-size); Printf.sprintf "    sd ra, %d(sp)" (size - 8);
+              Printf.sprintf "    sd s0, %d(sp)" (size - 16); Printf.sprintf "    addi s0, sp, %d" size ]
+        else if label = start && framed then begin
           List.iter add [ "    addi sp, sp, -16"; "    sd ra, 8(sp)"; "    sd s0, 0(sp)"; "    addi s0, sp, 16" ];
           if size > 16 then
             if fits12 (16 - size) then add (Printf.sprintf "    addi sp, sp, %d" (16 - size))
@@ -65,7 +76,12 @@ let emit_function ?(globl = false) (f : function_) (code : instr list) (colour :
         end
       | Move { dst; src; _ } -> if col dst <> col src then add (Printf.sprintf "    mv %s, %s" (name dst) (name src))
       | Oper { asm = "ret"; _ } ->
-        if framed then List.iter add [ "    ld ra, -8(s0)"; "    mv t6, s0"; "    ld s0, -16(s0)"; "    mv sp, t6" ];
+        if framed && !inside && light then
+          List.iter add
+            [ Printf.sprintf "    ld ra, %d(sp)" (size - 8); Printf.sprintf "    ld s0, %d(sp)" (size - 16);
+              Printf.sprintf "    addi sp, sp, %d" size ]
+        else if framed && !inside then
+          List.iter add [ "    ld ra, -8(s0)"; "    mv t6, s0"; "    ld s0, -16(s0)"; "    mv sp, t6" ];
         add "    ret"
       | Oper { asm; dst; src; slot; _ } ->
         let text =
@@ -91,7 +107,7 @@ let bit_length n =
 
 (** The module's assembly, without the runtime: [target] emits the routines;
     the data is the same on every target. *)
-let emit_module ~(target : Target.t) (m : module_) (code : (string, instr list) Hashtbl.t)
+let emit_module ?(light = false) ~(target : Target.t) (m : module_) (code : (string, instr list) Hashtbl.t)
     (colours : (string, (int, int) Hashtbl.t) Hashtbl.t) =
   let offsets = Hashtbl.create 64 in
   List.iter (fun f -> List.iter (fun (s, o) -> Hashtbl.replace offsets s o) (fst (Quadinterp.frame_layout f))) m.functions;
@@ -100,7 +116,7 @@ let emit_module ~(target : Target.t) (m : module_) (code : (string, instr list) 
   List.iter
     (fun (f : function_) ->
       let colour = Option.value ~default:(Hashtbl.create 1) (Hashtbl.find_opt colours f.name) in
-      List.iter add (target.emit_function (List.mem f.name m.exports) f (Hashtbl.find code f.name) colour offsets))
+      List.iter add (target.emit_function (List.mem f.name m.exports) light f (Hashtbl.find code f.name) colour offsets))
     m.functions;
   let ro = List.filter (fun d -> d.readonly) m.data in
   let data = List.filter (fun d -> (not d.readonly) && d.init <> None) m.data in

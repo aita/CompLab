@@ -355,7 +355,7 @@ let test_targets =
                  List.iter (fun g -> List.iter (fun (s, o) -> Hashtbl.replace offsets s o) (fst (Quadinterp.frame_layout g)))
                    m.functions;
                  List.for_all (fun l -> not (String.length l > 0 && String.contains l '{'))
-                   (t.emit_function false f r.code r.colour offsets)))
+                   (t.emit_function false false f r.code r.colour offsets)))
            m.functions)
 
 (* -------------------------------------------------------- JSON *)

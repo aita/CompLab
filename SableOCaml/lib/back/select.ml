@@ -36,6 +36,7 @@ type selector = {
   mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
   mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
   mutable cur : block_id;  (** the block being selected *)
+  mutable framed : bool;  (** false before a shrink-wrapped frame *)
   consts : (block_id * int64, int) Hashtbl.t;  (** (preheader, value) -> temp *)
   pending : (block_id, (int64 * int) list) Hashtbl.t;  (** preheader -> [(value, temp)], reversed *)
 }
@@ -224,7 +225,7 @@ let term s t nxt here =
     end
   | Ret { value } ->
     Option.iter (fun v -> to_ s (List.hd args) v) value;
-    List.iter (fun (r, t) -> mv s r t) s.saves;
+    if s.framed then List.iter (fun (r, t) -> mv s r t) s.saves;
     let src = (if value <> None then [ List.hd args ] else []) @ List.map fst s.saves in
     op s ~jumps:[] "ret" [] src
 
@@ -243,12 +244,21 @@ let run s =
       end;
       order
   in
+  let wrap = match s.tune with Some t -> t.wrap | None -> None in
+  let order =
+    match wrap with
+    | None -> order
+    | Some w ->
+      (* shrink-wrapped: the entry, the frameless return, the rest *)
+      let x = match (block f f.entry).term with Branch r -> if r.else_ = w then r.then_ else r.else_ | _ -> assert false in
+      f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
+  in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
   List.iter
     (fun r ->
       let t = tmp s in
       s.saves <- s.saves @ [ (r, t) ];
-      mv s t r)
+      if wrap = None then mv s t r)
     s.callee_saved;
   List.iteri (fun i p -> if i < 8 then mv s p (List.nth args i)) f.params;
   (* the caller stored the ninth and later at its sp: our fp *)
@@ -264,6 +274,13 @@ let run s =
       let blk = block f b in
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
+      if Some b = wrap then begin
+        (* the frame is set up here (emit) *)
+        let fl = Layout.frame_label f in
+        emit s (Label { asm = fl ^ ":"; label = fl });
+        s.framed <- true;
+        List.iter (fun (r, x) -> mv s x r) s.saves
+      end;
       s.cur <- b;
       List.iter (quad s) blk.body;
       if Hashtbl.mem pres b then Hashtbl.replace at s.count b;
@@ -282,7 +299,7 @@ let run s =
 
 let select (f : function_) (callee_saved : int list) tune : instr list =
   let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Hashtbl.create 1;
-                  homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+                  homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                   pending = Hashtbl.create 8 } in
   let out = run (mk false) in
   if List.length out > 900 then run (mk true) else out
@@ -290,5 +307,5 @@ let select (f : function_) (callee_saved : int list) tune : instr list =
 (** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
 let select_long (f : function_) (callee_saved : int list) tune : instr list =
   run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Hashtbl.create 1;
-        homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+        homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
         pending = Hashtbl.create 8 }

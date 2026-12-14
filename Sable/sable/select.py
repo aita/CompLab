@@ -50,6 +50,7 @@ class Selector:
         self.f = f
         self.tune = tune
         self.flip: set[int] = set()
+        self.framed = tune is None or tune.wrap is None     # False before a shrink-wrapped frame
         self.homes: dict[int, int] = {}                     # loop block -> preheader (-O)
         self.room: dict[int, int | None] = {}               # preheader -> how many constants
         self.cur = -1                                       # the block being selected
@@ -115,16 +116,23 @@ class Selector:
                 from .cfg import hoist_homes
                 self.homes, self.room = hoist_homes(f, self.tune.saved)
         self.out.append(LabelI(f"{f.name}:", f.name))
+        wrap = None if self.tune is None else self.tune.wrap
         for s in self.callee_saved:
             t = self.tmp()
             self.saves.append((s, t))
-            self.mv(t, s)
+            if wrap is None:
+                self.mv(t, s)
         for i, p in enumerate(f.params[:8]):
             self.mv(p, R.ARGS[i])
         for i, p in enumerate(f.params[8:]):       # the caller stored them at its sp: our fp
             self.quad(Q.Load(p, R.FP, 8 * i, 8))
         if f.link is not None:
             self.mv(f.link, R.T2)
+        if wrap is not None:                        # shrink-wrapped: the entry, the frameless return, the rest
+            t0 = f.blocks[f.entry].term
+            assert isinstance(t0, Q.Branch)
+            x = t0.then if t0.else_ == wrap else t0.else_
+            order = [f.entry, x] + [b for b in order if b not in (f.entry, x)]
         pres = set(self.homes.values())
         at: dict[int, int] = {}
         for k, b in enumerate(order):
@@ -132,6 +140,12 @@ class Selector:
             blk = f.blocks[b]
             lab = block_label(f, b)
             self.out.append(LabelI(f"{lab}:", lab))
+            if b == wrap:                               # the frame is set up here (emit)
+                from .cfg import frame_label
+                self.out.append(LabelI(f"{frame_label(f)}:", frame_label(f)))
+                self.framed = True
+                for s_, x_ in self.saves:
+                    self.mv(x_, s_)
             self.cur = b
             for q in blk.body:
                 self.quad(q)
@@ -276,7 +290,7 @@ class Selector:
             case Q.Ret(value=v):
                 if v is not None:
                     self.to(R.ARGS[0], v)
-                for s, t_ in self.saves:
+                for s, t_ in self.saves if self.framed else []:
                     self.mv(s, t_)
                 src = ([R.ARGS[0]] if v is not None else []) + [s for s, _ in self.saves]
                 self.op("ret", [], src, [])

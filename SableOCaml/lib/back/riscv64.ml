@@ -69,4 +69,4 @@ let target : Target.t =
     out_of_reach;
     spill_load = (fun r slot -> oper ~slot "ld `d0, {off}(`s0)" [ r ] [ fp ]);
     spill_store = (fun r slot -> oper ~slot "sd `s0, {off}(`s1)" [] [ r; fp ]);
-    emit_function = (fun globl f code colour offsets -> Emit.emit_function ~globl f code colour offsets) }
+    emit_function = (fun globl light f code colour offsets -> Emit.emit_function ~globl ~light f code colour offsets) }

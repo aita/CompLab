@@ -51,6 +51,7 @@ class Tuning:
     hoist: bool = True              # constants a loop builds in a register, built before it
     near: frozenset[str] = frozenset()  # routines a call reaches directly (RISC-V jal)
     saved: int = 0                  # callee-saved registers the allocator may use
+    wrap: int | None = None         # the block that sets up the frame (cfg.shrink_wrap), per routine
 
 
 class Target:
@@ -149,7 +150,8 @@ class Target:
         raise NotImplementedError
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
-                      offsets: dict[int, int], globl: bool = False) -> list[str]:
+                      offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:
+        """``light``: -O's lighter frame, where the machine has one."""
         raise NotImplementedError
 
     prelude: list[str] = ["    .text"]

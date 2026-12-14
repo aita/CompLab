@@ -290,17 +290,22 @@ class AArch64(Target):
         return Oper("str `s0, [`s1, {off}]", [], [r, FP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
-                      offsets: dict[int, int], globl: bool = False) -> list[str]:
+                      offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:
         """Frame as on RISC-V: x29 is the stack pointer at entry, the return
         address at fp-8, the caller's fp at fp-16, the slots below."""
         from ..quadinterp import frame_layout
         _, size = frame_layout(f)
         framed = needs_frame(f, code, FP, "bl ")
+        from ..cfg import frame_label
+        wrap = frame_label(f)
+        start = wrap if any(isinstance(i, LabelI) and i.label == wrap for i in code) else f.name
+        inside = False
         out = [globl_line(f, globl), "    .p2align 2"]
         for i in code:
             if isinstance(i, LabelI):
                 out.append(f"{i.label}:")
-                if i.label == f.name and framed:
+                inside = inside or i.label == start
+                if i.label == start and framed:
                     out += ["    stp x29, x30, [sp, #-16]!", "    add x29, sp, #16"]
                     if size > 16:
                         if fits_arith(size - 16):
@@ -314,7 +319,7 @@ class AArch64(Target):
                 out.append(self.format_instr(i, colour))
                 continue
             if i.asm == "ret":
-                if framed:
+                if framed and inside:
                     out += ["    sub sp, x29, #16", "    ldp x29, x30, [sp], #16"]
                 out.append("    ret")
                 continue
