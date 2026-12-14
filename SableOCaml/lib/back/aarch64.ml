@@ -91,7 +91,7 @@ let li (s : C.sel) d v = C.op s (String.concat "\n    " (mov_imm v)) [ d ] []
 
 (** An operand as the first register of an immediate form, where register 31
     means sp, not xzr: so never the zero register. *)
-let rn s = function Imm v -> let r = C.tmp s in li s r v; r | Temp t -> t
+let rn s = function Imm v -> C.const s v | Temp t -> t
 
 (** An argument past the eighth into the outgoing area: sp is not a temp, so
     it is written into the template. *)
@@ -243,7 +243,9 @@ let rec target : Target.t =
     format = (fun colour i -> Target.generic_format target colour i);
     select =
       (fun f callee_saved _long tune ->
-        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1; li; store_arg;
+        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1;
+                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+                pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
     spill_load = (fun r slot -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);

@@ -48,6 +48,9 @@ class Tuning:
     """What -O asks of instruction selection and the emitter (doc/21-backopt.md).
     At -O0 the selectors are given None and do what they always did."""
     rotate: bool = True             # loops rotated in the block order (cfg.rotated_layout)
+    hoist: bool = True              # constants a loop builds in a register, built before it
+    near: frozenset[str] = frozenset()  # routines a call reaches directly (RISC-V jal)
+    saved: int = 0                  # callee-saved registers the allocator may use
 
 
 class Target:

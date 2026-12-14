@@ -178,9 +178,7 @@ class Selector(BaseSelector):
         """An operand as the first register of an immediate form, where
         register 31 means sp, not xzr: so never the zero register."""
         if isinstance(o, Imm):
-            r = self.tmp()
-            self.li(r, o.value)
-            return r
+            return self.const(o.value)
         return o
 
     @staticmethod

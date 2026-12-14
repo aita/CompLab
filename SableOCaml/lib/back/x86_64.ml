@@ -197,7 +197,9 @@ let rec target : Target.t =
     format = (fun colour i -> Target.generic_format target colour i);
     select =
       (fun f callee_saved _long tune ->
-        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off; src = a; width = 8 }));
+        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1;
+                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; consts = Hashtbl.create 8;
+                pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off; src = a; width = 8 }));
                 call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
     spill_load = (fun r slot -> oper ~slot "mov `d0, qword ptr [`s0{off}]" [ r ] [ rbp ]);

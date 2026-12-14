@@ -35,12 +35,36 @@ let show_dumps o (wanted : string list) =
 let count_quads (f : Quad.function_) =
   List.fold_left (fun n (b : Quad.block) -> n + List.length b.body + List.length b.phis) 0 (Quad.blocks f)
 
+(** The routines a RISC-V call reaches with jal at -O (compiler.py's
+    near_routines): the module's own, not exported, while its code is surely
+    shorter than 1 MiB (64 bytes for each operand of each quad, and 64). *)
+let near_routines (m : Quad.module_) : string list =
+  let size =
+    List.fold_left
+      (fun n (f : Quad.function_) ->
+        List.fold_left
+          (fun n (b : Quad.block) ->
+            let n = List.fold_left (fun n q -> n + (64 * (List.length (Quad.operands q) + 1))) n b.body in
+            n + (64 * (List.length (Quad.term_operands b.term) + 1)))
+          n (Quad.blocks f))
+      0 m.functions
+  in
+  if size >= 1 lsl 20 then []
+  else List.filter_map (fun (f : Quad.function_) -> if List.mem f.name m.exports then None else Some f.name) m.functions
+
 let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : output =
   let dumps = Hashtbl.create 8 in
   let dump s text = Hashtbl.replace dumps s (text :: (try Hashtbl.find dumps s with Not_found -> [])) in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
   (* module-wide facts for register promotion, before any routine changes *)
   let promotion = if optimize then Some (Promote.analyse m) else None in
+  let tune =
+    if optimize then
+      let colours_k = Target.colours target k in
+      let callee = match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> [] in
+      Some { Target.default_tuning with near = near_routines m; saved = List.length callee }
+    else None
+  in
   let stats =
     List.map
       (fun (f : Quad.function_) ->
@@ -66,7 +90,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
            for them (RISC-V's reach ±4 KiB): then select again with long ones,
            and allocate again, without the spill slots of the first try. *)
         let rec attempt long =
-          let instrs = target.select f callee long (if optimize then Some Target.default_tuning else None) in
+          let instrs = target.select f callee long tune in
           let final, colour, irc =
             match regalloc with
             | `Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
