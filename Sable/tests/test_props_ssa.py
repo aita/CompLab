@@ -177,7 +177,8 @@ def cycles(par: list[tuple[int, Q.Operand]]) -> int:
 @given(parallel_copies())
 def test_sequentialize(par: list[tuple[int, Q.Operand]]) -> None:
     fresh = 99
-    env = {t: ("old", t) for t in range(32, 41)} | {fresh: ("junk",)}
+    env: dict[int, object] = {t: ("old", t) for t in range(32, 41)}
+    env[fresh] = ("junk",)
 
     def val(e: dict[int, object], o: Q.Operand) -> object:
         return ("imm", o.value) if isinstance(o, Q.Imm) else e[o]

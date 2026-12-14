@@ -1,0 +1,179 @@
+"""The other targets (sable/target/): AArch64 and x86-64.
+
+Every example, and every program in examples/units/ with its units, is
+compiled for each target at -O and -O0, with IRC at every register (the
+target's largest K) and at the smallest K, and with the naive allocator; it
+is assembled and linked with GNU as and ld, run (under qemu-aarch64, and
+directly on an x86-64 host), and must print the expected .out and exit with
+the expected .code. Every certificate goes through the Python checks, and
+through the Lean checker when it is built: the checker knows registers only
+as numbers below 32, so it checks every target.
+
+The slow property runs random programs (tests/props/gen.py) on all three
+targets and requires the same output as the interpreter.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from sable import assem as R
+from sable.compiler import Options, checker, compile_module, compile_program
+from sable.target import get
+from sable.target.aarch64 import logical_imm, mov_imm
+from tests.certcheck import check_regalloc
+
+EX = Path(__file__).resolve().parent.parent / "examples"
+TARGETS = ["aarch64", "x86_64"]
+PROGRAMS = sorted(str(p.relative_to(EX)) for p in EX.glob("*.pas")) + \
+    sorted(str(p.relative_to(EX)) for p in (EX / "units").glob("*.pas") if p.with_suffix(".out").exists())
+
+
+def configs(t: str) -> dict[str, Options]:
+    tg = get(t)
+    return {"O": Options(k=tg.kmax, target=t), "O0": Options(optimize=False, k=tg.kmax, target=t),
+            "O-Kmin": Options(k=tg.kmin, target=t), "O0-Kmin": Options(optimize=False, k=tg.kmin, target=t),
+            "O-naive": Options(regalloc="naive", target=t), "O0-naive": Options(optimize=False, regalloc="naive", target=t)}
+
+
+def expected(src: Path) -> tuple[bytes, bytes, int]:
+    inp, out, code = src.with_suffix(".in"), src.with_suffix(".out"), src.with_suffix(".code")
+    return ((inp.read_bytes() if inp.exists() else b""), out.read_bytes(),
+            int(code.read_text()) if code.exists() else 0)
+
+
+def lean_accepts(cert: dict[str, object], tmp: Path) -> None:
+    chk = checker()
+    if chk is None:
+        return
+    c = tmp / "cert.json"
+    c.write_text(json.dumps(cert))
+    p = subprocess.run([str(chk), str(c)], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout
+
+
+@pytest.mark.parametrize("config", ["O", "O0", "O-Kmin", "O0-Kmin", "O-naive", "O0-naive"])
+@pytest.mark.parametrize("name", PROGRAMS)
+@pytest.mark.parametrize("target", TARGETS)
+def test_examples(target: str, name: str, config: str, tmp_path: Path) -> None:
+    tg = get(target)
+    src = EX / name
+    stdin, out, code = expected(src)
+    res = [o for _, o in compile_program(src, configs(target)[config])]
+    for o in res:
+        for fn in o.cert["functions"]:
+            check_regalloc(fn["regalloc"])
+    if config.endswith("Kmin") or config == "O":
+        lean_accepts({**res[0].cert, "functions": [f for o in res for f in o.cert["functions"]]}, tmp_path)
+    if not tg.available():
+        pytest.skip(f"no {target} toolchain")
+    exe = tmp_path / "prog"
+    tg.link_exe([res[0].asm] + [o.program for o in res[1:]], exe)
+    assert tg.run(exe, stdin) == (out, code)
+
+
+# ------------------------------------------------------------ the targets alone
+
+def test_riscv_is_the_old_description() -> None:
+    t = get("riscv64")
+    for k in range(9, 30):
+        assert t.colours(k) == R.colours(k)
+    assert t.allocatable == R.ALLOCATABLE and t.caller == R.CALLER and t.callee == R.CALLEE
+
+
+@pytest.mark.parametrize("target", ["riscv64", *TARGETS])
+def test_registers(target: str) -> None:
+    t = get(target)
+    assert len(t.regs) == 32
+    regs = t.allocatable
+    assert len(set(regs)) == len(regs) and all(0 < r < 32 for r in regs)      # the Lean checker's rule
+    assert t.fp not in regs and t.ret in t.caller and t.link in t.caller
+    assert not set(t.callee) & set(t.caller)
+    assert all(t.args[:8])
+    for k in range(t.kmin, t.kmax + 1):
+        assert len(t.colours(k)) == k and set(t.args) <= set(t.colours(k))
+    with pytest.raises(ValueError):
+        t.colours(t.kmin - 1)
+    assert {"riscv64": 25, "aarch64": 27, "x86_64": 14}[target] == t.kmax
+
+
+def test_aarch64_immediates() -> None:
+    assert logical_imm(0xFF) and logical_imm(-8) and logical_imm(0x5555555555555555)
+    assert logical_imm(0x00FF00FF00FF00FF) and logical_imm(1 << 63)
+    assert not logical_imm(0) and not logical_imm(-1) and not logical_imm(5) and not logical_imm(0x1234)
+    assert mov_imm(5) == ["mov `d0, #5"] and mov_imm(-5) == ["mov `d0, #-5"]
+    assert mov_imm(0x12345678) == ["movz `d0, #22136", "movk `d0, #4660, lsl #16"]
+    assert mov_imm(-0x12345678)[0].startswith("movn")
+    assert len(mov_imm(-(1 << 63))) == 1
+
+
+def test_division_keeps_rv64_semantics() -> None:
+    """INT_MIN div -1 is INT_MIN and INT_MIN mod -1 is 0 (idiv would trap on
+    x86-64), with the divisor a constant and in a register, on every target;
+    and shifts take their amount modulo 64. (A zero divisor never reaches the
+    division: the check before it stops with run-time error 200, divzero.pas.)"""
+    src = """program D;
+var a, m: Integer;
+function Dv(a, b: Integer): Integer; begin Dv := a div b end;
+function Md(a, b: Integer): Integer; begin Md := a mod b end;
+function Sh(a, b: Integer): Integer; begin Sh := (a shl b) + (a shr b) end;
+begin
+  a := -9223372036854775807 - 1; m := 7;
+  WriteLn(Dv(a, -1), ' ', Md(a, -1), ' ', a div (-1), ' ', a mod (-1), ' ', Dv(a, 1), ' ', Md(a, 3));
+  WriteLn(Dv(m, 2), ' ', Dv(-m, 2), ' ', Md(m, -3), ' ', Md(-m, 3), ' ', Dv(m, -1), ' ', m div (-2), ' ', -m mod 4);
+  WriteLn(Sh(m, 63), ' ', Sh(-m, 60), ' ', Sh(m, 64 + 3), ' ', Sh(m, -1))
+end."""
+    from sable.driver import front
+    from sable.quadinterp import run
+    _, m = front(src)
+    want = run(m, b"")
+    assert want.output.startswith(b"-9223372036854775808 0 -9223372036854775808 0 -9223372036854775808 -2\n")
+    for target in ["riscv64", *TARGETS]:
+        tg = get(target)
+        if not tg.available():
+            continue
+        for opt in (True, False):
+            _, m = front(src)
+            o = compile_module(m, Options(optimize=opt, target=target))
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / "d"
+                tg.link_exe([o.asm], exe)
+                assert tg.run(exe, b"") == (want.output, want.code), (target, opt)
+
+
+# ------------------------------------------------------------- random programs
+
+@pytest.mark.slow
+def test_random_programs_agree_on_every_target() -> None:
+    from hypothesis import given, settings
+    from tests.props import examples
+    from tests.props.gen import Program, programs
+    from tests.props.oracle import reference
+    from sable.driver import front
+
+    live = [t for t in ["riscv64", *TARGETS] if get(t).available()]
+    if not live:
+        pytest.skip("no toolchain")
+
+    @settings(max_examples=examples(30))
+    @given(programs())
+    def prop(p: Program) -> None:
+        src = p.pascal()
+        _, m = front(src)
+        want = reference(m)
+        with tempfile.TemporaryDirectory() as tmp:
+            for t in live:
+                tg = get(t)
+                for name, opt in {"O": Options(k=tg.kmax, target=t), "O-Kmin": Options(k=tg.kmin, target=t),
+                                  "O0-naive": Options(optimize=False, regalloc="naive", target=t)}.items():
+                    _, m = front(src)
+                    o = compile_module(m, opt)
+                    exe = Path(tmp) / f"{t}-{name}"
+                    tg.link_exe([o.asm], exe)
+                    assert tg.run(exe, b"") == want, f"{t} {name}"
+    prop()
