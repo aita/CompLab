@@ -19,6 +19,7 @@ from sable import quad as Q
 from sable.cfg import tidy
 from sable.compiler import Options, checker, compile_source, link, run_exe
 from sable.driver import front
+from sable.opt.inline import inline_module
 from sable.opt.promote import promote
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, sccp
 from sable.quadinterp import run
@@ -48,6 +49,8 @@ def test_each_pass_keeps_meaning(name: str) -> None:
     same("lowered")
     for f in m.functions:
         tidy(f)
+    inline_module(m)
+    same("inline")
     promote(m)
     same("promote")
     for f in m.functions:
