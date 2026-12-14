@@ -97,5 +97,6 @@
   and value numbering, loop optimisations, and iterated register coalescing.
   `--viz` writes a page that replays the algorithms step by step, and every
   stage that decides something checkable writes a certificate that a checker
-  in Lean, with proofs, accepts or rejects. The book is in
+  in Lean, with proofs, accepts or rejects. It has its own assembler and
+  linker, and `--serve` runs the visualiser as a local app. The book is in
   [`Sable/doc/`](Sable/doc/index.md), in Japanese.
