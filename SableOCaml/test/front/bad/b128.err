@@ -1,0 +1,4 @@
+bad/b128.pas:1:42: Copy takes 3 arguments
+bad/b128.pas:1:63: Copy needs a string
+bad/b128.pas:1:89: Copy's position and count are integers
+bad/b128.pas:1:94: Copy's position and count are integers

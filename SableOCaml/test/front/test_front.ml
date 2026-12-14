@@ -222,6 +222,19 @@ let fixed () =
              incr n;
              let inc = Filename.concat dir "inc" in
              let search = if Sys.file_exists inc then [ inc ] else [] in
+             (* args: "-I D" pairs, D relative to the directory *)
+             let args = Filename.concat dir "args" in
+             let search =
+               if not (Sys.file_exists args) then search
+               else
+                 let rec go = function
+                   | "-I" :: d :: r -> Filename.concat dir d :: go r
+                   | _ :: r -> go r
+                   | [] -> []
+                 in
+                 search
+                 @ go (String.split_on_char ' ' (String.trim (Front.read_file args)) |> List.filter (( <> ) ""))
+             in
              let want = String.trim (Front.read_file errf) in
              let got = match Front.compile_program ~search (Filename.concat dir "main.pas") with Ok _ -> "" | Error e -> e in
              check dir (got = want) (Printf.sprintf "want:\n%s\ngot:\n%s" want got)

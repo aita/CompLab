@@ -1,0 +1,2 @@
+bad/b108.pas:1:18: break outside a loop
+bad/b108.pas:1:25: continue outside a loop

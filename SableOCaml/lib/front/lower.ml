@@ -73,19 +73,21 @@ let string_label ms (s : string) =
           init = Some (String.make 1 (Char.chr (n land 255)) ^ s); readonly = true };
       label
 
-(* G.x and C.k in the main program; U$x and U$C.k in unit U. *)
+(* G.x and C.k in the main program; U$x and U$.C.k in unit U. *)
 let global_label (v : var_sym) =
   let unit = match v.vowner with Some o -> o.runit | None -> "" in
   let pre = if unit <> "" then unit ^ "$" else "" in
   if v.vkind <> Typedconst then (if unit <> "" then pre ^ v.vname else "G." ^ v.vname)
   else
-    (* a typed constant belongs to its routine: two routines may each have their own k *)
+    (* a typed constant belongs to its routine: two routines may each have
+       their own k; in a unit under the compiler's own U$. names *)
+    let cpre = if unit <> "" then pre ^ ".C." else "C." in
     match v.vowner with
-    | None -> pre ^ "C." ^ v.vname
-    | Some o when o.level = 0 -> pre ^ "C." ^ v.vname
+    | None -> cpre ^ v.vname
+    | Some o when o.level = 0 -> cpre ^ v.vname
     | Some o ->
         let skip = if unit <> "" then String.length pre else 2 in
-        Printf.sprintf "%sC.%s.%s" pre (String.sub o.label skip (String.length o.label - skip)) v.vname
+        Printf.sprintf "%s%s.%s" cpre (String.sub o.label skip (String.length o.label - skip)) v.vname
 
 let le64 (n : int64) =
   String.init 8 (fun k -> Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical n (8 * k)) 255L)))

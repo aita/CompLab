@@ -1,0 +1,3 @@
+units/implerr/u.pas:5:5: 'x' is already declared in this scope
+units/implerr/u.pas:7:13: 'y' is not declared
+units/implerr/u.pas:7:13: cannot assign to this expression

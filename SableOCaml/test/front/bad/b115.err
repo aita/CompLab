@@ -1,0 +1,3 @@
+bad/b115.pas:1:22: inc needs an ordinal variable
+bad/b115.pas:1:29: dec takes 1..2 arguments
+bad/b115.pas:1:40: inc takes 1..2 arguments

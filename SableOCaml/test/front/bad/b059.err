@@ -1,0 +1,2 @@
+bad/b059.pas:1:21: set elements must have ordinal values in 0..255
+bad/b059.pas:1:40: set elements must have ordinal values in 0..255

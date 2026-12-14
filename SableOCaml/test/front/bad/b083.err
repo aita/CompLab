@@ -1,0 +1,3 @@
+bad/b083.pas:1:39: 'c' is already declared in this scope
+bad/b083.pas:1:51: cannot assign Integer to C
+bad/b083.pas:1:68: operator '+' on C and C

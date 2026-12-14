@@ -1,0 +1,1 @@
+units/wrongname/main.pas:1:17: foo.pas declares unit 'Bar', not 'Foo'

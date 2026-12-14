@@ -1,0 +1,3 @@
+units/ifaceerr/u.pas:3:8: 'foo' is not a type
+units/ifaceerr/u.pas:4:13: division by zero in a constant expression
+units/ifaceerr/u.pas:4:13: constant expression expected

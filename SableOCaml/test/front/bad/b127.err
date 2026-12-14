@@ -1,0 +1,2 @@
+bad/b127.pas:1:45: Length needs a string
+bad/b127.pas:1:61: length takes 1 argument(s)

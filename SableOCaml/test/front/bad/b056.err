@@ -1,0 +1,2 @@
+bad/b056.pas:1:31: duplicate field 'a'
+bad/b056.pas:1:46: 'foo' is not a type

@@ -1,0 +1,2 @@
+bad/b088.pas:1:51: set elements of different types
+bad/b088.pas:1:61: set elements must be ordinal
