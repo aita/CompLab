@@ -100,3 +100,15 @@
   in Lean, with proofs, accepts or rejects. It has its own assembler and
   linker, and `--serve` runs the visualiser as a local app. The book is in
   [`Sable/doc/`](Sable/doc/index.md), in Japanese.
+- [`SableOCaml/`](SableOCaml) — `Sable` again, independently, in OCaml, held to
+  writing the same bytes as the Python one: the same assembly, and — through an
+  assembler, a static linker and a dynamic linker of its own — the same
+  executables and shared libraries, which is checked by `cmp` and by running
+  each implementation's libraries under the other's executables. Units compile
+  one module each and link either statically or as `lib<unit>.so` files that
+  Sable's hand-written loader maps, with a PLT, a GOT and a SysV hash table.
+  Every example runs under qemu at every optimisation level and allocator,
+  statically and dynamically; property tests check `li` against a small RV64
+  model, the assembler against GNU as, and the loader against random sets of
+  libraries that call one another. The book is in
+  [`SableOCaml/doc/`](SableOCaml/doc/index.md), in Japanese.
