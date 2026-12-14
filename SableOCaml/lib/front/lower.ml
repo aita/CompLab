@@ -729,6 +729,11 @@ and builtin fl (e : expr) name (args : arg list) : Q.operand =
           rt_proc fl "int_str" [ v; tw ad; imm_i maxlen ];
           imm 0L
       | _ -> assert false)
+  | "chr" when size_of (ty fl (xx ())) <> 1 -> (
+      (* Chr makes a Char: a wider value wraps to the byte, as when folded *)
+      match value fl (xx ()) with
+      | Q.Imm n -> imm (Int64.logand n 255L)
+      | v -> tw (bin fl Q.AND v (imm 255L)))
   | "ord" | "chr" | "cast" -> value fl (xx ())
   | "succ" | "pred" -> tw (bin fl (if name = "succ" then Q.ADD else Q.SUB) (value fl (xx ())) (imm 1L))
   | "abs" ->

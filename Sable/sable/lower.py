@@ -926,6 +926,10 @@ class FnLower:
                 st = self.ty(args[1].expr)
                 assert isinstance(st, T.StringT)
                 self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
+            case "chr" if x is not None and T.size_of(self.ty(x)) != 1:
+                # Chr makes a Char: a wider value wraps to the byte, as when folded
+                v = self.value(x)
+                return Imm(v.value & 255) if isinstance(v, Imm) else self.bin(Op.AND, v, Imm(255))
             case "ord" | "chr" | "cast":
                 assert x is not None
                 return self.value(x)

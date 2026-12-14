@@ -680,7 +680,14 @@ partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operan
     let v ← value x
     let a ← address (argE 1)
     rtProc "int_str" [v, .temp a, imm (ts.maxlen st)]
-  | "ord", some x | "chr", some x | "cast", some x => return ← value x
+  | "chr", some x =>
+    -- Chr は Char を作る：広い値は畳み込みと同じくバイトに回す
+    if ts.sizeOf (← ty x) != 1 then
+      match ← value x with
+      | .imm n => return imm (n % 256)
+      | v => return .temp (← bin .and v (imm 255))
+    else return ← value x
+  | "ord", some x | "cast", some x => return ← value x
   | "succ", some x | "pred", some x =>
     return .temp (← bin (if name == "succ" then .add else .sub) (← value x) (imm 1))
   | "abs", some x =>
