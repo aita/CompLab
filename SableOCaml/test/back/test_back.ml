@@ -175,6 +175,32 @@ let test_passes =
           true))
     passes
 
+(* Register promotion (Promote) on modules with nested routines that share
+   frame slots: the interpreter's result is unchanged after the promotion,
+   and after the whole middle end that follows it.  Slot 4's address is
+   passed to a routine, so it is never promoted; slots 1-3 usually are. *)
+let promoted_some = ref 0
+
+let test_promote =
+  QCheck.Test.make ~name:"interpreter result unchanged by promote" ~count
+    (QCheck.make ~print:Quadgen.show Quadgen.nested_gen) (fun m ->
+      let expected = run (Quadgen.copy m) in
+      let m' = Quadgen.copy m in
+      List.iter Cfg.tidy m'.functions;
+      let n = Promote.promote m' in
+      if List.assoc "P.F" n > 0 then incr promoted_some;
+      let f = List.find (fun (f : function_) -> f.name = "P.F") m'.functions in
+      let slot4 = Odict.mem f.slots 4 && List.assoc "P.F" n <= 3 in
+      let got = run m' in
+      List.iter
+        (fun f -> ignore (Ssa_build.build f); Ssa_build.check_ssa f; ignore (Pipeline.optimize f); Ssa_destruct.destruct f; Cfg.tidy f)
+        m'.functions;
+      let got2 = run m' in
+      if got <> expected || got2 <> expected || not slot4 then
+        QCheck.Test.fail_reportf "before: %S (%d)\npromoted: %S (%d)\noptimised: %S (%d)\n%s" (fst expected) (snd expected)
+          (fst got) (snd got) (fst got2) (snd got2) (Quadgen.show m');
+      true)
+
 (* ---------------------------------------------------- sequentialize *)
 
 let par_gen =
@@ -275,6 +301,14 @@ let test_json =
          = String.concat "" (List.map show_function (Quadjson.of_string s).functions))
 
 let () =
-  exit
-    (QCheck_base_runner.run_tests ~verbose:false
-       ([ test_evaluate; test_dominators; test_strict_ssa; test_sequentialize; test_irc; test_json ] @ test_passes))
+  let r =
+    QCheck_base_runner.run_tests ~verbose:false
+      ([ test_evaluate; test_dominators; test_strict_ssa; test_sequentialize; test_irc; test_json; test_promote ]
+       @ test_passes)
+  in
+  (* the generator must exercise the pass: most modules promote something *)
+  if !promoted_some * 2 < count then begin
+    Printf.printf "promote: only %d of %d modules promoted a slot\n" !promoted_some count;
+    exit 1
+  end;
+  exit r
