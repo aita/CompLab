@@ -117,3 +117,24 @@ def test_range_checks_removed_but_not_the_failing_one() -> None:
     optimize(f)
     left = [q for b in f.blocks.values() for q in b.body if isinstance(q, Q.Check)]
     assert 1 <= len(left) <= 3
+
+
+def test_run_timeout_keeps_the_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                      capsysbinary: pytest.CaptureFixture[bytes]) -> None:
+    """``--run`` past its time limit: what the program printed before it, then the message."""
+    import io
+    import sys
+
+    import sable.__main__ as cli
+
+    def too_slow(exe: Path, stdin: bytes) -> tuple[bytes, int]:
+        raise subprocess.TimeoutExpired([str(exe)], 60, output=b"so far\n", stderr=b"")
+
+    monkeypatch.setattr(cli, "run_exe", too_slow)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"")))
+    src = tmp_path / "p.pas"
+    src.write_text("program P;\nbegin\n  WriteLn(1)\nend.\n")
+    assert cli.main([str(src), "--run", "-o", str(tmp_path / "p.s")]) == 124
+    out, err = capsysbinary.readouterr()
+    assert out == b"so far\n"
+    assert err.endswith(b"sable: the program did not finish in 60 s\n")

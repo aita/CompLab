@@ -204,8 +204,11 @@ def link_dynamic(program: str, exe: Path, uses: Sequence[str] = (),
     lib<unit>.so for each unit, and ld-sable.so unless ``interp`` names
     another loader. Without ``interp``, PT_INTERP is the absolute path of that
     ld-sable.so. Returns the files written."""
-    from .asm import assemble, link as link_objects
+    from .asm import LinkError, assemble, link as link_objects
     from .asm.dynamic import Dynamic, SharedLib, read_shared
+    for name, _, _ in units:      # libsablert.so is the run-time library's
+        if name.lower() == "sablert":
+            raise LinkError(f"unit {name} would be libsablert.so, the run-time library: rename the unit")
     out = exe.parent
     written: list[Path] = []
 

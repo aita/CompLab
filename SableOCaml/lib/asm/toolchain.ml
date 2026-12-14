@@ -45,9 +45,83 @@ let shared_runtime name =
       in
       Hashtbl.replace runtime_libs name b; b
 
+(* Python's repr of a str (the common cases: printable ASCII and UTF-8) *)
+let py_repr s =
+  let q = if String.contains s '\'' && not (String.contains s '"') then '"' else '\'' in
+  let b = Buffer.create (String.length s + 2) in
+  Buffer.add_char b q;
+  String.iter (fun c ->
+      match c with
+      | '\\' -> Buffer.add_string b "\\\\"
+      | '\n' -> Buffer.add_string b "\\n"
+      | '\r' -> Buffer.add_string b "\\r"
+      | '\t' -> Buffer.add_string b "\\t"
+      | c when c = q -> Buffer.add_char b '\\'; Buffer.add_char b c
+      | c when Char.code c < 32 || Char.code c = 127 -> Buffer.add_string b (Printf.sprintf "\\x%02x" (Char.code c))
+      | c -> Buffer.add_char b c) s;
+  Buffer.add_char b q;
+  Buffer.contents b
+
+(* Linux's number for an OCaml signal (Unix.WSIGNALED gives OCaml's own) *)
+let signal_number s =
+  if s > 0 then s
+  else
+    let table = [ Sys.sighup, 1; Sys.sigint, 2; Sys.sigquit, 3; Sys.sigill, 4; Sys.sigtrap, 5; Sys.sigabrt, 6;
+                  Sys.sigbus, 7; Sys.sigfpe, 8; Sys.sigkill, 9; Sys.sigusr1, 10; Sys.sigsegv, 11; Sys.sigusr2, 12;
+                  Sys.sigpipe, 13; Sys.sigalrm, 14; Sys.sigterm, 15; Sys.sigchld, 17; Sys.sigcont, 18;
+                  Sys.sigstop, 19; Sys.sigtstp, 20; Sys.sigttin, 21; Sys.sigttou, 22; Sys.sigurg, 23;
+                  Sys.sigxcpu, 24; Sys.sigxfsz, 25; Sys.sigvtalrm, 26; Sys.sigprof, 27; Sys.sigpoll, 29;
+                  Sys.sigsys, 31 ] in
+    match List.assoc_opt s table with Some n -> n | None -> -s
+
+let signal_names = [ 1, "SIGHUP"; 2, "SIGINT"; 3, "SIGQUIT"; 4, "SIGILL"; 5, "SIGTRAP"; 6, "SIGABRT"; 7, "SIGBUS";
+                     8, "SIGFPE"; 9, "SIGKILL"; 10, "SIGUSR1"; 11, "SIGSEGV"; 12, "SIGUSR2"; 13, "SIGPIPE";
+                     14, "SIGALRM"; 15, "SIGTERM"; 16, "SIGSTKFLT"; 17, "SIGCHLD"; 18, "SIGCONT"; 19, "SIGSTOP";
+                     20, "SIGTSTP"; 21, "SIGTTIN"; 22, "SIGTTOU"; 23, "SIGURG"; 24, "SIGXCPU"; 25, "SIGXFSZ";
+                     26, "SIGVTALRM"; 27, "SIGPROF"; 28, "SIGWINCH"; 29, "SIGIO"; 30, "SIGPWR"; 31, "SIGSYS" ]
+
+(* subprocess's returncode: the exit status, or minus the signal *)
+let returncode = function
+  | Unix.WEXITED c -> c
+  | Unix.WSIGNALED s | Unix.WSTOPPED s -> - signal_number s
+
+(* Python's OSError text: [Errno n] strerror: 'name' *)
+let errno_number (e : Unix.error) =
+  match e with
+  | EPERM -> 1 | ENOENT -> 2 | EINTR -> 4 | EIO -> 5 | E2BIG -> 7 | ENOEXEC -> 8 | EBADF -> 9 | ENOMEM -> 12
+  | EACCES -> 13 | EBUSY -> 16 | EEXIST -> 17 | EXDEV -> 18 | ENOTDIR -> 20 | EISDIR -> 21 | EINVAL -> 22
+  | ENFILE -> 23 | EMFILE -> 24 | EFBIG -> 27 | ENOSPC -> 28 | ESPIPE -> 29 | EROFS -> 30
+  | EMLINK -> 31 | EPIPE -> 32 | ENAMETOOLONG -> 36 | ENOTEMPTY -> 39 | ELOOP -> 40 | EUNKNOWNERR n -> n
+  | _ -> 0
+
+let os_error_text (e : Unix.error) name =
+  Printf.sprintf "[Errno %d] %s: %s" (errno_number e) (Unix.error_message e) (py_repr name)
+
+(* the class Python raises for an errno *)
+let os_error_class (e : Unix.error) =
+  match e with
+  | ENOENT -> "FileNotFoundError" | EACCES | EPERM -> "PermissionError" | EEXIST -> "FileExistsError"
+  | EISDIR -> "IsADirectoryError" | ENOTDIR -> "NotADirectoryError" | _ -> "OSError"
+
+(* What subprocess raises, as Python prints it: FileNotFoundError and the
+   like for a program that cannot be started, CalledProcessError for one
+   that fails (check=True). Both carry str(e). *)
+exception Os_error of Unix.error * string
+exception Called_process_error of string
+
+(* A failing system call on [path], as Python raises it *)
+let os_call path f = try f () with Unix.Unix_error (e, _, _) -> raise (Os_error (e, os_error_text e path))
+
+let chmod path perm = os_call path (fun () -> Unix.chmod path perm)
+
+(* Path.write_bytes: Os_error as FileNotFoundError, PermissionError, ... *)
 let write_file ?(exec = false) path data =
-  Out_channel.with_open_bin path (fun oc -> output_string oc data);
-  if exec then Unix.chmod path 0o755
+  let fd = os_call path (fun () -> Unix.openfile path [ O_WRONLY; O_CREAT; O_TRUNC; O_CLOEXEC ] 0o666) in
+  Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
+      let n = String.length data in
+      let rec go o = if o < n then go (o + os_call path (fun () -> Unix.write_substring fd data o (n - o))) in
+      go 0);
+  if exec then chmod path 0o755
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all
 
@@ -69,6 +143,11 @@ let realpath p =
    absolute path of that ld-sable.so. Returns the files written. *)
 let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
     ~(units : (string * string * string list) list) () : string list =
+  (* libsablert.so is the run-time library's *)
+  List.iter (fun (name, _, _) ->
+      if String.lowercase_ascii name = "sablert" then
+        raise (Linker.Link_error (Printf.sprintf "unit %s would be libsablert.so, the run-time library: rename the unit" name)))
+    units;
   let out = Filename.dirname exe in
   let written = ref [] in
   let write path data = write_file ~exec:true path data; written := !written @ [ path ] in
@@ -89,25 +168,95 @@ let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
    | Some i when realpath i <> realpath loader -> ()
    | _ -> write loader (shared_runtime "ld-sable.so"));
   let dyn = Dynamic.executable ~runpath
-      ~interp:(match interp with Some i -> i | None -> realpath loader)
+      ~interp:(match interp with Some i when i <> "" -> i | _ -> realpath loader)
       (List.map (fun u -> Hashtbl.find libs (String.lowercase_ascii u)) uses @ [ rt ]) in
   write exe (Dynamic.link ~dyn [ Assembler.assemble program; runtime_object "crt0.s" ]);
   !written
 
 (* --------------------------------------------------------------- running *)
 
+(* Child processes as Python's subprocess runs them: argv without a shell,
+   a signal as a negative return code, Python's messages for failures. *)
+
+
+let spawn argv inp out err =
+  try Unix.create_process argv.(0) argv inp out err
+  with Unix.Unix_error (e, _, _) -> raise (Os_error (e, os_error_text e argv.(0)))
+
+let rec wait pid = try snd (Unix.waitpid [] pid) with Unix.Unix_error (EINTR, _, _) -> wait pid
+
+(* subprocess.run(argv, check=True): standard streams inherited *)
+let check_call (argv : string list) =
+  let a = Array.of_list argv in
+  let st = wait (spawn a Unix.stdin Unix.stdout Unix.stderr) in
+  match returncode st with
+  | 0 -> ()
+  | rc ->
+      let cmd = "[" ^ String.concat ", " (List.map py_repr argv) ^ "]" in
+      raise (Called_process_error
+               (if rc < 0 then
+                  Printf.sprintf "Command '%s' died with <Signals.%s: %d>." cmd
+                    (Option.value (List.assoc_opt (-rc) signal_names) ~default:("SIG" ^ string_of_int (-rc))) (-rc)
+                else Printf.sprintf "Command '%s' returned non-zero exit status %d." cmd rc))
+
+(* tempfile.TemporaryDirectory: $TMPDIR/tmpXXXXXXXX, removed afterwards *)
+let temp_names = lazy (Random.State.make_self_init ())
+
+let with_temp_dir f =
+  let chars = "abcdefghijklmnopqrstuvwxyz0123456789_" in
+  let rec make n =
+    let name = "tmp" ^ String.init 8 (fun _ -> chars.[Random.State.int (Lazy.force temp_names) (String.length chars)]) in
+    let d = Filename.concat (Filename.get_temp_dir_name ()) name in
+    match Unix.mkdir d 0o700 with
+    | () -> d
+    | exception Unix.Unix_error (EEXIST, _, _) when n > 0 -> make (n - 1) in
+  let d = make 100 in
+  let rec rm p =
+    match (Unix.lstat p).st_kind with
+    | S_DIR -> Array.iter (fun e -> rm (Filename.concat p e)) (Sys.readdir p); Unix.rmdir p
+    | _ -> Sys.remove p
+    | exception Unix.Unix_error _ -> () in
+  Fun.protect ~finally:(fun () -> rm d) (fun () -> f d)
+
+(* The program did not finish in time: what it wrote to stdout and stderr. *)
+exception Timeout of string * string * float
+
+let run_timeout = 60.0
+
+(* subprocess.run(argv, input=stdin, capture_output=True, timeout=60): the
+   child's stdout and returncode; its stderr is dropped, except on a timeout. *)
+let run_captured ?(stdin = "") ?(timeout = run_timeout) (argv : string list) : string * int =
+  let a = Array.of_list argv in
+  with_temp_dir (fun d ->
+      let fin = Filename.concat d "in" and fout = Filename.concat d "out" and ferr = Filename.concat d "err" in
+      write_file fin stdin;
+      let open_ f flags = Unix.openfile f (flags @ [ Unix.O_CLOEXEC ]) 0o600 in
+      let i = open_ fin [ O_RDONLY ] and o = open_ fout [ O_WRONLY; O_CREAT; O_TRUNC ]
+      and e = open_ ferr [ O_WRONLY; O_CREAT; O_TRUNC ] in
+      let pid =
+        Fun.protect ~finally:(fun () -> Unix.close i; Unix.close o; Unix.close e)
+          (fun () -> spawn a i o e) in
+      let t0 = Unix.gettimeofday () in
+      let rec poll delay =
+        match Unix.waitpid [ WNOHANG ] pid with
+        | 0, _ ->
+            if Unix.gettimeofday () -. t0 >= timeout then begin
+              (try Unix.kill pid Sys.sigkill with Unix.Unix_error _ -> ());
+              ignore (wait pid);
+              raise (Timeout (read_file fout, read_file ferr, timeout))
+            end;
+            Unix.sleepf delay;
+            poll (Float.min 0.05 (delay *. 2.))
+        | _, st -> st
+        | exception Unix.Unix_error (EINTR, _, _) -> poll delay in
+      let st = poll 0.0005 in
+      (read_file fout, returncode st))
+
 let qemu () = Option.value (Sys.getenv_opt "SABLE_QEMU") ~default:"qemu-riscv64"
 
-(* Run [exe] under qemu with [stdin]; its standard output and exit code. *)
-let run_exe ?(stdin = "") exe : string * int =
-  let tmp_in = Filename.temp_file "sable_in" "" and tmp_out = Filename.temp_file "sable_out" "" in
-  write_file tmp_in stdin;
-  let cmd = Printf.sprintf "%s %s < %s > %s" (Filename.quote (qemu ())) (Filename.quote exe)
-      (Filename.quote tmp_in) (Filename.quote tmp_out) in
-  let code = Sys.command cmd in
-  let out = read_file tmp_out in
-  Sys.remove tmp_in; Sys.remove tmp_out;
-  (out, code)
+(* Run [exe] under qemu with [stdin]; its standard output and exit code
+   (minus the signal that killed it). Raises [Timeout] after 60 s. *)
+let run_exe ?(stdin = "") exe : string * int = run_captured ~stdin [ qemu (); exe ]
 
 (* ------------------------------------------- AArch64 and x86-64: GNU as/ld *)
 
@@ -138,30 +287,30 @@ let target_tools = function
     else ("x86_64-linux-gnu-as", "x86_64-linux-gnu-ld", [ "qemu-x86_64" ])
   | n -> invalid_arg ("Toolchain.target_tools: " ^ n)
 
-(* GNU as on each file, ld on the objects; the first file holds the runtime. *)
+(* GNU as on each file, ld on the objects; the first file holds the runtime.
+   The temporaries are m<k>.s, or prog.s for Python's link() of one file
+   (riscv64 with --toolchain gnu): the name is the FILE symbol. *)
+let gnu_link ?(single = false) ~as_ ~ld ~ld_flags asms exe =
+  with_temp_dir (fun tmp ->
+      let objs = List.mapi (fun k asm ->
+          let name = if single then "prog" else Printf.sprintf "m%d" k in
+          let s = Filename.concat tmp (name ^ ".s") and o = Filename.concat tmp (name ^ ".o") in
+          write_file s asm;
+          check_call [ as_; "-o"; o; s ];
+          o) asms in
+      check_call ((ld :: ld_flags) @ [ "-o"; exe ] @ objs))
+
+(* riscv64 with --toolchain gnu: $SABLE_CROSS as/ld, --no-relax (the runtime never sets gp) *)
+let gnu_link_riscv asms exe =
+  let prefix = Option.value (Sys.getenv_opt "SABLE_CROSS") ~default:"riscv64-linux-gnu-" in
+  gnu_link ~single:(List.length asms = 1) ~as_:(prefix ^ "as") ~ld:(prefix ^ "ld") ~ld_flags:[ "--no-relax" ] asms exe
+
 let link_target target asms exe =
   let as_, ld, _ = target_tools target in
-  let tmp = Filename.temp_file "sablec" "" in
-  Sys.remove tmp; Sys.mkdir tmp 0o700;
-  let finally () = ignore (Sys.command ("rm -rf " ^ Filename.quote tmp)) in
-  Fun.protect ~finally (fun () ->
-      let objs = List.mapi (fun k asm ->
-          let s = Filename.concat tmp (Printf.sprintf "m%d.s" k) and o = Filename.concat tmp (Printf.sprintf "m%d.o" k) in
-          write_file s asm;
-          if Sys.command (Printf.sprintf "%s -o %s %s" as_ (Filename.quote o) (Filename.quote s)) <> 0 then
-            failwith (as_ ^ " failed");
-          Filename.quote o) asms in
-      if Sys.command (Printf.sprintf "%s -o %s %s" ld (Filename.quote exe) (String.concat " " objs)) <> 0 then
-        failwith (ld ^ " failed"))
+  gnu_link ~as_ ~ld ~ld_flags:[] asms exe
 
-(* Run [exe] of [target] with [stdin]: under qemu unless the host is that machine. *)
+(* Run [exe] of [target] with [stdin]: under qemu unless the host is that
+   machine; the absolute path, as Python's exe.resolve(). *)
 let run_target ?(stdin = "") target exe : string * int =
   let _, _, run = target_tools target in
-  let tmp_in = Filename.temp_file "sable_in" "" and tmp_out = Filename.temp_file "sable_out" "" in
-  write_file tmp_in stdin;
-  let cmd = Printf.sprintf "%s %s < %s > %s" (String.concat " " (List.map Filename.quote run)) (Filename.quote exe)
-      (Filename.quote tmp_in) (Filename.quote tmp_out) in
-  let code = Sys.command cmd in
-  let out = read_file tmp_out in
-  Sys.remove tmp_in; Sys.remove tmp_out;
-  (out, code)
+  run_captured ~stdin (run @ [ realpath exe ])

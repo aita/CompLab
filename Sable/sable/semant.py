@@ -849,6 +849,7 @@ class Checker:
                         for x in (lo, hi):
                             v = self.info.consts.get(x) if x is not None else None
                             if x is not None and v is not None and T.is_ordinal(self.info.types[x]) \
+                                    and T.same_ordinal_family(self.info.types[x], st.base) \
                                     and not slo <= ordinal_value(v) <= shi:
                                 msg = "constant set element out of range"
                                 if (x.pos, msg) not in self.errors:     # a constructor may be checked twice

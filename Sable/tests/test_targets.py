@@ -146,6 +146,65 @@ end."""
                 assert tg.run(exe, b"") == (want.output, want.code), (target, opt)
 
 
+def run_everywhere(src: str, opts: dict[str, object]) -> list[tuple[str, tuple[bytes, int]]]:
+    """``src`` compiled for each target that has its tools (``opts`` for Options),
+    linked with Sable's own linker on RISC-V and GNU ld elsewhere, run."""
+    from sable.compiler import link_own, run_exe
+    from sable.driver import front
+    got = []
+    for target in ["riscv64", *TARGETS]:
+        tg = get(target)
+        if not tg.available():
+            continue
+        _, m = front(src)
+        o = compile_module(m, Options(target=target, **opts))  # type: ignore[arg-type]
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "p"
+            if target == "riscv64":
+                exe.write_bytes(link_own(o.program))
+                exe.chmod(0o755)
+                got.append((target, run_exe(exe, b"")))
+            else:
+                tg.link_exe([o.asm], exe)
+                got.append((target, tg.run(exe, b"")))
+    return got
+
+
+def test_write_width_far_below_the_length() -> None:
+    """A field width so negative that width - length overflows: no padding (the runtime's
+    __rt_pad compares instead of subtracting first; it used to pad for ever)."""
+    src = """program W;
+var small: Integer;
+begin
+  small := -9223372036854775807 - 1;
+  WriteLn(5:small, '|', 'ab':small + 1, '|', 'c':small, '|', True:small, '|');
+  WriteLn(5:3, '|', 'ab':4, '|', 'c':0, '|', False:-3, '|', 123:2, '|')
+end."""
+    from sable.driver import front
+    from sable.quadinterp import run
+    _, m = front(src)
+    want = run(m, b"")
+    assert (want.output, want.code) == (b"5|ab|c|TRUE|\n  5|  ab|c|FALSE|123|\n", 0)
+    for target, got in run_everywhere(src, {}):
+        assert got == (want.output, want.code), target
+
+
+@pytest.mark.slow
+def test_runtime_checks_reach_past_a_mebibyte() -> None:
+    """More than 1 MiB of text before the runtime: a failing check must still reach
+    __rt_error201 (RISC-V's `j` and AArch64's `b.cond` reach only ±1 MiB, so checks use
+    `call` and `b`)."""
+    lines = ["program Huge;", "{$R+}", "var a: array[0..9] of Integer; g: Integer;"]
+    for p in range(9):
+        lines += [f"procedure p{p}(i: Integer);", "begin"]
+        lines += [f"  a[i] := a[(i + {s}) mod 10] + {s};" for s in range(700)]
+        lines += ["end;"]
+    lines += ["begin", "  " + " ".join(f"p{p}({p});" for p in range(9)),
+              "  WriteLn(a[0] + a[5]); g := 11; a[g] := 1; WriteLn('unreached')", "end."]
+    got = run_everywhere("\n".join(lines) + "\n", {"optimize": False, "regalloc": "naive"})
+    assert got and all(r == (b"4893\nRuntime error 201\n", 201) for _, r in got), got
+
+
 # ------------------------------------------------------------- random programs
 
 @pytest.mark.slow

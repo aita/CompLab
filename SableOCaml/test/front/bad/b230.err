@@ -1,0 +1,2 @@
+bad/b230.pas:3:9: var argument of type string[3] for string
+bad/b230.pas:3:15: var argument of type string[200] for string

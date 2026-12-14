@@ -177,3 +177,29 @@ def test_byte_constant_in_register_wraps() -> None:
     from sable.quadinterp import run
     _, m = front("program b; {$R-} var g: Byte; begin g := -1; writeln(g) end.")
     assert run(m).output == b"255\n"
+
+
+def test_interp_nil_dereference_is_a_fault() -> None:
+    from sable.driver import front
+    from sable.quadinterp import SIGSEGV, run
+    _, m = front("program n; var p: ^Integer; begin writeln(1); p := nil; writeln(p^) end.")
+    r = run(m)
+    assert (r.output, r.code) == (b"1\n", SIGSEGV) and r.fault
+
+
+def test_interp_deep_recursion() -> None:
+    """Deep Pascal recursion does not raise Python's RecursionError."""
+    from sable.driver import front
+    from sable.quadinterp import run
+    _, m = front("program r; function F(n: Integer): Integer; "
+                 "begin if n = 0 then F := 0 else F := F(n - 1) + 1 end; begin writeln(F(20000)) end.")
+    r = run(m)
+    assert (r.output, r.code) == (b"20000\n", 0)
+
+
+def test_interp_out_of_fuel() -> None:
+    from sable.driver import front
+    from sable.quadinterp import OutOfFuel, run
+    _, m = front("program l; begin while true do end.")
+    with pytest.raises(OutOfFuel):
+        run(m, fuel=10_000)
