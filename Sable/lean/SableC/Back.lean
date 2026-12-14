@@ -19,8 +19,9 @@ namespace SableC.Back
 def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
     Except String (Function × Array Assem.Instr × Nat) := do
   let f ← Cfg.tidy f0
-  let (instrs, nt) ← Select.select f Assem.CALLEE
   let colours ← Assem.colours k
+  -- 色になっている呼ばれ側保存レジスタだけを temp へ移す（Python の compiler.py と同じ）
+  let (instrs, nt) ← Select.select f (Assem.CALLEE.filter colours.contains)
   let r ← Regalloc.allocate f.name instrs k nt nextSlot
   let result := Regalloc.applyColour r.code r.colour
   let cert := Regalloc.certificate r.code r.colour colours result

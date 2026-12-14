@@ -13,6 +13,41 @@ def runtimeSource : String := "\
 \n\
 \x20   .text\n\
 \x20   .globl _start\n\
+\x20   # the routines compiled code calls (the rest are private to this file)\n\
+\x20   .globl __rt_halt\n\
+\x20   .globl __rt_int_str\n\
+\x20   .globl __rt_exit\n\
+\x20   .globl __rt_error106\n\
+\x20   .globl __rt_error200\n\
+\x20   .globl __rt_error201\n\
+\x20   .globl __rt_error203\n\
+\x20   .globl __rt_error204\n\
+\x20   .globl __rt_flush\n\
+\x20   .globl __rt_write_char\n\
+\x20   .globl __rt_write_str\n\
+\x20   .globl __rt_write_bool\n\
+\x20   .globl __rt_write_int\n\
+\x20   .globl __rt_writeln\n\
+\x20   .globl __rt_read_char\n\
+\x20   .globl __rt_read_int\n\
+\x20   .globl __rt_read_str\n\
+\x20   .globl __rt_readln\n\
+\x20   .globl __rt_str_assign\n\
+\x20   .globl __rt_str_concat\n\
+\x20   .globl __rt_str_cmp\n\
+\x20   .globl __rt_str_copy\n\
+\x20   .globl __rt_str_pos\n\
+\x20   .globl __rt_upcase\n\
+\x20   .globl __rt_memcpy\n\
+\x20   .globl __rt_memzero\n\
+\x20   .globl __rt_new\n\
+\x20   .globl __rt_set_in\n\
+\x20   .globl __rt_set_range\n\
+\x20   .globl __rt_set_union\n\
+\x20   .globl __rt_set_inter\n\
+\x20   .globl __rt_set_diff\n\
+\x20   .globl __rt_set_eq\n\
+\x20   .globl __rt_set_le\n\
 _start:\n\
 \x20   li a0, 0\n\
 \x20   li a7, 214                  # brk(0): where the heap starts\n\
