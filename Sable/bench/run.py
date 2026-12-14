@@ -99,10 +99,10 @@ def static_size(asm: Path, sable: bool) -> int:
     """Instruction lines of the program's own code: indented, not a directive, not a label."""
     n = 0
     for line in asm.read_text().splitlines():
-        if sable and line.startswith("# Sable start-up code"):
+        if sable and re.match(r"^(#|//) Sable start-up code", line):
             break                       # the runtime follows (emit.py appends crt0.s and rt.s)
         s = line.strip()
-        if INSN.match(line) and not s.startswith(".") and not s.endswith(":") and not s.startswith("#"):
+        if INSN.match(line) and not s.startswith(".") and not s.endswith(":") and not s.startswith(("#", "//")):
             n += 1
     return n
 

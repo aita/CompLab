@@ -523,7 +523,8 @@ class FnLower:
                 self.case(s)
             case A.With(records=recs, body=b):
                 for k, rec in enumerate(recs):
-                    self.withs[(s, k)] = self.address(rec)
+                    # The record is found once: in `with p^ do`, p may change in the body.
+                    self.withs[(s, k)] = self.copy_of(self.address(rec))
                 self.stmt(b)
             case A.Empty():
                 pass
@@ -567,7 +568,10 @@ class FnLower:
         v = self.info.for_vars[s]
         lo = self.value(s.lo)
         hi = self.value(s.hi)
-        if isinstance(hi, int):
+        if width(v.type) == 1 and T.size_of(self.ty(s.hi)) != 1:
+            # The bound is converted to the control variable's type, as Turbo Pascal does.
+            hi = Imm(hi.value & 255) if isinstance(hi, Imm) else self.bin(Op.AND, hi, Imm(255))
+        elif isinstance(hi, int):
             hi = self.copy_of(hi)          # the bound is evaluated once
         var = s.var
         self.store(var, lo, v.type)
@@ -816,14 +820,19 @@ class FnLower:
         st = self.info.set_ctx[e]
         if T.is_small_set(st):
             acc: Operand = Imm(0)
+            # An element outside 0..63 adds nothing, as rt_set_range clamps a set
+            # in memory to 0..255. A constant one is in range (the semantic analysis).
             for lo, hi in e.elems:
                 a = self.value(lo)
                 if hi is None:
-                    m = self.bin(Op.SHL, Imm(1), a)
+                    m = self.bin(Op.SHL, Imm(1) if isinstance(a, Imm) else self.bin(Op.LTU, a, Imm(64)), a)
                 else:
                     b = self.value(hi)
-                    m = self.bin(Op.AND, self.bin(Op.SHL, Imm(-1), a),
-                                 self.bin(Op.SHR, Imm(-1), self.bin(Op.SUB, Imm(63), b)))
+                    if isinstance(a, Imm) and isinstance(b, Imm):
+                        m = self.bin(Op.AND, self.bin(Op.SHL, Imm(-1), a),
+                                     self.bin(Op.SHR, Imm(-1), self.bin(Op.SUB, Imm(63), b)))
+                    else:
+                        m = self.small_range(a, b)
                 acc = self.bin(Op.OR, acc, m)
             return acc
         dst = self.temp_slot(32, 8, "set")
@@ -835,6 +844,30 @@ class FnLower:
             else:
                 self.rt_proc("set_range", dst, a, self.value(hi))
         return dst
+
+    def small_range(self, a: Operand, b: Operand) -> Temp:
+        """The bits of a..b clamped to 0..63:
+            a2 := a; if a2 < 0 then a2 := 0;  b2 := b; if b2 > 63 then b2 := 63;
+            m := 0; if a2 <= b2 then m := (-1 shl a2) and (-1 shr (63 - b2))"""
+        def clamp(x: Operand, rel: Op, edge: int) -> Temp:
+            d = self.tmp()
+            self.emit(Q.Copy(d, x))
+            fix, join = self.f.new_block(), self.f.new_block()
+            self.cur.term = Q.Branch(rel, d, Imm(edge), fix.id, join.id)
+            self.start(fix)
+            self.emit(Q.Copy(d, Imm(edge)))
+            self.jump_to(join)
+            return d
+        a2, b2 = clamp(a, Op.LT, 0), clamp(b, Op.GT, 63)
+        m = self.tmp()
+        self.emit(Q.Copy(m, Imm(0)))
+        some, join = self.f.new_block(), self.f.new_block()
+        self.cur.term = Q.Branch(Op.LE, a2, b2, some.id, join.id)
+        self.start(some)
+        self.emit(Q.Bin(m, Op.AND, self.bin(Op.SHL, Imm(-1), a2),
+                        self.bin(Op.SHR, Imm(-1), self.bin(Op.SUB, Imm(63), b2))))
+        self.jump_to(join)
+        return m
 
     def string_addr(self, e: A.Expr) -> Temp:
         t = self.ty(e)
@@ -948,8 +981,8 @@ class FnLower:
                 st = self.ty(args[1].expr)
                 assert isinstance(st, T.StringT)
                 self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
-            case "chr" if x is not None and T.size_of(self.ty(x)) != 1:
-                # Chr makes a Char: a wider value wraps to the byte, as when folded
+            case "chr" | "cast" if x is not None and T.size_of(self.ty(e)) == 1 and T.size_of(self.ty(x)) != 1:
+                # Chr, Byte(...), Char(...): a wider value wraps to the byte, as when folded
                 v = self.value(x)
                 return Imm(v.value & 255) if isinstance(v, Imm) else self.bin(Op.AND, v, Imm(255))
             case "ord" | "chr" | "cast":

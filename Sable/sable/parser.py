@@ -13,6 +13,8 @@ designator rule reads all of them and the semantic analysis looks them up.
 
 from __future__ import annotations
 
+import sys
+
 from . import ast as A
 from .lexer import K, Token, lex
 from .source import CompileError, Pos
@@ -23,12 +25,24 @@ ADD_WORDS = ("or", "xor")
 MUL_OPS = ("*",)
 MUL_WORDS = ("div", "mod", "and", "shl", "shr")
 
+# Limits that keep every recursive pass (here, in the semantic analysis, in
+# lowering, and in the Lean and OCaml front ends) well inside its stack:
+# MAX_DEPTH counts the nesting of statements, expressions, types and routines
+# while parsing; MAX_HEIGHT is the height of an expression's tree, so that a
+# long chain like 1 + x + x + ... (a tree as deep as it is long) is bounded too.
+MAX_DEPTH = 256
+MAX_HEIGHT = 1000
+
 
 class Parser:
     def __init__(self, text: str) -> None:
         self.toks = [t for t in lex(text)]
         self.i = 0
         self.rcheck = False
+        self.depth = 0              # the nesting now (MAX_DEPTH)
+        self.h = 0                  # the height of the expression parsed last (MAX_HEIGHT)
+        # The passes recurse on the tree: room for MAX_DEPTH and MAX_HEIGHT.
+        sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
         self.skip_directives()
 
     # ----------------------------------------------------------- token stream
@@ -55,6 +69,17 @@ class Parser:
 
     def fail(self, msg: str, pos: Pos | None = None) -> CompileError:
         return CompileError([(pos or self.tok.pos, msg)])
+
+    def enter(self) -> None:
+        self.depth += 1
+        if self.depth > MAX_DEPTH:
+            raise self.fail("too deeply nested")
+
+    def grow(self, h: int, pos: Pos) -> int:
+        """The height of a new node; too high is an error at the node."""
+        if h > MAX_HEIGHT:
+            raise self.fail("expression too complex", pos)
+        return h
 
     def at_kw(self, *words: str) -> bool:
         return self.tok.kind is K.KEYWORD and self.tok.value in words
@@ -107,7 +132,13 @@ class Parser:
             uses = self.uses_clause()
         block = self.block()
         self.sym(".")
+        self.eof()
         return A.Program(p, name.text, block, uses=uses)
+
+    def eof(self) -> None:
+        """Nothing may follow the final '.'."""
+        if self.tok.kind is not K.EOF:
+            raise self.fail(f"end of file expected but {self.tok} found")
 
     def uses_clause(self) -> tuple[A.Name, ...]:
         """usesClause = "uses" ident { "," ident } ";" ."""
@@ -141,6 +172,7 @@ class Parser:
         else:
             self.kw("end")
         self.sym(".")
+        self.eof()
         return A.Unit(p, name, uses, tuple(iface), tuple(impl), init)
 
     def block(self) -> A.Block:
@@ -212,6 +244,12 @@ class Parser:
     # ------------------------------------------------------------------ types
 
     def type_(self) -> A.TypeExpr:
+        self.enter()
+        t = self.type_inner()
+        self.depth -= 1
+        return t
+
+    def type_inner(self) -> A.TypeExpr:
         p = self.tok.pos
         if self.at_kw("string"):
             self.advance()
@@ -292,7 +330,9 @@ class Parser:
             self.advance()
             body = None
         else:
+            self.enter()
             body = self.block()
+            self.depth -= 1
         self.sym(";")
         return A.Routine(h.pos, h.name, h.params, h.result, body)
 
@@ -351,6 +391,12 @@ class Parser:
         return tuple(s for s in stmts if not isinstance(s, A.Empty))
 
     def stmt(self) -> A.Stmt:
+        self.enter()
+        s = self.stmt_inner()
+        self.depth -= 1
+        return s
+
+    def stmt_inner(self) -> A.Stmt:
         t = self.tok
         p = t.pos
         if t.kind is K.IDENT:
@@ -441,10 +487,14 @@ class Parser:
     # ------------------------------------------------------------ expressions
 
     def expr(self) -> A.Expr:
+        self.enter()
         left = self.simple_expr()
         if self.at_sym(*REL_OPS) or self.at_kw("in"):
             t = self.advance()
-            return A.Binary(t.pos, str(t.value), left, self.simple_expr())
+            h = self.h
+            left = A.Binary(t.pos, str(t.value), left, self.simple_expr())
+            self.h = self.grow(max(h, self.h) + 1, t.pos)
+        self.depth -= 1
         return left
 
     def simple_expr(self) -> A.Expr:
@@ -455,16 +505,21 @@ class Parser:
         e = self.term()
         if sign is not None:
             e = A.Unary(p, sign, e)
+            self.h = self.grow(self.h + 1, p)
         while self.at_sym(*ADD_OPS) or self.at_kw(*ADD_WORDS):
             t = self.advance()
+            h = self.h
             e = A.Binary(t.pos, str(t.value), e, self.term())
+            self.h = self.grow(max(h, self.h) + 1, t.pos)
         return e
 
     def term(self) -> A.Expr:
         e = self.factor()
         while self.at_sym(*MUL_OPS) or self.at_kw(*MUL_WORDS):
             t = self.advance()
+            h = self.h
             e = A.Binary(t.pos, str(t.value), e, self.factor())
+            self.h = self.grow(max(h, self.h) + 1, t.pos)
         if self.at_sym("/"):
             raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         return e
@@ -475,12 +530,15 @@ class Parser:
         if t.kind is K.INT:
             self.advance()
             assert isinstance(t.value, int)
+            self.h = 1
             return A.IntLit(p, t.value)
         if t.kind is K.STRING:
             self.advance()
+            self.h = 1
             return A.StrLit(p, str(t.value))
         if self.at_kw("nil"):
             self.advance()
+            self.h = 1
             return A.NilLit(p)
         if t.kind is K.IDENT:
             return self.designator()
@@ -491,77 +549,106 @@ class Parser:
             e = self.expr()
             if self.at_sym(","):
                 items: list[A.Init] = [e]
+                h = self.h
                 while self.at_sym(","):
                     self.advance()
                     items.append(self.expr())
+                    h = max(h, self.h)
                 self.sym(")")
+                self.h = self.grow(h + 1, p)
                 return A.InitList(p, tuple(items))
             self.sym(")")
             return e
         if self.at_kw("not"):
             self.advance()
-            return A.Unary(p, "not", self.factor())
+            self.enter()
+            x = self.factor()
+            self.depth -= 1
+            self.h = self.grow(self.h + 1, p)
+            return A.Unary(p, "not", x)
         if self.at_sym("@"):
             self.advance()
-            return A.AddrOf(p, self.designator())
+            d = self.designator()
+            self.h = self.grow(self.h + 1, p)
+            return A.AddrOf(p, d)
         if self.at_sym("["):
             self.advance()
             elems: list[tuple[A.Expr, A.Expr | None]] = []
+            h = 0
             if not self.at_sym("]"):
                 elems.append(self.set_elem())
+                h = self.h
                 while self.at_sym(","):
                     self.advance()
                     elems.append(self.set_elem())
+                    h = max(h, self.h)
             self.sym("]")
+            self.h = self.grow(h + 1, p)
             return A.SetCons(p, tuple(elems))
         if self.at_sym("/"):
             raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         raise self.fail(f"expression expected but {t} found")
 
     def set_elem(self) -> tuple[A.Expr, A.Expr | None]:
+        """Sets self.h to the higher of the two expressions."""
         lo = self.expr()
         if self.at_sym(".."):
             self.advance()
-            return (lo, self.expr())
+            h = self.h
+            hi = self.expr()
+            self.h = max(h, self.h)
+            return (lo, hi)
         return (lo, None)
 
     def designator(self) -> A.Expr:
         e: A.Expr = self.ident()
+        h = 1
         while True:
             p = self.tok.pos
             if self.at_sym("."):
                 self.advance()
                 f = self.ident()
                 e = A.Field(p, e, f.id, f.text)
+                h = self.grow(h + 1, p)
             elif self.at_sym("["):
                 rc = self.rcheck
                 self.advance()
                 e = A.Index(p, e, self.expr(), rc)
+                h = self.grow(max(h, self.h) + 1, p)
                 while self.at_sym(","):
                     self.advance()
                     e = A.Index(p, e, self.expr(), rc)
+                    h = self.grow(max(h, self.h) + 1, p)
                 self.sym("]")
             elif self.at_sym("^"):
                 self.advance()
                 e = A.Deref(p, e, self.rcheck)
+                h = self.grow(h + 1, p)
             elif self.at_sym("("):
                 self.advance()
                 args = [self.arg()]
+                ha = self.h
                 while self.at_sym(","):
                     self.advance()
                     args.append(self.arg())
+                    ha = max(ha, self.h)
                 self.sym(")")
                 e = A.Call(p, e, tuple(args))
+                h = self.grow(max(h, ha) + 1, p)
             else:
+                self.h = h
                 return e
 
     def arg(self) -> A.Arg:
+        """Sets self.h to the higher of the expression and its width."""
         p = self.tok.pos
         e = self.expr()
         width: A.Expr | None = None
         if self.at_sym(":"):
             self.advance()
+            h = self.h
             width = self.expr()
+            self.h = max(h, self.h)
         return A.Arg(p, e, width)
 
 

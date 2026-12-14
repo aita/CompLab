@@ -51,7 +51,8 @@ class Token:
 
 class Lexer:
     def __init__(self, text: str) -> None:
-        self.s = text
+        # Universal newlines: CR LF and a lone CR end a line as LF does.
+        self.s = text.replace("\r\n", "\n").replace("\r", "\n")
         self.i = 0
         self.line = 1
         self.col = 1
@@ -99,14 +100,14 @@ class Lexer:
         start = self.i
         if c == "":
             return Token(K.EOF, "", "", p)
-        if c.isalpha() or c == "_":
-            while self.peek().isalnum() or self.peek() == "_":
+        if is_letter(c) or c == "_":
+            while is_letter(self.peek()) or is_digit(self.peek()) or self.peek() == "_":
                 self.advance()
             text = self.s[start:self.i]
             low = text.lower()
             return Token(K.KEYWORD if low in KEYWORDS else K.IDENT, low, text, p)
-        if c.isdigit():
-            while self.peek().isdigit():
+        if is_digit(c):
+            while is_digit(self.peek()):
                 self.advance()
             # "1..10" must not swallow the first dot
             return Token(K.INT, int(self.s[start:self.i]), self.s[start:self.i], p)
@@ -124,7 +125,7 @@ class Lexer:
             if self.s.startswith(sym, self.i):
                 self.advance(len(sym))
                 return Token(K.SYM, sym, sym, p)
-        raise self.fail(p, f"unexpected character {c!r}")
+        raise self.fail(p, f"unexpected character {show_char(c)}")
 
     def skip_space(self) -> None:
         while self.peek() and self.peek() in " \t\r\n\f":
@@ -160,6 +161,8 @@ class Lexer:
                     ch = self.peek()
                     if ch == "" or ch == "\n":
                         raise self.fail(p, "unterminated string")
+                    if ord(ch) > 255:
+                        raise self.fail(p, f"character {show_char(ch)} cannot be in a string (codes 0..255 only)")
                     self.advance()
                     if ch == "'":
                         if self.peek() == "'":
@@ -179,7 +182,7 @@ class Lexer:
                         raise self.fail(p, "hexadecimal digits expected after '#$'")
                     code = int(self.s[d + 1:self.i], 16)
                 else:
-                    while self.peek().isdigit():
+                    while is_digit(self.peek()):
                         self.advance()
                     if d == self.i:
                         raise self.fail(p, "character code expected after '#'")
@@ -188,7 +191,23 @@ class Lexer:
                     raise self.fail(p, f"character code {code} is out of range")
                 out.append(chr(code))
             else:
+                if len(out) > 255:
+                    raise self.fail(p, "string constant longer than 255 characters")
                 return "".join(out)
+
+
+def is_letter(c: str) -> bool:
+    """ASCII letters only: identifiers are ASCII."""
+    return c != "" and ("a" <= c <= "z" or "A" <= c <= "Z")
+
+
+def is_digit(c: str) -> bool:
+    return c != "" and "0" <= c <= "9"
+
+
+def show_char(c: str) -> str:
+    """A character in a message: Python's repr up to U+00FF, U+XXXX above."""
+    return repr(c) if ord(c) <= 255 else f"U+{ord(c):04X}"
 
 
 def lex(text: str) -> list[Token]:

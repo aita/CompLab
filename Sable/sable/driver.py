@@ -19,7 +19,7 @@ from . import quad as Q
 from .lower import lower
 from .parser import parse, parse_comp_unit
 from .semant import Checker, Info, UnitLoader, UnitSym, check
-from .source import CompileError
+from .source import CompileError, read_source
 
 
 def front(text: str) -> tuple[Info, Q.Module]:
@@ -90,7 +90,11 @@ class Units:
         else:
             raise CompileError([(n.pos, f"unit '{n.text}' not found")])
         try:
-            ast = parse_comp_unit(path.read_text(), iface_only=not self.full)
+            text = read_source(path)
+        except (OSError, UnicodeDecodeError):
+            raise CompileError([(n.pos, f"cannot read {fname}: not a UTF-8 text file")])
+        try:
+            ast = parse_comp_unit(text, iface_only=not self.full)
         except CompileError as e:
             raise _at(e, path)
         if not isinstance(ast, A.Unit):
@@ -131,7 +135,7 @@ def front_file(path: Path, include: Sequence[Path] = (), full: bool = True) -> l
     the units it uses. A CompileError carries the file its positions are in."""
     units = Units(include, full)
     try:
-        ast = parse_comp_unit(path.read_text())
+        ast = parse_comp_unit(read_source(path))
     except CompileError as e:
         raise _at(e, path)
     if isinstance(ast, A.Unit):
@@ -174,29 +178,3 @@ def merge(modules: Sequence[Q.Module], main: str = "sable_main") -> Q.Module:
         base += top
     return Q.Module(funcs, data, main)
 
-
-def back_naive(m: Q.Module) -> str:
-    """Every temp in memory: the simplest back end that can be right."""
-    from . import naive
-    from .cfg import tidy
-    from .emit import emit_module
-    from .select import select
-    code = {}
-    for f in m.functions:
-        tidy(f)
-        code[f.name] = naive.allocate(f, select(f, []))
-    return emit_module(m, code, {})
-
-
-def back_irc(m: Q.Module, k: int = 25) -> str:
-    from . import assem as R
-    from .cfg import tidy
-    from .emit import emit_module
-    from .regalloc import allocate
-    from .select import select
-    code, colours = {}, {}
-    for f in m.functions:
-        tidy(f)
-        r = allocate(f, select(f, [r for r in R.CALLEE if r in R.colours(k)]), k)
-        code[f.name], colours[f.name] = r.code, r.colour
-    return emit_module(m, code, colours)

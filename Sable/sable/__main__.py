@@ -16,7 +16,7 @@ from pathlib import Path
 
 from .compiler import (STAGES, Options, checker, compile_module, link, link_dynamic, link_many, link_own,
                        link_units, run_exe)
-from .source import CompileError
+from .source import CompileError, read_source
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,7 +86,14 @@ def main(argv: list[str] | None = None) -> int:
     if a.dynamic and a.toolchain == "gnu":
         ap.error("--dynamic needs Sable's own linker (--toolchain sable)")
     src = Path(a.source)
-    text = src.read_text()
+    try:
+        text = read_source(src)
+    except OSError as e:
+        print(f"sable: cannot read {src}: {e.strerror}", file=sys.stderr)
+        return 1
+    except UnicodeDecodeError:
+        print(f"sable: cannot read {src}: not a UTF-8 text file", file=sys.stderr)
+        return 1
     dumps = {s for s in a.dump.split(",") if s}
     bad = dumps - set(STAGES)
     if bad:
@@ -110,9 +117,17 @@ def main(argv: list[str] | None = None) -> int:
             from .quadjson import module_json
             Path(a.emit_quad).write_text(json.dumps(module_json(m)))
         if a.interp:
-            from .quadinterp import run
-            r = run(m, sys.stdin.buffer.read())
+            from .quadinterp import FUEL, Interp, OutOfFuel
+            it = Interp(m, sys.stdin.buffer.read(), FUEL)
+            try:
+                r = it.run()
+            except OutOfFuel:
+                sys.stdout.buffer.write(bytes(it.rt.out))
+                print(f"sable: --interp: stopped after {FUEL} steps", file=sys.stderr)
+                return 124
             sys.stdout.buffer.write(r.output)
+            if r.fault:     # what the machine code does: SIGSEGV
+                print(f"sable: --interp: {r.fault}", file=sys.stderr)
             return r.code
         opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None, a.target)
         outs = [compile_module(p.module, opts) for p in parts] if parts else [compile_module(m, opts)]
@@ -183,7 +198,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.run:
         assert exe_path is not None
         stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
-        stdout, code = run_exe(exe_path, stdin) if a.target == "riscv64" else tg.run(exe_path, stdin)
+        try:
+            stdout, code = run_exe(exe_path, stdin) if a.target == "riscv64" else tg.run(exe_path, stdin)
+        except subprocess.TimeoutExpired as e:
+            print(f"sable: the program did not finish in {e.timeout:g} s", file=sys.stderr)
+            return 124
         sys.stdout.buffer.write(stdout)
         return code
     return 0

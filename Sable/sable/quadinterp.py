@@ -7,6 +7,7 @@ their block, all at once, with the values on the edge just taken.
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 
 from . import quad as Q
@@ -19,6 +20,11 @@ class Result:
     output: bytes
     code: int
     steps: int
+    fault: str = ""         # a bad address: the machine code gets SIGSEGV (code -11)
+
+
+FUEL = 50_000_000
+SIGSEGV = -11
 
 
 class OutOfFuel(Exception):
@@ -73,12 +79,20 @@ class Interp:
         self.steps = 0
 
     def run(self) -> Result:
+        # A Pascal call is a Python call: room for as many as the 8 MiB stack holds.
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(max(limit, 1_000_000))
+        fault = ""
         try:
             self.call(self.funcs[self.m.main], [], None)
             code = 0
         except Exit as e:
             code = e.code
-        return Result(bytes(self.rt.out), code, self.steps)
+        except MemoryError as e:            # a bad address or a stack overflow
+            code, fault = SIGSEGV, str(e)
+        finally:
+            sys.setrecursionlimit(limit)
+        return Result(bytes(self.rt.out), code, self.steps, fault)
 
     def call(self, f: Q.Function, args: list[int], link: int | None) -> int:
         size = self.layouts[f.name][1]
@@ -150,5 +164,5 @@ class Interp:
             self.sp = fp
 
 
-def run(m: Q.Module, stdin: bytes = b"", fuel: int = 50_000_000) -> Result:
+def run(m: Q.Module, stdin: bytes = b"", fuel: int = FUEL) -> Result:
     return Interp(m, stdin, fuel).run()

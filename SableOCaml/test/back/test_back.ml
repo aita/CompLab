@@ -198,18 +198,18 @@ let test_promote =
       let n = Promote.promote m' in
       if List.assoc "P.F" n > 0 then incr promoted_some;
       if List.assoc "P.F.G0.H" n > 0 then incr promoted_inner;
-      (* H's chain is computed once: slot 5 is loaded only in H's entry block *)
-      let h = List.find (fun (f : function_) -> f.name = "P.F.G0.H") m'.functions in
-      let slot5 = function FrameAddr { slot = Some 5; _ } -> true | _ -> false in
-      let chain_once =
-        List.for_all (fun b -> b.id = h.entry || not (List.exists slot5 b.body)) (blocks h)
-      in
       let slot4 = (not escapes) || (Odict.mem f.slots 4 && List.assoc "P.F" n <= 3) in
       let got = run m' in
       List.iter
         (fun f -> ignore (Ssa_build.build f); Ssa_build.check_ssa f; ignore (Pipeline.optimize f); Ssa_destruct.destruct f; Cfg.tidy f)
         m'.functions;
       let got2 = run m' in
+      (* H's chain is computed once: after the middle end, slot 5 is named only in H's entry block *)
+      let h = List.find (fun (f : function_) -> f.name = "P.F.G0.H") m'.functions in
+      let slot5 = function FrameAddr { slot = Some 5; _ } -> true | _ -> false in
+      let chain_once =
+        List.for_all (fun b -> b.id = h.entry || not (List.exists slot5 b.body)) (blocks h)
+      in
       if got <> expected || got2 <> expected || not slot4 || not chain_once then
         QCheck.Test.fail_reportf "before: %S (%d)\npromoted: %S (%d)\noptimised: %S (%d)\n%s" (fst expected) (snd expected)
           (fst got) (snd got) (fst got2) (snd got2) (Quadgen.show m');
