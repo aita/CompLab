@@ -155,3 +155,18 @@ def test_byte_in_register_wraps() -> None:
 
 def test_slash_after_operand() -> None:
     assert "no Real" in _errors("program a; var x: Integer; begin x := 1 / 2 end.")
+
+
+def test_loop_depth_ignores_forward_ifs() -> None:
+    """Many if/else in one loop: their backward jumps are not loops (depth stays 1)."""
+    from sable.compiler import Options, compile_source
+    from sable.regalloc import loop_depth
+    body = "\n".join(f"    if i mod {k + 2} = 0 then s := s + {k} else s := s - 1;" for k in range(400))
+    src = f"program d; var i, s: Integer;\nbegin\n  i := 0; s := 0;\n  while i < 10 do begin\n{body}\n    i := i + 1\n  end;\n  writeln(s)\nend.\n"
+    out = compile_source(src, Options(optimize=False, k=9))
+    assert out.asm
+    from sable.driver import front
+    from sable.select import select
+    _, m = front(src)
+    code = select(m.functions[-1], [])
+    assert max(loop_depth(code)) == 1
