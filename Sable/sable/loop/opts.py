@@ -22,6 +22,22 @@ loop is removed when the range of ``i − lo`` lies within it.
 induction variable with step ``s`` becomes a new induction variable
 ``p = φ(pre: c₀ × c, latch: p + c·s)``: a multiplication per iteration is
 replaced by an addition.
+
+**Pointers** (doc/21-backopt.md). ``x = p + inv``, where ``p`` is an
+induction variable with step ``c`` and ``inv`` is invariant, becomes an
+induction variable of its own, ``q = φ(pre: p₀ + inv, latch: q + c)``, if the
+block of ``x`` runs on every iteration (it dominates the latch). If every
+reader of ``x`` is a load or store at one offset ``o`` from it, ``o`` moves
+into the start and the accesses get offset 0. An ``x`` made this way counts
+as an induction variable for the next sum, so ``b + 2400·k + 8·j`` becomes one
+pointer that steps by 8.
+
+**Linear-function test replacement.** ``if i = n`` (or ``≠``) on a basic
+induction variable with step ±1 that nothing else reads but its increment,
+with ``n`` invariant, becomes ``if q = q₀ + (n − i₀)·(±c)`` on such a pointer
+``q``; then ``i`` and its increment die. The two tests agree unless the
+loop runs 2⁶⁴/gcd(c, 2⁶⁴) more iterations, which with ``|c| < 2²⁰`` means
+more than 2⁴⁴ of them.
 """
 
 from __future__ import annotations
@@ -230,3 +246,131 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
                 ib.body.insert(at + 1, Q.Bin(nxt, Op.ADD, p, Imm(Q.signed(c * iv.step))))
                 count += 1
     return count
+
+
+# ------------------------------------------- induction variables as pointers
+
+def readers(f: Q.Function, t: int) -> list[Q.Quad | Q.Term]:
+    """Every instruction (φs and terminators included) that reads ``t``."""
+    out: list[Q.Quad | Q.Term] = []
+    for b in f.blocks.values():
+        for q in [*b.phis, *b.body, b.term]:
+            if t in Q.uses(q):
+                out.append(q)
+    return out
+
+
+def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
+    """Addresses that move with an induction variable become induction
+    variables themselves, and a loop's exit test moves onto one of them.
+
+    Returns (pointers made, tests replaced). See the module docstring.
+    """
+    made = tests = 0
+    copies: dict[int, int] = {}
+    for blk in f.blocks.values():
+        for q in blk.body:
+            if isinstance(q, Q.Copy) and isinstance(q.src, int):
+                copies[q.dst] = q.src
+
+    def root(t: int) -> int:
+        while t in copies:
+            t = copies[t]
+        return t
+
+    for l in loops:                                   # innermost first
+        basics = basic_ivs(f, l, d)
+        if not basics:
+            continue
+        assert l.preheader is not None
+        latch, pre = l.latches[0], f.blocks[l.preheader]
+        header = f.blocks[l.header]
+        inside: set[int] = set()
+        for b in l.blocks:
+            blk = f.blocks[b]
+            for q in [*blk.phis, *blk.body]:
+                inside.update(Q.defs(q))
+        # φ -> (start, step, the increment, its block)
+        ivs: dict[int, tuple[Operand, int, int, int]] = {
+            iv.phi.dst: (iv.init, iv.step, iv.inc, iv.inc_block) for iv in basics}
+        alias: dict[int, int] = {}                    # x -> the pointer that replaced it
+        made_here: list[tuple[int, int]] = []         # (pointer, x)
+        for b in sorted(l.blocks):
+            if not d.dominates(b, latch):
+                continue
+            blk = f.blocks[b]
+            k = 0
+            while k < len(blk.body):
+                q = blk.body[k]
+                k += 1
+                if not (isinstance(q, Q.Bin) and q.op == Op.ADD
+                        and isinstance(q.a, int) and isinstance(q.b, int)):
+                    continue
+                a, c = root(q.a), root(q.b)
+                a, c = alias.get(a, a), alias.get(c, c)
+                if a in ivs and c not in inside:
+                    p, inv = a, c
+                elif c in ivs and a not in inside:
+                    p, inv = c, a
+                else:
+                    continue
+                init, step, inc, ib = ivs[p]
+                us = readers(f, q.dst)
+                offs = {u.off for u in us if isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst}
+                fold = (len(offs) == 1 and 0 not in offs and all(
+                    isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst
+                    and not (isinstance(u, Q.Store) and u.src == q.dst) for u in us))
+                start = f.new_temp()
+                pre.body.append(Q.Bin(start, Op.ADD, inv, init))
+                if fold:
+                    o = next(iter(offs))
+                    moved = f.new_temp()
+                    pre.body.append(Q.Bin(moved, Op.ADD, start, Imm(o)))
+                    start = moved
+                    for u in us:
+                        assert isinstance(u, (Q.Load, Q.Store))
+                        u.off = 0
+                ptr, nxt = f.new_temp(), f.new_temp()
+                header.phis.append(Q.Phi(ptr, {l.preheader: start, latch: nxt}))
+                blk.body[k - 1] = Q.Copy(q.dst, ptr)
+                ibb = f.blocks[ib]
+                at = next(j for j, x in enumerate(ibb.body) if inc in Q.defs(x))
+                ibb.body.insert(at + 1, Q.Bin(nxt, Op.ADD, ptr, Imm(Q.signed(step))))
+                if ib == b and at + 1 < k:
+                    k += 1
+                inside.update((ptr, nxt))
+                ivs[ptr] = (start, step, nxt, ib)
+                alias[q.dst] = ptr
+                made_here.append((ptr, q.dst))
+                made += 1
+        # the pointers something still reads, besides a longer sum
+        useful = [p for p, x in made_here if readers(f, x) and 0 < abs(ivs[p][1]) < 1 << 20]
+        if not useful:
+            continue
+        for iv in basics:
+            i = iv.phi.dst
+            if abs(iv.step) != 1:
+                continue
+            us = readers(f, i)
+            br = next((u for u in us if isinstance(u, Q.Branch)), None)
+            other = [u for u in us if u is not br]
+            if br is None or len(us) != 2 or not (isinstance(other[0], Q.Bin) and other[0].dst == iv.inc):
+                continue
+            if len(readers(f, iv.inc)) != 1 or readers(f, iv.inc)[0] is not iv.phi:
+                continue
+            if not any(br is f.blocks[b].term for b in l.blocks):
+                continue
+            if br.rel not in (Op.EQ, Op.NE) or (br.a == i) == (br.b == i):
+                continue
+            n = br.b if br.a == i else br.a
+            if isinstance(n, int) and n in inside:
+                continue
+            ptr = useful[0]
+            start, c = ivs[ptr][0], ivs[ptr][1]
+            delta, scaled, end = f.new_temp(), f.new_temp(), f.new_temp()
+            pre.body += [Q.Bin(delta, Op.SUB, n, iv.init),
+                         Q.Bin(scaled, Op.MUL, delta, Imm(Q.signed(c * iv.step))),
+                         Q.Bin(end, Op.ADD, start, scaled)]
+            br.a, br.b = ptr, end
+            tests += 1
+    return made, tests

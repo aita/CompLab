@@ -23,11 +23,12 @@ def scalar(f: Q.Function) -> None:
 
 def loops(f: Q.Function) -> dict[str, int]:
     from .loop.forest import loops_with_preheaders
-    from .loop.opts import checkelim, licm, strength_reduce
+    from .loop.opts import checkelim, ivpointers, licm, strength_reduce
     ls, d = loops_with_preheaders(f)
     stats = {"loops": len(ls), "licm": licm(f, ls)}
     stats["checks"] = checkelim(f, ls, d)
     stats["strength"] = strength_reduce(f, ls, d)
+    stats["pointers"], stats["lftr"] = ivpointers(f, ls, d)
     return stats
 
 

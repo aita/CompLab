@@ -221,3 +221,169 @@ let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
       end)
     loops;
   !count
+
+(* ------------------------------------- induction variables as pointers *)
+
+type reader = RQ of quad | RP of phi | RT of block_id * term
+
+(** Every instruction (φs and terminators included) that reads [t]. *)
+let readers (f : function_) (t : temp) : reader list =
+  List.concat_map
+    (fun b ->
+      List.filter_map (fun p -> if List.mem t (uses (Phi p)) then Some (RP p) else None) b.phis
+      @ List.filter_map (fun q -> if List.mem t (uses q) then Some (RQ q) else None) b.body
+      @ if List.mem t (term_uses b.term) then [ RT (b.id, b.term) ] else [])
+    (blocks f)
+
+let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
+  let made = ref 0 and tests = ref 0 in
+  let copies = Hashtbl.create 64 in
+  List.iter
+    (fun blk ->
+      List.iter (function Copy { dst; src = Temp s } -> Hashtbl.replace copies dst s | _ -> ()) blk.body)
+    (blocks f);
+  let rec root t = match Hashtbl.find_opt copies t with Some s -> root s | None -> t in
+  List.iter
+    (fun l ->
+      let basics = basic_ivs f l d in
+      if basics <> [] then begin
+        let preid = Option.get l.preheader in
+        let latch = List.hd l.latches in
+        let pre = block f preid and header = block f l.header in
+        let inside = Hashtbl.create 64 in
+        Pyset.iter
+          (fun b ->
+            let blk = block f b in
+            List.iter (fun p -> Hashtbl.replace inside p.pdst ()) blk.phis;
+            List.iter (fun q -> List.iter (fun t -> Hashtbl.replace inside t ()) (defs q)) blk.body)
+          l.blocks;
+        (* φ -> (start, step, the increment, its block) *)
+        let ivs = Hashtbl.create 8 in
+        List.iter (fun iv -> Hashtbl.replace ivs iv.phi.pdst (iv.init, iv.step, iv.inc, iv.inc_block)) basics;
+        let alias = Hashtbl.create 8 in
+        let made_here = ref [] in
+        let resolve t = let r = root t in match Hashtbl.find_opt alias r with Some p -> p | None -> r in
+        List.iter
+          (fun b ->
+            if Dom.dominates d b latch then begin
+              let blk = block f b in
+              let k = ref 0 in
+              while !k < List.length blk.body do
+                let q = List.nth blk.body !k in
+                incr k;
+                match q with
+                | Bin { dst; op = ADD; a = Temp a; b = Temp c } -> (
+                  let a = resolve a and c = resolve c in
+                  let pick =
+                    if Hashtbl.mem ivs a && not (Hashtbl.mem inside c) then Some (a, c)
+                    else if Hashtbl.mem ivs c && not (Hashtbl.mem inside a) then Some (c, a)
+                    else None
+                  in
+                  match pick with
+                  | None -> ()
+                  | Some (p, inv) ->
+                    let init, step, inc, ib = Hashtbl.find ivs p in
+                    let us = readers f dst in
+                    let offs =
+                      List.sort_uniq compare
+                        (List.filter_map
+                           (function
+                             | RQ (Load { base; off; _ }) | RQ (Store { base; off; _ }) when base = dst -> Some off
+                             | _ -> None)
+                           us)
+                    in
+                    let fold =
+                      (match offs with [ o ] -> o <> 0 | _ -> false)
+                      && List.for_all
+                           (function
+                             | RQ (Load { base; _ }) -> base = dst
+                             | RQ (Store { base; src; _ }) -> base = dst && src <> Temp dst
+                             | _ -> false)
+                           us
+                    in
+                    let start = new_temp f in
+                    pre.body <- pre.body @ [ Bin { dst = start; op = ADD; a = Temp inv; b = init } ];
+                    let start =
+                      if fold then begin
+                        let moved = new_temp f in
+                        pre.body <- pre.body @ [ Bin { dst = moved; op = ADD; a = Temp start;
+                                                       b = Imm (Int64.of_int (List.hd offs)) } ];
+                        List.iter
+                          (function RQ (Load r) -> r.off <- 0 | RQ (Store r) -> r.off <- 0 | _ -> ())
+                          us;
+                        moved
+                      end
+                      else start
+                    in
+                    let ptr = new_temp f in
+                    let nxt = new_temp f in
+                    header.phis <- header.phis @ [ { pdst = ptr; pargs = [ (preid, Temp start); (latch, Temp nxt) ] } ];
+                    let at0 = !k - 1 in
+                    blk.body <- List.mapi (fun j x -> if j = at0 then Copy { dst; src = Temp ptr } else x) blk.body;
+                    let ibb = block f ib in
+                    let rec index j = function
+                      | [] -> failwith "ivpointers: no increment"
+                      | x :: r -> if List.mem inc (defs x) then j else index (j + 1) r
+                    in
+                    let at = index 0 ibb.body in
+                    let ins = Bin { dst = nxt; op = ADD; a = Temp ptr; b = Imm step } in
+                    ibb.body <- List.concat (List.mapi (fun j x -> if j = at then [ x; ins ] else [ x ]) ibb.body);
+                    if ib = b && at + 1 < !k then incr k;
+                    Hashtbl.replace inside ptr ();
+                    Hashtbl.replace inside nxt ();
+                    Hashtbl.replace ivs ptr (Temp start, step, nxt, ib);
+                    Hashtbl.replace alias dst ptr;
+                    made_here := (ptr, dst) :: !made_here;
+                    incr made)
+                | _ -> ()
+              done
+            end)
+          (sorted_blocks l);
+        (* the pointers something still reads, besides a longer sum *)
+        let small c = c <> 0L && Int64.compare c (-0x100000L) > 0 && Int64.compare c 0x100000L < 0 in
+        let useful =
+          List.filter
+            (fun (p, x) -> let _, c, _, _ = Hashtbl.find ivs p in readers f x <> [] && small c)
+            (List.rev !made_here)
+        in
+        match useful with
+        | [] -> ()
+        | (ptr, _) :: _ ->
+          List.iter
+            (fun iv ->
+              let i = iv.phi.pdst in
+              if iv.step = 1L || iv.step = -1L then begin
+                let us = readers f i in
+                let inc_ok = function RQ (Bin { dst; _ }) -> dst = iv.inc | _ -> false in
+                let phi_only = match readers f iv.inc with [ RP p ] -> p == iv.phi | _ -> false in
+                let pair =
+                  match us with
+                  | [ (RT (_, Branch _) as x); y ] | [ y; (RT (_, Branch _) as x) ] -> Some (x, y)
+                  | _ -> None
+                in
+                match pair with
+                | Some (RT (bb, Branch r), o)
+                  when inc_ok o && phi_only && Pyset.mem l.blocks bb && (r.rel = EQ || r.rel = NE)
+                       && (r.a = Temp i) <> (r.b = Temp i) -> (
+                  let n = if r.a = Temp i then r.b else r.a in
+                  match n with
+                  | Temp t when Hashtbl.mem inside t -> ()
+                  | _ ->
+                    let start, c, _, _ = Hashtbl.find ivs ptr in
+                    let delta = new_temp f in
+                    let scaled = new_temp f in
+                    let end_ = new_temp f in
+                    pre.body <-
+                      pre.body
+                      @ [ Bin { dst = delta; op = SUB; a = n; b = iv.init };
+                          Bin { dst = scaled; op = MUL; a = Temp delta; b = Imm (Int64.mul c iv.step) };
+                          Bin { dst = end_; op = ADD; a = start; b = Temp scaled } ];
+                    r.a <- Temp ptr;
+                    r.b <- Temp end_;
+                    incr tests)
+                | _ -> ()
+              end)
+            basics
+      end)
+    loops;
+  (!made, !tests)
