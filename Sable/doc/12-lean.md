@@ -1,0 +1,393 @@
+# 12. Lean による検査器
+
+Python で書いたコンパイラの中身を、Lean で証明することはできません。そこで Sable では、Python を
+**信用しない**ことにしています。Python は各段の結果を**証明書**（JSON）として書き出し、Lean で書いた
+**検査器**がその証明書の言うことを自分で確かめます。検査器には「受理したなら意味が保たれる」という
+定理を Lean で証明してあり、実行するのはその定理が述べているのと同じ関数です。
+
+この章では、`lean/` にある検査器が何を確かめ、何を証明し、何を信用し、何を証明していないかを
+順に説明します。証明書の形そのものは [`lean/CERT.md`](../lean/CERT.md) にあります。
+
+| ファイル | 中身 |
+|---|---|
+| `SableProof/Mach.lean` | 抽象的な命令意味論（割付の前後で共通） |
+| `SableProof/Liveness.lean` | 後継の計算と、生存集合の後不動点の検査 |
+| `SableProof/Coloring.lean` | 干渉・彩色・割付後の命令列の検査と、模倣の定理 |
+| `SableProof/Dom.lean` | 支配木の検査と、「木の祖先は支配者」の定理 |
+| `SableProof/SSA.lean` | 厳格 SSA の検査（支配は Dom を再利用） |
+| `SableProof/PCopy.lean` | 並列コピーの逐次化の検査器と、Lean 自身の逐次化アルゴリズム |
+| `SableProof/LL1.lean` | 文法の LL(1) 表の衝突が 2 セルだけであること |
+| `SableProof/Cert.lean` | JSON から検査器の型への読み込み（証明しない） |
+| `Main.lean` | `sable-check` の本体 |
+
+依存は Lean 4.15.0 に同梱のものだけです（`import Lean.Data.Json` を含む）。Mathlib も Batteries も
+使っていません。集合はすべて `List` で、必要な補題は自分で書いています。`sorry` も、自前の `axiom` も、
+`native_decide` もありません。定理が使う公理は Lean の標準の 3 つ（`propext`、`Quot.sound`、
+`Classical.choice`）だけで、これは `#print axioms` で確かめられます。
+
+---
+
+## 1. 使い方
+
+```
+cd lean
+lake build                          # 証明の検査と、sable-check のビルド
+lake exe sable-check out.json       # 証明書を検査する
+sh tests/run.sh                     # 手書きの証明書で、受理と拒否を確かめる
+```
+
+`sable-check` は関数ごと・検査ごとに 1 行を出します。
+
+```
+Gcd dom ok
+Gcd ssa ok
+Gcd pcopy ok
+Gcd regalloc ok
+```
+
+失敗すると理由が付きます。理由は、落ちた検査の名前です（割付については、診断用に最初に落ちた命令の
+位置も付けます。この位置は判定には使いません）。
+
+```
+Gcd regalloc FAIL: interference violated [interference first fails at instr 6]
+```
+
+全て通れば終了コード 0、1 つでも落ちれば 1 です。`dom` `ssa` `pcopies` は証明書になければ飛ばし、
+`regalloc` は必ず検査します。
+
+`tests/` には `gcd_ok.json`（全ての段が正しい Gcd）と、そこから 1 か所だけ壊した `bad_*.json` が
+あります。干渉を破る色、後不動点でない生存集合、色を塗り違えた `result`、色のない仮想 temp、
+未定義のラベル、祖先でない idom、支配されない使用、二重定義、前任でない φ の引数、間違った逐次化、
+の 10 通りで、どれも期待どおりの理由で拒否されます。
+
+---
+
+## 2. 抽象機械 Mach
+
+割付の定理を述べるには、割付の前後の命令列に共通の意味が要ります。ここで RISC-V の命令を
+1 つずつモデルにすると、それだけで大仕事になります。そこで**命令の中身は抽象化**します。
+
+```lean
+inductive Instr where
+  | label (l : String)
+  | oper (asm : String) (defs uses : List Temp) (jumps : Option (List String))
+  | move (asm : String) (dst src : Temp)
+
+abbrev Sem (V M : Type) := String → M → List V → M × List V × Nat
+```
+
+状態は pc・環境（temp → 値）・抽象的なメモリ `M` の 3 つです。
+
+- `label` は何もせず次へ進みます。
+- `move` は src の値を dst に写して次へ進みます。
+- `oper` の意味は、**アセンブリ文字列・メモリ・使用値の列だけで決まる任意の決定的な関数** `sem` です。
+  `sem asm mem args = (mem', vals, k)` は新しいメモリ、定義値の列、後継の選択を返します。
+  定義値は `defs` の順に環境へ書きます。`jumps` が `null` なら次の命令へ、リストならその `k` 番目の
+  ラベルへ飛び、`k` が範囲外なら（`ret` の `[]` も含めて）停止します。
+
+アセンブリ文字列は ``rem `d0, `s0, `s1`` のような雛形で、レジスタの名前を含みません。だから割付の前後で
+同じ文字列になり、同じ `sem` で解釈できます。レジスタが変わっても「同じ使用値なら同じ結果」というのが、
+この抽象化の要です。
+
+実行は燃料付きの関数 `run` で、**燃料は実行する `oper` の個数**です。ラベルと move は燃料を使わずに
+進めます（後退する分岐は必ず `oper` なので、ラベルと move だけで回り続けることはありません。`skip` は
+pc が増える方向にしか進まないので停止します）。こうしておくと、割付で move が消えても、同じ燃料で
+同じ数の出来事が出ます。出力は観測列です。
+
+```lean
+inductive Event (V M : Type) where
+  | op (asm : String) (args : List V)   -- move 以外の命令の実行と、その使用値
+  | halt (m : M)                        -- 停止と、そのときのメモリ
+```
+
+関数の戻り値は `ret` の使用値（`a0`）として観測列に入ります。
+
+---
+
+## 3. 生存解析と割付
+
+### 何を確かめるか
+
+`checkRegalloc` は次の 8 つの論理積です（`regallocChecks`）。
+
+1. `live_out` の長さが `instrs` と同じ。
+2. `jumps` のラベルが全て定義されている。
+3. **後不動点**：`live_in(i) = uses(i) ∪ (live_out(i) − defs(i))` とおいて、全ての後継 `j` について
+   `live_in(j) ⊆ live_out(i)`。後継は証明書からではなく、検査器が命令列から自分で作ります（`succs`）。
+4. **干渉**：全ての `i`、`d ∈ defs(i)`、`x ∈ live_out(i)` で、`x ≠ d` かつ「`i` が move で `x` が
+   その src」でなければ `color(d) ≠ color(x)`。
+5. 32 以上で `instrs` に現れる temp は全て色を持つ。
+6. 色は `allocatable` の要素（0..31 の temp は自分自身）。
+7. `allocatable` は 1..31（x0 を含まない）。
+8. **`result` は、`instrs` に色を代入し、src と dst の色が同じ move を除いたものと等しい**。Lean が
+   自分で `allocate` を計算して比べます。
+
+生存集合は**後不動点であればよく**、最小である必要はありません。Python の生存解析が多めに見積もっても
+正しさは崩れず、色が塗りにくくなるだけです。
+
+### 定理
+
+```lean
+theorem regalloc_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M) (fuel : Nat) (e e' : Temp → V) (m : M)
+    (hentry : ∀ x ∈ liveIn cert.instrs cert.liveOut 0, e' (colorOf cert.color x) = e x) :
+    run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m
+```
+
+検査器が受理したなら、**どんな命令の意味 `sem` についても、どんな燃料についても**、割付後の命令列は
+元の命令列と同じ観測列を出します。前提は入口だけで、`live_in(0)` の temp について、割付後の環境の
+「色の値」が元の値に等しいことです。入口で生きているのは引数レジスタや callee-saved など物理レジスタ
+だけなので、実際には「同じ値で呼ばれる」という意味になります。
+
+あわせて、割付後に物理レジスタしか残らないことも示してあります。
+
+```lean
+theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true) :
+    ∀ y ∈ cert.result, ∀ t ∈ y.defs ++ y.uses,
+      ∃ u ∈ allTemps cert.instrs, t = colorOf cert.color u ∧ t < 32 ∧
+        (32 ≤ u → t ∈ cert.allocatable ∧ 0 < t)
+```
+
+### 証明の形
+
+不変条件は次の 1 行です。
+
+```lean
+def Agree (p : Prog) (lo : List (List Temp)) (c : Temp → Temp) (i : Nat) (e e' : Temp → V) : Prop :=
+  ∀ x ∈ liveIn p lo i, e' (c x) = e x
+```
+
+「位置 `i` で生きている全ての `x` について、割付後の環境の `color(x)` の値は、元の環境の `x` の値に
+等しい」。これが 1 命令ごとに保たれることを示します。
+
+- **一般命令**：使用は `live_in` に入っているので、使用値の列は両方で等しく、`sem` の結果も等しくなります。
+  後継 `j` で生きている `x` は後不動点の検査から `live_out(i)` に入ります。`x` がこの命令の定義なら
+  同じ値が書かれます。ここで、同じ色を持つ別の定義 `d` が先に書いてしまうことはありません。`x` は
+  `live_out` にあるので、干渉の検査が `color(d) ≠ color(x)` を保証するからです（`assign_color`）。
+  `x` が定義でなければ `live_in(i)` に入っていたので、値は変わりません。
+- **move `d ← s`**：`x = d` なら、両方とも `s` の値が入ります。`x ≠ d` で `color(x) = color(d)` なら、
+  干渉の検査から `x` は src でなければならず、やはり値は等しくなります。
+- **消えた恒等 move**（`color(d) = color(s)`）：割付後の側は何もしません。それでも `color(d)` には
+  もともと `s` の値が入っているので、不変条件は保たれます。
+
+消えた move のせいで、命令の位置は前後でずれます。そこで位置の対応を
+`pos i = （instrs の先頭 i 個に色を塗って残ったものの個数）` と定義し、次を示します。
+
+- `p[i]` が残るなら、`result[pos i]` はその色付きの命令（`getElem?_pos_some`）。
+- 消える move では `pos (i+1) = pos i`、残る命令では `pos (i+1) = pos i + 1`（`pos_succ`）。
+- ラベルは消えないので、`labelPos result l = (labelPos instrs l).map pos`（`labelPos_allocate`）。
+
+ラベルと move を進める `skip` について模倣を示し（`skip_sim`、`p.length - pc` についての帰納法）、
+それを燃料についての帰納法で `run` に持ち上げます（`run_sim`）。
+
+### 抽象化が隠していること
+
+この定理は「`sem` が使用値とメモリだけで決まる」ことを前提にしています。これは次のことを仮定として
+置いているのと同じです。
+
+- **呼出し**：`call` の効果は、その `oper` が宣言した `defs`（caller-saved レジスタ）だけに及ぶ。
+  つまり**呼ばれた側は callee-saved と sp を保存し、宣言した集合しか壊さない**。
+- **x0**：実機では x0 への書込みは捨てられ、読むと常に 0 ですが、モデルでは普通の temp です。
+  x0 を色に使わないこと（検査 7）と、命令選択が x0 を定義に置かないことで食い違いを避けています。
+- **メモリ**：スタックの枠は抽象的なメモリの中にあり、割付はそれに触れません。スピル書換えは
+  別の検査器の仕事で、まだありません。
+
+---
+
+## 4. 支配木
+
+`checkDom` は 3 つを確かめます。入口に `idom` がないこと、各ブロックから `idom` を辿ると入口に着く
+こと、そして全ての辺 `(u, v)`（`v ≠ entry`）について `idom(v)` が `u` の祖先か `u` 自身であることです。
+祖先の判定は、`idom` を燃料の分だけ辿った列 `chain` に入っているかどうかで行います。
+
+```lean
+theorem dom_sound {d : DomCert} (hc : checkDom d = true) {a v : Nat} (ha : Anc d a v) :
+    Dominates d a v
+```
+
+`Anc d a v` は木の上で `a` が `v` の祖先（自分自身を含む）であること、`Dominates d a v` は
+「入口から `v` への CFG の全ての道 `l` が `a` を通る」ことです。
+
+```lean
+inductive Path (d : DomCert) : List Nat → Nat → Prop where
+  | start : Path d [d.entry] d.entry
+  | edge {l : List Nat} {u v : Nat} : Path d l u → v ∈ d.succOf u → Path d (v :: l) v
+
+def Dominates (d : DomCert) (a v : Nat) : Prop := ∀ l, Path d l v → a ∈ l
+```
+
+証明は道の長さの帰納法です。道が辺 `u → v` で終わり、`a` が `v` の真の祖先なら、`a` は `idom(v)` の
+祖先で、辺の検査から `idom(v)` は `u` の祖先です。祖先の推移性で `a` は `u` の祖先になり、帰納法の仮定で
+`u` までの道に `a` が現れます。
+
+示していないのは**直近性**です（`idom(v)` が `v` の支配者のうち最も近いこと）。下流が使うのは
+「祖先は支配者」という健全性だけなので、これで足ります。木が浅すぎても（たとえば全て入口の子でも）
+受理されますが、それは支配の情報が弱くなるだけで、誤りにはなりません。
+
+---
+
+## 5. 厳格 SSA
+
+`checkSSA` は、ブロック ID の重複がないこと、`term.succ` から作った CFG と `idom` が支配木の検査を
+通ること、そして次を確かめます。
+
+1. 全ての定義（パラメータ、φ、本体）を並べた列に重複がない。
+2. 本体と終端の各使用は、パラメータか、同じブロックのより前の定義（φ を含む）か、`idom(b)` から上の
+   鎖にある `b` 以外のブロックの定義。
+3. φ の引数 `[p, t]` の `p` は CFG の前任で、`t` はパラメータか、`p` 自身かその鎖にあるブロックの定義。
+4. φ の引数の前任に重複がない。
+
+定理は検査から支配の言葉に翻訳したものです。
+
+```lean
+theorem ssa_single_def {c : SSACert} (h : checkSSA c = true) : (allDefs c).Nodup
+
+theorem ssa_use_dominated {c : SSACert} (h : checkSSA c = true) {b : SBlock} (hb : b ∈ c.blocks)
+    {i : Nat} {u : Temp} (hu : u ∈ usesAt b i) :
+    u ∈ c.params ∨ u ∈ defsBefore b i ∨
+      ∃ b' ∈ c.blocks, u ∈ blockDefs b' ∧ b'.id ≠ b.id ∧ Dominates c.toDom b'.id b.id
+
+theorem ssa_phi_dominated {c : SSACert} (h : checkSSA c = true) {b : SBlock} (hb : b ∈ c.blocks)
+    {φ : Phi} (hφ : φ ∈ b.phis) {p : Nat} {t : Temp} (ha : (p, t) ∈ φ.args) :
+    b.id ∈ c.toDom.succOf p ∧
+      (t ∈ c.params ∨ ∃ b' ∈ c.blocks, t ∈ blockDefs b' ∧ Dominates c.toDom b'.id p)
+
+theorem ssa_phi_preds_nodup {c : SSACert} (h : checkSSA c = true) {b : SBlock} (hb : b ∈ c.blocks)
+    {φ : Phi} (hφ : φ ∈ b.phis) : (φ.args.map (·.1)).Nodup
+```
+
+`usesAt b i` は本体の `i` 番目の命令の使用で、`i = body.length` が終端です。`defsBefore b i` は φ と
+本体の先頭 `i` 個の定義です。`ssa_single_def` と合わせると、「各 temp の定義はちょうど 1 つで、
+その定義はあらゆる使用を（CFG の意味で）支配する」になります。支配の部分は `dom_sound` から出ます。
+
+CERT.md の当初の検査 (4) は「φ の前任の集合が CFG の前任の集合と一致」でしたが、即値の引数を
+証明書に載せないので一致は成り立ちません。そこで「前任の部分集合で、重複がない」に弱めました。
+
+SSA の**意味**（SSA 構築が Quad の意味を保つこと）は示していません。ここで示したのは形の性質だけです。
+
+---
+
+## 6. 並列コピー
+
+### (a) 検査器
+
+SSA の解体では、φ が前任の末尾の並列コピー `[(dst, src)]` になります。並列コピーは全ての src を同時に
+読むので、そのまま mv を並べると、先に書いた値を後で読んでしまいます。Python はこれを逐次の mv の列に
+直し（循環を切るために作業用の `fresh` を 1 つ使ってよい）、Lean はそれを**記号実行**で確かめます。
+恒等の環境 `id : Temp → Temp` から逐次の mv を実行すると、各 temp が最初のどの temp の値を持つかが
+分かります（`symExec`）。これが並列代入の結果 `parSem parallel id` と、`fresh` 以外の全ての temp で
+一致すればよいのです。
+
+```lean
+theorem pcopy_sound {V : Type} {c : PCopyCert} (h : checkPCopy c = true) (e : Temp → V)
+    (t : Temp) (ht : t ≠ c.fresh) : seqSem c.seq e t = parSem c.parallel e t
+```
+
+鍵は `seqSem seq (e ∘ σ) = e ∘ seqSem seq σ` という補題で、具体的な値での実行が記号実行に値を
+代入したものに等しいことを言います。
+
+### (b) Lean 自身の逐次化（水準 A）
+
+検査器とは別に、Lean で逐次化のアルゴリズムを書いて、その正しさを証明しました。
+
+- dst がどの src でもない move があれば、それを出して取り除く。
+- なければ（残りは全て循環）、先頭の move の dst `d` を `fresh` に退避し、残りの src の `d` を `fresh` に替える。
+
+```lean
+theorem sequentialize_correct {V : Type} (fresh : Temp) (P : List Move)
+    (hn : (P.map (·.1)).Nodup) (hf : fresh ∉ P.map (·.1)) (e : Temp → V) (t : Temp)
+    (ht : t ≠ fresh) : seqSem (sequentialize fresh P) e t = parSem P e t
+```
+
+証明の不変条件は「残りの並列コピーを、ここまでの逐次実行の後の環境で行えば、元の並列コピーと同じ
+結果になる」です。循環を切る段で `fresh` を上書きしてよいのは、そのとき `fresh` がどの src でもない
+からで、これは鳩の巣論法で示します。全ての dst が src で、`fresh` も src なら、互いに異なる `n + 1` 個の
+値が高々 `n` 個の src に収まることになり、矛盾します（`stuck_fresh_not_src`）。停止は
+`2 × |P| + (fresh が src でなければ 1)` が減ることで示し、燃料 `2|P| + 1` で足ります。
+
+Python の逐次化は Lean のこれとは別の実装です。両者は差分テストでつなぐ想定で、Python の出力は
+いずれにせよ (a) で検査されます。
+
+---
+
+## 7. 文法の LL(1) 性
+
+設計書の文法を、字句を終端記号とする文脈自由文法として `LL1.lean` に書きました。EBNF の `{ }`、`[ ]`、
+`( | )` は、`ElsePart`、`OptRange`、`CaseArms` のように名前のある非終端記号に展開しています。
+nullable・FIRST・FOLLOW は燃料付きの構造再帰による反復で計算し、LL(1) 表で 2 つ以上の規則が
+置かれるセルを列挙します。終端記号の集合は `Nat` のビット列にし、表全体を 1 つの `Nat` に詰めて
+あります。カーネルが `Nat` の演算を GMP で行うので、`decide +kernel`（カーネルだけで評価する
+`decide`。`native_decide` ではありません）で 10 秒ほどで決着します。
+
+**書いたとおりの文法には、衝突が 3 つありました。**
+
+```lean
+theorem original_conflicts :
+    conflicts original =
+      [(nIdx .SimpleType, tIdx .lparen), (nIdx .ElsePart, tIdx .kElse),
+       (nIdx .TypedConst, tIdx .lparen)]
+```
+
+3 つめは `typedConst = expr | "(" typedConst { "," typedConst } ")"` です。`expr` も
+`factor = "(" expr ")"` を通って `(` で始まるので、型付き定数の先頭で `(` を見ても、括弧の式か
+集成体かが決まりません。最小の直し方として、集成体を式の側に吸収しました。
+
+```
+typedConst = expr .
+factor     = ... | "(" expr { "," expr } ")" | ... .
+```
+
+`(1, 2, 3)` は括弧の式の並びとして読み、それが配列の定数か普通の括弧かは意味解析が期待する型で
+決めます（並びが式の位置に現れたら意味解析の誤りです）。直した文法では、衝突はちょうど 2 セルです。
+
+```lean
+theorem sable_conflicts :
+    conflicts sable = [(nIdx .SimpleType, tIdx .lparen), (nIdx .ElsePart, tIdx .kElse)]
+```
+
+①（`ElsePart` で `else`：else は最も内側の if に付く）と、②（`SimpleType` で `(`：型の先頭の `(` は
+常に列挙型）です。計算した表が本当に不動点に達していること（燃料が足りていたこと）も示してあります
+（`sable_fixpoints`）。
+
+---
+
+## 8. 信頼の基盤
+
+検査器を通ったからといって、次のものが正しいことまでは保証されません。これらは**信用しています**。
+
+- **Lean のカーネル**。定理の検査はここに依存します。
+- **Lean のコンパイラとランタイム**。`sable-check` は検査器を native コードにコンパイルして実行します。
+  定理が述べているのは Lean の関数 `checkRegalloc` などで、実行するのもその関数ですが、コンパイルの
+  正しさは証明されていません。
+- **JSON の構文解析**。`Lean.Json.parse` と、そこから検査器の型へ読み込む `Cert.lean` は証明して
+  いません。読み込みの誤りは、検査する対象を取り違えることになります。
+- **意味論の定義と定理の言明そのもの**。`Mach.lean` の `run`、`Path`、`parSem` などが実機と
+  プログラマの意図を正しく表しているかは、読んで確かめるしかありません。
+- **抽象的な命令意味論の仮定**。一般命令の効果は、アセンブリ文字列・メモリ・使用値だけで決まり、
+  宣言した `defs` にしか及ばない。特に、**呼ばれた手続きは callee-saved レジスタと sp を保存し、
+  宣言した集合しか壊さない**。x0 は普通の temp として扱っています。
+- `decide +kernel` はカーネルの評価に頼るだけで、`native_decide` は使っていません（`Lean.ofReduceBool`
+  は入りません）。
+
+---
+
+## 9. 証明していないこと
+
+- **段と段のつながり**。各証明書は単独で検査されます。SSA の証明書の命令と、割付の証明書の `instrs`
+  が同じプログラムから来たことは確かめていません。設計書にある「Lean が検査した命令列から .s を
+  書き出す」（`sable-check out/ -o prog.s`）も、まだありません。
+- **Python の構文解析器が LL1.lean の文法どおりであること**。定理は Lean に書いた文法についてのもので、
+  Python とは差分テストでつなぐ想定です。また、FIRST・FOLLOW の計算が数学的な定義（最小不動点）と
+  一致することは形式化していません。示したのは「反復を ⊥ から始めて不動点に達した」ことで、
+  それが最小不動点であることは標準的な議論に頼っています。
+- **支配木の直近性**（§4）と、**SSA の意味の保存**（§5）。
+- **生存解析の最小性**。後不動点であることだけを見ます。
+- **スピル、フレームの具体化、プロローグとエピローグ、実行時ライブラリ**。割付の定理はスピルのない
+  命令列についてのもので、抽象的なメモリの中身には触れません。
+- **RISC-V の具体的な意味**。命令の意味は抽象化しているので、たとえば `rem` を `div` と取り違える
+  命令選択の誤りは、割付の検査器には見えません（前後で同じ文字列なら受理されます）。
+- **x0 の特別な振る舞い**（§3）。
+
+---
+
+[目次](index.md)

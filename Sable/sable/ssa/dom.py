@@ -1,0 +1,116 @@
+"""Dominators, the dominator tree and dominance frontiers.
+
+Dominators by the iterative algorithm of Cooper, Harvey and Kennedy
+("A Simple, Fast Dominance Algorithm", 2001): number the blocks in
+reverse postorder, start with idom(entry) = entry, and repeat
+
+    idom(b) = intersect of every processed predecessor of b
+
+until nothing changes, where ``intersect`` walks two fingers up the tree
+built so far, always moving the one deeper in reverse postorder, until
+they meet.
+
+Dominance frontiers by the same paper's method: for a join point b (two
+or more predecessors), walk up from every predecessor to idom(b) and add
+b to the frontier of each block passed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .. import quad as Q
+from ..cfg import reachable
+
+
+@dataclass(slots=True)
+class DomInfo:
+    rpo: list[int]
+    idom: dict[int, int]                 # entry maps to itself
+    children: dict[int, list[int]]
+    frontier: dict[int, set[int]]
+    preds: dict[int, list[int]]
+    entry: int
+    pre: dict[int, int]                  # preorder number in the dominator tree
+    size: dict[int, int]                 # number of blocks in the subtree
+
+    def dominates(self, a: int, b: int) -> bool:
+        return self.pre[a] <= self.pre[b] < self.pre[a] + self.size[a]
+
+    def strictly_dominates(self, a: int, b: int) -> bool:
+        return a != b and self.dominates(a, b)
+
+    def preorder(self) -> list[int]:
+        out: list[int] = []
+        stack = [self.entry]
+        while stack:
+            b = stack.pop()
+            out.append(b)
+            stack.extend(reversed(self.children[b]))
+        return out
+
+
+def dominators(f: Q.Function) -> DomInfo:
+    rpo = reachable(f)
+    num = {b: i for i, b in enumerate(rpo)}
+    preds = {b: [p for p in ps if p in num] for b, ps in Q.predecessors(f).items() if b in num}
+    idom: dict[int, int] = {f.entry: f.entry}
+
+    def intersect(a: int, b: int) -> int:
+        while a != b:
+            while num[a] > num[b]:
+                a = idom[a]
+            while num[b] > num[a]:
+                b = idom[b]
+        return a
+
+    changed = True
+    while changed:
+        changed = False
+        for b in rpo[1:]:
+            done = [p for p in preds[b] if p in idom]
+            new = done[0]
+            for p in done[1:]:
+                new = intersect(p, new)
+            if idom.get(b) != new:
+                idom[b] = new
+                changed = True
+
+    children: dict[int, list[int]] = {b: [] for b in rpo}
+    for b in rpo[1:]:
+        children[idom[b]].append(b)
+
+    frontier: dict[int, set[int]] = {b: set() for b in rpo}
+    for b in rpo:
+        if len(preds[b]) >= 2:
+            for p in preds[b]:
+                r = p
+                while r != idom[b]:
+                    frontier[r].add(b)
+                    r = idom[r]
+
+    pre: dict[int, int] = {}
+    size: dict[int, int] = {}
+
+    def walk(b: int) -> None:            # iterative, so that deep trees are fine
+        stack: list[tuple[int, bool]] = [(b, False)]
+        while stack:
+            n, done = stack.pop()
+            if done:
+                size[n] = len(pre) - pre[n]
+                continue
+            pre[n] = len(pre)
+            stack.append((n, True))
+            for c in reversed(children[n]):
+                stack.append((c, False))
+    walk(f.entry)
+    return DomInfo(rpo, idom, children, frontier, preds, f.entry, pre, size)
+
+
+def dom_cert(f: Q.Function, d: DomInfo) -> dict[str, Any]:
+    return {
+        "entry": f.entry,
+        "succ": [[b, Q.successors(f.blocks[b].term)] for b in d.rpo],
+        "idom": [[b, d.idom[b]] for b in d.rpo if b != f.entry],
+    }

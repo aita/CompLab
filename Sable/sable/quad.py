@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from collections.abc import Callable
 from typing import Literal
 
 type Temp = int
@@ -343,19 +344,26 @@ def defs(q: Quad | Term) -> list[Temp]:
     return []
 
 
-def map_operands(q: Quad | Term, f: callable) -> None:  # type: ignore[valid-type]
-    """Replace every operand x by f(x), in place."""
+def map_operands(q: Quad | Term, f: Callable[[Operand], Operand]) -> None:
+    """Replace every operand x by f(x), in place.
+
+    A base address must stay a temp: where f gives an immediate for one,
+    the base is left as it was (its definition then stays live).
+    """
+    def base(t: Temp) -> Temp:
+        r = f(t)
+        return r if isinstance(r, int) else t
     match q:
         case Bin() | Check() | Branch():
             q.a, q.b = f(q.a), f(q.b)
         case Copy():
             q.src = f(q.src)
         case Load():
-            q.base = f(q.base)
+            q.base = base(q.base)
         case Store():
-            q.base, q.src = f(q.base), f(q.src)
+            q.base, q.src = base(q.base), f(q.src)
         case FrameAddr() if q.base is not None:
-            q.base = f(q.base)
+            q.base = base(q.base)
         case Call():
             q.args = [f(a) for a in q.args]
             if q.link is not None:
