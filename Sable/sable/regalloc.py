@@ -1,0 +1,436 @@
+"""Iterated register coalescing (George and Appel, 1996; Appel, ch. 11).
+
+The algorithm, as the book gives it::
+
+    Build ─► MakeWorklist ─► repeat { Simplify | Coalesce | Freeze | SelectSpill }
+          ─► AssignColors ─► (actual spills?) RewriteProgram and start again
+
+* **Simplify** removes a node of insignificant degree (< K) that is not
+  move-related and pushes it on the select stack.
+* **Coalesce** merges the two ends of a move when that cannot make the graph
+  uncolourable: Briggs's test (the merged node has fewer than K neighbours of
+  significant degree) for two virtual temps, George's test (every neighbour
+  of the virtual temp already interferes with the register, or has
+  insignificant degree) when one end is a machine register.
+* **Freeze** gives up on the moves of a low-degree node so it can be simplified.
+* **SelectSpill** picks a potential spill by Chaitin's cost: uses and
+  definitions weighted by 10 to the loop depth, divided by the degree.
+* **AssignColors** pops the stack; a node with no colour left is an actual
+  spill, and the program is rewritten with a load before each use and a
+  store after each definition, in fresh temps of tiny live ranges.
+
+Machine registers are precoloured nodes of infinite degree. The callee-saved
+registers are moved into temps at entry and back at exit by instruction
+selection, so this allocator decides by itself whether saving one is worth
+it: coalesced, the moves vanish; spilled, they become a save and a restore.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+from . import assem as R
+from . import quad as Q
+from .assem import Instr, LabelI, MoveI, Oper
+from .liveness import liveness, successors
+from .naive import new_spill_slot
+
+INF = 1 << 60
+
+
+@dataclass(slots=True)
+class Event:
+    """One step of the algorithm, for --viz."""
+    kind: str
+    node: int | None = None
+    other: int | None = None
+    note: str = ""
+
+
+@dataclass(slots=True)
+class Result:
+    code: list[Instr]               # the final program, over temps
+    colour: dict[int, int]          # virtual temp -> machine register
+    rounds: int
+    spilled: list[int]
+    coalesced: int
+    events: list[Event] = field(default_factory=list)
+    cert: dict[str, Any] = field(default_factory=dict)
+
+
+def loop_depth(code: list[Instr]) -> list[int]:
+    """How many backward jumps span each instruction: the loop nesting depth
+    in a layout where every loop is a backward jump to its header."""
+    where = {i.label: k for k, i in enumerate(code) if isinstance(i, LabelI)}
+    depth = [0] * len(code)
+    for k, i in enumerate(code):
+        if isinstance(i, Oper) and i.jumps:
+            for j in i.jumps:
+                h = where.get(j)
+                if h is not None and h <= k:
+                    for n in range(h, k + 1):
+                        depth[n] += 1
+    return depth
+
+
+class IRC:
+    def __init__(self, code: list[Instr], colours: list[int], no_spill: set[int],
+                 events: list[Event]) -> None:
+        self.code = code
+        self.colours = colours
+        self.K = len(colours)
+        self.no_spill = no_spill
+        self.ev = events
+        # Machine registers that a virtual temp may be merged with.
+        self.mergeable = set(colours)
+
+        self.precolored: set[int] = set()
+        self.initial: set[int] = set()
+        self.simplify_wl: set[int] = set()
+        self.freeze_wl: set[int] = set()
+        self.spill_wl: set[int] = set()
+        self.spilled: list[int] = []
+        self.coalesced: set[int] = set()
+        self.colored: set[int] = set()
+        self.stack: list[int] = []
+        self.on_stack: set[int] = set()
+
+        self.coalesced_moves: set[int] = set()
+        self.constrained_moves: set[int] = set()
+        self.frozen_moves: set[int] = set()
+        self.worklist_moves: set[int] = set()
+        self.active_moves: set[int] = set()
+
+        self.adj_set: set[tuple[int, int]] = set()
+        self.adj_list: dict[int, set[int]] = {}
+        self.degree: dict[int, int] = {}
+        self.move_list: dict[int, set[int]] = {}
+        self.moves: list[MoveI] = []
+        self.alias: dict[int, int] = {}
+        self.color: dict[int, int] = {}
+        self.cost: dict[int, float] = {}
+
+    # ------------------------------------------------------------------ build
+
+    def node(self, n: int) -> None:
+        if n in self.degree:
+            return
+        self.adj_list[n] = set()
+        self.move_list[n] = set()
+        if n < 32:
+            self.precolored.add(n)
+            self.degree[n] = INF
+            self.color[n] = n
+        else:
+            self.initial.add(n)
+            self.degree[n] = 0
+            self.cost[n] = 0.0
+
+    def add_edge(self, u: int, v: int) -> None:
+        if u == v or (u, v) in self.adj_set:
+            return
+        self.adj_set.add((u, v))
+        self.adj_set.add((v, u))
+        if u not in self.precolored:
+            self.adj_list[u].add(v)
+            self.degree[u] += 1
+        if v not in self.precolored:
+            self.adj_list[v].add(u)
+            self.degree[v] += 1
+
+    def build(self, live_out: list[set[int]]) -> None:
+        depth = loop_depth(self.code)
+        for k, i in enumerate(self.code):
+            d, u = R.defs(i), R.uses(i)
+            for n in (*d, *u):
+                self.node(n)
+                if n >= 32:
+                    self.cost[n] += 10.0 ** depth[k]
+            live = set(live_out[k])
+            if isinstance(i, MoveI):
+                live.discard(i.src)
+                ok = all(t >= 32 or t in self.mergeable for t in (i.src, i.dst))
+                m = len(self.moves)
+                self.moves.append(i)
+                if ok and i.src != i.dst:
+                    self.move_list[i.src].add(m)
+                    self.move_list[i.dst].add(m)
+                    self.worklist_moves.add(m)
+            live |= set(d)
+            for x in d:
+                for y in live:
+                    self.node(y)
+                    self.add_edge(x, y)
+
+    # -------------------------------------------------------------- worklists
+
+    def adjacent(self, n: int) -> set[int]:
+        return self.adj_list[n] - self.on_stack - self.coalesced
+
+    def node_moves(self, n: int) -> set[int]:
+        return self.move_list[n] & (self.active_moves | self.worklist_moves)
+
+    def move_related(self, n: int) -> bool:
+        return bool(self.node_moves(n))
+
+    def make_worklist(self) -> None:
+        for n in sorted(self.initial):
+            if self.degree[n] >= self.K:
+                self.spill_wl.add(n)
+            elif self.move_related(n):
+                self.freeze_wl.add(n)
+            else:
+                self.simplify_wl.add(n)
+        self.initial.clear()
+
+    def simplify(self) -> None:
+        n = min(self.simplify_wl)
+        self.simplify_wl.remove(n)
+        self.stack.append(n)
+        self.on_stack.add(n)
+        self.ev.append(Event("simplify", n))
+        for m in self.adjacent(n):
+            self.decrement_degree(m)
+
+    def decrement_degree(self, m: int) -> None:
+        if m in self.precolored:
+            return
+        d = self.degree[m]
+        self.degree[m] = d - 1
+        if d == self.K:
+            self.enable_moves({m} | self.adjacent(m))
+            self.spill_wl.discard(m)
+            if self.move_related(m):
+                self.freeze_wl.add(m)
+            else:
+                self.simplify_wl.add(m)
+
+    def enable_moves(self, nodes: set[int]) -> None:
+        for n in nodes:
+            for m in self.node_moves(n):
+                if m in self.active_moves:
+                    self.active_moves.remove(m)
+                    self.worklist_moves.add(m)
+
+    # ----------------------------------------------------------------- coalesce
+
+    def get_alias(self, n: int) -> int:
+        while n in self.coalesced:
+            n = self.alias[n]
+        return n
+
+    def add_worklist(self, u: int) -> None:
+        if u not in self.precolored and not self.move_related(u) and self.degree[u] < self.K:
+            self.freeze_wl.discard(u)
+            self.simplify_wl.add(u)
+
+    def ok(self, t: int, r: int) -> bool:
+        return self.degree[t] < self.K or t in self.precolored or (t, r) in self.adj_set
+
+    def conservative(self, nodes: set[int]) -> bool:
+        return sum(1 for n in nodes if self.degree[n] >= self.K) < self.K
+
+    def coalesce(self) -> None:
+        m = min(self.worklist_moves)
+        self.worklist_moves.remove(m)
+        mv = self.moves[m]
+        x, y = self.get_alias(mv.dst), self.get_alias(mv.src)
+        u, v = (y, x) if y in self.precolored else (x, y)
+        if u == v:
+            self.coalesced_moves.add(m)
+            self.add_worklist(u)
+            self.ev.append(Event("coalesce", u, v, "same"))
+        elif v in self.precolored or (u, v) in self.adj_set:
+            self.constrained_moves.add(m)
+            self.add_worklist(u)
+            self.add_worklist(v)
+            self.ev.append(Event("constrain", u, v))
+        elif (u in self.precolored and all(self.ok(t, u) for t in self.adjacent(v))) or \
+             (u not in self.precolored and self.conservative(self.adjacent(u) | self.adjacent(v))):
+            self.coalesced_moves.add(m)
+            self.combine(u, v)
+            self.add_worklist(u)
+            self.ev.append(Event("coalesce", u, v, "George" if u in self.precolored else "Briggs"))
+        else:
+            self.active_moves.add(m)
+
+    def combine(self, u: int, v: int) -> None:
+        if v in self.freeze_wl:
+            self.freeze_wl.remove(v)
+        else:
+            self.spill_wl.discard(v)
+        self.coalesced.add(v)
+        self.alias[v] = u
+        self.move_list[u] |= self.move_list[v]
+        self.enable_moves({v})
+        self.cost[u] = self.cost.get(u, 0.0) + self.cost.get(v, 0.0)
+        if v in self.no_spill:
+            self.no_spill.add(u)
+        for t in self.adjacent(v):
+            self.add_edge(t, u)
+            self.decrement_degree(t)
+        if u not in self.precolored and self.degree[u] >= self.K and u in self.freeze_wl:
+            self.freeze_wl.remove(u)
+            self.spill_wl.add(u)
+
+    # ------------------------------------------------------------- freeze, spill
+
+    def freeze(self) -> None:
+        u = min(self.freeze_wl)
+        self.freeze_wl.remove(u)
+        self.simplify_wl.add(u)
+        self.ev.append(Event("freeze", u))
+        self.freeze_moves(u)
+
+    def freeze_moves(self, u: int) -> None:
+        for m in self.node_moves(u):
+            mv = self.moves[m]
+            x, y = mv.dst, mv.src
+            v = self.get_alias(x) if self.get_alias(y) == self.get_alias(u) else self.get_alias(y)
+            self.active_moves.discard(m)
+            self.frozen_moves.add(m)
+            if v not in self.precolored and not self.node_moves(v) and self.degree[v] < self.K:
+                self.freeze_wl.discard(v)
+                self.simplify_wl.add(v)
+
+    def priority(self, n: int) -> float:
+        if n in self.no_spill:
+            return INF
+        return self.cost[n] / max(self.degree[n], 1)
+
+    def select_spill(self) -> None:
+        m = min(sorted(self.spill_wl), key=self.priority)
+        self.spill_wl.remove(m)
+        self.simplify_wl.add(m)
+        self.ev.append(Event("potential-spill", m, note=f"cost {self.priority(m):.3g}"))
+        self.freeze_moves(m)
+
+    # -------------------------------------------------------------------- colour
+
+    def assign_colors(self) -> None:
+        while self.stack:
+            n = self.stack.pop()
+            self.on_stack.discard(n)
+            ok = list(self.colours)
+            for w in self.adj_list[n]:
+                a = self.get_alias(w)
+                if a in self.colored or a in self.precolored:
+                    c = self.color[a]
+                    if c in ok:
+                        ok.remove(c)
+            if not ok:
+                self.spilled.append(n)
+                self.ev.append(Event("actual-spill", n))
+            else:
+                self.colored.add(n)
+                self.color[n] = ok[0]
+                self.ev.append(Event("select", n, ok[0]))
+        for n in self.coalesced:
+            a = self.get_alias(n)
+            if a in self.color:
+                self.color[n] = self.color[a]
+
+    def run(self) -> None:
+        self.build(liveness(self.code))
+        self.make_worklist()
+        while self.simplify_wl or self.worklist_moves or self.freeze_wl or self.spill_wl:
+            if self.simplify_wl:
+                self.simplify()
+            elif self.worklist_moves:
+                self.coalesce()
+            elif self.freeze_wl:
+                self.freeze()
+            else:
+                self.select_spill()
+        self.assign_colors()
+
+
+def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int]) -> list[Instr]:
+    slot = {t: new_spill_slot(f) for t in spilled}
+    out: list[Instr] = []
+    for i in code:
+        if isinstance(i, LabelI):
+            out.append(i)
+            continue
+        ren: dict[int, int] = {}
+
+        def new(t: int) -> int:
+            if t not in ren:
+                ren[t] = f.new_temp()
+                fresh.add(ren[t])
+            return ren[t]
+
+        src = [new(t) if t in slot else t for t in R.uses(i)]
+        for t in R.uses(i):
+            if t in slot:
+                out.append(Oper("ld `d0, {off}(`s0)", [ren[t]], [R.FP], slot=slot[t]))
+        dst = [new(t) if t in slot else t for t in R.defs(i)]
+        if isinstance(i, MoveI):
+            out.append(MoveI(i.asm, dst[0], src[0]))
+        else:
+            out.append(Oper(i.asm, dst, src, i.jumps, i.slot))
+        for t in R.defs(i):
+            if t in slot:
+                out.append(Oper("sd `s0, {off}(`s1)", [], [ren[t], R.FP], slot=slot[t]))
+    return out
+
+
+def allocate(f: Q.Function, code: list[Instr], k: int = 25) -> Result:
+    colours = R.colours(k)
+    fresh: set[int] = set()
+    events: list[Event] = []
+    spilled_all: list[int] = []
+    rounds = 0
+    while True:
+        rounds += 1
+        events.append(Event("round", note=str(rounds)))
+        irc = IRC(code, colours, set(fresh), events)
+        irc.run()
+        if not irc.spilled:
+            break
+        if rounds > 20:
+            raise RuntimeError(f"{f.name}: register allocation does not converge")
+        spilled_all += irc.spilled
+        code = rewrite(f, code, irc.spilled, fresh)
+    colour = {t: c for t, c in irc.color.items() if t >= 32}
+    res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events)
+    res.cert = certificate(code, colour, colours)
+    return res
+
+
+# ------------------------------------------------------------------ certificate
+
+def instr_json(i: Instr) -> dict[str, Any]:
+    if isinstance(i, LabelI):
+        return {"kind": "label", "label": i.label}
+    if isinstance(i, MoveI):
+        return {"kind": "move", "asm": i.asm, "defs": [i.dst], "uses": [i.src], "jumps": None}
+    return {"kind": "oper", "asm": i.asm, "defs": list(i.dst), "uses": list(i.src), "jumps": i.jumps}
+
+
+def apply_colour(code: list[Instr], colour: dict[int, int]) -> list[Instr]:
+    def c(t: int) -> int:
+        return colour.get(t, t)
+    out: list[Instr] = []
+    for i in code:
+        if isinstance(i, MoveI):
+            if c(i.dst) != c(i.src):
+                out.append(MoveI(i.asm, c(i.dst), c(i.src)))
+        elif isinstance(i, Oper):
+            out.append(Oper(i.asm, [c(t) for t in i.dst], [c(t) for t in i.src], i.jumps, i.slot))
+        else:
+            out.append(i)
+    return out
+
+
+def certificate(code: list[Instr], colour: dict[int, int], colours: list[int]) -> dict[str, Any]:
+    live = liveness(code)
+    assert len(successors(code)) == len(code)
+    return {
+        "allocatable": colours,
+        "instrs": [instr_json(i) for i in code],
+        "live_out": [sorted(s) for s in live],
+        "color": sorted([t, r] for t, r in colour.items()),
+        "result": [instr_json(i) for i in apply_colour(code, colour)],
+    }
