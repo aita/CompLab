@@ -9,8 +9,8 @@ code with Sable or with the other OCaml compilers in this repository, and needs
 no Python to build or to run.
 
 The pipeline is Sable's: an LL(1) parser and a checker, lowering to Quad IR, SSA
-with SCCP, value numbering and loop optimisations (and, at `-O`, tail recursion
-to loops, inlining, pointer induction variables, loop rotation and
+with SCCP, value numbering and loop optimisations (and, at `-O`, strings and
+sets updated in place, tail recursion to loops, inlining, pointer induction variables, loop rotation and
 shrink-wrapping), instruction selection,
 iterated register coalescing (or a naive allocator), and then an assembler and
 linkers of its own:

@@ -68,7 +68,8 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
   let dumps = Hashtbl.create 8 in
   let dump s text = Hashtbl.replace dumps s (text :: (try Hashtbl.find dumps s with Not_found -> [])) in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
-  (* tail recursion and inlining (doc/21-backopt.md §5) *)
+  (* in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §9) *)
+  let places = if optimize then Inplace.inplace_module m else [] in
   let calls =
     if optimize then begin
       List.iter Cfg.tidy m.functions;
@@ -98,7 +99,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
           dump "ssa" (Quad.show_function f);
           let before = count_quads f in
           let tail, inlined = List.assoc f.name calls in
-          st := [ ("tail", Int tail); ("inlined", Int inlined) ];
+          st := [ ("inplace", Int (List.assoc f.name places)); ("tail", Int tail); ("inlined", Int inlined) ];
           st := !st @ List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f);
           st := !st @ [ ("quads", Pair (before, count_quads f)) ];
           dump "opt" (Quad.show_function f);

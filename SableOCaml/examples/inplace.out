@@ -1,0 +1,18 @@
+bcd 3
+----------> 11
+255
+abbabb
+abdeqxyz (8)
+0 100 200 
+0 100 
+1 7 
+ayz (3)
+bcyz (4)
+hijklm (6)
+abcdefg (7)
+abcdefghijklmnopqrstuvwxyz (26)
+abcdefghijklmnopqrstuvwxyz (26)
+abcdefgnopqrstuvwxyz (20)
+0 1 4 9 16 25 36 49 64 81 
+1 4 9 16 25 36 49 64 
+FALSE FALSE TRUE TRUE
