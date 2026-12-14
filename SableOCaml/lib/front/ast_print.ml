@@ -74,7 +74,7 @@ and expr_ p (e : expr) =
   | Unary (op, x) -> add p op; expr ~at:2 p x
   | Binary (op, l, r) ->
       let lv = level e in
-      expr ~at:lv p l;
+      expr ~at:(max lv 1) p l;   (* relational operators do not associate *)
       add p (if op.[0] >= 'a' && op.[0] <= 'z' then " " ^ op ^ " " else " " ^ op ^ " ");
       expr ~at:(lv + 1) p r
   | SetCons elems ->
@@ -172,6 +172,7 @@ and stmt p ind (s : stmt) =
       List.iter
         (fun arm ->
           nl p (ind + 1);
+          (match stmt_rc s with Some rc -> directive p rc | None -> ());
           List.iteri
             (fun k (lo, hi) ->
               if k > 0 then add p ", ";
