@@ -8,6 +8,7 @@
 | Quad IR | [03-quad](../../Sable/doc/03-quad.md) | `lib/ir/quad.ml`, `quadjson.ml`, `quadinterp.ml` |
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
+| 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
 | ループ最適化 | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
 | レジスタ割り付け | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
@@ -91,6 +92,13 @@ OCaml ではワークリストを `Set.Make (Int)` にし、`min_elt` で同じ�
 優先度は Python と同じく（前のラウンドのスピルで作られた temp か, コスト / 次数）の組で、
 浮動小数点の計算も同じ順で行うので、同じ値になります。
 
+レジスタ昇格（`promote.ml`）は、Python の `Promotion.__init__` にあたる `analyse` をモジュールの
+全ての手続きより先に 1 度だけ呼び（`back.ml`、`-O` のときだけ）、各手続きの `Cfg.tidy` の後、
+SSA 構築の前に `rewrite` を呼びます。集合は `Set.Make (Int)` です。出力に順序が出るのは、
+新しい temp の番号（スロット番号の昇順、次にブロックと命令の順）と、呼び出しの前後に置く
+格納と読み直しの順（スロット番号の昇順）だけで、どちらも Python と同じ規則で決めています。
+解析は全て不動点なので、集合を回る順序は結果に影響しません。
+
 `naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは
 出力に現れず、`f.slots` に入る順序だけが現れるので、OCaml でも一つのカウンタにしています。
 
@@ -141,7 +149,8 @@ OCaml のビルドは Python に依存しません。
 * `Sable/examples/*.pas` の全例題。
 * `Sable/bench/big.py` の大きな手続き（命令が 900 を越えて長い分岐になる場合、スピルの多い場合）。
 * `Sable/tests/props/gen.py` が作る乱数の Pascal プログラム。
-* `test/back/genquad.exe` が作る乱数の Quad モジュール（前半が書かない形の IR）。
+* `test/back/genquad.exe` が作る乱数の Quad モジュール（前半が書かない形の IR）。4 番目の引数に
+  `nested` を付けると、入れ子の手続きがスロットを共有するモジュール（レジスタ昇格の試験用）。
 
 どの入力・どの構成でも、アセンブリ・ダンプ・統計がバイト単位で一致しています。
 
@@ -162,6 +171,7 @@ OCaml のビルドは Python に依存しません。
 | IRC | 乱数のコードで、全仮想 temp が K 色のどれかを持ち、定義とその後に生きている temp が同じレジスタを持たない |
 | 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
 | JSON | 書いて読んで書くと同じ文字列になり、`show_function` も変わらない |
+| 昇格 | `Quadgen.nested_gen` の、入れ子の手続きがスロットを共有するモジュールで、`Promote.promote` の後も、その後の SSA・`optimize`・SSA 脱出の後も解釈の結果が変わらない。番地を手続きに渡したスロットは昇格しない。半数以上のモジュールで何かが昇格すること（生成器がパスを試していること）も確かめる |
 
 ## 2.6 Python と違うところ
 
