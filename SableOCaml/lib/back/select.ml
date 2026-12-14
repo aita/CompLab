@@ -31,6 +31,8 @@ type selector = {
   callee_saved : int list;
   mutable saves : (int * int) list;
   long : bool;
+  tune : Target.tuning option;
+  mutable flip : (block_id, unit) Hashtbl.t;
 }
 
 let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
@@ -156,7 +158,7 @@ let rec quad s q =
     op s (Printf.sprintf "%s `s0, `s1, 1f\n    call __rt_error%d\n1:" (branch rel) code) [] [ ra; rb ]
   | Phi _ -> failwith "φ reached instruction selection"
 
-let term s t nxt =
+let term s t nxt here =
   let f = s.f in
   match t with
   | Jump { target } ->
@@ -164,7 +166,11 @@ let term s t nxt =
       let l = block_label f target in
       op s ~jumps:[ l ] ("j " ^ l) [] []
   | Branch { rel; a; b; then_; else_ } ->
-    let rel, th, el = if Some then_ = nxt then (negate rel, else_, then_) else (rel, then_, else_) in
+    let rel, th, el =
+      (* fall into then, or (-O) jump to the colder then: branch on the negation *)
+      if Some then_ = nxt || (Some else_ <> nxt && Hashtbl.mem s.flip here) then (negate rel, else_, then_)
+      else (rel, then_, else_)
+    in
     let ra = reg s a in
     let rb = reg s b in
     let lt = block_label f th and le = block_label f el in
@@ -184,7 +190,11 @@ let term s t nxt =
 
 let run s =
   let f = s.f in
-  let order = Cfg.layout f in
+  let order =
+    match s.tune with
+    | None -> Cfg.layout f
+    | Some _ -> let order, flip = Layout.rotated_layout f in s.flip <- flip; order
+  in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
   List.iter
     (fun r ->
@@ -204,17 +214,17 @@ let run s =
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
       List.iter (quad s) blk.body;
-      term s blk.term nxt;
+      term s blk.term nxt b;
       go rest
   in
   go order;
   List.rev s.out
 
-let select (f : function_) (callee_saved : int list) : instr list =
-  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long } in
+let select (f : function_) (callee_saved : int list) tune : instr list =
+  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Hashtbl.create 1 } in
   let out = run (mk false) in
   if List.length out > 900 then run (mk true) else out
 
 (** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
-let select_long (f : function_) (callee_saved : int list) : instr list =
-  run { f; out = []; count = 0; callee_saved; saves = []; long = true }
+let select_long (f : function_) (callee_saved : int list) tune : instr list =
+  run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Hashtbl.create 1 }

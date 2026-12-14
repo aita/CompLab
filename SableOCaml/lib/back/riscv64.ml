@@ -65,7 +65,7 @@ let target : Target.t =
     move_asm = "mv `d0, `s0";
     prelude = [ "    .text" ];
     format = (fun colour i -> format_instr ?colour i);
-    select = (fun f callee_saved long -> if long then Select.select_long f callee_saved else Select.select f callee_saved);
+    select = (fun f callee_saved long tune -> if long then Select.select_long f callee_saved tune else Select.select f callee_saved tune);
     out_of_reach;
     spill_load = (fun r slot -> oper ~slot "ld `d0, {off}(`s0)" [ r ] [ fp ]);
     spill_store = (fun r slot -> oper ~slot "sd `s0, {off}(`s1)" [] [ r; fp ]);

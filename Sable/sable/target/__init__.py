@@ -30,6 +30,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,6 +41,13 @@ if TYPE_CHECKING:
     from .. import quad as Q
 
 NAMES = ("riscv64", "aarch64", "x86_64")
+
+
+@dataclass(frozen=True, slots=True)
+class Tuning:
+    """What -O asks of instruction selection and the emitter (doc/21-backopt.md).
+    At -O0 the selectors are given None and do what they always did."""
+    rotate: bool = True             # loops rotated in the block order (cfg.rotated_layout)
 
 
 class Target:
@@ -118,7 +126,8 @@ class Target:
 
     # ----------------------------------------------------------- back end
 
-    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False) -> list[Instr]:
+    def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
+               tune: Tuning | None = None) -> list[Instr]:
         """Quad IR to instructions over temps; ``long_branches`` asks for
         conditional branches that reach anywhere (where the machine has a
         short form that does not)."""

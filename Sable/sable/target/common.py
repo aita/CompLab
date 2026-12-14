@@ -30,7 +30,7 @@ from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
 
 if TYPE_CHECKING:
-    from . import Target
+    from . import Target, Tuning
 
 
 def block_label(f: Q.Function, b: int) -> str:
@@ -38,9 +38,11 @@ def block_label(f: Q.Function, b: int) -> str:
 
 
 class BaseSelector:
-    def __init__(self, t: Target, f: Q.Function, callee_saved: list[int]) -> None:
+    def __init__(self, t: Target, f: Q.Function, callee_saved: list[int], tune: Tuning | None = None) -> None:
         self.t = t
         self.f = f
+        self.tune = tune
+        self.flip: set[int] = set()
         self.out: list[Instr] = []
         self.callee_saved = callee_saved
         self.saves: list[tuple[int, int]] = []
@@ -79,9 +81,12 @@ class BaseSelector:
     # ---------------------------------------------------------------- routine
 
     def run(self) -> list[Instr]:
-        from ..cfg import layout
+        from ..cfg import layout, rotated_layout
         f, t = self.f, self.t
-        order = layout(f)
+        if self.tune is None:
+            order = layout(f)
+        else:
+            order, self.flip = rotated_layout(f)
         self.out.append(LabelI(f"{f.name}:", f.name))
         for s in self.callee_saved:
             x = self.tmp()
@@ -100,7 +105,7 @@ class BaseSelector:
             self.out.append(LabelI(f"{lab}:", lab))
             for q in blk.body:
                 self.quad(q)
-            self.term(blk.term, nxt)
+            self.term(blk.term, nxt, b)
         return self.out
 
     def call(self, d: int | None, fn: str, args: list[Operand], lk: Operand | None) -> None:
@@ -135,14 +140,15 @@ class BaseSelector:
     def jump_asm(self, label: str) -> str:
         raise NotImplementedError
 
-    def term(self, term: Q.Term, nxt: int | None) -> None:
+    def term(self, term: Q.Term, nxt: int | None, here: int = -1) -> None:
         f, t = self.f, self.t
         match term:
             case Q.Jump(target=tg):
                 if tg != nxt:
                     self.op(self.jump_asm(block_label(f, tg)), [], [], [block_label(f, tg)])
             case Q.Branch(rel=r, a=a, b=b, then=th, else_=el):
-                if th == nxt:                    # fall into then: branch on the negation
+                if th == nxt or (el != nxt and here in self.flip):
+                    # fall into then, or (-O) jump to the colder then: branch on the negation
                     r, th, el = Q.NEGATE[r], el, th
                 lt, le = block_label(f, th), block_label(f, el)
                 fall = le if el == nxt else lt + ".f" + str(len(self.out))

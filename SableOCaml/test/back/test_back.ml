@@ -280,7 +280,7 @@ let test_irc =
           ignore (Pipeline.optimize f);
           Ssa_destruct.destruct f;
           Cfg.tidy f;
-          let instrs = Select.select f (List.filter (fun r -> List.mem r (Assem.colours k)) Assem.callee) in
+          let instrs = Select.select f (List.filter (fun r -> List.mem r (Assem.colours k)) Assem.callee) (Some Target.default_tuning) in
           let r = Regalloc.allocate f instrs k in
           let code = Array.of_list r.code in
           let live = Liveness.liveness code in
@@ -331,7 +331,7 @@ let test_targets =
            (fun f ->
              Cfg.tidy f;
              let allowed = Target.colours t k in
-             let instrs = t.select f (List.filter (fun r -> List.mem r allowed) t.callee) false in
+             let instrs = t.select f (List.filter (fun r -> List.mem r allowed) t.callee) false None in
              let r = Regalloc.allocate ~target:t f instrs k in
              let code = Array.of_list r.code in
              let live = Liveness.liveness code in

@@ -66,11 +66,16 @@ def loop_depth(code: list[Instr]) -> list[int]:
     """The loop nesting depth of every instruction, from the natural loops of the
     instruction graph.
 
-    A jump from ``k`` back to an earlier label ``h`` is a loop only if ``h``
-    dominates ``k`` (every path from the entry to ``k`` passes ``h``). A backward
-    jump that is not one, such as the jump from a then-part that the layout put after
-    its join, adds no depth. The loop's body is every instruction that reaches ``k``
-    without passing ``h``, plus ``h`` itself (Appel §18.1).
+    An edge from ``k`` to a label ``h`` is a loop's back edge only if ``h``
+    dominates ``k`` (every path from the entry to ``k`` passes ``h``). The
+    candidates are the edges that go back to an instruction still on the stack
+    of a depth-first walk from the entry: every back edge is one, whatever the
+    order of the code. (A rotated loop, doc/21-backopt.md §1, goes back by
+    falling through into its header, which comes after the latch.) A backward
+    jump that is not a back edge, such as the jump from a then-part that the
+    layout put after its join, adds no depth. The loop's body is every
+    instruction that reaches ``k`` without passing ``h``, plus ``h`` itself
+    (Appel §18.1).
     """
     succ = successors(code)
     pred: list[list[int]] = [[] for _ in code]
@@ -88,13 +93,29 @@ def loop_depth(code: list[Instr]) -> list[int]:
             todo.extend(succ[n])
         return seen
 
+    retreating: set[tuple[int, int]] = set()
+    if code:
+        state = [0] * len(code)              # 0 unseen, 1 on the stack, 2 done
+        stack: list[tuple[int, int]] = [(0, 0)]
+        state[0] = 1
+        while stack:
+            n, k = stack.pop()
+            if k < len(succ[n]):
+                stack.append((n, k + 1))
+                m = succ[n][k]
+                if state[m] == 0:
+                    state[m] = 1
+                    stack.append((m, 0))
+                elif state[m] == 1:
+                    retreating.add((n, m))
+            else:
+                state[n] = 2
+
     depth = [0] * len(code)
     avoid: dict[int, set[int]] = {}
     for k, ss in enumerate(succ):
-        if not isinstance(code[k], Oper):
-            continue
         for h in ss:
-            if h > k or not isinstance(code[h], LabelI):
+            if (k, h) not in retreating or not isinstance(code[h], LabelI):
                 continue
             if h not in avoid:
                 avoid[h] = reachable_without(h)
