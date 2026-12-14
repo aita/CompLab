@@ -213,4 +213,4 @@ let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
       data := List.rev_append m.data !data;
       base := !base + !top)
     modules;
-  { Q.functions = List.rev !funcs; data = List.rev !data; main }
+  { Q.functions = List.rev !funcs; data = List.rev !data; main; exports = [] }

@@ -99,7 +99,7 @@ let module_gen : module_ G.t =
   Odict.replace h.blocks 2
     { id = 2; phis = []; body = [ Bin { dst = 34; op = XOR; a = Temp 34; b = Temp 33 } ]; term = Ret { value = Some (Temp 34) } };
   ignore ret;
-  return { functions = [ f; h ]; data = []; main = "sable_main" }
+  return { functions = [ f; h ]; data = []; main = "sable_main"; exports = [] }
 
 (** A deep copy, through the JSON form. *)
 let copy m = Quadjson.of_string (Quadjson.to_string m)
