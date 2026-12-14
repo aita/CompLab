@@ -62,17 +62,51 @@ class Result:
 
 
 def loop_depth(code: list[Instr]) -> list[int]:
-    """How many backward jumps span each instruction: the loop nesting depth
-    in a layout where every loop is a backward jump to its header."""
-    where = {i.label: k for k, i in enumerate(code) if isinstance(i, LabelI)}
+    """The loop nesting depth of every instruction, from the natural loops of the
+    instruction graph.
+
+    A jump from ``k`` back to an earlier label ``h`` is a loop only if ``h``
+    dominates ``k`` (every path from the entry to ``k`` passes ``h``). A backward
+    jump that is not one, such as the jump from a then-part that the layout put after
+    its join, adds no depth. The loop's body is every instruction that reaches ``k``
+    without passing ``h``, plus ``h`` itself (Appel §18.1).
+    """
+    succ = successors(code)
+    pred: list[list[int]] = [[] for _ in code]
+    for n, ss in enumerate(succ):
+        for m in ss:
+            pred[m].append(n)
+
+    def reachable_without(h: int) -> set[int]:
+        seen, todo = set(), [0] if code and h != 0 else []
+        while todo:
+            n = todo.pop()
+            if n in seen or n == h:
+                continue
+            seen.add(n)
+            todo.extend(succ[n])
+        return seen
+
     depth = [0] * len(code)
-    for k, i in enumerate(code):
-        if isinstance(i, Oper) and i.jumps:
-            for j in i.jumps:
-                h = where.get(j)
-                if h is not None and h <= k:
-                    for n in range(h, k + 1):
-                        depth[n] += 1
+    avoid: dict[int, set[int]] = {}
+    for k, ss in enumerate(succ):
+        if not isinstance(code[k], Oper):
+            continue
+        for h in ss:
+            if h > k or not isinstance(code[h], LabelI):
+                continue
+            if h not in avoid:
+                avoid[h] = reachable_without(h)
+            if k in avoid[h]:
+                continue                     # h does not dominate k: not a loop
+            body, todo = {h}, [k]
+            while todo:
+                n = todo.pop()
+                if n not in body:
+                    body.add(n)
+                    todo.extend(pred[n])
+            for n in body:
+                depth[n] += 1
     return depth
 
 
@@ -129,7 +163,7 @@ class IRC:
         self.freeze_wl: set[int] = set()
         self.spill_wl: set[int] = set()
         # Lower bounds of the spill priorities of the nodes in spill_wl; see select_spill.
-        self.spill_heap: list[tuple[float, int]] = []
+        self.spill_heap: list[tuple[tuple[bool, float], int]] = []
         self.spilled: list[int] = []
         self.coalesced: set[int] = set()
         self.colored: set[int] = set()
@@ -186,7 +220,7 @@ class IRC:
             for n in (*R.defs(i), *R.uses(i)):
                 self.node(n)
                 if n >= 32:
-                    self.cost[n] += 10.0 ** depth[k]
+                    self.cost[n] += 10.0 ** min(depth[k], 300)
         # The inner loop runs once per (definition, live temp): add_edge is inlined here.
         adj_set, adj_list, degree, pre = self.adj_set, self.adj_list, self.degree, self.precolored
         for k, i in enumerate(self.code):
@@ -347,10 +381,10 @@ class IRC:
                 self.freeze_wl.discard(v)
                 self.simplify_wl.add(v)
 
-    def priority(self, n: int) -> float:
-        if n in self.no_spill:
-            return INF
-        return self.cost[n] / max(self.degree[n], 1)
+    def priority(self, n: int) -> tuple[bool, float]:
+        """Spill the cheapest per edge removed; a temp made by an earlier spill only last
+        (compared first, so no cost, however deep its loop, outranks it)."""
+        return n in self.no_spill, self.cost[n] / max(self.degree[n], 1)
 
     def to_spill_wl(self, n: int) -> None:
         self.spill_wl.add(n)
@@ -376,7 +410,7 @@ class IRC:
             heapq.heappush(self.spill_heap, (q, m))
         self.spill_wl.remove(m)
         self.simplify_wl.add(m)
-        self.ev.append(Event("potential-spill", m, note=f"cost {self.priority(m):.3g}"))
+        self.ev.append(Event("potential-spill", m, note=f"cost {self.priority(m)[1]:.3g}"))
         self.freeze_moves(m)
 
     # -------------------------------------------------------------------- colour
