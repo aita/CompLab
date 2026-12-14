@@ -92,3 +92,10 @@
   is quantified, because the primitive dispatches on the value anyway. Records
   are rows, so `r.x` asks only that `r` have an `x` and the open record type it
   infers, which the file has no syntax for, gets one.
+- [`Sable/`](Sable) — a Turbo-Pascal-like language compiled to RISC-V, in typed
+  Python, from the textbook algorithms: LL(1) recursive descent, SSA with SCCP
+  and value numbering, loop optimisations, and iterated register coalescing.
+  `--viz` writes a page that replays the algorithms step by step, and every
+  stage that decides something checkable writes a certificate that a checker
+  in Lean, with proofs, accepts or rejects. The book is in
+  [`Sable/doc/`](Sable/doc/index.md), in Japanese.

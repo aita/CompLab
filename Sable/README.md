@@ -1,0 +1,100 @@
+# Sable
+
+A compiler from a Turbo-Pascal-like language to RISC-V (RV64IM), in typed
+Python, built from the textbook algorithms: an LL(1) recursive-descent parser,
+three-address code, SSA with sparse conditional constant propagation and
+value numbering, loop optimisations, and George and Appel's iterated register
+coalescing. Two things are added to the usual shape:
+
+- **A visualiser.** `--viz out.html` writes one self-contained page that
+  replays what the compiler did to each routine: the IR before and after SSA
+  and optimisation, the CFG with its dominator tree and dominance frontiers,
+  liveness, and the register allocator step by step — simplify, coalesce,
+  freeze, spill, select — on the interference graph, with the reason for each
+  step.
+- **A checker in Lean.** The Python is not trusted. Each stage that decides
+  something checkable writes it into a certificate, and `lean/` holds a checker
+  with proofs that what it accepts is right: that the dominator tree's
+  ancestors dominate, that the SSA is strict, that the sequence of moves
+  implements the parallel copy, and that the allocated program simulates the
+  original. `--verify` runs it. The grammar's LL(1) table is proved to have
+  exactly the two conflicts the parser resolves on purpose.
+
+The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
+
+```
+python3 -m sable examples/queens.pas --run          # compile, assemble, run under qemu
+python3 -m sable examples/queens.pas --viz q.html   # and look at what happened
+python3 -m sable examples/gcd.pas --dump=quad,ssa,opt,alloc
+python3 -m sable examples/sieve.pas --verify        # check the certificate in Lean
+
+python3 -m pytest                                   # every example, every configuration
+mypy                                                # --strict, see pyproject.toml
+(cd lean && lake build && sh tests/run.sh)          # the proofs, and the checker's own tests
+```
+
+`--run` needs `riscv64-linux-gnu-as`, `riscv64-linux-gnu-ld` and
+`qemu-riscv64` (`apt install binutils-riscv64-linux-gnu qemu-user`). Without
+them the compiler still writes the assembly, and `--interp` runs the
+intermediate code in Python instead. `--verify` needs the checker built with
+`lake build` in `lean/` (Lean 4.15, no Mathlib).
+
+## The language
+
+```pascal
+program Queens;
+procedure Solve(n: Integer);
+var row: array[1..12] of Integer;
+    solutions: Integer;
+
+  function Safe(r, c: Integer): Boolean;     { nested: sees row through the static link }
+  var k: Integer;
+  begin
+    Safe := True;
+    for k := 1 to r - 1 do
+      if (row[k] = c) or (Abs(row[k] - c) = r - k) then
+      begin
+        Safe := False;
+        Exit
+      end
+  end;
+  ...
+```
+
+Integers are 64-bit; Boolean, Char, enumerations and subranges; arrays of
+any dimension, records with `with`, sets (`set of 0..63` is one word, larger
+ones 32 bytes), pointers with `New`, ShortStrings with the string builtins;
+value, `var` and `const` parameters; nested routines with static links;
+`case ... else`, `break`, `continue`, `exit`; short-circuit `and`/`or`;
+`{$R+}` range and nil checks with Turbo Pascal's run-time error numbers. There
+is no Real, no files, no units. [Appendix A](doc/A-language.md) has all of it.
+
+## The pipeline
+
+```
+source ─ lexer ─ parser ─ semant ─ lower ──► Quad IR (three-address code, CFG)
+  ─ SSA (Cooper–Harvey–Kennedy dominators, pruned φ, renaming)
+  ─ SCCP ─ copy propagation ─ dominator-based value numbering ─ DCE
+  ─ loops: preheaders, LICM, range-check elimination, strength reduction
+  ─ out of SSA (critical edges, parallel copies) ─ instruction selection
+  ─ liveness ─ iterated register coalescing ─ frames ─ RV64 assembly + runtime
+```
+
+`-O0` skips the SSA part; `--regalloc=naive` keeps every temp in memory, the
+yardstick the real allocator is tested against; `--k N` gives the allocator
+fewer registers to make it spill. The interpreter of the intermediate code is
+the reference semantics: the tests run every example after every pass and
+require the same output, then run the machine code under qemu in four
+configurations and send every certificate to the Lean checker.
+
+| | |
+|---|---|
+| `sable/lexer.py`, `parser.py` | tokens; one function per grammar rule |
+| `sable/semant.py`, `types.py` | scopes, types, constants, escape analysis |
+| `sable/quad.py`, `lower.py`, `quadinterp.py` | the IR, lowering, the interpreter |
+| `sable/ssa/` | dominators, SSA construction and destruction |
+| `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |
+| `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
+| `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
+| `sable/trace.py`, `viz/` | the visualiser |
+| `lean/` | the certificate checker and its proofs ([format](lean/CERT.md)) |
