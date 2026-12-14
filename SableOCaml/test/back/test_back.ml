@@ -187,10 +187,14 @@ let test_promote =
       let expected = run (Quadgen.copy m) in
       let m' = Quadgen.copy m in
       List.iter Cfg.tidy m'.functions;
+      let f = List.find (fun (f : function_) -> f.name = "P.F") m'.functions in
+      (* slot 4 escapes if its address still reaches P.V *)
+      let qs = List.concat_map (fun b -> b.body) (blocks f) in
+      let addr4 t = List.exists (function FrameAddr { dst; slot = Some 4; _ } -> dst = t | _ -> false) qs in
+      let escapes = List.exists (function Call { fn = "P.V"; args = [ Temp t ]; _ } -> addr4 t | _ -> false) qs in
       let n = Promote.promote m' in
       if List.assoc "P.F" n > 0 then incr promoted_some;
-      let f = List.find (fun (f : function_) -> f.name = "P.F") m'.functions in
-      let slot4 = Odict.mem f.slots 4 && List.assoc "P.F" n <= 3 in
+      let slot4 = (not escapes) || (Odict.mem f.slots 4 && List.assoc "P.F" n <= 3) in
       let got = run m' in
       List.iter
         (fun f -> ignore (Ssa_build.build f); Ssa_build.check_ssa f; ignore (Pipeline.optimize f); Ssa_destruct.destruct f; Cfg.tidy f)
