@@ -69,3 +69,82 @@ def destruct(f: Q.Function) -> list[dict[str, Any]]:
             certs.append({"parallel": [[d, nm(s)] for d, s in par], "fresh": fresh,
                           "seq": [[d, nm(s)] for d, s in seq]})
     return certs
+
+
+def merge_latch_copies(f: Q.Function) -> int:
+    """Out of SSA at -O (doc/21-backopt.md §10, G): a copy ``d := v`` at the end
+    of a loop's latch, where ``v`` has one definition and the two never
+    interfere, is removed by naming ``v`` ``d`` throughout; returns how many.
+
+    They interfere when ``d`` is live just after ``v``'s definition, or ``v``
+    is live just after a definition of ``d`` other than a copy ``d := v``.
+    Without interference the two live ranges never overlap, so the merged one
+    has, at every point, the value the one live there had. The register
+    allocator would merge the two too, but its test (Briggs) is conservative
+    and gives up in loops crowded by callee-saved registers."""
+    from ..cfg import liveness
+    from .dom import dominators
+    merged = 0
+    for _ in range(64):
+        d_info = dominators(f)
+        live_in, live_out = liveness(f)
+        defs: dict[int, list[tuple[int, int]]] = {}
+        for b in f.blocks.values():
+            for k, q in enumerate(b.body):
+                for t in Q.defs(q):
+                    defs.setdefault(t, []).append((b.id, k))
+
+        def after(b: int, k: int) -> set[int]:
+            """The temps live just after ``f.blocks[b].body[k]``."""
+            blk = f.blocks[b]
+            live = set(live_out[b]) | set(Q.uses(blk.term))
+            for q in reversed(blk.body[k + 1:]):
+                live -= set(Q.defs(q))
+                live |= set(Q.uses(q))
+            return live
+
+        def mergeable(d: int, v: int) -> bool:
+            if v in f.params or v == f.link or len(defs.get(v, [])) != 1:
+                return False
+            vb, vk = defs[v][0]
+            if d in after(vb, vk):
+                return False
+            for b, k in defs.get(d, []):
+                q = f.blocks[b].body[k]
+                if isinstance(q, Q.Copy) and q.src == v:
+                    continue
+                if v in after(b, k):
+                    return False
+            return True
+
+        found: tuple[int, int] | None = None
+        for b in f.blocks.values():
+            t = b.term
+            if not (isinstance(t, Q.Jump) and t.target in d_info.rpo and b.id in d_info.rpo
+                    and d_info.dominates(t.target, b.id)):
+                continue
+            for q in reversed(b.body):
+                if not isinstance(q, Q.Copy):
+                    break
+                if isinstance(q.src, int) and q.src != q.dst and mergeable(q.dst, q.src):
+                    found = (q.dst, q.src)
+                    break
+            if found:
+                break
+        if found is None:
+            break
+        d, v = found
+
+        def ren(o: Q.Operand) -> Q.Operand:
+            return d if o == v else o
+        for b in f.blocks.values():
+            for q in b.body:
+                Q.map_operands(q, ren)
+                if isinstance(q, (Q.Bin, Q.Copy, Q.Load, Q.FrameAddr, Q.Addr)) and q.dst == v:
+                    q.dst = d
+                if isinstance(q, Q.Call) and q.dst == v:
+                    q.dst = d
+            Q.map_operands(b.term, ren)
+            b.body = [q for q in b.body if not (isinstance(q, Q.Copy) and q.src == q.dst)]
+        merged += 1
+    return merged

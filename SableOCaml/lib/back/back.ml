@@ -105,6 +105,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
           dump "opt" (Quad.show_function f);
           Ssa_destruct.destruct f;
           Cfg.tidy f;
+          st := !st @ [ ("merged", Int (Ssa_destruct.merge_latch_copies f)) ];
           if regalloc = `Irc then wrap := Layout.shrink_wrap f;
           dump "dessa" (Quad.show_function f)
         end;
