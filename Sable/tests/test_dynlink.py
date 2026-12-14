@@ -293,6 +293,59 @@ def test_runpath_origin_and_rpath(hand: Path) -> None:
 
 
 @needs_qemu
+@pytest.mark.parametrize("entry, path, made", [
+    ("$ORIGIN", "/h", "/libx.so"),                  # directly in "/": not "./libx.so"
+    ("$ORIGIN", "h", "./libx.so"),                  # no '/': the current directory
+    ("$ORIGIN/..", "/a/b/h", "/a/b/../libx.so"),
+    ("", "/a/h", "./libx.so"),                      # an empty entry is the current directory
+    ("/lib:/usr/lib", "/a/h", "/lib/libx.so"),      # an entry ends at ':'
+])
+def test_make_path(entry: str, path: str, made: str, tmp_path: Path) -> None:
+    """The loader's make_path, alone: its text from ldsable.s, called from a small program
+    that writes the path it makes. (Running a whole executable that sits in "/" would need
+    a chroot.)"""
+    src = (ROOT / "sable" / "runtime" / "ldsable.s").read_text()
+    body = src[src.index("make_path:"):src.index("mp_long:")]
+    prog = f"""    .globl _start
+_start:
+    la a0, buf
+    la a1, entry
+    la a2, path
+    la a3, name
+    call make_path
+    la a1, buf
+    mv a2, a1
+1:  lbu t0, 0(a2)
+    beqz t0, 2f
+    addi a2, a2, 1
+    j 1b
+2:  sub a2, a2, a1
+    li a0, 1
+    li a7, 64
+    ecall
+    li a0, 0
+    li a7, 93
+    ecall
+{body}
+mp_long:
+    li a0, 3
+    li a7, 93
+    ecall
+    .data
+str_origin: .asciz "ORIGIN"
+entry: .asciz "{entry}"
+path: .asciz "{path}"
+name: .asciz "libx.so"
+    .bss
+buf: .zero 512
+"""
+    exe = tmp_path / "mp"
+    exe.write_bytes(link([assemble(prog)]))
+    exe.chmod(0o755)
+    assert run(exe) == (made.encode(), b"", 0)
+
+
+@needs_qemu
 @pytest.mark.skipif(not GNU_LD, reason="no GNU RISC-V binutils")
 def test_loader_reads_a_library_from_gnu_ld(hand: Path) -> None:
     """A .so from GNU ld (--hash-style=sysv) has another layout (file offset != address): the loader

@@ -30,7 +30,7 @@ class Memory:
         self.b = bytearray(MEM_SIZE)
 
     def check(self, a: int, n: int) -> None:
-        if not 0x1000 <= a and a + n <= MEM_SIZE:
+        if not (0x1000 <= a and a + n <= MEM_SIZE):
             raise MemoryError(f"bad address {a:#x}")
 
     def load(self, a: int, w: int) -> int:
@@ -102,7 +102,7 @@ class Runtime:
         return self.inp[self.ip] if self.ip < len(self.inp) else -1
 
     def rt_read_int(self) -> int:
-        while self.peek() in b" \t\r\n" and self.peek() != -1:
+        while self.peek() in (32, 9, 13, 10):     # " \t\r\n"; -1 at the end of the input
             self.ip += 1
         neg = False
         if self.peek() in (ord("-"), ord("+")):
