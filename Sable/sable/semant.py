@@ -668,6 +668,8 @@ class Checker:
             self.info.types[e] = t
             if a in self.info.consts:
                 self.info.consts[e] = self.info.consts[a]
+            if a in self.info.calls:
+                self.info.calls[e] = self.info.calls[a]
         return t
 
     # ------------------------------------------------------- qualified names

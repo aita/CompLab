@@ -48,8 +48,11 @@ if args[:1] == ["--random"]:
     for n in range(int(args[1])):
         src = strat.example().pascal(hoist=n % 2 == 1)
         name = f"rand{n:03d}"
+        try:
+            _, m = front(src)
+        except Exception:               # the front end is not under test here
+            continue
         (out / f"{name}.pas").write_text(src)
-        _, m = front(src)
         compile_all(out, name, json.dumps(module_json(m)))
 elif args[:1] == ["--big"]:
     sys.path.insert(0, str(SABLE / "bench"))

@@ -1,0 +1,3 @@
+rect (0, 1)-(4, 3) area 8
+shifted: top corner (6, 2), area still 8
+origin is now (2, 0); 1 rect(s), 5 moves

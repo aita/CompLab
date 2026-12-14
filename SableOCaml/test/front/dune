@@ -1,0 +1,7 @@
+; The front end's own tests (lib/front). test_front: QCheck properties and
+; fixed cases. frontdump: the Quad JSON (or the diagnostics) of a source, for
+; the comparison with Python's front end (front_vs_python.sh).
+(executable
+ (name frontdump)
+ (modules frontdump)
+ (libraries sable_ir sable_front))

@@ -184,7 +184,7 @@ let ty fl (e : expr) = Hashtbl.find (info fl).types e.eid
 let ty_opt fl (e : expr) = Hashtbl.find_opt (info fl).types e.eid
 let const_opt fl (e : expr) = Hashtbl.find_opt (info fl).consts e.eid
 let unaliased fl (e : expr) = match Hashtbl.find_opt (info fl).alias e.eid with Some n -> n | None -> e
-let tw = Q.Temp
+let tw t = Q.Temp t
 
 (* ------------------------------------------------------------ variables *)
 

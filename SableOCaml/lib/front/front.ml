@@ -1,0 +1,216 @@
+(* The front end as a whole: source text to Quad IR (Sable/sable/driver.py).
+
+   [compile_string] compiles one program held in a string. [compile_program]
+   compiles a source file together with every unit it uses (appendix B §1):
+   one Quad module per unit and one for the program. *)
+
+open Source
+module Q = Sable_ir.Quad
+
+let internal exn = "internal error: " ^ Printexc.to_string exn
+
+(* ------------------------------------------------------------ one string *)
+
+let front_string (text : string) : Semant.info * Lower.lowered =
+  let prog = Parser.parse text in
+  let info = Semant.check prog in
+  (info, Lower.lower_ex info)
+
+(* The Quad module of a program, or its diagnostics as Python prints them
+   ("line:col: message", one per line, sorted). *)
+let compile_string (text : string) : (Q.module_, string) result =
+  match front_string text with
+  | _, l -> Ok l.m
+  | exception Compile_error ds -> Error (format_diags ds)
+  | exception (Stack_overflow | Out_of_memory as e) -> raise e
+  | exception e -> Error (internal e)
+
+(* ------------------------------------------------------------------ paths *)
+
+(* Python's pathlib spelling of a path: no "." components, no doubled or
+   trailing "/". *)
+let norm_path (p : string) : string =
+  let abs = String.length p > 0 && p.[0] = '/' in
+  let parts = List.filter (fun s -> s <> "" && s <> ".") (String.split_on_char '/' p) in
+  let s = String.concat "/" parts in
+  if abs then "/" ^ s else if s = "" then "." else s
+
+let parent (p : string) : string =
+  let p = norm_path p in
+  match String.rindex_opt p '/' with
+  | Some 0 -> "/"
+  | Some i -> String.sub p 0 i
+  | None -> "."
+
+let join d f = norm_path (if d = "/" then "/" ^ f else d ^ "/" ^ f)
+
+let read_file path =
+  let ic = open_in_bin path in
+  Fun.protect ~finally:(fun () -> close_in ic) (fun () -> really_input_string ic (in_channel_length ic))
+
+let is_file p = Sys.file_exists p && not (Sys.is_directory p)
+
+(* ------------------------------------------------------------------ units *)
+
+(* A diagnostic and the file its positions are in. *)
+exception Located of string * (pos * string) list
+
+(* The positions of a diagnostic that has no file yet are in [path]. *)
+let at path f = try f () with Compile_error ds -> raise (Located (path, ds))
+
+type unit_state = {
+  ast : Ast.unit_;
+  upath : string;
+  checker : Semant.checker;
+  sym : Semant.unit_sym;
+}
+
+(* One module of a compilation: the program, or one unit. *)
+type part = {
+  name : string;                 (* as declared in its 'program' or 'unit' heading *)
+  path : string;
+  is_unit : bool;
+  uses : string list;            (* the units it uses (a unit: its interface's), in order *)
+  info : Semant.info;
+  mutable lowered : Lower.lowered option;
+}
+
+(* The units of one compilation, each read once (appendix B §1.2-1.3). *)
+type units = {
+  include_ : string list;
+  tables : Semant.info;          (* the side tables all modules share *)
+  loaded : (string, unit_state) Hashtbl.t;
+  mutable order : unit_state list;   (* reversed: each after the units it uses *)
+  mutable stack : Ast.name list;     (* reversed: the units whose interfaces are being read *)
+}
+
+let rec loader us where : Semant.loader = fun n -> load us n where
+
+and load us (n : Ast.name) where : Semant.unit_sym =
+  let stack = List.rev us.stack in
+  if List.exists (fun (u : Ast.name) -> u.id = n.id) stack then begin
+    let rec drop = function (u : Ast.name) :: r when u.id <> n.id -> drop r | l -> l in
+    let cycle = drop stack in
+    let names = List.map (fun (u : Ast.name) -> u.text) cycle @ [ (List.hd cycle).text ] in
+    raise (error n.npos ("circular unit reference: " ^ String.concat " -> " names))
+  end;
+  match Hashtbl.find_opt us.loaded n.id with
+  | Some u -> u.sym
+  | None ->
+      let fname = n.id ^ ".pas" in
+      let path =
+        match List.find_opt (fun d -> is_file (join d fname)) (where :: us.include_) with
+        | Some d -> join d fname
+        | None -> raise (error n.npos (Printf.sprintf "unit '%s' not found" n.text))
+      in
+      let ast = at path (fun () -> Parser.parse_comp_unit (read_file path)) in
+      match ast with
+      | Ast.Program _ -> raise (error n.npos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
+      | Ast.Unit u ->
+          if u.uname.id <> n.id then
+            raise (error n.npos (Printf.sprintf "%s declares unit '%s', not '%s'" fname u.uname.text n.text));
+          (interface us u path).sym
+
+and interface us (ast : Ast.unit_) path : unit_state =
+  us.stack <- ast.uname :: us.stack;
+  let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
+  let sym =
+    Fun.protect ~finally:(fun () -> us.stack <- List.tl us.stack)
+      (fun () -> at path (fun () -> Semant.unit_interface ch ast))
+  in
+  let u = { ast; upath = path; checker = ch; sym } in
+  Hashtbl.replace us.loaded ast.uname.id u;
+  us.order <- u :: us.order;
+  u
+
+let uses_of us (names : Ast.name list) =
+  List.filter_map
+    (fun (n : Ast.name) -> Option.map (fun u -> u.sym.Semant.uname) (Hashtbl.find_opt us.loaded n.id))
+    names
+
+let implementation us (u : unit_state) : part =
+  let info = at u.upath (fun () -> Semant.unit_implementation u.checker u.ast) in
+  { name = u.ast.uname.text; path = u.upath; is_unit = true; uses = uses_of us u.ast.iuses; info; lowered = None }
+
+(* Check and lower a source file: a program with every unit it uses, directly
+   or not, or a unit. The first part is the file's own; the units follow,
+   each after the units it uses. *)
+let front_file ?(search = []) (path : string) : part list =
+  let path = norm_path path in
+  let us =
+    { include_ = List.map norm_path search; tables = Semant.new_info (); loaded = Hashtbl.create 8; order = [];
+      stack = [] }
+  in
+  let ast = at path (fun () -> Parser.parse_comp_unit (read_file path)) in
+  let parts =
+    match ast with
+    | Ast.Unit u ->
+        let root = implementation us (interface us u path) in
+        let rest = List.filter (fun x -> x.ast != u) (List.rev us.order) in
+        root :: List.map (implementation us) rest
+    | Ast.Program p ->
+        let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
+        let info = at path (fun () -> Semant.program_with ch p) in
+        let root = { name = p.pname; path; is_unit = false; uses = uses_of us p.uses; info; lowered = None } in
+        root :: List.map (implementation us) (List.rev us.order)
+  in
+  List.iter (fun p -> p.lowered <- Some (Lower.lower_ex p.info)) parts;
+  parts
+
+let format_located path ds =
+  String.concat "\n" (List.map (fun (p, m) -> Printf.sprintf "%s:%s: %s" path (show_pos p) m) ds)
+
+(* Every module of a program, the program's first and then each unit after
+   the units it uses (Python's order), or the diagnostics as Python prints
+   them: "path:line:col: message", the path being the file they are in. *)
+let compile_program_ex ~(search : string list) (path : string) : (part list, string) result =
+  match front_file ~search path with
+  | parts -> Ok parts
+  | exception Located (p, ds) -> Error (format_located p ds)
+  | exception Compile_error ds -> Error (format_located (norm_path path) ds)
+  | exception Sys_error m -> Error m
+  | exception (Stack_overflow | Out_of_memory as e) -> raise e
+  | exception e -> Error (internal e)
+
+let lowered p = match p.lowered with Some l -> l | None -> assert false
+
+let compile_program ~(search : string list) (path : string) : ((string * Q.module_) list, string) result =
+  Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
+
+(* The labels a module makes .globl (a unit's interface and U$init), in
+   Python's order; empty for the program. *)
+let exports (p : part) = (lowered p).exports
+
+(* One module from several, for the interpreter (Python's driver.merge).
+   Labels are already distinct; frame slots are numbered per module, so each
+   module's are moved past the previous ones'. The input modules are changed. *)
+let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
+  let base = ref 0 in
+  let funcs = ref [] and data = ref [] in
+  List.iter
+    (fun (m : Q.module_) ->
+      let top = ref 0 in
+      List.iter
+        (fun (f : Q.function_) ->
+          top := List.fold_left max !top (Sable_ir.Odict.keys f.slots);
+          let f =
+            if !base = 0 then f
+            else begin
+              let b = !base in
+              let slots = Sable_ir.Odict.create () in
+              Sable_ir.Odict.iter (fun s v -> Sable_ir.Odict.replace slots (s + b) v) f.slots;
+              List.iter
+                (fun (blk : Q.block) ->
+                  List.iter
+                    (function Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + b) | _ -> ())
+                    blk.body)
+                (Q.blocks f);
+              { f with slots }
+            end
+          in
+          funcs := f :: !funcs)
+        m.functions;
+      data := List.rev_append m.data !data;
+      base := !base + !top)
+    modules;
+  { Q.functions = List.rev !funcs; data = List.rev !data; main }

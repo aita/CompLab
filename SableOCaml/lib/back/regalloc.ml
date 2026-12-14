@@ -6,39 +6,76 @@
    smallest node, and SelectSpill the least (priority, node) from a heap of
    lower bounds.  Here the worklists are [Set.Make (Int)]s and the spill
    heap is a [Set] of (priority, node): popping a heap gives the least entry
-   whatever the heap's shape, so the same node is chosen.  Priorities are
-   floats computed as in Python; [inf] (Python's 1 << 60) is exact in a
-   float. *)
+   whatever the heap's shape, so the same node is chosen.  A priority is the
+   pair (made by an earlier spill, cost / degree), compared
+   lexicographically, with floats computed as in Python. *)
 
 open Sable_ir
 open Assem
 module IS = Set.Make (Int)
 
 module PQ = Set.Make (struct
-  type t = float * int
+  type t = (bool * float) * int
   let compare = compare
 end)
 
 let inf = 1 lsl 60
-let finf = Float.of_int inf
 
-(** How many backward jumps span each instruction. *)
+(** The loop nesting depth of every instruction, from the natural loops of
+    the instruction graph: a jump from [k] back to an earlier label [h] is a
+    loop only if [h] dominates [k]; its body is every instruction that reaches
+    [k] without passing [h], plus [h]. *)
 let loop_depth (code : instr array) : int array =
-  let where = Hashtbl.create 64 in
-  Array.iteri (fun k i -> match i with Label { label; _ } -> Hashtbl.replace where label k | _ -> ()) code;
-  let depth = Array.make (Array.length code) 0 in
+  let succ = Liveness.successors code in
+  let n = Array.length code in
+  let pred = Array.make n [] in
+  Array.iteri (fun k ss -> List.iter (fun m -> pred.(m) <- k :: pred.(m)) ss) succ;
+  let pred = Array.map List.rev pred in
+  let reachable_without h =
+    let seen = Hashtbl.create 64 in
+    let todo = ref (if n > 0 && h <> 0 then [ 0 ] else []) in
+    while !todo <> [] do
+      let x = List.hd !todo in
+      todo := List.tl !todo;
+      if not (Hashtbl.mem seen x || x = h) then begin
+        Hashtbl.replace seen x ();
+        todo := List.rev_append succ.(x) !todo
+      end
+    done;
+    seen
+  in
+  let depth = Array.make n 0 in
+  let avoid = Hashtbl.create 16 in
   Array.iteri
-    (fun k i ->
-      match i with
-      | Oper { jumps = Some (_ :: _ as js); _ } ->
+    (fun k ss ->
+      match code.(k) with
+      | Oper _ ->
         List.iter
-          (fun j ->
-            match Hashtbl.find_opt where j with
-            | Some h when h <= k -> for n = h to k do depth.(n) <- depth.(n) + 1 done
-            | _ -> ())
-          js
+          (fun h ->
+            if h <= k && (match code.(h) with Label _ -> true | _ -> false) then begin
+              let av =
+                match Hashtbl.find_opt avoid h with
+                | Some a -> a
+                | None -> let a = reachable_without h in Hashtbl.replace avoid h a; a
+              in
+              if not (Hashtbl.mem av k) then begin
+                let body = Hashtbl.create 64 in
+                Hashtbl.replace body h ();
+                let todo = ref [ k ] in
+                while !todo <> [] do
+                  let x = List.hd !todo in
+                  todo := List.tl !todo;
+                  if not (Hashtbl.mem body x) then begin
+                    Hashtbl.replace body x ();
+                    todo := List.rev_append pred.(x) !todo
+                  end
+                done;
+                Hashtbl.iter (fun x () -> depth.(x) <- depth.(x) + 1) body
+              end
+            end)
+          ss
       | _ -> ())
-    code;
+    succ;
   depth
 
 type irc = {
@@ -123,7 +160,7 @@ let build g (live_out : IS.t array) =
       List.iter
         (fun n ->
           node g n;
-          if n >= 32 then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. (10.0 ** Float.of_int depth.(k))))
+          if n >= 32 then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. (10.0 ** Float.of_int (min depth.(k) 300))))
         (defs i @ uses i))
     g.code;
   let moves = ref [] and nmoves = ref 0 in
@@ -153,8 +190,9 @@ let adjacent g n = IS.diff (IS.diff (adj_list g n) g.on_stack) g.coalesced
 let node_moves g n = IS.inter (move_list g n) (IS.union g.active_moves g.worklist_moves)
 let move_related g n = not (IS.is_empty (node_moves g n))
 
-let priority g n =
-  if Hashtbl.mem g.no_spill n then finf else Hashtbl.find g.cost n /. Float.of_int (max (degree g n) 1)
+(* Spill the cheapest per edge removed; a temp made by an earlier spill only
+   last (compared first). *)
+let priority g n = (Hashtbl.mem g.no_spill n, Hashtbl.find g.cost n /. Float.of_int (max (degree g n) 1))
 
 let to_spill_wl g n =
   g.spill_wl <- IS.add n g.spill_wl;
