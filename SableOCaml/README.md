@@ -50,7 +50,11 @@ dune test
 
 `sablec` takes Python's options: `-o`, `-O`/`-O0`, `--regalloc irc|naive`,
 `--target riscv64|aarch64|x86_64`, `--k N`, `--dump`, `--stats`, `--interp`, `--exe`, `--run`, `-c`, `-I`,
-`--dynamic`, `--dynamic-linker`, `-rpath`, `--toolchain gnu`, `--emit-quad`.
+`--dynamic`, `--dynamic-linker`, `-rpath`, `--toolchain gnu`, `--emit-quad`. The command
+lines of `sablec` and `sableas` are parsed as Python's argparse parses them
+(`lib/asm/pyargparse.ml`): option prefixes, `-ofoo`, `--opt=value`, `--`, and
+the same error messages and exit codes. `--viz`, `--cert`, `--verify` and
+`--serve` are Python's only.
 
 ## Tests
 
@@ -73,7 +77,12 @@ dune test
   executables and shared libraries byte for byte, and for AArch64 and x86-64
   the assembly, every dump and the GNU-linked executables; `test_interop` runs
   Python-built libraries under SableOCaml-built executables and the other way
-  round.
+  round. `test/identity/driver.sh` (run at the end of `compare.sh`) compares
+  standard output, standard error, exit codes and every file written for a
+  unit as the source, `-c`, `--emit-quad`, `--interp` (faults, fuel, deep
+  recursion), `--toolchain gnu`, RISC-V dumps, `--run` on the three targets,
+  about 90 bad or unusual command lines and files, and malformed assembly for
+  `sableas`.
 
 The book is in [`doc/`](doc/index.md), a chapter per part, in Japanese;
 the targets are [chapter 4](doc/04-targets.md).

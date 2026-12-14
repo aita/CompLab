@@ -119,6 +119,15 @@ Python のタプルの比較と同じ順です。
 メモリの末尾）を同じにし、ランタイム呼び出し（`__rt_write_int` など）は `runtime.py` と同じ動作を
 OCaml で書いています。
 
+ただし Pascal の呼び出しは OCaml の呼び出しにしません。フレーム（一時変数の表、ブロックの残りの命令、
+戻り値の行き先）をリストに積んで 1 つのループで回すので、再帰の深さを決めるのは OCaml の
+スタックではなく、Python と同じ 8 MiB のゲストのスタックです（`F(100000)` のような深い再帰も
+動きます）。それを越えたとき（`stack overflow`）と不正な番地は `result.fault` に理由が入り、
+`code` は SIGSEGV（-11）です。燃料が尽きると `Out_of_fuel_after (出力, 命令数)` を投げます。
+`sablec --interp` はどちらも Python と同じに扱います：出力の後に `sable: --interp: <理由>` で終了コード 245、
+`sable: --interp: stopped after 50000000 steps` で 124。`Read` で整数を読むとき入力が尽きていれば
+`Runtime error 106` です（Python の `runtime.py` も同じに直しました）。
+
 ## 2.3 公開する API
 
 ```ocaml
