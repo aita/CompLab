@@ -1,7 +1,8 @@
 """What the program properties compare: the interpreter after each stage.
 
 ``each_pass`` is the sequence of tests/test_examples.py's
-``test_each_pass_keeps_meaning``: lowered, tail recursion and inlining, SSA,
+``test_each_pass_keeps_meaning``: lowered, in-place updates, tail recursion
+and inlining, SSA,
 every scalar and loop pass in the order ``optimize`` runs them, and out of
 SSA, with ``check_ssa`` after every pass in SSA form.
 """
@@ -15,6 +16,7 @@ from hypothesis import reject
 from sable import quad as Q
 from sable.cfg import tidy
 from sable.opt.inline import inline_module
+from sable.opt.inplace import inplace_module
 from sable.opt.promote import Promotion
 from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, optimize, sccp
 from sable.quadinterp import OutOfFuel, run
@@ -32,6 +34,8 @@ FUEL = 300_000
 def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
     """Call ``same(stage)`` after lowering and after every stage of the middle end."""
     same("lowered")
+    inplace_module(m)
+    same("inplace")
     for f in m.functions:
         tidy(f)
     inline_module(m)
@@ -59,6 +63,7 @@ def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
 
 def optimise(m: Q.Module) -> None:
     """What ``compile_module`` does at -O before instruction selection."""
+    inplace_module(m)
     for f in m.functions:
         tidy(f)
     inline_module(m)

@@ -9,6 +9,7 @@
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
+| 文字列と集合のその場の更新 | [21-backopt §9](../../Sable/doc/21-backopt.md) | `inplace.ml` |
 | 末尾再帰とインライン展開 | [21-backopt §5](../../Sable/doc/21-backopt.md) | `inline.ml` |
 | ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
@@ -108,6 +109,11 @@ Python のタプルの比較と同じ順です。
 
 `-O` の後段の工夫（[21 章](../../Sable/doc/21-backopt.md)）も同じ形で写しました。
 
+- 文字列と集合のその場の更新（`inplace.ml`）は、展開より前にモジュールに 1 度だけ呼びます。
+  Python と同じく、ブロックの命令を前から見て、文の形の書き換え（文字の連結、演算の行き先、構成子、
+  要素の出し入れ）を先に、1 つの呼び出しの書き換え（`set_range` の 1 要素、`set_in`、`memzero`）を後に
+  試し、1 つ書き換えるたびに同じブロックを最初から見直します。ブロックの体は書き換えの間だけ配列にし、
+  新しい temp は書き換えを決めた後に Python と同じ順で作ります（失敗した試みは番号を使いません）。
 - 末尾再帰とインライン展開（`inline.ml`）は、`back.ml` が全ての手続きを `Cfg.tidy` した後、昇格の
   `analyse` より先にモジュールに 1 度だけ呼びます。新しいブロックと temp の番号は出力に出るので、
   Python と同じ順（呼び出しの後半のブロック、次に `G` のブロックを `G` の順に。temp は命令の順、
