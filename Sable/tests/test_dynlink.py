@@ -416,3 +416,15 @@ def test_cli(tmp_path: Path) -> None:
                           "libans.so", "libsablert.so", "-o", "m"], cwd=tmp_path, check=True,
                    env={"PYTHONPATH": str(ROOT)})
     assert run(tmp_path / "m") == (b"42\n46\n", b"", 0)
+
+
+def test_unit_named_sablert_is_refused(tmp_path: Path) -> None:
+    """lib<unit>.so of a unit named Sablert would be the run-time library."""
+    import sys
+    (tmp_path / "sablert.pas").write_text("unit Sablert; interface const Y = 1; implementation end.")
+    (tmp_path / "p.pas").write_text("program P; uses Sablert; begin WriteLn(Sablert.Y) end.")
+    p = subprocess.run([sys.executable, "-m", "sable", "p.pas", "--dynamic", "--exe", "p"], capture_output=True,
+                       text=True, cwd=tmp_path, env={"PYTHONPATH": str(ROOT)}, timeout=120)
+    assert p.returncode == 4
+    assert p.stderr == "sable: unit Sablert would be libsablert.so, the run-time library: rename the unit\n"
+    assert not (tmp_path / "libsablert.so").exists()
