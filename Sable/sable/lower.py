@@ -1,0 +1,917 @@
+"""Lowering: the checked AST to Quad IR, one Function per routine.
+
+This is Appel's chapter 7 without the trees: a condition is never turned
+into a value unless a value is wanted; ``cond(e, t, f)`` emits branches
+to the two blocks it is given, and ``and``/``or``/``not`` only rearrange
+those targets, which is short-circuit evaluation.
+
+Where a variable lives was decided by the escape analysis:
+
+  * in a temp (``Reg``)            — scalars used only by their own routine;
+  * in a frame slot (``Frame``)    — everything else declared in a routine;
+  * in static data (``Global``)    — everything else declared in the main
+                                     program, and typed constants;
+  * behind a pointer (``Ref``)     — var parameters, const aggregates and the
+                                     hidden result of a string function.
+
+A routine nested at level ≥ 2 receives the frame pointer of its parent as
+the static link, and finds the frame of any enclosing routine by following
+links saved in each frame's link slot.
+"""
+
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+from typing import Literal
+
+from . import ast as A
+from . import quad as Q
+from . import types as T
+from .quad import Imm, Op, Operand, Temp
+from .semant import BuiltinSym, ConstSym, Info, RoutineSym, VarSym, WithField, ordinal_value
+from .source import Pos, error
+from .types import PType
+
+
+@dataclass(frozen=True, slots=True)
+class Reg:
+    temp: Temp
+
+
+@dataclass(frozen=True, slots=True)
+class Frame:
+    slot: int
+    level: int
+
+
+@dataclass(frozen=True, slots=True)
+class Global:
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class Ref:
+    ptr: Reg | Frame
+
+
+type Loc = Reg | Frame | Global | Ref
+
+REL = {"=": Op.EQ, "<>": Op.NE, "<": Op.LT, "<=": Op.LE, ">": Op.GT, ">=": Op.GE}
+ARITH = {"+": Op.ADD, "-": Op.SUB, "*": Op.MUL, "and": Op.AND, "or": Op.OR,
+         "xor": Op.XOR, "shl": Op.SHL, "shr": Op.SHR}
+
+
+@dataclass(slots=True)
+class ModuleState:
+    info: Info
+    data: list[Q.Data] = field(default_factory=list)
+    strings: dict[str, str] = field(default_factory=dict)
+    slots: dict[int, Q.Slot] = field(default_factory=dict)
+    slot_owner: dict[int, RoutineSym] = field(default_factory=dict)
+    var_slot: dict[VarSym, int] = field(default_factory=dict)
+    link_slot: dict[RoutineSym, int] = field(default_factory=dict)
+    next_slot: int = 1
+
+    def new_slot(self, owner: RoutineSym, size: int, align: int, name: str = "") -> int:
+        s = self.next_slot
+        self.next_slot += 1
+        self.slots[s] = Q.Slot(size, align, name)
+        self.slot_owner[s] = owner
+        return s
+
+    def string(self, s: str) -> str:
+        if s not in self.strings:
+            label = f"S.{len(self.strings)}"
+            self.strings[s] = label
+            raw = s.encode("latin-1")
+            self.data.append(Q.Data(label, len(raw) + 1, 1, bytes([len(raw)]) + raw, readonly=True))
+        return self.strings[s]
+
+
+def global_label(v: VarSym) -> str:
+    return ("C." if v.kind == "typedconst" else "G.") + v.name
+
+
+def encode_init(init: A.Init, t: PType, info: Info) -> bytes:
+    if isinstance(init, A.InitList):
+        assert isinstance(t, T.ArrayT)
+        return b"".join(encode_init(x, t.elem, info) for x in init.items)
+    v = info.consts[init]
+    if isinstance(t, T.StringT):
+        s = v if isinstance(v, str) else chr(v)
+        raw = s.encode("latin-1")[:t.maxlen]
+        return (bytes([len(raw)]) + raw).ljust(t.maxlen + 1, b"\0")
+    n = ordinal_value(v)
+    if T.size_of(t) == 1:
+        return bytes([n & 255])
+    return struct.pack("<q", n)
+
+
+def lower(info: Info) -> Q.Module:
+    ms = ModuleState(info)
+    # Every escaping variable gets its storage before any routine is lowered,
+    # because nested routines must know the slots of their parents.
+    for r in info.routines:
+        for v in [*r.locals, *r.params, *([r.result_var] if r.result_var else [])]:
+            if v.kind == "param" and v.is_ref:
+                if v.escapes:
+                    ms.var_slot[v] = ms.new_slot(r, 8, 8, v.name)
+            elif r.level == 0:
+                if v.escapes:
+                    ms.data.append(Q.Data(global_label(v), T.size_of(v.type), max(T.align_of(v.type), 8), None))
+            elif v.escapes or (v.kind == "result" and r.returns_string):
+                if v.kind == "result" and r.returns_string:
+                    ms.var_slot[v] = ms.new_slot(r, 8, 8, "result")
+                else:
+                    ms.var_slot[v] = ms.new_slot(r, T.size_of(v.type), T.align_of(v.type), v.name)
+        if r.has_link and r.nested:
+            ms.link_slot[r] = ms.new_slot(r, 8, 8, "link")
+    for v in info.globals:
+        assert v.init is not None
+        ms.data.append(Q.Data(global_label(v), T.size_of(v.type), max(T.align_of(v.type), 8),
+                              encode_init(v.init, v.type, info)))
+    funcs = [FnLower(ms, r).run() for r in info.routines]
+    return Q.Module(funcs, ms.data, "sable_main")
+
+
+class FnLower:
+    def __init__(self, ms: ModuleState, r: RoutineSym) -> None:
+        self.ms = ms
+        self.info = ms.info
+        self.r = r
+        self.f = Q.Function(r.label, [], None, 0, {}, {}, 32, 0)
+        self.cur = self.f.new_block()
+        self.f.entry = self.cur.id
+        self.loc: dict[VarSym, Loc] = {}
+        self.loops: list[tuple[int, int]] = []        # (break target, continue target)
+        self.exit = self.f.new_block()
+        self.withs: dict[tuple[A.With, int], Temp] = {}
+        self.result_ptr: Temp | None = None
+
+    # ------------------------------------------------------------ emission
+
+    def emit(self, q: Q.Quad) -> None:
+        self.cur.body.append(q)
+
+    def tmp(self) -> Temp:
+        return self.f.new_temp()
+
+    def end(self, t: Q.Term) -> None:
+        """Terminate the current block; code after it goes into a fresh, unreachable one."""
+        self.cur.term = t
+        self.cur = self.f.new_block()
+
+    def start(self, b: Q.Block) -> None:
+        self.cur = b
+
+    def jump_to(self, b: Q.Block) -> None:
+        self.cur.term = Q.Jump(b.id)
+        self.cur = b
+
+    def bin(self, op: Op, a: Operand, b: Operand) -> Temp:
+        d = self.tmp()
+        self.emit(Q.Bin(d, op, a, b))
+        return d
+
+    def as_temp(self, o: Operand) -> Temp:
+        if isinstance(o, int):
+            return o
+        d = self.tmp()
+        self.emit(Q.Copy(d, o))
+        return d
+
+    def call(self, fn: str, args: list[Operand], result: bool = True, link: Operand | None = None) -> Temp | None:
+        d = self.tmp() if result else None
+        self.emit(Q.Call(d, fn, args, link))
+        self.f.has_calls = True
+        return d
+
+    def rt(self, fn: str, *args: Operand) -> Temp:
+        d = self.call("__rt_" + fn, list(args))
+        assert d is not None
+        return d
+
+    def rt_proc(self, fn: str, *args: Operand) -> None:
+        self.call("__rt_" + fn, list(args), result=False)
+
+    def slot_addr(self, slot: int, base: Temp | None = None) -> Temp:
+        d = self.tmp()
+        self.emit(Q.FrameAddr(d, slot, base))
+        return d
+
+    def temp_slot(self, size: int, align: int = 8, name: str = "tmp") -> Temp:
+        s = self.ms.new_slot(self.r, size, align, name)
+        self.f.slots[s] = self.ms.slots[s]
+        return self.slot_addr(s)
+
+    # -------------------------------------------------------------- routine
+
+    def run(self) -> Q.Function:
+        r, f = self.r, self.f
+        for s, owner in self.ms.slot_owner.items():
+            if owner is r:
+                f.slots[s] = self.ms.slots[s]
+        if r.has_link:
+            f.link = self.tmp()
+            if r in self.ms.link_slot:
+                self.emit(Q.Store(self.slot_addr(self.ms.link_slot[r]), 0, f.link, 8))
+        if r.returns_string:
+            self.result_ptr = self.tmp()
+            f.params.append(self.result_ptr)
+        for p in r.params:
+            pt = self.tmp()
+            f.params.append(pt)
+            if p.is_ref:
+                if p in self.ms.var_slot:
+                    s = self.ms.var_slot[p]
+                    self.emit(Q.Store(self.slot_addr(s), 0, pt, 8))
+                    self.loc[p] = Ref(Frame(s, r.level))
+                else:
+                    self.loc[p] = Ref(Reg(pt))
+            elif p in self.ms.var_slot:
+                s = self.ms.var_slot[p]
+                self.loc[p] = Frame(s, r.level)
+                dst = self.slot_addr(s)
+                if T.is_scalar(p.type):
+                    self.emit(Q.Store(dst, 0, pt, width(p.type)))
+                elif isinstance(p.type, T.StringT):
+                    self.rt_proc("str_assign", dst, Imm(p.type.maxlen), pt)
+                else:
+                    self.rt_proc("memcpy", dst, pt, Imm(T.size_of(p.type)))
+            else:
+                self.loc[p] = Reg(pt)
+        locals_ = list(r.locals)
+        if r.result_var is not None:
+            locals_.append(r.result_var)
+        for v in locals_:
+            if v.kind == "result" and r.returns_string:
+                s = self.ms.var_slot[v]
+                assert self.result_ptr is not None
+                self.emit(Q.Store(self.slot_addr(s), 0, self.result_ptr, 8))
+                self.loc[v] = Ref(Frame(s, r.level))
+                # The caller's buffer starts as the empty string.
+                self.emit(Q.Store(self.result_ptr, 0, Imm(0), 1))
+            elif r.level == 0 and v.escapes:
+                self.loc[v] = Global(global_label(v))
+            elif v in self.ms.var_slot:
+                s = self.ms.var_slot[v]
+                self.loc[v] = Frame(s, r.level)
+                a = self.slot_addr(s)
+                if T.size_of(v.type) <= 8 and T.is_scalar(v.type):
+                    self.emit(Q.Store(a, 0, Imm(0), width(v.type)))
+                else:
+                    self.rt_proc("memzero", a, Imm(T.size_of(v.type)))
+            else:
+                t = self.tmp()
+                self.loc[v] = Reg(t)
+                self.emit(Q.Copy(t, Imm(0)))          # locals start as zero (a Sable rule)
+        for g in self.info.globals:
+            self.loc[g] = Global(global_label(g))
+        assert r.body is not None
+        self.compound(r.body)
+        self.jump_to(self.exit)
+        if r.result_var is not None and not r.returns_string:
+            self.exit.term = Q.Ret(self.read_var(r.result_var))
+        else:
+            self.exit.term = Q.Ret(None)
+        return f
+
+    # ----------------------------------------------------------- variables
+
+    def var_loc(self, v: VarSym) -> Loc:
+        if v in self.loc:
+            return self.loc[v]
+        if v.kind == "typedconst" or (v.owner is not None and v.owner.level == 0):
+            return Global(global_label(v))
+        if v in self.ms.var_slot:
+            s = self.ms.var_slot[v]
+            assert v.owner is not None
+            if v.is_ref or (v.kind == "result" and v.owner.returns_string):
+                return Ref(Frame(s, v.owner.level))
+            return Frame(s, v.owner.level)
+        raise AssertionError(f"no location for {v.name}")
+
+    def frame_of(self, level: int) -> Temp | None:
+        """The frame pointer of the enclosing routine at ``level`` (None: our own)."""
+        if level == self.r.level:
+            return None
+        assert self.f.link is not None
+        fp = self.f.link
+        r = self.r.parent
+        assert r is not None
+        while r.level > level:
+            d = self.tmp()
+            self.emit(Q.Load(d, self.slot_addr(self.ms.link_slot[r], fp), 0, 8))
+            fp = d
+            r = r.parent
+            assert r is not None
+        return fp
+
+    def loc_addr(self, loc: Frame | Global) -> Temp:
+        if isinstance(loc, Global):
+            d = self.tmp()
+            self.emit(Q.Addr(d, loc.label))
+            return d
+        return self.slot_addr(loc.slot, self.frame_of(loc.level))
+
+    def ref_ptr(self, loc: Ref) -> Temp:
+        if isinstance(loc.ptr, Reg):
+            return loc.ptr.temp
+        d = self.tmp()
+        self.emit(Q.Load(d, self.loc_addr(loc.ptr), 0, 8))
+        return d
+
+    def var_place(self, v: VarSym) -> tuple[Temp, int]:
+        loc = self.var_loc(v)
+        if isinstance(loc, Ref):
+            return (self.ref_ptr(loc), 0)
+        if isinstance(loc, Reg):
+            raise AssertionError(f"{v.name} lives in a register and has no address")
+        return (self.loc_addr(loc), 0)
+
+    def read_var(self, v: VarSym) -> Operand:
+        loc = self.var_loc(v)
+        if isinstance(loc, Reg):
+            return loc.temp
+        b, o = self.var_place(v)
+        if not T.is_scalar(v.type):
+            return b
+        d = self.tmp()
+        self.emit(Q.Load(d, b, o, width(v.type)))
+        return d
+
+    # ------------------------------------------------------------- places
+
+    def ty(self, e: A.Expr) -> PType:
+        return self.info.types[e]
+
+    def place(self, e: A.Expr) -> tuple[Temp, int]:
+        """A memory-resident designator: its address as base + constant offset."""
+        match e:
+            case A.Name():
+                sym = self.info.refs[e]
+                if isinstance(sym, WithField):
+                    return (self.withs[(sym.with_stmt, sym.index)], sym.offset)
+                assert isinstance(sym, VarSym)
+                return self.var_place(sym)
+            case A.Field(base=b, name=n):
+                bt = self.ty(b)
+                assert isinstance(bt, T.RecordT)
+                base, off = self.place(b)
+                return (base, off + bt.fields[n][0])
+            case A.Index(base=b, index=ix, rcheck=rc):
+                bt = self.ty(b)
+                base, off = self.place(b)
+                if isinstance(bt, T.StringT):
+                    lo, hi, es = 0, bt.maxlen, 1
+                else:
+                    assert isinstance(bt, T.ArrayT)
+                    (lo, hi), es = T.bounds(bt.index), T.size_of(bt.elem)
+                v = self.info.consts.get(ix)
+                if v is not None:
+                    return (base, off + (ordinal_value(v) - lo) * es)
+                i = self.value(ix)
+                if rc:
+                    k = self.bin(Op.SUB, i, Imm(lo)) if lo else i
+                    self.emit(Q.Check(201, Op.LEU, k, Imm(hi - lo)))
+                    lo_off = 0
+                else:
+                    k, lo_off = i, lo * es
+                scaled = self.scale(k, es)
+                return (self.bin(Op.ADD, base, scaled), off - lo_off)
+            case A.Deref(base=b, rcheck=rc):
+                p = self.as_temp(self.value(b))
+                if rc:
+                    self.emit(Q.Check(204, Op.NE, p, Imm(0)))
+                return (p, 0)
+        # An aggregate value that is not a variable (a string function's result, a literal).
+        return (self.as_temp(self.value(e)), 0)
+
+    def scale(self, k: Operand, es: int) -> Operand:
+        if es == 1:
+            return k
+        if es & (es - 1) == 0:
+            return self.bin(Op.SHL, k, Imm(es.bit_length() - 1))
+        return self.bin(Op.MUL, k, Imm(es))
+
+    def address(self, e: A.Expr) -> Temp:
+        b, o = self.place(e)
+        return b if o == 0 else self.bin(Op.ADD, b, Imm(o))
+
+    def is_reg(self, e: A.Expr) -> Temp | None:
+        if isinstance(e, A.Name):
+            sym = self.info.refs.get(e)
+            if isinstance(sym, VarSym):
+                loc = self.var_loc(sym)
+                if isinstance(loc, Reg):
+                    return loc.temp
+        return None
+
+    def store(self, target: A.Expr, v: Operand, t: PType) -> None:
+        """Assign a scalar value to a designator."""
+        r = self.is_reg(target)
+        if r is not None:
+            self.emit(Q.Copy(r, v))
+            return
+        b, o = self.place(target)
+        self.emit(Q.Store(b, o, v, width(t)))
+
+    def range_check(self, v: Operand, t: PType) -> None:
+        if isinstance(t, T.SubrangeT) or isinstance(t, T.EnumT):
+            lo, hi = T.bounds(t)
+            k = self.bin(Op.SUB, v, Imm(lo)) if lo else v
+            self.emit(Q.Check(201, Op.LEU, k, Imm(hi - lo)))
+
+    # ------------------------------------------------------------ statements
+
+    def compound(self, c: A.Compound) -> None:
+        for s in c.stmts:
+            self.stmt(s)
+
+    def stmt(self, s: A.Stmt) -> None:
+        match s:
+            case A.Assign(target=tgt, value=val, rcheck=rc):
+                self.assign(tgt, val, rc)
+            case A.CallStmt(call=c):
+                self.value(c, want_result=False)
+            case A.Compound():
+                self.compound(s)
+            case A.If(cond=c, then=th, else_=el):
+                bt, join = self.f.new_block(), self.f.new_block()
+                bf = self.f.new_block() if el is not None else join
+                self.cond(c, bt.id, bf.id)
+                self.start(bt)
+                self.stmt(th)
+                self.jump_to(join) if el is None else self.end_to(join)
+                if el is not None:
+                    self.start(bf)
+                    self.stmt(el)
+                    self.jump_to(join)
+            case A.While(cond=c, body=b):
+                test, body, done = self.f.new_block(), self.f.new_block(), self.f.new_block()
+                self.jump_to(test)
+                self.cond(c, body.id, done.id)
+                self.start(body)
+                self.loops.append((done.id, test.id))
+                self.stmt(b)
+                self.loops.pop()
+                self.jump_to(test)
+                self.start(done)
+            case A.Repeat(body=b, cond=c):
+                body, test, done = self.f.new_block(), self.f.new_block(), self.f.new_block()
+                self.jump_to(body)
+                self.loops.append((done.id, test.id))
+                for x in b:
+                    self.stmt(x)
+                self.loops.pop()
+                self.jump_to(test)
+                self.cond(c, done.id, body.id)
+                self.start(done)
+            case A.For():
+                self.for_(s)
+            case A.Case():
+                self.case(s)
+            case A.With(records=recs, body=b):
+                for k, rec in enumerate(recs):
+                    self.withs[(s, k)] = self.address(rec)
+                self.stmt(b)
+            case A.Empty():
+                pass
+
+    def end_to(self, b: Q.Block) -> None:
+        self.cur.term = Q.Jump(b.id)
+        self.cur = self.f.new_block()
+
+    def assign(self, tgt: A.Expr, val: A.Expr, rc: bool) -> None:
+        tt = self.ty(tgt)
+        if isinstance(tt, T.StringT):
+            src = self.string_addr(val)
+            self.rt_proc("str_assign", self.address(tgt), Imm(tt.maxlen), src)
+        elif T.is_scalar(tt):
+            v = self.value(val)
+            if rc:
+                self.range_check(v, tt)
+            self.store(tgt, v, tt)
+        else:
+            src = self.as_temp(self.value(val))
+            self.rt_proc("memcpy", self.address(tgt), src, Imm(T.size_of(tt)))
+
+    def for_(self, s: A.For) -> None:
+        v = self.info.for_vars[s]
+        lo = self.value(s.lo)
+        hi = self.value(s.hi)
+        if isinstance(hi, int):
+            hi = self.copy_of(hi)          # the bound is evaluated once
+        var = s.var
+        self.store(var, lo, v.type)
+        body, step, incr, done = (self.f.new_block() for _ in range(4))
+        i = self.value(var)
+        self.cur.term = Q.Branch(Op.LT if s.down else Op.GT, i, hi, done.id, body.id)
+        self.start(body)
+        self.loops.append((done.id, step.id))
+        self.stmt(s.body)
+        self.loops.pop()
+        self.jump_to(step)
+        i = self.value(var)
+        self.cur.term = Q.Branch(Op.EQ, i, hi, done.id, incr.id)
+        self.start(incr)
+        self.store(var, self.bin(Op.SUB if s.down else Op.ADD, i, Imm(1)), v.type)
+        self.cur.term = Q.Jump(body.id)
+        self.start(done)
+
+    def copy_of(self, t: Temp) -> Temp:
+        d = self.tmp()
+        self.emit(Q.Copy(d, t))
+        return d
+
+    def case(self, s: A.Case) -> None:
+        sel = self.as_temp(self.value(s.expr))
+        done = self.f.new_block()
+        for arm in s.arms:
+            body, nxt = self.f.new_block(), self.f.new_block()
+            for k, (lo, hi) in enumerate(arm.labels):
+                last = k == len(arm.labels) - 1
+                miss = nxt if last else self.f.new_block()
+                a = ordinal_value(self.info.consts[lo])
+                if hi is None:
+                    self.cur.term = Q.Branch(Op.EQ, sel, Imm(a), body.id, miss.id)
+                else:
+                    b = ordinal_value(self.info.consts[hi])
+                    t = self.bin(Op.SUB, sel, Imm(a)) if a else sel
+                    self.cur.term = Q.Branch(Op.LEU, t, Imm(b - a), body.id, miss.id)
+                self.start(miss)
+            self.start(body)
+            self.stmt(arm.body)
+            self.cur.term = Q.Jump(done.id)
+            self.start(nxt)
+        if s.else_ is not None:
+            for x in s.else_:
+                self.stmt(x)
+        self.jump_to(done)
+
+    # ------------------------------------------------------------ conditions
+
+    def cond(self, e: A.Expr, t: int, f: int) -> None:
+        v = self.info.consts.get(e)
+        if v is not None:
+            self.end(Q.Jump(t if ordinal_value(v) else f))
+            return
+        match e:
+            case A.Unary(op="not", operand=x) if isinstance(T.base_of(self.ty(x)), T.BoolT):
+                self.cond(x, f, t)
+                return
+            case A.Binary(op="and", left=l, right=r) if isinstance(T.base_of(self.ty(l)), T.BoolT):
+                mid = self.f.new_block()
+                self.cond(l, mid.id, f)
+                self.start(mid)
+                self.cond(r, t, f)
+                return
+            case A.Binary(op="or", left=l, right=r) if isinstance(T.base_of(self.ty(l)), T.BoolT):
+                mid = self.f.new_block()
+                self.cond(l, t, mid.id)
+                self.start(mid)
+                self.cond(r, t, f)
+                return
+            case A.Binary(op=op, left=l, right=r) if op in REL:
+                lt, rt = self.ty(l), self.ty(r)
+                if T.is_scalar(lt) and T.is_scalar(rt) and not isinstance(lt, T.SetT):
+                    a, b = self.value(l), self.value(r)
+                    self.end(Q.Branch(REL[op], a, b, t, f))
+                    return
+                if isinstance(lt, T.SetT) and isinstance(rt, T.SetT):
+                    self.set_compare(op, l, r, t, f)
+                    return
+                # Strings (a Char on either side becomes a one-character string).
+                c = self.rt("str_cmp", self.string_addr(l), self.string_addr(r))
+                self.end(Q.Branch(REL[op], c, Imm(0), t, f))
+                return
+            case A.Binary(op="in", left=l, right=r):
+                self.in_(l, r, t, f)
+                return
+        x = self.value(e)
+        self.end(Q.Branch(Op.NE, x, Imm(0), t, f))
+
+    def set_compare(self, op: str, l: A.Expr, r: A.Expr, t: int, f: int) -> None:
+        if op == ">=":
+            op, l, r = "<=", r, l
+        st = self.ty(l)
+        assert isinstance(st, T.SetT)
+        a, b = self.value(l), self.value(r)
+        if T.is_small_set(st):
+            if op == "<=":           # a ⊆ b  ⇔  a and not b = 0
+                a = self.bin(Op.AND, a, self.bin(Op.XOR, b, Imm(-1)))
+                b = Imm(0)
+            self.end(Q.Branch(Op.NE if op == "<>" else Op.EQ, a, b, t, f))
+            return
+        k = self.rt("set_le" if op == "<=" else "set_eq", a, b)
+        self.end(Q.Branch(Op.EQ if op == "<>" else Op.NE, k, Imm(0), t, f))
+
+    def in_(self, l: A.Expr, r: A.Expr, t: int, f: int) -> None:
+        st = self.ty(r)
+        assert isinstance(st, T.SetT)
+        if isinstance(r, A.Name):
+            sym = self.info.refs.get(r)
+            if isinstance(sym, ConstSym) and isinstance(sym.value, A.SetCons):
+                r = sym.value
+        if isinstance(r, A.SetCons) and all(x in self.info.consts and (y is None or y in self.info.consts)
+                                           for x, y in r.elems):
+            # A constant constructor: a chain of comparisons, as Turbo Pascal does it.
+            x = self.as_temp(self.value(l))
+            for lo, hi in r.elems:
+                nxt = self.f.new_block()
+                a = ordinal_value(self.info.consts[lo])
+                if hi is None:
+                    self.cur.term = Q.Branch(Op.EQ, x, Imm(a), t, nxt.id)
+                else:
+                    b = ordinal_value(self.info.consts[hi])
+                    k = self.bin(Op.SUB, x, Imm(a)) if a else x
+                    self.cur.term = Q.Branch(Op.LEU, k, Imm(b - a), t, nxt.id) if b >= a else Q.Jump(nxt.id)
+                self.start(nxt)
+            self.end(Q.Jump(f))
+            return
+        if T.is_small_set(st):
+            s = self.value(r)
+            x = self.as_temp(self.value(l))
+            inrange = self.f.new_block()
+            self.end(Q.Branch(Op.LTU, x, Imm(64), inrange.id, f))
+            self.start(inrange)
+            bit = self.bin(Op.AND, self.bin(Op.SHR, s, x), Imm(1))
+            self.end(Q.Branch(Op.NE, bit, Imm(0), t, f))
+            return
+        s = self.value(r)
+        x = self.value(l)
+        self.end(Q.Branch(Op.NE, self.rt("set_in", x, s), Imm(0), t, f))
+
+    # ----------------------------------------------------------- expressions
+
+    def value(self, e: A.Expr, want_result: bool = True) -> Operand:
+        """A scalar's value, or an aggregate's address."""
+        v = self.info.consts.get(e)
+        t = self.info.types.get(e)
+        if v is not None and t is not None:
+            if isinstance(t, T.StringT) or (isinstance(v, str) and len(v) != 1):
+                a = self.tmp()
+                self.emit(Q.Addr(a, self.ms.string(v if isinstance(v, str) else chr(v))))
+                return a
+            return Imm(ordinal_value(v))
+        match e:
+            case A.Name():
+                sym = self.info.refs[e]
+                if e in self.info.calls:
+                    return self.call_expr(e, (), want_result)
+                if isinstance(sym, VarSym):
+                    return self.read_var(sym)
+                if isinstance(sym, WithField):
+                    return self.load_place(e)
+                if isinstance(sym, ConstSym) and isinstance(sym.value, A.SetCons):
+                    return self.set_cons(sym.value)
+                raise AssertionError(f"unexpected name {e.id}")
+            case A.Field() | A.Index() | A.Deref():
+                return self.load_place(e)
+            case A.Call(args=args):
+                return self.call_expr(e, args, want_result)
+            case A.NilLit():
+                return Imm(0)
+            case A.Unary(op=op, operand=x):
+                xv = self.value(x)
+                if op == "-":
+                    return self.bin(Op.SUB, Imm(0), xv)
+                if op == "+":
+                    return xv
+                if isinstance(T.base_of(self.ty(x)), T.BoolT):
+                    return self.bin(Op.XOR, xv, Imm(1))
+                return self.bin(Op.XOR, xv, Imm(-1))
+            case A.Binary():
+                return self.binary(e)
+            case A.SetCons():
+                return self.set_cons(e)
+            case A.AddrOf(operand=x):
+                return self.address(x)
+        raise AssertionError(f"cannot lower {e}")
+
+    def load_place(self, e: A.Expr) -> Operand:
+        t = self.ty(e)
+        b, o = self.place(e)
+        if not T.is_scalar(t):
+            return b if o == 0 else self.bin(Op.ADD, b, Imm(o))
+        d = self.tmp()
+        self.emit(Q.Load(d, b, o, width(t)))
+        return d
+
+    def as_bool(self, e: A.Expr) -> Temp:
+        d = self.tmp()
+        bt, bf, join = self.f.new_block(), self.f.new_block(), self.f.new_block()
+        self.cond(e, bt.id, bf.id)
+        self.start(bt)
+        self.emit(Q.Copy(d, Imm(1)))
+        self.end_to(join)
+        self.start(bf)
+        self.emit(Q.Copy(d, Imm(0)))
+        self.jump_to(join)
+        return d
+
+    def binary(self, e: A.Binary) -> Operand:
+        op, l, r = e.op, e.left, e.right
+        lt, rt = self.ty(l), self.ty(r)
+        rest = self.ty(e)
+        if isinstance(T.base_of(rest), T.BoolT) and (op in ("and", "or", "in") or (
+                op in REL and not (T.is_scalar(lt) and T.is_scalar(rt) and not isinstance(lt, T.SetT)))):
+            return self.as_bool(e)
+        if op in REL:
+            return self.bin(REL[op], self.value(l), self.value(r))
+        if isinstance(rest, T.StringT):
+            a, b = self.string_addr(l), self.string_addr(r)
+            dst = self.temp_slot(256, 1, "concat")
+            self.rt_proc("str_concat", dst, a, b)
+            return dst
+        if isinstance(rest, T.SetT):
+            a, b = self.value(l), self.value(r)
+            if T.is_small_set(rest):
+                if op == "+":
+                    return self.bin(Op.OR, a, b)
+                if op == "*":
+                    return self.bin(Op.AND, a, b)
+                return self.bin(Op.AND, a, self.bin(Op.XOR, b, Imm(-1)))
+            dst = self.temp_slot(32, 8, "set")
+            self.rt_proc({"+": "set_union", "*": "set_inter", "-": "set_diff"}[op], dst, a, b)
+            return dst
+        a, b = self.value(l), self.value(r)
+        if op in ("div", "mod"):
+            self.emit(Q.Check(200, Op.NE, b, Imm(0)))
+            return self.bin(Op.DIV if op == "div" else Op.REM, a, b)
+        return self.bin(ARITH[op], a, b)
+
+    def set_cons(self, e: A.SetCons) -> Operand:
+        st = self.info.set_ctx[e]
+        if T.is_small_set(st):
+            acc: Operand = Imm(0)
+            for lo, hi in e.elems:
+                a = self.value(lo)
+                if hi is None:
+                    m = self.bin(Op.SHL, Imm(1), a)
+                else:
+                    b = self.value(hi)
+                    m = self.bin(Op.AND, self.bin(Op.SHL, Imm(-1), a),
+                                 self.bin(Op.SHR, Imm(-1), self.bin(Op.SUB, Imm(63), b)))
+                acc = self.bin(Op.OR, acc, m)
+            return acc
+        dst = self.temp_slot(32, 8, "set")
+        self.rt_proc("memzero", dst, Imm(32))
+        for lo, hi in e.elems:
+            a = self.value(lo)
+            if hi is None:
+                self.rt_proc("set_range", dst, a, a)
+            else:
+                self.rt_proc("set_range", dst, a, self.value(hi))
+        return dst
+
+    def string_addr(self, e: A.Expr) -> Temp:
+        t = self.ty(e)
+        if isinstance(t, T.StringT):
+            return self.as_temp(self.value(e))
+        # A Char where a string is wanted: a one-character string in the frame.
+        c = self.value(e)
+        d = self.temp_slot(2, 1, "char")
+        self.emit(Q.Store(d, 0, Imm(1), 1))
+        self.emit(Q.Store(d, 1, c, 1))
+        return d
+
+    # ----------------------------------------------------------------- calls
+
+    def call_expr(self, e: A.Expr, args: tuple[A.Arg, ...], want_result: bool) -> Operand:
+        target = self.info.calls[e]
+        if isinstance(target, BuiltinSym):
+            return self.builtin(e, target.name, args)
+        r = target
+        argv: list[Operand] = []
+        result: Temp | None = None
+        if r.returns_string:
+            result = self.temp_slot(256, 1, "result")
+            argv.append(result)
+        for a, p in zip(args, r.params):
+            if p.mode == "var":
+                argv.append(self.address(a.expr))
+            elif isinstance(p.type, T.StringT):
+                argv.append(self.string_addr(a.expr))
+            elif not T.is_scalar(p.type):
+                argv.append(self.as_temp(self.value(a.expr)))
+            else:
+                argv.append(self.value(a.expr))
+        link: Operand | None = None
+        if r.has_link:
+            assert r.parent is not None
+            fp = self.frame_of(r.parent.level)
+            if fp is None:
+                fp = self.tmp()
+                self.emit(Q.FrameAddr(fp, None))
+            link = fp
+        if result is not None:
+            self.call(r.label, argv, result=False, link=link)
+            return result
+        d = self.call(r.label, argv, result=r.result is not None, link=link)
+        return d if d is not None else Imm(0)
+
+    def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> Operand:
+        x = args[0].expr if args else None
+        match name:
+            case "write" | "writeln":
+                for a in args:
+                    t = self.ty(a.expr)
+                    w = self.value(a.width) if a.width is not None else Imm(0)
+                    if isinstance(t, T.StringT):
+                        self.rt_proc("write_str", self.string_addr(a.expr), w)
+                    elif isinstance(T.base_of(t), T.CharT):
+                        self.rt_proc("write_char", self.value(a.expr), w)
+                    elif isinstance(T.base_of(t), T.BoolT):
+                        self.rt_proc("write_bool", self.value(a.expr), w)
+                    else:
+                        self.rt_proc("write_int", self.value(a.expr), w)
+                if name == "writeln":
+                    self.rt_proc("writeln")
+            case "read" | "readln":
+                for a in args:
+                    t = self.ty(a.expr)
+                    if isinstance(t, T.StringT):
+                        self.rt_proc("read_str", self.address(a.expr), Imm(t.maxlen))
+                    else:
+                        v = self.rt("read_char" if isinstance(T.base_of(t), T.CharT) else "read_int")
+                        self.store(a.expr, v, t)
+                if name == "readln":
+                    self.rt_proc("readln")
+            case "inc" | "dec":
+                assert x is not None
+                t = self.ty(x)
+                step = self.value(args[1].expr) if len(args) == 2 else Imm(1)
+                op = Op.ADD if name == "inc" else Op.SUB
+                r = self.is_reg(x)
+                if r is not None:
+                    self.emit(Q.Bin(r, op, r, step))
+                else:
+                    b, o = self.place(x)
+                    old = self.tmp()
+                    self.emit(Q.Load(old, b, o, width(t)))
+                    self.emit(Q.Store(b, o, self.bin(op, old, step), width(t)))
+            case "break" | "continue":
+                brk, cont = self.loops[-1]
+                self.end(Q.Jump(brk if name == "break" else cont))
+            case "exit":
+                self.end(Q.Jump(self.exit.id))
+            case "halt":
+                self.rt_proc("halt", self.value(x) if x is not None else Imm(0))
+            case "new":
+                assert x is not None
+                pt = self.ty(x)
+                assert isinstance(pt, T.PointerT) and pt.target is not None
+                self.store(x, self.rt("new", Imm(T.size_of(pt.target))), pt)
+            case "dispose":
+                pass
+            case "str":
+                assert x is not None
+                st = self.ty(args[1].expr)
+                assert isinstance(st, T.StringT)
+                self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
+            case "ord" | "chr" | "cast":
+                assert x is not None
+                return self.value(x)
+            case "succ" | "pred":
+                assert x is not None
+                return self.bin(Op.ADD if name == "succ" else Op.SUB, self.value(x), Imm(1))
+            case "abs":
+                assert x is not None
+                v = self.value(x)
+                s = self.bin(Op.SAR, v, Imm(63))
+                return self.bin(Op.SUB, self.bin(Op.XOR, v, s), s)
+            case "sqr":
+                assert x is not None
+                v = self.as_temp(self.value(x))
+                return self.bin(Op.MUL, v, v)
+            case "odd":
+                assert x is not None
+                return self.bin(Op.AND, self.value(x), Imm(1))
+            case "upcase":
+                assert x is not None
+                return self.rt("upcase", self.value(x))
+            case "length":
+                assert x is not None
+                if not isinstance(self.ty(x), T.StringT):
+                    return Imm(1)
+                d = self.tmp()
+                self.emit(Q.Load(d, self.string_addr(x), 0, 1))
+                return d
+            case "copy":
+                assert x is not None
+                dst = self.temp_slot(256, 1, "copy")
+                self.rt_proc("str_copy", dst, self.string_addr(x), self.value(args[1].expr),
+                             self.value(args[2].expr))
+                return dst
+            case "pos":
+                assert x is not None
+                return self.rt("str_pos", self.string_addr(x), self.string_addr(args[1].expr))
+            case _:
+                raise error(e.pos if hasattr(e, "pos") else Pos(0, 0), f"builtin {name} not lowered")
+        return Imm(0)
+
+
+def width(t: PType) -> Literal[1, 8]:
+    return 1 if T.size_of(t) == 1 else 8

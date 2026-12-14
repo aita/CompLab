@@ -1,0 +1,29 @@
+"""Positions in the source text, and the one exception every stage raises."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class Pos:
+    line: int
+    col: int
+
+    def __str__(self) -> str:
+        return f"{self.line}:{self.col}"
+
+
+NOWHERE = Pos(0, 0)
+
+
+class CompileError(Exception):
+    """One or more diagnostics. The front end collects; later stages raise one."""
+
+    def __init__(self, diags: list[tuple[Pos, str]]) -> None:
+        self.diags = diags
+        super().__init__("\n".join(f"{p}: {m}" for p, m in diags))
+
+
+def error(pos: Pos, msg: str) -> CompileError:
+    return CompileError([(pos, msg)])
