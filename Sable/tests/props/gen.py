@@ -43,10 +43,20 @@ from hypothesis import strategies as st
 
 # Bugs this generator found and now steers around, so that the properties keep
 # looking for new ones. Remove a name once the bug is fixed (doc/16-props.md §5).
-KNOWN_BUGS: set[str] = set()     # all six are fixed; the history is in doc/16-props.md §5
+KNOWN_BUGS = {
+    "set-left-in-memory",     # bug 8: '[i] + [j] = g' passes g's bits as an address
+}
 
 MININT = -(1 << 63)
 MAXINT = (1 << 63) - 1
+
+
+def in_memory(e: "Expr") -> bool:
+    """A set expression Sable keeps in memory: an operator on constructors
+    alone (``[i] + [j]`` is a set of Integer), with no TSet operand."""
+    if isinstance(e, Bin) and e.op in ("+", "-", "*"):
+        return all(isinstance(x, SetC) or in_memory(x) for x in (e.l, e.r))
+    return False
 
 
 def wrap(v: int) -> int:
@@ -982,7 +992,10 @@ class Gen:
             return Bin("in", x, self.expr(SET, d - 1), BOOL)
         if k == 9:
             op = self.pick(["=", "<>", "<=", ">="])
-            return Bin(op, self.expr(SET, d - 1), self.expr(SET, d - 1), BOOL)
+            l, r = self.expr(SET, d - 1), self.expr(SET, d - 1)
+            if "set-left-in-memory" in KNOWN_BUGS and in_memory(l) and not in_memory(r):
+                l, r, op = r, l, {"<=": ">=", ">=": "<="}.get(op, op)
+            return Bin(op, l, r, BOOL)
         if k == 10:
             op = self.pick(["=", "<>", "<", "<=", ">", ">="])
             return Bin(op, self.str_operand(d - 1), self.str_operand(d - 1), BOOL)
