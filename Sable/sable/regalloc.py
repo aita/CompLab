@@ -183,14 +183,17 @@ class IRC:
     def build(self, live_out: list[set[int]]) -> None:
         depth = loop_depth(self.code)
         for k, i in enumerate(self.code):
-            d, u = R.defs(i), R.uses(i)
-            for n in (*d, *u):
+            for n in (*R.defs(i), *R.uses(i)):
                 self.node(n)
                 if n >= 32:
                     self.cost[n] += 10.0 ** depth[k]
-            live = set(live_out[k])
+        # The inner loop runs once per (definition, live temp): add_edge is inlined here.
+        adj_set, adj_list, degree, pre = self.adj_set, self.adj_list, self.degree, self.precolored
+        for k, i in enumerate(self.code):
+            d = R.defs(i)
+            live = live_out[k]
             if isinstance(i, MoveI):
-                live.discard(i.src)
+                live = live - {i.src}
                 ok = all(t >= 32 or t in self.mergeable for t in (i.src, i.dst))
                 m = len(self.moves)
                 self.moves.append(i)
@@ -198,11 +201,19 @@ class IRC:
                     self.move_list[i.src].add(m)
                     self.move_list[i.dst].add(m)
                     self.worklist_moves.add(m)
-            live |= set(d)
             for x in d:
-                for y in live:
-                    self.node(y)
-                    self.add_edge(x, y)
+                x_free = x not in pre
+                for y in (*live, *d):
+                    if x == y or (x, y) in adj_set:
+                        continue
+                    adj_set.add((x, y))
+                    adj_set.add((y, x))
+                    if x_free:
+                        adj_list[x].add(y)
+                        degree[x] += 1
+                    if y not in pre:
+                        adj_list[y].add(x)
+                        degree[y] += 1
 
     # -------------------------------------------------------------- worklists
 

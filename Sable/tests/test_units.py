@@ -151,3 +151,7 @@ def test_byte_in_register_wraps() -> None:
     begin x := 250; for i := 1 to 10 do x := x + 1; writeln(x); inc(x, 300); writeln(x) end."""
     _, m = front(src)
     assert run(m).output == b"4\n48\n"
+
+
+def test_slash_after_operand() -> None:
+    assert "no Real" in _errors("program a; var x: Integer; begin x := 1 / 2 end.")

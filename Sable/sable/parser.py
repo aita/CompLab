@@ -406,6 +406,8 @@ class Parser:
         while self.at_sym(*MUL_OPS) or self.at_kw(*MUL_WORDS):
             t = self.advance()
             e = A.Binary(t.pos, str(t.value), e, self.factor())
+        if self.at_sym("/"):
+            raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         return e
 
     def factor(self) -> A.Expr:
