@@ -163,7 +163,8 @@ end;
 | `const x: T` | 値渡しと同じ意味だが、集成体を写さずに番地で渡す |
 
 - 引数の型は**名前**（か `string`）で書きます。`array[...] of T` をその場で書くことはできません。
-- 引数は **8 個まで**です（文字列を返す関数は 7 個まで）。全てレジスタ `a0`〜`a7` で渡すためです。
+- 引数の数に制限はありません。8 個目まではレジスタ（RISC-V なら `a0`〜`a7`）で、9 個目からはスタックで
+  渡します（[7章 §5](07-select.md)）。
 - 関数の結果は**関数の名前に代入**して決めます。入れ子の手続きの中からも代入できます。結果も
   局所変数と同じく 0（文字列なら空）で始まります。
 - 関数が返せるのは、スカラー（順序型、小さい集合）・ポインタ・文字列です。
@@ -426,7 +427,6 @@ exit=106
 m1.pas:2:19: 'real' is not a type
 m1.pas:4:14: 'Concat' is not declared
 m4.pas:4:8: '/' is real division, and Sable has no Real; use 'div'
-m2.pas:2:11: at most 8 parameters (Sable passes them all in a0..a7)
 v3.pas:3:13: a function returns a scalar, a pointer or a string
 v3.pas:5:8: string length must be a constant in 1..255
 v3.pas:7:11: integer constant out of range

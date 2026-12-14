@@ -43,9 +43,11 @@ temp n が x(n−1)、x86-64 は temp n がハードウェアの番号 n−1 の
 
 ### 選択器の骨組み
 
-`common.py` の `BaseSelector` は、サブクラスが `li`・`call_asm`・`jump_asm`・`quad`・`branch` を
-埋める形です。OCaml では選択器の状態のレコード `Common.sel` に、この 5 つを関数のフィールドとして
-持たせました。`Common.reg`・`to_`・`call`・`term`・`run` はそのフィールドを呼ぶので、継承なしで
+`common.py` の `BaseSelector` は、サブクラスが `li`・`store_arg`・`call_asm`・`jump_asm`・`quad`・`branch` を
+埋める形です。OCaml では選択器の状態のレコード `Common.sel` に、この 6 つを関数のフィールドとして
+持たせました（`store_arg` は 9 個目からの引数を `sp` からの位置に書くもの。x86-64 は `rsp` を基底にした
+普通の `Store`、AArch64 は `sp` をテンプレートに直接書きます。Sable の
+[7章 §5](../../Sable/doc/07-select.md)）。`Common.reg`・`to_`・`call`・`term`・`run` はそのフィールドを呼ぶので、継承なしで
 同じ形になります。
 
 出力を同じにするために気を付けたのは次のところです。
@@ -55,6 +57,9 @@ temp n が x(n−1)、x86-64 は temp n がハードウェアの番号 n−1 の
   比較のレジスタを用意した後で決めるので、2 つは違う順番のまま写してあります。
 * OCaml は関数の引数を右から評価します。Python のリスト `[self.reg(a), self.reg(b)]` のように
   2 つの副作用（temp を作り `li` を出す）が並ぶところは、必ず `let` で左から順に束縛しました。
+* 9 個目からの引数は、Python と同じく呼び出しではスタックへの格納を**全て先に**、レジスタへの move を
+  後に出し、入口ではレジスタからの move の後に `fp` からの読み込みを出します。外向きの引数の領域の
+  大きさは `Quadinterp.outgoing_size` で、`frame_layout` がスロットの下に足します。
 * 即値は `Int64` です。AArch64 の 16 ビットごとの分解と bitmask 即値の判定は論理シフトで書き、
   64 ビット以上のシフト（Python では 0 になる）は 0 として扱います。`#0x...` は符号なしの 16 進
   （`%Lx`）、x86-64 の変位は `%+d` です。

@@ -397,6 +397,7 @@ let rewrite_outer (p : t) (f : function_) : int =
               | FrameAddr { dst; slot; base = Some bt } ->
                 Hashtbl.replace bases bt ();
                 if ndef dst = 1 then Hashtbl.replace fa dst (slot, bt)
+              | Call { link = Some (Temp t); _ } -> Hashtbl.replace bases t ()
               | _ -> ())
             b.body)
         (blocks f);

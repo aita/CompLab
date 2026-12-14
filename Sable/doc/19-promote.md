@@ -255,6 +255,8 @@ B4:
 （ほかの例：ackermann, byteconst, cases, chrwrap, divzero, emptyset, errors, farbranch, gcd, hanoi,
 list, matrix, optimistic, phibase, predmin, quicksort, ranges, readsum, setleft, setmix, sieve, swap, tour, typedconst。
 どの数も前後で同じでした。どの構成でも出力は `examples/*.out` と一致しています。）
+（この表の後に足した `manyargs`（9 個以上の引数、[7章 §5](07-select.md)）は昇格で変わります。
+入れ子の `Inner` と `Deepest` が外側の `acc` を読み書きするからです。表にはまだ入れていません。）
 
 読み取れることを挙げます。
 

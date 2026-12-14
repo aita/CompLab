@@ -266,12 +266,9 @@ B0:
 代入の互換より厳しいのは、呼ばれた側が仮引数の型で書き込むからです。ただし文字列はどの長さどうしでも
 渡せます。
 
-引数は最大 8 個です（文字列を返す関数は隠れた引数を含めて 8 個）。Sable は全ての引数を `a0`〜`a7` で
-渡し、スタックでは渡さないからです。
-
-```
-m2.pas:2:11: at most 8 parameters (Sable passes them all in a0..a7)
-```
+引数の数に制限はありません。8 個目までは `a0`〜`a7` で、9 個目からはスタックで渡します（文字列を返す
+関数の隠れた引数も 1 個に数えます）。どう渡すかは命令選択の仕事で（[7章 §5](07-select.md)）、意味解析は
+何もしません。
 
 関数の結果は、関数の名前への代入で決めます。結果は `result_var` という局所変数で、`Checker.lvalue`
 は、今いる手続きがその関数の中（入れ子の内側も含む）なら、関数の名前への代入をこの変数への代入と
@@ -578,7 +575,7 @@ e1.pas:10:11: 'q' is not declared
 |---|---|
 | `semant.py` の `Info` | 意味解析の結果。節点をキーにした表 |
 | `Scope`、`Checker.declare`、`resolve_pointers` | 有効範囲、二重宣言、`^Name` の後からの解決 |
-| `Checker.block`、`const_decl`、`routine_decl` | 宣言。水準、引数の渡し方、8 個の制限 |
+| `Checker.block`、`const_decl`、`routine_decl` | 宣言。水準、引数の渡し方 |
 | `Checker.type_expr` | 型の式から `PType` へ。レコードの配置もここ |
 | `Checker.stmt`、`lvalue`、`condition` | 文。代入の左辺、for の制御変数、case のラベルの重複 |
 | `Checker.expr`、`binary`、`call`、`check_args`、`builtin` | 式の型と定数の値、呼び出し、組み込み |
