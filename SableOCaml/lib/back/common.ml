@@ -6,7 +6,12 @@
    the static link out of its register; the blocks follow in the order of
    [Cfg.layout]; at a return the result goes to the result register and the
    callee-saved temps go back. A call is one instruction that reads the
-   argument registers it uses and defines every caller-saved register. A
+   argument registers it uses and defines every caller-saved register.
+   Arguments past the eighth go on the stack the same way on every target:
+   the caller stores the ninth at its sp, the tenth at sp+8, ... (the
+   outgoing area, [Quadinterp.outgoing_size]) before it fills the argument
+   registers, and the callee, whose fp is that sp, loads them at entry from
+   fp, fp+8, ... A
    conditional branch lists both successors; when neither is the next block
    the fall-through gets a label of its own (.f, numbered by the length of
    the output so far). *)
@@ -26,6 +31,8 @@ type sel = {
   mutable saves : (int * int) list;
   (* the machine's own parts *)
   li : sel -> int -> int64 -> unit;
+  store_arg : sel -> int -> operand -> unit;
+      (** an argument past the eighth into the outgoing area, at sp + the offset *)
   call_asm : string -> string;
   jump_asm : string -> string;
   quad : sel -> quad -> unit;
@@ -49,8 +56,9 @@ let to_ s d = function Imm v -> s.li s d v | Temp t -> mv s d t
 
 let call s d fn (args : operand list) lk =
   let t = s.t in
+  List.iteri (fun i a -> if i >= 8 then s.store_arg s (8 * (i - 8)) a) args;
   let used = ref [] in
-  List.iteri (fun i a -> let r = List.nth t.args i in to_ s r a; used := !used @ [ r ]) args;
+  List.iteri (fun i a -> if i < 8 then (let r = List.nth t.args i in to_ s r a; used := !used @ [ r ])) args;
   (match lk with Some l -> to_ s t.link l; used := !used @ [ t.link ] | None -> ());
   op s (s.call_asm fn) (Target.caller t) !used;
   Option.iter (fun d -> mv s d t.ret) d
@@ -82,7 +90,9 @@ let run s =
   let order = Cfg.layout f in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
   List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; mv s x r) s.callee_saved;
-  List.iteri (fun i p -> mv s p (List.nth t.args i)) f.params;
+  List.iteri (fun i p -> if i < 8 then mv s p (List.nth t.args i)) f.params;
+  (* the caller stored the ninth and later at its sp: our fp *)
+  List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = 8 * (i - 8); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t.link) f.link;
   let rec go = function
     | [] -> ()

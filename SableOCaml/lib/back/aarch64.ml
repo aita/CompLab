@@ -234,7 +234,7 @@ let rec target : Target.t =
     format = (fun colour i -> Target.generic_format target colour i);
     select =
       (fun f callee_saved _long ->
-        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; li;
+        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; li; store_arg;
                 call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
     spill_load = (fun r slot -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);

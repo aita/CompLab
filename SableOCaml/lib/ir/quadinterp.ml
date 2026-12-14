@@ -19,6 +19,20 @@ type result = { output : string; code : int; steps : int }
 
 (** Offsets of slots below the frame pointer (ra and the old fp take 16
     bytes), and the frame size. *)
+(* The bytes at the bottom of the frame where the routine stores the
+   arguments past the eighth of its calls (8 each, at sp, sp+8, ...): as many
+   as its largest call needs. *)
+let outgoing_size (f : function_) =
+  let n = ref 0 in
+  List.iter
+    (fun (_, (b : block)) ->
+      List.iter (function Call { args; _ } -> n := max !n (List.length args - 8) | _ -> ()) b.body)
+    (Odict.bindings f.blocks);
+  8 * !n
+
+(* Offsets of slots below the frame pointer (ra and the old fp take 16
+   bytes), and the size of the frame: the slots and, below them, at the
+   stack pointer, the outgoing arguments. *)
 let frame_layout (f : function_) : (slot_id * int) list * int =
   let off = ref 16 in
   let offsets =
@@ -29,7 +43,7 @@ let frame_layout (f : function_) : (slot_id * int) list * int =
         (sid, - !off))
       (Odict.bindings f.slots)
   in
-  (offsets, (!off + 15) / 16 * 16)
+  (offsets, (!off + outgoing_size f + 15) / 16 * 16)
 
 (* ------------------------------------------------------------ memory *)
 
