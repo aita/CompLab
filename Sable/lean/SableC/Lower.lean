@@ -387,11 +387,31 @@ partial def cond (e : A.Expr) (t f : BlockId) : LM Unit := do
   let x ← value e
   endT (.branch .ne x (imm 0) t f)
 
+/-- 集合を st の表現にする：レジスタのビットか、32 バイトのアドレスか。 -/
+partial def setValue (e : A.Expr) (st : Ty) : LM Operand := do
+  let v ← value e
+  let et ← ty e
+  let ts ← tys
+  if !ts.isSet et || ts.isSmallSet et == ts.isSmallSet st then return v
+  if ts.isSmallSet st then
+    -- 32 バイトからレジスタへ：要素 0..63 は先頭 8 バイト
+    let d ← tmp
+    emit (.load d (← asTemp v) 0 8)
+    return .temp d
+  -- レジスタから 32 バイトへ：ビットはリトルエンディアンで 0..7 バイト目、残りは空
+  let m ← tempSlot 32 8 "set"
+  rtProc "memzero" [.temp m, imm 32]
+  emit (.store m 0 v 8)
+  return .temp m
+
 partial def setCompare (op : String) (l r : A.Expr) (t f : BlockId) : LM Unit := do
   let (op, l, r) := if op == ">=" then ("<=", r, l) else (op, l, r)
-  let st ← ty l
-  let a ← value l
-  let b ← value r
+  let lt ← ty l
+  let rt' ← ty r
+  -- どちらかがメモリの集合ならメモリで比べる
+  let st := if (← tys).isSmallSet lt && !(← tys).isSmallSet rt' then rt' else lt
+  let a ← setValue l st
+  let b ← setValue r st
   if (← tys).isSmallSet st then
     let (a, b) ← if op == "<=" then do        -- a ⊆ b ⇔ a and not b = 0
         let nb ← bin .xor b (imm (-1))
@@ -520,8 +540,8 @@ partial def binary (e : A.Expr) (op : String) (l r : A.Expr) : LM Operand := do
     rtProc "str_concat" [.temp dst, .temp a, .temp b]
     return .temp dst
   if ts.isSet rest then
-    let a ← value l
-    let b ← value r
+    let a ← setValue l rest
+    let b ← setValue r rest
     if ts.isSmallSet rest then
       if op == "+" then return .temp (← bin .or a b)
       if op == "*" then return .temp (← bin .and a b)
@@ -595,6 +615,9 @@ partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM 
         argv := argv.push (.temp (← address a.expr))
       else if ts.isString P.type then
         argv := argv.push (.temp (← stringAddr a.expr))
+      else if ts.isSet P.type then
+        let v ← setValue a.expr P.type
+        argv := argv.push (← if ts.isSmallSet P.type then pure v else do pure (.temp (← asTemp v)))
       else if !ts.isScalar P.type then
         argv := argv.push (.temp (← asTemp (← value a.expr)))
       else if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
@@ -785,11 +808,11 @@ partial def assign (tgt val : A.Expr) (rc : Bool) : LM Unit := do
     let a ← address tgt
     rtProc "str_assign" [.temp a, imm (ts.maxlen tt), .temp src]
   else if ts.isScalar tt then
-    let v ← value val
+    let v ← if ts.isSet tt then setValue val tt else value val
     if rc then rangeCheck v tt
     store tgt v tt
   else
-    let src ← asTemp (← value val)
+    let src ← asTemp (← if ts.isSet tt then setValue val tt else value val)
     let a ← address tgt
     rtProc "memcpy" [.temp a, .temp src, imm (ts.sizeOf tt)]
 

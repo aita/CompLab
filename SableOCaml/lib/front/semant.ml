@@ -490,7 +490,9 @@ and binary c e op l r want : ty =
     end
     else
       match lt, rt with
-      | TSet _, TSet _ when List.mem op [ "+"; "-"; "*" ] -> lt
+      | TSet _, TSet _ when List.mem op [ "+"; "-"; "*" ] ->
+          (* a set in memory on either side makes the result one: no element is lost *)
+          if is_small_set lt && not (is_small_set rt) then rt else lt
       | _ ->
           if lb = TInt && rb = TInt
              && List.mem op [ "+"; "-"; "*"; "div"; "mod"; "and"; "or"; "xor"; "shl"; "shr" ] then begin

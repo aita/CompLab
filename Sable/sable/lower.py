@@ -538,13 +538,30 @@ class FnLower:
             src = self.string_addr(val)
             self.rt_proc("str_assign", self.address(tgt), Imm(tt.maxlen), src)
         elif T.is_scalar(tt):
-            v = self.value(val)
+            v = self.set_value(val, tt) if isinstance(tt, T.SetT) else self.value(val)
             if rc:
                 self.range_check(v, tt)
             self.store(tgt, v, tt)
         else:
-            src = self.as_temp(self.value(val))
+            src = self.as_temp(self.set_value(val, tt) if isinstance(tt, T.SetT) else self.value(val))
             self.rt_proc("memcpy", self.address(tgt), src, Imm(T.size_of(tt)))
+
+    def set_value(self, e: A.Expr, st: T.SetT) -> Operand:
+        """A set in st's representation: the bits in a register, or the address of 32 bytes."""
+        v = self.value(e)
+        et = self.ty(e)
+        if not isinstance(et, T.SetT) or T.is_small_set(et) == T.is_small_set(st):
+            return v
+        if T.is_small_set(st):
+            # 32 bytes to a register: elements 0..63 are the first 8 bytes.
+            d = self.tmp()
+            self.emit(Q.Load(d, self.as_temp(v), 0, 8))
+            return d
+        # A register to 32 bytes: the bits are bytes 0..7, little-endian; the rest are empty.
+        m = self.temp_slot(32, 8, "set")
+        self.rt_proc("memzero", m, Imm(32))
+        self.emit(Q.Store(m, 0, v, 8))
+        return m
 
     def for_(self, s: A.For) -> None:
         v = self.info.for_vars[s]
@@ -644,9 +661,11 @@ class FnLower:
     def set_compare(self, op: str, l: A.Expr, r: A.Expr, t: int, f: int) -> None:
         if op == ">=":
             op, l, r = "<=", r, l
-        st = self.ty(l)
-        assert isinstance(st, T.SetT)
-        a, b = self.value(l), self.value(r)
+        st, rt = self.ty(l), self.ty(r)
+        assert isinstance(st, T.SetT) and isinstance(rt, T.SetT)
+        if T.is_small_set(st) and not T.is_small_set(rt):
+            st = rt                  # a set in memory on either side: compare in memory
+        a, b = self.set_value(l, st), self.set_value(r, st)
         if T.is_small_set(st):
             if op == "<=":           # a ⊆ b  ⇔  a and not b = 0
                 a = self.bin(Op.AND, a, self.bin(Op.XOR, b, Imm(-1)))
@@ -777,7 +796,7 @@ class FnLower:
             self.rt_proc("str_concat", dst, a, b)
             return dst
         if isinstance(rest, T.SetT):
-            a, b = self.value(l), self.value(r)
+            a, b = self.set_value(l, rest), self.set_value(r, rest)
             if T.is_small_set(rest):
                 if op == "+":
                     return self.bin(Op.OR, a, b)
@@ -845,6 +864,9 @@ class FnLower:
                 argv.append(self.address(a.expr))
             elif isinstance(p.type, T.StringT):
                 argv.append(self.string_addr(a.expr))
+            elif isinstance(p.type, T.SetT):
+                v = self.set_value(a.expr, p.type)
+                argv.append(v if T.is_small_set(p.type) else self.as_temp(v))
             elif not T.is_scalar(p.type):
                 argv.append(self.as_temp(self.value(a.expr)))
             elif width(p.type) == 1 and T.size_of(self.ty(a.expr)) != 1:

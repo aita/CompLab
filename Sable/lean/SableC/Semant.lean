@@ -457,7 +457,9 @@ partial def binary (e : Expr) (p : Pos) (op : String) (left right : Expr) (want 
       (ts.isString lt || ts.isString rt || isStrLit left || isStrLit right) then
     if let (some (.str a), some (.str b)) := (lv, rv) then setConst e (.str (a ++ b))
     return STRING
-  if ts.isSet lt && ts.isSet rt && ["+", "-", "*"].contains op then return lt
+  if ts.isSet lt && ts.isSet rt && ["+", "-", "*"].contains op then
+    -- どちらかがメモリの集合なら結果もメモリの集合：要素を落とさない
+    return if ts.isSmallSet lt && !ts.isSmallSet rt then rt else lt
   if ts.isInt lb && ts.isInt rb &&
       ["+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"].contains op then
     if let (some (.int a), some (.int b)) := (lv, rv) then

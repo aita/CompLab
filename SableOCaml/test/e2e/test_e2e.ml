@@ -9,7 +9,12 @@
    programs in examples/units/ the same way, and their flattened versions in
    examples/units/flat/ when there are any. Then the properties of appendix B
    §2.6: a rebuilt shared library changes what an executable does without
-   relinking it; readelf reads every file without a warning. *)
+   relinking it; readelf reads every file without a warning.
+
+   For AArch64 and x86-64 (--target), every example and unit example at -O
+   (K max), -O0, --k 9, naive at -O0 and at -O, linked by GNU as and ld and
+   run under qemu-aarch64, or directly on an x86-64 host (each target is
+   skipped when its tools are not installed). *)
 
 let sablec = ref ""
 let examples = ref ""
@@ -92,11 +97,27 @@ let configs = [
   "dyn-K9", "--k 9 --dynamic", true;
 ]
 
+(* AArch64 and x86-64: the configurations, and (target, assembler, runner) *)
+let target_configs = [
+  "O", "-O";
+  "O0", "-O0";
+  "K9", "--k 9";
+  "naive", "-O0 --regalloc naive";
+  "O-naive", "-O --regalloc naive";
+]
+
+let host_machine () = let o, _, _ = run "uname -m" in String.trim o
+
+let targets () =
+  let host = host_machine () in
+  [ ("aarch64", "aarch64-linux-gnu-as", if host = "aarch64" then "" else "qemu-aarch64");
+    (if host = "x86_64" then ("x86_64", "as", "") else ("x86_64", "x86_64-linux-gnu-as", "qemu-x86_64")) ]
+
 let rm_rf d = ignore (sh ("rm -rf " ^ q d))
 
 (* compile [name].pas from [dir] (copied, with everything beside it) in a
    fresh directory with [opts], run it, compare *)
-let example_job ~dir ~name ~expect (cname, opts, dynamic) =
+let example_job ?(runner = qemu) ?(target = "") ~dir ~name ~expect (cname, opts, dynamic) =
   let work () =
     let stdin, out, code = expect in
     let d = temp_dir () in
@@ -115,7 +136,7 @@ let example_job ~dir ~name ~expect (cname, opts, dynamic) =
         else if dynamic && not (Sys.file_exists (Filename.concat d "libsablert.so")) then
           Error "--dynamic wrote no libsablert.so"
         else begin
-          let o, err, c = run ~stdin (Printf.sprintf "%s %s" qemu (q exe)) in
+          let o, err, c = run ~stdin (if runner = "" then q exe else Printf.sprintf "%s %s" runner (q exe)) in
           if (o, c) = (out, code) then Ok ()
           else Error (Printf.sprintf "exit %d (want %d)\n%s\n--- stdout\n%s--- want\n%s" c code err o out)
         end
@@ -124,7 +145,7 @@ let example_job ~dir ~name ~expect (cname, opts, dynamic) =
     rm_rf d;
     result
   in
-  { name = Printf.sprintf "%s/%s [%s]" (Filename.basename dir) name cname; work }
+  { name = Printf.sprintf "%s/%s [%s%s]" (Filename.basename dir) name (if target = "" then "" else target ^ " ") cname; work }
 
 (* the programs of [dir]: those with an expected output in [outs] *)
 let programs_in ?outs dir =
@@ -200,23 +221,32 @@ let () =
   let cwd = Sys.getcwd () in
   let abs p = if Filename.is_relative p then Filename.concat cwd p else p in
   sablec := abs !sablec; examples := abs !examples;
-  if not (have qemu) then (print_endline "qemu-riscv64 not found: end-to-end tests skipped"; exit 0);
   let only = Sys.getenv_opt "E2E_ONLY" in
   let wanted name = match only with None -> true | Some o ->
       let n = String.length o in
       let rec go i = i + n <= String.length name && (String.sub name i n = o || go (i + 1)) in go 0 in
-  let set ?outs dir cfgs =
+  let set ?outs ?runner ?target dir cfgs =
     let outs = Option.value outs ~default:dir in
     List.concat_map (fun name ->
         let expect = expected outs name in
-        List.map (example_job ~dir ~name ~expect) cfgs) (programs_in ~outs dir) in
+        List.map (example_job ?runner ?target ~dir ~name ~expect) cfgs) (programs_in ~outs dir) in
   let units = Filename.concat !examples "units" in
-  let jobs =
+  let target_jobs =
+    List.concat_map (fun (target, as_, runner) ->
+        if not (have as_ && (runner = "" || have runner)) then begin
+          Printf.printf "%s or %s not found: %s end-to-end tests skipped\n" as_ (if runner = "" then as_ else runner) target;
+          []
+        end else
+          let cfgs = List.map (fun (n, o) -> (n, "--target " ^ target ^ " " ^ o, false)) target_configs in
+          set ~runner ~target !examples cfgs @ set ~runner ~target units cfgs) (targets ()) in
+  let riscv_jobs =
+    if not (have qemu) then (print_endline "qemu-riscv64 not found: RISC-V end-to-end tests skipped"; []) else
     set !examples configs
     @ set units configs
     (* the same programs written into one file each print the same *)
     @ set ~outs:units (Filename.concat units "flat") (List.filter (fun (n, _, _) -> n = "O" || n = "interp" || n = "dyn-O") configs)
     @ [ rebuild_job ] @ (if have readelf then [ readelf_job ] else []) in
+  let jobs = riscv_jobs @ target_jobs in
   let jobs = List.filter (fun j -> wanted j.name) jobs in
   let ncpu = try int_of_string (String.trim (let o, _, _ = run "nproc" in o)) with _ -> 2 in
   let t0 = Unix.gettimeofday () in
