@@ -1038,6 +1038,8 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
       let lt = expr c lo in
       let ht = expr c hi in
       match get_const c lo, get_const c hi with
+      | Some _, Some _ when not (is_ordinal lt && is_ordinal ht) ->
+          err c te.tpos "subrange bounds must be ordinal"
       | Some lv, Some hv ->
           if not (same_ordinal_family lt ht) then err c te.tpos "subrange bounds have different types"
           else begin
@@ -1136,6 +1138,11 @@ let rec check_init c (init : expr) t =
       if not (has_const c init) then err_ c init.epos "constant expression expected"
       else if not (assignable t et) then
         err_ c init.epos (Printf.sprintf "cannot initialise %s with %s" (show t) (show et))
+      else if is_ordinal t then begin
+        let lo, hi = bounds t in
+        let v = match get_const c init with Some v -> ordinal_value v | None -> 0L in
+        if Int64.compare v lo < 0 || Int64.compare v hi > 0 then err_ c init.epos "constant out of range"
+      end
 
 let const_decl c (cname : name) (ctype : type_expr option) (value : expr) (r : routine_sym) =
   match ctype with
@@ -1250,6 +1257,14 @@ and routine_decl c (d : routine) (parent : routine_sym) =
         (match prev.iface with
          | Some h when d.rbody <> None && not (same_heading h d) ->
              err_ c d.rpos (Printf.sprintf "'%s' does not match its heading in the interface" d.rname.text)
+         | None -> (
+             match prev.decl with
+             | Some f
+               when d.rbody <> None
+                    && not (same_heading f d || (d.params = [] && same_heading { f with params = [] } d)) ->
+                 (* As in Turbo Pascal, the body may leave out the parameter list. *)
+                 err_ c d.rpos (Printf.sprintf "'%s' does not match its forward declaration" d.rname.text)
+             | _ -> ())
          | _ -> ());
         prev
     | _ -> routine_head c d parent
@@ -1257,8 +1272,7 @@ and routine_decl c (d : routine) (parent : routine_sym) =
   match d.rbody with
   | None -> ()
   | Some body ->
-      if r.defined then err_ c d.rpos (Printf.sprintf "'%s' is already defined" d.rname.text)
-      else begin
+      begin
         r.defined <- true;
         r.decl <- Some d;
         let outer_scope = c.scope and outer_routine = c.routine in

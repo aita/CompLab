@@ -448,6 +448,13 @@ skip_env:
 記録の表を先頭から順にたどり、各オブジェクトの `DT_NEEDED` を `need` に渡します。`need` は、同じ名前を
 もう読んでいれば何もせず、なければ**要求した側の** `DT_RUNPATH` のディレクトリを順に試します
 （`make_path` が `$ORIGIN` を要求した側のディレクトリに置き換えて `<dir>/<name>` を作る）。
+`$ORIGIN` は要求した側のパスの最後の `/` より前で、`/` がなければ `.` です。`/h` のように `/` の直下に
+あるなら、`$ORIGIN` は空の文字列になり、`$ORIGIN` だけの項目からは `/libsablert.so` ができます。
+「何も書いていなければ `.`」と判定していた以前の `make_path` は、これを空の項目と取り違えて
+`./libsablert.so` を探していました（起動したディレクトリが `/` でなければ見つかりません）。いまは
+`DT_RUNPATH` の項目そのものが空かどうかで決めます。`tests/test_dynlink.py` の `test_make_path` が、
+`make_path` を `ldsable.s` から切り出した小さなプログラムでこれを確かめます（実行ファイルを本当に `/` に
+置いて試すには chroot が要るので、テストではそうしていません）。
 見つかったファイルは表の末尾に足されるので、その `DT_NEEDED` は後で、順に処理されます。`adt` なら
 `adt` → `libintstack.so`、`libintqueue.so`、`libsablert.so` → （2 つのユニットの `libsablert.so` は読み込み済み）
 です。
@@ -588,6 +595,7 @@ PLT を通るようになるだけです。
 | `test_rebuilding_the_library_changes_the_behaviour` | `.so` を作り直すと、リンクし直していない実行ファイルの動作が変わる |
 | `test_loader_cannot_open` など 3 つ | 誤りの 1 行と終了コード 127 |
 | `test_runpath_origin_and_rpath` | `$ORIGIN/..` と、別のディレクトリから相対パスで起動したときの `$ORIGIN` |
+| `test_make_path` | ローダの `make_path` だけを `ldsable.s` から切り出して呼び、作るパスを確かめる（`/` の直下の実行ファイルの `$ORIGIN`、空の項目、`:` など） |
 | `test_loader_reads_a_library_from_gnu_ld` | GNU ld の作った `.so` をローダが読める |
 | `test_link_errors`、`test_elf_hash`、`test_cli` | リンクの誤り、ハッシュ関数、コマンドライン |
 

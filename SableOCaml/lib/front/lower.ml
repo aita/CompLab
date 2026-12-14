@@ -591,12 +591,17 @@ and set_cons fl (e : expr) : Q.operand =
         let a = value fl lo in
         let m =
           match hi with
-          | None -> bin fl Q.SHL (imm 1L) a
-          | Some hi ->
+          | None ->
+              let one = match a with Q.Imm _ -> imm 1L | _ -> tw (bin fl Q.LTU a (imm 64L)) in
+              bin fl Q.SHL one a
+          | Some hi -> (
               let b = value fl hi in
-              let x = bin fl Q.SHL (imm (-1L)) a in
-              let y = bin fl Q.SHR (imm (-1L)) (tw (bin fl Q.SUB (imm 63L) b)) in
-              bin fl Q.AND (tw x) (tw y)
+              match a, b with
+              | Q.Imm _, Q.Imm _ ->
+                  let x = bin fl Q.SHL (imm (-1L)) a in
+                  let y = bin fl Q.SHR (imm (-1L)) (tw (bin fl Q.SUB (imm 63L) b)) in
+                  bin fl Q.AND (tw x) (tw y)
+              | _ -> small_range fl a b)
         in
         acc := Q.Temp (bin fl Q.OR !acc (tw m)))
       elems;
@@ -614,6 +619,35 @@ and set_cons fl (e : expr) : Q.operand =
       elems;
     Q.Temp dst
   end
+
+(* The bits of a..b clamped to 0..63:
+     a2 := a; if a2 < 0 then a2 := 0;  b2 := b; if b2 > 63 then b2 := 63;
+     m := 0; if a2 <= b2 then m := (-1 shl a2) and (-1 shr (63 - b2)) *)
+and small_range fl a b : Q.temp =
+  let clamp x rel edge =
+    let d = tmp fl in
+    emit fl (Q.Copy { dst = d; src = x });
+    let fix = new_block fl in
+    let join = new_block fl in
+    fl.cur.term <- Q.Branch { rel; a = tw d; b = imm edge; then_ = fix.id; else_ = join.id };
+    start fl fix;
+    emit fl (Q.Copy { dst = d; src = imm edge });
+    jump_to fl join;
+    d
+  in
+  let a2 = clamp a Q.LT 0L in
+  let b2 = clamp b Q.GT 63L in
+  let m = tmp fl in
+  emit fl (Q.Copy { dst = m; src = imm 0L });
+  let some = new_block fl in
+  let join = new_block fl in
+  fl.cur.term <- Q.Branch { rel = Q.LE; a = tw a2; b = tw b2; then_ = some.id; else_ = join.id };
+  start fl some;
+  let x = bin fl Q.SHL (imm (-1L)) (tw a2) in
+  let y = bin fl Q.SHR (imm (-1L)) (tw (bin fl Q.SUB (imm 63L) (tw b2))) in
+  emit fl (Q.Bin { dst = m; op = Q.AND; a = tw x; b = tw y });
+  jump_to fl join;
+  m
 
 and string_addr fl (e : expr) : Q.temp =
   match ty fl e with
@@ -756,8 +790,8 @@ and builtin fl (e : expr) name (args : arg list) : Q.operand =
           rt_proc fl "int_str" [ v; tw ad; imm_i maxlen ];
           imm 0L
       | _ -> assert false)
-  | "chr" when size_of (ty fl (xx ())) <> 1 -> (
-      (* Chr makes a Char: a wider value wraps to the byte, as when folded *)
+  | ("chr" | "cast") when size_of (ty fl e) = 1 && size_of (ty fl (xx ())) <> 1 -> (
+      (* Chr, Byte(...), Char(...): a wider value wraps to the byte, as when folded *)
       match value fl (xx ()) with
       | Q.Imm n -> imm (Int64.logand n 255L)
       | v -> tw (bin fl Q.AND v (imm 255L)))
@@ -842,7 +876,14 @@ let rec stmt fl (s : stmt) =
   | For (var, lo, hi, down, body) -> for_ fl s var lo hi down body
   | Case (e, arms, el) -> case fl e arms el
   | With (recs, b) ->
-      List.iteri (fun k r -> Hashtbl.replace fl.withs (s.sid, k) (address fl r)) recs;
+      (* The record is found once: in `with p^ do`, p may change in the body. *)
+      List.iteri
+        (fun k r ->
+          let a = address fl r in
+          let d = tmp fl in
+          emit fl (Q.Copy { dst = d; src = tw a });
+          Hashtbl.replace fl.withs (s.sid, k) d)
+        recs;
       stmt fl b
   | Empty -> ()
 
@@ -865,9 +906,15 @@ and assign fl tgt v rc =
 and for_ fl s var lo hi down body =
   let v = Hashtbl.find (info fl).for_vars s.sid in
   let lo = value fl lo in
+  let hi_e = hi in
   let hi = value fl hi in
   let hi =
     match hi with
+    | _ when width v.vty = 1 && size_of (ty fl hi_e) <> 1 -> (
+        (* The bound is converted to the control variable's type, as Turbo Pascal does. *)
+        match hi with
+        | Q.Imm n -> imm (Int64.logand n 255L)
+        | _ -> tw (bin fl Q.AND hi (imm 255L)))
     | Q.Temp t ->
         (* the bound is evaluated once *)
         let d = tmp fl in

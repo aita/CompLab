@@ -211,7 +211,18 @@ let main () =
   let dumps = List.filter (fun s -> s <> "") (String.split_on_char ',' a.dump) in
   let bad = List.sort_uniq compare (List.filter (fun s -> not (List.mem s Sable_back.Back.stages)) dumps) in
   if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
-  let text = try read_file src with Sys_error m -> Printf.eprintf "%s: %s\n" prog m; exit 1 in
+  let text =
+    match read_file src with
+    | t when String.is_valid_utf_8 t -> t
+    | _ -> Printf.eprintf "%s: cannot read %s: not a UTF-8 text file\n" prog src; exit 1
+    | exception Sys_error m ->
+        (* Sys_error is "<path>: <strerror>"; Python prints the strerror *)
+        let pre = src ^ ": " in
+        let n = String.length pre in
+        let m = if String.length m >= n && String.sub m 0 n = pre then String.sub m n (String.length m - n) else m in
+        Printf.eprintf "%s: cannot read %s: %s\n" prog src m;
+        exit 1
+  in
   (* the program (or unit) and the units it uses *)
   let parts, alone, m =
     if suffix src = ".json" then
@@ -237,9 +248,18 @@ let main () =
   in
   Option.iter (fun j -> write_file j (Quadjson.to_string (Lazy.force m))) a.emit_quad;
   if a.interp then begin
-    let r = Quadinterp.run ~stdin:(read_stdin ()) (Lazy.force m) in
-    print_string r.output;
-    exit r.code
+    (* Python reads all of stdin here, from a terminal too *)
+    set_binary_mode_in stdin true;
+    let fuel = 50_000_000 in
+    match Quadinterp.run ~fuel ~stdin:(In_channel.input_all stdin) (Lazy.force m) with
+    | r ->
+        print_string r.output; flush stdout;
+        if r.fault <> "" then Printf.eprintf "%s: --interp: %s\n" "sable" r.fault;
+        exit r.code
+    | exception Quadinterp.Out_of_fuel_after (out, _) ->
+        print_string out; flush stdout;
+        Printf.eprintf "sable: --interp: stopped after %d steps\n" fuel;
+        exit 124
   end;
   (* merging changed the modules' slots: lower again for the back end *)
   let parts =

@@ -104,7 +104,10 @@ and load us (n : Ast.name) where : Semant.unit_sym =
         | Some d -> join d fname
         | None -> raise (error n.npos (Printf.sprintf "unit '%s' not found" n.text))
       in
-      let ast = at path (fun () -> Parser.parse_comp_unit ~iface_only:(not us.full) (read_file path)) in
+      let text = read_file path in
+      if not (String.is_valid_utf_8 text) then
+        raise (error n.npos (Printf.sprintf "cannot read %s: not a UTF-8 text file" fname));
+      let ast = at path (fun () -> Parser.parse_comp_unit ~iface_only:(not us.full) text) in
       match ast with
       | Ast.Program _ -> raise (error n.npos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
       | Ast.Unit u ->

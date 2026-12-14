@@ -15,7 +15,12 @@ exception Exit of int
 exception Out_of_fuel
 exception Memory_error of string
 
-type result = { output : string; code : int; steps : int }
+type result = {
+  output : string;
+  code : int;
+  steps : int;
+  fault : string;     (* a bad address: the machine code gets SIGSEGV (code -11) *)
+}
 
 (** Offsets of slots below the frame pointer (ra and the old fp take 16
     bytes), and the frame size. *)
@@ -57,7 +62,10 @@ type rt = {
 
 let check rt a n =
   ignore rt;
-  if a < 0x1000 || a + n > mem_size then raise (Memory_error (Printf.sprintf "bad address %#x" a))
+  (* Python's f"{a:#x}": a negative address as -0x... *)
+  if a < 0x1000 || a + n > mem_size then
+    raise (Memory_error (if a < 0 then Printf.sprintf "bad address -%#Lx" (Int64.neg (Int64.of_int a))
+                         else Printf.sprintf "bad address %#x" a))
 
 let load rt a w =
   check rt a w;
@@ -208,7 +216,19 @@ let rt_call rt name (args : int64 list) : int64 =
 
 (* ----------------------------------------------------------- running *)
 
-let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : result =
+(* A Pascal call is not an OCaml call: the frames are on a list, so that a
+   deep recursion is limited by the 8 MiB of the guest's stack, as in
+   Python's interpreter, not by OCaml's own stack. *)
+type frame = {
+  fn : function_;
+  env : (temp, int64) Hashtbl.t;
+  fp : int;
+  mutable blk : block;
+  mutable rest : quad list;          (* what is left of the block's body *)
+  ret_dst : temp option;             (* the caller's destination for the result *)
+}
+
+let run_exn ~stdin ~fuel (m : module_) (rt_out : rt option ref) (steps : int ref) : int =
   let funcs = Hashtbl.create 16 in
   List.iter (fun f -> Hashtbl.replace funcs f.name f) m.functions;
   let mem = Bytes.make mem_size '\000' in
@@ -222,6 +242,7 @@ let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : result =
       a := !a + d.dsize)
     m.data;
   let rt = { mem; heap = (!a + 4095) / 4096 * 4096; out = Buffer.create 256; inp = stdin; ip = 0 } in
+  rt_out := Some rt;
   let layouts = Hashtbl.create 16 in
   let slot_offset = Hashtbl.create 16 in
   List.iter
@@ -231,9 +252,21 @@ let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : result =
       List.iter (fun (s, o) -> Hashtbl.replace slot_offset s o) offs)
     m.functions;
   let sp = ref stack_top in
-  let steps = ref 0 in
   let tick () = incr steps; if !steps > fuel then raise Out_of_fuel in
-  let rec call f (args : int64 list) (link : int64 option) : int64 =
+  let get fr t =
+    match Hashtbl.find_opt fr.env t with Some v -> v | None -> failwith (Printf.sprintf "%s: %%%d undefined" fr.fn.name t) in
+  let value fr = function Imm v -> v | Temp t -> get fr t in
+  let addr fr t off = Int64.to_int (get fr t) + off in
+  (* enter block [b] of [fr]: its φ-functions with the values on the edge from [prev] *)
+  let enter fr prev b =
+    if b.phis <> [] then begin
+      let prev = match prev with Some p -> p | None -> failwith "φ in the entry block" in
+      let nw = List.map (fun p -> (p.pdst, value fr (phi_get p prev))) b.phis in
+      List.iter (fun (d, v) -> Hashtbl.replace fr.env d v) nw
+    end;
+    fr.blk <- b;
+    fr.rest <- b.body in
+  let push f (args : int64 list) (link : int64 option) ret_dst =
     let size = Hashtbl.find layouts f.name in
     let fp = !sp in
     sp := !sp - size;
@@ -244,50 +277,67 @@ let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : result =
      | Some l, Some v -> Hashtbl.replace env l v
      | Some _, None -> failwith "missing static link"
      | None, _ -> ());
-    let get t = match Hashtbl.find_opt env t with Some v -> v | None -> failwith (Printf.sprintf "%s: %%%d undefined" f.name t) in
-    let value = function Imm v -> v | Temp t -> get t in
-    let addr t off = Int64.to_int (get t) + off in
-    let rec go prev b =
-      if b.phis <> [] then begin
-        let prev = match prev with Some p -> p | None -> failwith "φ in the entry block" in
-        let nw = List.map (fun p -> (p.pdst, value (phi_get p prev))) b.phis in
-        List.iter (fun (d, v) -> Hashtbl.replace env d v) nw
-      end;
-      List.iter
-        (fun q ->
-          tick ();
-          match q with
-          | Bin { dst; op; a; b } -> Hashtbl.replace env dst (evaluate op (value a) (value b))
-          | Copy { dst; src } -> Hashtbl.replace env dst (value src)
-          | Load { dst; base; off; width } -> Hashtbl.replace env dst (load rt (addr base off) width)
-          | Store { base; off; src; width } -> store rt (addr base off) (value src) width
-          | FrameAddr { dst; slot; base } ->
-            let bv = match base with None -> fp | Some b -> Int64.to_int (get b) in
-            Hashtbl.replace env dst
-              (Int64.of_int (bv + match slot with None -> 0 | Some s -> Hashtbl.find slot_offset s))
-          | Addr { dst; sym } -> Hashtbl.replace env dst (Int64.of_int (Hashtbl.find labels sym))
-          | Call { dst; fn; args; link } ->
-            let vs = List.map value args in
-            let r =
-              match Hashtbl.find_opt funcs fn with
-              | Some g -> call g vs (Option.map value link)
-              | None -> rt_call rt fn vs
-            in
-            (match dst with Some d -> Hashtbl.replace env d r | None -> ())
-          | Check { code; rel; a; b } -> if evaluate rel (value a) (value b) = 0L then fail rt code
-          | Phi _ -> failwith "φ inside a block body")
-        b.body;
+    let b = block f f.entry in
+    let fr = { fn = f; env; fp; blk = b; rest = []; ret_dst } in
+    enter fr None b;
+    fr in
+  let stack = ref [ push (Hashtbl.find funcs m.main) [] None None ] in
+  let result = ref None in
+  while !result = None do
+    let fr = List.hd !stack in
+    match fr.rest with
+    | q :: rest ->
+      fr.rest <- rest;
       tick ();
-      match b.term with
-      | Branch { rel; a; b = y; then_; else_ } ->
-        let nxt = if evaluate rel (value a) (value y) <> 0L then then_ else else_ in
-        go (Some b.id) (block f nxt)
-      | Jump { target } -> go (Some b.id) (block f target)
-      | Ret { value = v } -> (match v with None -> 0L | Some v -> value v)
-    in
-    Fun.protect ~finally:(fun () -> sp := fp) (fun () -> go None (block f f.entry))
-  in
-  let code =
-    try ignore (call (Hashtbl.find funcs m.main) [] None); 0 with Exit c -> c
-  in
-  { output = Buffer.contents rt.out; code; steps = !steps }
+      (match q with
+       | Bin { dst; op; a; b } -> Hashtbl.replace fr.env dst (evaluate op (value fr a) (value fr b))
+       | Copy { dst; src } -> Hashtbl.replace fr.env dst (value fr src)
+       | Load { dst; base; off; width } -> Hashtbl.replace fr.env dst (load rt (addr fr base off) width)
+       | Store { base; off; src; width } -> store rt (addr fr base off) (value fr src) width
+       | FrameAddr { dst; slot; base } ->
+         let bv = match base with None -> fr.fp | Some b -> Int64.to_int (get fr b) in
+         Hashtbl.replace fr.env dst
+           (Int64.of_int (bv + match slot with None -> 0 | Some s -> Hashtbl.find slot_offset s))
+       | Addr { dst; sym } -> Hashtbl.replace fr.env dst (Int64.of_int (Hashtbl.find labels sym))
+       | Call { dst; fn; args; link } ->
+         let vs = List.map (value fr) args in
+         (match Hashtbl.find_opt funcs fn with
+          | Some g -> stack := push g vs (Option.map (value fr) link) dst :: !stack
+          | None ->
+            let r = rt_call rt fn vs in
+            (match dst with Some d -> Hashtbl.replace fr.env d r | None -> ()))
+       | Check { code; rel; a; b } -> if evaluate rel (value fr a) (value fr b) = 0L then fail rt code
+       | Phi _ -> failwith "φ inside a block body")
+    | [] ->
+      tick ();
+      let b = fr.blk in
+      (match b.term with
+       | Branch { rel; a; b = y; then_; else_ } ->
+         let nxt = if evaluate rel (value fr a) (value fr y) <> 0L then then_ else else_ in
+         enter fr (Some b.id) (block fr.fn nxt)
+       | Jump { target } -> enter fr (Some b.id) (block fr.fn target)
+       | Ret { value = v } ->
+         let r = match v with None -> 0L | Some v -> value fr v in
+         sp := fr.fp;
+         (match List.tl !stack with
+          | [] -> result := Some r
+          | caller :: _ as rest ->
+            stack := rest;
+            (match fr.ret_dst with Some d -> Hashtbl.replace caller.env d r | None -> ())))
+  done;
+  0
+
+(* The output so far when the fuel runs out (Python's OutOfFuel). *)
+exception Out_of_fuel_after of string * int
+
+let sigsegv = -11
+
+let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : result =
+  let rt = ref None and steps = ref 0 in
+  let output () = match !rt with Some r -> Buffer.contents r.out | None -> "" in
+  match run_exn ~stdin ~fuel m rt steps with
+  | code -> { output = output (); code; steps = !steps; fault = "" }
+  | exception Exit c -> { output = output (); code = c; steps = !steps; fault = "" }
+  (* a bad address or a stack overflow: what the machine code does, SIGSEGV *)
+  | exception Memory_error e -> { output = output (); code = sigsegv; steps = !steps; fault = e }
+  | exception Out_of_fuel -> raise (Out_of_fuel_after (output (), !steps))
