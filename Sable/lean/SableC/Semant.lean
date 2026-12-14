@@ -312,7 +312,6 @@ partial def expr (e : Expr) (want : Option Ty := none) (stmt : Bool := false) : 
   return t
 
 partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
-  let ts ← tys
   match e with
   | .initList _ p _ => err p "a parenthesised list is only the value of a typed constant"
   | .intLit _ p v =>
@@ -816,6 +815,10 @@ def lvalue (e : Expr) : CM Ty := do
           return t
     match sym with
     | some (.const ..) | some (.routine _) => return ← err e.pos s!"cannot assign to '{nm.text}'"
+    | some (.var v) =>
+      let s ← getVar v
+      if s.kind == "param" && s.mode == "const" then
+        return ← err e.pos s!"cannot assign to the const parameter '{nm.text}'"
     | _ => pure ()
   let t ← expr e
   if !(← isDesignator e) then return ← err e.pos "cannot assign to this expression"
@@ -930,6 +933,10 @@ def constDecl (d : Decl) (r : RId) : CM Unit := do
   let .const _ nm ty value := d | return
   match ty with
   | none =>
+    if let .initList _ p _ := value then
+      err_ p "a parenthesised list needs a type: write 'const name: T = (...)'"
+      declare nm (.const nm.id ERROR (.val (.int 0)))
+      return
     let t ← expr value
     if let .setCons _ _ elems := value then
       if (← tys).isSet t then

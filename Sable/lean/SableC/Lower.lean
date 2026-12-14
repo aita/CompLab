@@ -331,7 +331,10 @@ partial def address (e : A.Expr) : LM Temp := do
 /-- スカラーの値を指示子に代入する。 -/
 partial def store (target : A.Expr) (v : Operand) (t : Ty) : LM Unit := do
   if let some r ← isReg target then
-    emit (.copy r v)
+    -- レジスタに置いた 1 バイトの変数は、メモリのバイトと同じく 256 で回る
+    match v with
+    | .temp _ => if width (← tys) t == 1 then emit (.bin r .and v (imm 255)) else emit (.copy r v)
+    | .imm _ => emit (.copy r v)
     return
   let (b, o) ← place target
   emit (.store b o v (width (← tys) t))
@@ -638,7 +641,8 @@ partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operan
     let step ← if args.length == 2 then value (argE 1) else pure (imm 1)
     let op : Op := if name == "inc" then .add else .sub
     if let some r ← isReg x then
-      emit (.bin r op (.temp r) step)
+      let n ← bin op (.temp r) step
+      store x (.temp n) t
     else
       let (b, o) ← place x
       let old ← tmp
