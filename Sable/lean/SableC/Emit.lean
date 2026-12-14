@@ -92,7 +92,7 @@ def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId I
 /-- 整列の log2（Python の `max(align, 1).bit_length() - 1`）。 -/
 def log2 (n : Nat) : Nat := (max n 1).log2
 
-def emitModule (m : Module) (code : Array (Array Instr)) : Except String String := do
+def emitModule (m : Module) (code : Array (Array Instr)) (runtime : Bool := true) : Except String String := do
   let mut offsets : HashMap SlotId Int := {}
   for f in m.functions do
     for (s, o) in (frameLayout f).1 do offsets := offsets.insert s o
@@ -123,7 +123,8 @@ def emitModule (m : Module) (code : Array (Array Instr)) : Except String String 
       lines := lines.push s!"    .p2align {log2 d.align}"
       lines := lines.push s!"{d.label}:"
       lines := lines.push s!"    .zero {d.size}"
-  lines := lines.push runtimeSource
-  return "\n".intercalate (lines.filter (· != "")).toList ++ "\n"
+  let program := "\n".intercalate (lines.filter (· != "")).toList ++ "\n"
+  -- Python の compiler.py と同じく、プログラムの後にランタイム（crt0.s + rt.s）をそのままつなぐ
+  return if runtime then program ++ runtimeSource else program
 
 end SableC.Emit

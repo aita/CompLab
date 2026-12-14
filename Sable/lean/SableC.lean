@@ -1,0 +1,20 @@
+-- ライブラリ SableC の根：全てのモジュールを読み込む（`lake build` の既定の対象）。
+import SableC.Assem
+import SableC.Ast
+import SableC.Back
+import SableC.Cfg
+import SableC.Emit
+import SableC.Front
+import SableC.Lexer
+import SableC.Liveness
+import SableC.Lower
+import SableC.Parser
+import SableC.Quad
+import SableC.QuadJson
+import SableC.QuadRead
+import SableC.Regalloc
+import SableC.Runtime
+import SableC.Select
+import SableC.Semant
+import SableC.Source
+import SableC.Types
