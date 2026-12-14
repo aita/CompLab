@@ -204,3 +204,7 @@ let select (f : function_) (callee_saved : int list) : instr list =
   let mk long = { f; out = []; count = 0; callee_saved; saves = []; long } in
   let out = run (mk false) in
   if List.length out > 900 then run (mk true) else out
+
+(** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
+let select_long (f : function_) (callee_saved : int list) : instr list =
+  run { f; out = []; count = 0; callee_saved; saves = []; long = true }

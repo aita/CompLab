@@ -1,0 +1,213 @@
+(* x86-64 (Linux), Intel syntax: registers, instruction selection, frames
+   (port of Sable/sable/target/x86_64.py).
+
+   Temp n is the hardware's register n-1 (rax=1 .. r15=16); temp 0 is not a
+   register. Arguments rdi, rsi, rdx, rcx, r8, r9, r10, r11; the result and
+   the static link in rax; rbx, r12..r15 callee-saved; rbp the frame
+   pointer. 14 colours, K = 9..14. Two-address: d = a op b is mov t, a ; op
+   t, b ; mov d, t. Shifts by a register read cl; idiv divides rdx:rax. *)
+
+open Sable_ir
+open Quad
+open Assem
+module C = Common
+
+let hw = [ "rax"; "rcx"; "rdx"; "rbx"; "rsp"; "rbp"; "rsi"; "rdi" ] @ List.init 8 (fun n -> Printf.sprintf "r%d" (n + 8))
+let spare = List.init 15 (fun n -> Printf.sprintf "-%d" (n + 17))
+let regs = Array.of_list (("-" :: hw) @ spare)
+
+let byte =
+  Array.of_list
+    (([ "-"; "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil" ] @ List.init 8 (fun n -> Printf.sprintf "r%db" (n + 8))) @ spare)
+
+let dword =
+  Array.of_list
+    (([ "-"; "eax"; "ecx"; "edx"; "ebx"; "esp"; "ebp"; "esi"; "edi" ] @ List.init 8 (fun n -> Printf.sprintf "r%dd" (n + 8)))
+     @ spare)
+
+let num n =
+  let rec go i = if regs.(i) = n then i else go (i + 1) in
+  go 0
+
+let rax = num "rax" and rcx = num "rcx" and rdx = num "rdx" and rbx = num "rbx" and rbp = num "rbp"
+
+let cc = function
+  | EQ -> "e" | NE -> "ne" | LT -> "l" | GE -> "ge" | LE -> "le" | GT -> "g"
+  | LTU -> "b" | GEU -> "ae" | LEU -> "be" | GTU -> "a"
+  | o -> invalid_arg ("cc " ^ spelling o)
+
+let alu = function
+  | ADD -> "add" | SUB -> "sub" | MUL -> "imul" | AND -> "and" | OR -> "or" | XOR -> "xor"
+  | SHL -> "shl" | SHR -> "shr" | SAR -> "sar"
+  | o -> invalid_arg ("alu " ^ spelling o)
+
+let is_shift o = o = SHL || o = SHR || o = SAR
+
+(* A divisor in a register, after mov rax, a ; cqo. Every path reads `s2
+   before it writes rax or rdx, so `s2 may share a register with neither. *)
+let div_text =
+  "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n1:  neg rax\n    jmp 3f\n2:  mov rax, -1\n3:"
+
+let rem_text =
+  "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n1:  xor edx, edx\n    jmp 3f\n2:  mov rdx, rax\n3:"
+
+let fits32 v = Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0
+let fits32i v = -2147483648 <= v && v < 2147483648
+let disp o = if o = 0 then "" else Printf.sprintf "%+d" o
+
+let li (s : C.sel) d v =
+  if v = 0L then C.op s "xor `d0.d, `d0.d" [ d ] []
+  else if fits32 v then C.op s (Printf.sprintf "mov `d0, %Ld" v) [ d ] []
+  else if Int64.compare v 0L >= 0 && Int64.compare v 4294967296L < 0 then
+    C.op s (Printf.sprintf "mov `d0.d, %Ld" v) [ d ] []  (* writing the low half clears the high half *)
+  else C.op s (Printf.sprintf "movabs `d0, %Ld" v) [ d ] []
+
+let cmp s r a b =
+  let r, a, b = match a, b with Imm _, Temp _ -> (swap r, b, a) | _ -> (r, a, b) in
+  let ra = C.reg s a in
+  match b with
+  | Imm v when fits32 v -> (Printf.sprintf "cmp `s0, %Ld" v, [ ra ], r)
+  | _ -> let rb = C.reg s b in ("cmp `s0, `s1", [ ra; rb ], r)
+
+let branch s r a b target jumps =
+  let text, src, r = cmp s r a b in
+  C.op s ~jumps (Printf.sprintf "%s\n    j%s %s" text (cc r) target) [] src
+
+let divide s d op_ a b =
+  let out = if op_ = DIV then rax else rdx in
+  match b with
+  | Imm 0L -> if op_ = DIV then li s d (-1L) else C.to_ s d a  (* RV64: x div 0 = -1, x rem 0 = x *)
+  | Imm (-1L) ->
+    (* no idiv: INT_MIN / -1 traps *)
+    if op_ = DIV then begin
+      C.to_ s d a;
+      C.op s "neg `d0" [ d ] [ d ]
+    end
+    else li s d 0L
+  | Imm _ ->
+    let rb = C.reg s b in
+    C.to_ s rax a;
+    C.op s "cqo" [ rdx ] [ rax ];
+    C.op s "idiv `s2" [ rax; rdx ] [ rax; rdx; rb ];
+    C.mv s d out
+  | Temp bt ->
+    C.to_ s rax a;
+    C.op s "cqo" [ rdx ] [ rax ];
+    C.op s (if op_ = DIV then div_text else rem_text) [ rax; rdx ] [ rax; rdx; bt ];
+    C.mv s d out
+
+let binop s d op_ a b =
+  let a, b =
+    match a, b with
+    | Imm _, Temp _ when List.mem op_ [ ADD; AND; OR; XOR; MUL; EQ; NE ] -> (b, a)
+    | _ -> (a, b)
+  in
+  if is_rel op_ then begin
+    let text, src, r = cmp s op_ a b in
+    (* setcc writes only the low byte; movzx clears the rest. The cmp comes
+       first, so `d0 may share a register with a source. *)
+    C.op s (Printf.sprintf "%s\n    set%s `d0.b\n    movzx `d0.d, `d0.b" text (cc r)) [ d ] src
+  end
+  else if op_ = DIV || op_ = REM then divide s d op_ a b
+  else
+    match b with
+    | Imm v when op_ = MUL && fits32 v ->
+      C.op s (Printf.sprintf "imul `d0, `s0, %Ld" v) [ d ] [ C.reg s a ]  (* three operands *)
+    | _ ->
+      let t = if b = Temp d then C.tmp s else d in  (* mov t, a must not overwrite b *)
+      (if is_shift op_ then
+         match b with
+         | Imm v ->
+           C.to_ s t a;
+           C.op s (Printf.sprintf "%s `d0, %Ld" (alu op_) (Int64.logand v 63L)) [ t ] [ t ]
+         | Temp bt ->
+           C.to_ s t a;
+           C.mv s rcx bt;
+           C.op s (alu op_ ^ " `d0, cl") [ t ] [ t; rcx ]
+       else
+         match b with
+         | Imm v when fits32 v ->
+           C.to_ s t a;
+           C.op s (Printf.sprintf "%s `d0, %Ld" (alu op_) v) [ t ] [ t ]
+         | _ ->
+           let rb = C.reg s b in
+           C.to_ s t a;
+           C.op s (alu op_ ^ " `d0, `s1") [ t ] [ t; rb ]);
+      C.mv s d t
+
+let quad (s : C.sel) q =
+  match q with
+  | Bin { dst; op = op_; a; b } -> binop s dst op_ a b
+  | Copy { dst; src } -> C.to_ s dst src
+  | Load { dst; base; off; width } ->
+    let ins = if width = 1 then "movzx `d0.d, byte ptr" else "mov `d0, qword ptr" in
+    if fits32i off then C.op s (Printf.sprintf "%s [`s0%s]" ins (disp off)) [ dst ] [ base ]
+    else
+      let t = C.reg s (Imm (Int64.of_int off)) in
+      C.op s (ins ^ " [`s0 + `s1]") [ dst ] [ base; t ]
+  | Store { base; off; src; width } -> (
+    let size = if width = 1 then "byte" else "qword" in
+    let base, off =
+      if not (fits32i off) then begin
+        let t = C.tmp s in
+        li s t (Int64.of_int off);
+        C.op s "add `d0, `s1" [ t ] [ t; base ];
+        (t, 0)
+      end
+      else (base, off)
+    in
+    match src with
+    | Imm v when width = 1 || fits32 v ->
+      let v = if width = 1 then Int64.logand v 0xFFL else v in
+      C.op s (Printf.sprintf "mov %s ptr [`s0%s], %Ld" size (disp off) v) [] [ base ]
+    | _ ->
+      let r = if width = 1 then "`s0.b" else "`s0" in
+      let rs = C.reg s src in
+      C.op s (Printf.sprintf "mov %s ptr [`s1%s], %s" size (disp off) r) [] [ rs; base ])
+  | FrameAddr { dst; slot; base } -> (
+    let base = match base with None -> rbp | Some b -> b in
+    match slot with
+    | None -> C.op s "lea `d0, [`s0]" [ dst ] [ base ]
+    | Some sl -> C.op s ~slot:sl "lea `d0, [`s0{off}]" [ dst ] [ base ])
+  | Addr { dst; sym } -> C.op s (Printf.sprintf "lea `d0, [rip + %s]" sym) [ dst ] []
+  | Call { dst; fn; args; link } -> C.call s dst fn args link
+  | Check { code; rel; a; b } ->
+    let text, src, r = cmp s rel a b in
+    C.op s (Printf.sprintf "%s\n    j%s __rt_error%d" text (cc (negate r)) code) [] src
+  | Phi _ -> failwith "φ reached instruction selection"
+
+let rec target : Target.t =
+  { name = "x86_64";
+    regs;
+    wide = [ ('b', byte); ('d', dword) ];
+    zero = None;
+    fp = rbp;
+    args = List.map num [ "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9"; "r10"; "r11" ];
+    ret = rax;
+    link = rax;
+    temps = [ rax ];
+    callee = List.map num [ "rbx"; "r12"; "r13"; "r14"; "r15" ];
+    kmin = 9;
+    k_reason = "the eight argument registers and rax are needed for every call, and there are 14 in all";
+    (* callee-saved: the naive allocator saves them itself *)
+    naive_scratch = [ rbx; num "r12"; num "r13" ];
+    move_asm = "mov `d0, `s0";
+    prelude = [ "    .intel_syntax noprefix"; "    .text" ];
+    format = (fun colour i -> Target.generic_format target colour i);
+    select =
+      (fun f callee_saved _long ->
+        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; li;
+                call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch });
+    out_of_reach = (fun _ _ _ -> false);
+    spill_load = (fun r slot -> oper ~slot "mov `d0, qword ptr [`s0{off}]" [ r ] [ rbp ]);
+    spill_store = (fun r slot -> oper ~slot "mov qword ptr [`s1{off}], `s0" [] [ r; rbp ]);
+    emit_function =
+      (fun globl f code colour offsets ->
+        (* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the
+           return address at fp-8, the caller's rbp at fp-16, the slots below *)
+        let prologue size =
+          [ "    push rbp"; "    lea rbp, [rsp+16]" ] @ if size > 16 then [ Printf.sprintf "    sub rsp, %d" (size - 16) ] else []
+        in
+        Common.emit_function target ~p2align:4 ~call:"call " ~prologue ~epilogue:[ "    lea rsp, [rbp-16]"; "    pop rbp" ]
+          ~frame_offset:(fun text off -> Target.replace_all text "{off}" (disp off))
+          globl f code colour offsets) }
