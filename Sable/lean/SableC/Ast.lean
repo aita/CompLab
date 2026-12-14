@@ -1,0 +1,123 @@
+/-
+  Ast：抽象構文木（Python の `sable/ast.py`）。
+  節は構文と位置だけを持つ。意味解析が知ったこと（型、名前の指す記号）は節をキーにした表に入れる。
+  Python は節の同一性（`eq=False`）をキーにするので、ここでは式と一部の文に構文解析器が通し番号 `id` を振る。
+-/
+import SableC.Source
+
+namespace SableC.A
+
+structure Name where
+  pos : Pos
+  id : String        -- 小文字
+  text : String      -- 書かれたとおり
+  deriving Repr, Inhabited
+
+mutual
+/-- 式。最初の二つの引数はどれも通し番号と位置。 -/
+inductive Expr where
+  | intLit (n : Nat) (pos : Pos) (value : Int)
+  | strLit (n : Nat) (pos : Pos) (value : String)      -- 1 文字なら Char として使える
+  | nilLit (n : Nat) (pos : Pos)
+  | name (n : Nat) (pos : Pos) (nm : Name)
+  | field (n : Nat) (pos : Pos) (base : Expr) (name : String)
+  | index (n : Nat) (pos : Pos) (base : Expr) (index : Expr) (rcheck : Bool)  -- a[i, j] は Index(Index(a, i), j)
+  | deref (n : Nat) (pos : Pos) (base : Expr) (rcheck : Bool)
+  | call (n : Nat) (pos : Pos) (fn : Expr) (args : List Arg)
+  | unary (n : Nat) (pos : Pos) (op : String) (operand : Expr)          -- "-", "+", "not"
+  | binary (n : Nat) (pos : Pos) (op : String) (left right : Expr)
+  | setCons (n : Nat) (pos : Pos) (elems : List (Expr × Option Expr))
+  | addrOf (n : Nat) (pos : Pos) (operand : Expr)
+  | initList (n : Nat) (pos : Pos) (items : List Expr)                  -- 集成体 (e, e, ...)
+/-- 実引数。`width` は Write(x:5) の桁数。 -/
+inductive Arg where
+  | mk (pos : Pos) (expr : Expr) (width : Option Expr)
+end
+
+instance : Inhabited Expr := ⟨.nilLit 0 default⟩
+instance : Inhabited Arg := ⟨.mk default default none⟩
+
+namespace Expr
+/-- 節の通し番号（表のキー）。 -/
+def nid : Expr → Nat
+  | intLit n .. | strLit n .. | nilLit n .. | name n .. | field n .. | index n .. | deref n ..
+  | call n .. | unary n .. | binary n .. | setCons n .. | addrOf n .. | initList n .. => n
+def pos : Expr → Pos
+  | intLit _ p .. | strLit _ p .. | nilLit _ p .. | name _ p .. | field _ p .. | index _ p ..
+  | deref _ p .. | call _ p .. | unary _ p .. | binary _ p .. | setCons _ p .. | addrOf _ p ..
+  | initList _ p .. => p
+end Expr
+
+namespace Arg
+def pos : Arg → Pos | mk p _ _ => p
+def expr : Arg → Expr | mk _ e _ => e
+def width : Arg → Option Expr | mk _ _ w => w
+end Arg
+
+-- ------------------------------------------------------------------ 文
+
+mutual
+inductive Stmt where
+  | assign (pos : Pos) (target value : Expr) (rcheck : Bool)
+  | callStmt (pos : Pos) (call : Expr)         -- Name（引数なし）か Call
+  | compound (pos : Pos) (stmts : List Stmt)
+  | if_ (pos : Pos) (cond : Expr) (thn : Stmt) (els : Option Stmt)
+  | case_ (pos : Pos) (expr : Expr) (arms : List CaseArm) (els : Option (List Stmt))
+  | while_ (pos : Pos) (cond : Expr) (body : Stmt)
+  | repeat_ (pos : Pos) (body : List Stmt) (cond : Expr)
+  /-- `var` は Name の式（表のキーになる）。`n` は文の通し番号。 -/
+  | for_ (n : Nat) (pos : Pos) (var : Expr) (lo hi : Expr) (down : Bool) (body : Stmt)
+  | with_ (n : Nat) (pos : Pos) (records : List Expr) (body : Stmt)
+  | empty (pos : Pos)
+inductive CaseArm where
+  | mk (pos : Pos) (labels : List (Expr × Option Expr)) (body : Stmt)
+end
+
+instance : Inhabited Stmt := ⟨.empty default⟩
+
+-- ------------------------------------------------------------------ 型
+
+inductive TypeExpr where
+  | tname (pos : Pos) (name : String)
+  | tstring (pos : Pos) (length : Option Expr)
+  | tenum (pos : Pos) (names : List Name)
+  | tsubrange (pos : Pos) (lo hi : Expr)
+  | tarray (pos : Pos) (index elem : TypeExpr)   -- 多次元は入れ子
+  | trecord (pos : Pos) (fields : List (List Name × TypeExpr))
+  | tset (pos : Pos) (base : TypeExpr)
+  | tpointer (pos : Pos) (target : String)
+  deriving Inhabited
+
+def TypeExpr.pos : TypeExpr → Pos
+  | tname p _ | tstring p _ | tenum p _ | tsubrange p _ _ | tarray p _ _ | trecord p _
+  | tset p _ | tpointer p _ => p
+
+-- ------------------------------------------------------------------ 宣言
+
+structure Param where
+  pos : Pos
+  mode : String              -- "val", "var", "const"
+  names : List Name
+  type : TypeExpr            -- TName か長さのない TString
+
+mutual
+inductive Decl where
+  /-- 型つき定数は初期値つきの変数。初期値は式（集成体も式）。 -/
+  | const (pos : Pos) (name : Name) (type : Option TypeExpr) (value : Expr)
+  | type (pos : Pos) (name : Name) (type : TypeExpr)
+  | var (pos : Pos) (names : List Name) (type : TypeExpr)
+  /-- `body = none` は forward 宣言。 -/
+  | routine (pos : Pos) (name : Name) (params : List Param) (result : Option TypeExpr) (body : Option Block)
+/-- ブロック：宣言の並びと本体（複文の中の文の並び）。 -/
+inductive Block where
+  | mk (pos : Pos) (decls : List Decl) (body : List Stmt)
+end
+
+instance : Inhabited Block := ⟨.mk default [] []⟩
+
+structure Program where
+  pos : Pos
+  name : String
+  block : Block
+
+end SableC.A

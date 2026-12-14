@@ -1,5 +1,5 @@
 name = "sable-proof"
-defaultTargets = ["SableProof", "sable-check"]
+defaultTargets = ["SableProof", "sable-check", "SableC", "sablec"]
 
 [[lean_lib]]
 name = "SableProof"
@@ -7,3 +7,16 @@ name = "SableProof"
 [[lean_exe]]
 name = "sable-check"
 root = "Main"
+
+# Lean だけで書いたコンパイラ（Python 版の -O0 の構成と同じ段を持つ）
+[[lean_lib]]
+name = "SableC"
+
+[[lean_exe]]
+name = "sablec"
+root = "SableCMain"
+
+# 前半だけ（ソース → Quad JSON）。前半の試験用
+[[lean_exe]]
+name = "sablec-front"
+root = "SableCFront"
