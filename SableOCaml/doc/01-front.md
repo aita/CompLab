@@ -144,7 +144,7 @@ OCaml では `(0, 0)` を返して処理を続けます。
 
 `dune test` の `test/front/test_front.ml` は Python なしで動きます。
 
-- 固定の例：`examples/*.pas` が通ること、`test/front/bad/*.pas`（197 個の誤りのあるプログラム）と
+- 固定の例：`examples/*.pas` が通ること、`test/front/bad/*.pas`（231 個の誤りのあるプログラム）と
   `test/front/units/*/` の診断が、Python で作った `.err` と同じこと。
 - QCheck の性質（`FRONT_COUNT` で回数を変えられます）：字句解析の往復、構文解析の往復
   （`Gen_ast` の乱数の構文木を `Ast_print` で戻して読み直す）、型の正しいプログラム（`Gen_prog`）で

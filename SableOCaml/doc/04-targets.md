@@ -130,9 +130,8 @@ x86-64 では常に偽です。
 **Python との比較**（`test/identity/compare.sh`）。AArch64 と x86-64 のそれぞれで、`examples/` と
 `examples/units/` の全てのプログラムを `-O`・`-O0` × IRC の K 最大・K 最小（`--k 9`）・naive の
 6 構成でコンパイルし、アセンブリ（ランタイム込みの本体と各ユニットの `.s`）、全ての `--dump` の
-出力、`--stats`、GNU as と ld が作る実行形式を `cmp` で比べます。両方の機械で 1716 個のファイルが
-全て一致しました。RISC-V の比較（静的・動的な実行形式と共有ライブラリを含む）も 646 個が全て
-一致し、残っていた farbranch の違いもなくなりました。`IDENTITY_TARGETS="aarch64 x86_64"` で
+出力、`--stats`、GNU as と ld が作る実行形式を `cmp` で比べます。RISC-V の比較（静的・動的な実行形式と共有ライブラリを含む）と合わせて、3 つの機械で 2966 個の
+ファイルが全て一致しました。残っていた farbranch の違いもなくなりました。`IDENTITY_TARGETS="aarch64 x86_64"` で
 機械を選べます。
 
 **後半だけの比較**（`test/back/compare.sh` と `oracle.py`）。Quad JSON から後ろを、3 つの機械の
