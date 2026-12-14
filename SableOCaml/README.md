@@ -1,7 +1,8 @@
 # SableOCaml
 
 An independent OCaml implementation of [Sable](../Sable), a Turbo-Pascal-like
-language compiled to RISC-V (RV64IM, Linux user mode). The Python Sable is the
+language compiled to RISC-V (RV64IM, Linux user mode), and also to AArch64 and
+x86-64 (`--target`, assembled and linked with GNU as and ld). The Python Sable is the
 reference: given the same source, SableOCaml is meant to write the same bytes —
 the same assembly, the same executables, the same shared libraries. It shares no
 code with Sable or with the other OCaml compilers in this repository, and needs
@@ -33,19 +34,22 @@ one module each: `--exe` links them statically, `--dynamic` makes each unit a
 ## Building and running
 
 OCaml 4.14, dune 3, qcheck-core; `qemu-riscv64` to run what it compiles, and
-the GNU RISC-V binutils for some cross-checks.
+the GNU RISC-V binutils for some cross-checks; for the other targets,
+`aarch64-linux-gnu-as`/`ld` with `qemu-aarch64`, and the host's `as`/`ld` on x86-64.
 
 ```
 dune build
 ./_build/default/bin/sablec.exe examples/gcd.pas --run
 ./_build/default/bin/sablec.exe examples/units/diamond.pas --run --dynamic
+./_build/default/bin/sablec.exe examples/gcd.pas --target aarch64 --run </dev/null   # qemu-aarch64
+./_build/default/bin/sablec.exe examples/gcd.pas --target x86_64 --run </dev/null    # natively on x86-64
 ./_build/default/bin/sablec.exe examples/queens.pas -O0 --regalloc naive --dump alloc
 ./_build/default/bin/sableas.exe prog.s -o prog         # the assembler and linker alone
 dune test
 ```
 
 `sablec` takes Python's options: `-o`, `-O`/`-O0`, `--regalloc irc|naive`,
-`--k N`, `--dump`, `--stats`, `--interp`, `--exe`, `--run`, `-c`, `-I`,
+`--target riscv64|aarch64|x86_64`, `--k N`, `--dump`, `--stats`, `--interp`, `--exe`, `--run`, `-c`, `-I`,
 `--dynamic`, `--dynamic-linker`, `-rpath`, `--toolchain gnu`, `--emit-quad`.
 
 ## Tests
@@ -62,9 +66,14 @@ dune test
   aligned; and random sets of shared libraries calling one another through PLT,
   GOT and data pointers run under qemu, which shows the loader resolved every
   slot.
+- **Other targets**: every example and unit example with `--target aarch64`
+  and `--target x86_64` at `-O`, `-O0`, `--k 9` and with the naive allocator,
+  run against its expected output (skipped when the tools are missing).
 - **Against Python**: `test/identity/compare.sh` compares the assembly,
-  executables and shared libraries byte for byte; `test_interop` runs
+  executables and shared libraries byte for byte, and for AArch64 and x86-64
+  the assembly, every dump and the GNU-linked executables; `test_interop` runs
   Python-built libraries under SableOCaml-built executables and the other way
   round.
 
-The book is in [`doc/`](doc/index.md), a chapter per part, in Japanese.
+The book is in [`doc/`](doc/index.md), a chapter per part, in Japanese;
+the targets are [chapter 4](doc/04-targets.md).

@@ -141,7 +141,8 @@ Back.show_stats : Back.output -> string                  (* --stats *)
 
 `test/back/oracle.py` が Python 版を呼び、Quad JSON と、各構成のアセンブリ・全ダンプ・統計を書き出します。
 `test/back/compare.sh` が同じ JSON を OCaml の後半（`test/back/backc.exe`）にかけ、`cmp` で比べます。
-構成は `-O`/`-O0` × `irc`/`naive` × K=25/9 の 8 通りです。Python は試験の時だけ使い、
+構成は `-O`/`-O0` × `irc`/`naive` × K=25/9 の 8 通りです（AArch64 と x86-64 でも K 最大/9 の
+8 通りずつ比べます。[4 章](04-targets.md)）。Python は試験の時だけ使い、
 OCaml のビルドは Python に依存しません。
 
 入力は四種類です。
