@@ -167,6 +167,6 @@ let read_module (j : Json.t) : module_ =
         f)
       (Json.to_list (Json.member "functions" j))
   in
-  { functions; data; main = Json.to_string_v (Json.member "main" j) }
+  { functions; data; main = Json.to_string_v (Json.member "main" j); exports = [] }
 
 let of_string s = read_module (Json.parse s)

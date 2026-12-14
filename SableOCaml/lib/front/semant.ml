@@ -1256,7 +1256,7 @@ let check (prog : program) : info = program_with (new_checker ()) prog
    declares is what a user of the unit sees; raises on an error. *)
 let unit_interface c (u : unit_) : unit_sym =
   let name = u.uname.text in
-  let init = new_routine ~unit:name ~defined:true "init" (name ^ "$init") 0 u.upos in
+  let init = new_routine ~unit:name ~defined:true "init" (name ^ "$.init") 0 u.upos in
   c.info.unit <- name;
   c.info.main <- Some init;
   c.info.routines <- c.info.routines @ [ init ];

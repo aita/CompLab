@@ -62,20 +62,22 @@ def wrap(v: int) -> int:
 
 @dataclass(frozen=True, repr=False)
 class Ty:
-    kind: str                         # int byte bool char arr rec set str
+    kind: str                         # int byte bool char arr rec set str enum sub ptr
     name: str                         # how a declaration or a parameter names it
-    elem: "Ty | None" = None
-    lo: int = 0
+    elem: "Ty | None" = None          # of an array; what a pointer points to
+    lo: int = 0                       # of an array's index; of a subrange
     hi: int = 0
     fields: tuple[tuple[str, "Ty"], ...] = ()
     maxlen: int = 0
+    members: tuple[str, ...] = ()     # of an enumeration
 
     def __repr__(self) -> str:
         return self.name
 
     @property
     def intlike(self) -> bool:
-        return self.kind in ("int", "byte")
+        """Read as an Integer; assigned from one (checked under {$R+})."""
+        return self.kind in ("int", "byte", "sub")
 
     @property
     def scalar(self) -> bool:
@@ -92,6 +94,13 @@ class Ty:
                 return "set of 0..63"
             case "str":
                 return f"String[{self.maxlen}]"
+            case "enum":
+                return "(" + ", ".join(self.members) + ")"
+            case "sub":
+                return f"{self.lo}..{self.hi}"
+            case "ptr":
+                assert self.elem is not None
+                return f"^{self.elem.name}"
         return self.name
 
 
@@ -146,6 +155,8 @@ class Lit(Expr):
         return self.text(), FACTOR
 
     def text(self) -> str:
+        if self.ty.kind == "enum":
+            return self.ty.members[self.value]
         if self.ty.kind == "bool":
             return "True" if self.value else "False"
         if self.ty.kind == "char":
@@ -187,6 +198,23 @@ class Idx(Expr):
 
     def show(self, p: "Printer") -> tuple[str, int]:
         return f"{p.at(self.base, FACTOR)}[{p.at(self.index, 0)}]", FACTOR
+
+
+@dataclass
+class Der(Expr):
+    base: Expr
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return f"{p.at(self.base, FACTOR)}^", FACTOR
+
+
+@dataclass
+class Nil(Expr):
+    ty: Ty
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        return "nil", FACTOR
 
 
 @dataclass
@@ -480,6 +508,8 @@ class Case(Stmt):
 
     def lines(self, p: "Printer", ind: str) -> list[str]:
         def lab(v: int) -> str:
+            if self.sel.ty.kind == "enum":
+                return self.sel.ty.members[v]
             if self.sel.ty.kind == "char":
                 return char_lit(v)
             return Lit(INT, v).text()
@@ -668,21 +698,39 @@ class Gen:
     # ------------------------------------------------------------------ types
 
     def gen_types(self) -> None:
-        for _ in range(self.int_(0, 3)):
-            k = self.int_(0, 3)
-            if k == 0 or k == 1:
-                elem = self.pick([INT, CHAR, BOOL, BYTE] + [t for t in self.types if t.kind in ("rec", "arr")])
+        for _ in range(self.int_(0, 4)):
+            k = self.int_(0, 6)
+            small = [INT, CHAR, BOOL, BYTE] + [t for t in self.types if t.kind in ("enum", "sub")]
+            if k <= 1:
+                elem = self.pick(small + [t for t in self.types if t.kind in ("rec", "arr")])
                 lo = self.int_(-3, 3)
                 n = self.int_(1, 6)
                 self.types.append(Ty("arr", self.fresh("TA"), elem=elem, lo=lo, hi=lo + n - 1))
             elif k == 2:
-                fs = tuple((self.fresh("f"), self.pick([INT, CHAR, BOOL, BYTE])) for _ in range(self.int_(1, 3)))
+                fs = tuple((self.fresh("f"), self.pick(small)) for _ in range(self.int_(1, 3)))
                 self.types.append(Ty("rec", self.fresh("TR"), fields=fs))
-            else:
+            elif k == 3:
                 self.types.append(Ty("str", self.fresh("TS"), maxlen=self.int_(1, 12)))
+            elif k == 4:
+                name = self.fresh("TE")
+                members = tuple(f"{name.lower()}m{i}" for i in range(self.int_(1, 5)))
+                self.types.append(Ty("enum", name, members=members))
+            elif k == 5:
+                lo = self.int_(-5, 5)
+                self.types.append(Ty("sub", self.fresh("TU"), lo=lo, hi=lo + self.int_(0, 20)))
+            else:
+                self.types.append(Ty("ptr", self.fresh("TP"), elem=INT))
 
     def any_type(self) -> Ty:
         return self.pick(list(SCALARS) + self.types)
+
+    def enums(self) -> list[Ty]:
+        return [t for t in self.types if t.kind == "enum"]
+
+    def pointers(self) -> list[Ty]:
+        # a pointer expression needs a pointer variable to copy, except nil under {$R+}
+        vs = {v.ty for v in self.visible_vars() if v.ty.kind == "ptr"}
+        return [t for t in self.types if t.kind == "ptr" and (t in vs or self.rcheck)]
 
     # ------------------------------------------------------------ expressions
 
@@ -695,6 +743,10 @@ class Gen:
             return Lit(CHAR, self.int_(0, 255))
         if ty.kind == "byte":
             return Lit(INT, self.int_(0, 255))
+        if ty.kind == "enum":
+            return Lit(ty, self.int_(0, len(ty.members) - 1))
+        if ty.kind == "sub":
+            return Lit(INT, self.int_(ty.lo, ty.hi))
         k = self.int_(0, 9)
         if k <= 5:
             return Lit(INT, self.int_(-10, 10) if k < 5 else self.int_(-1000, 1000))
@@ -707,7 +759,7 @@ class Gen:
         out: list[tuple[VarInfo, list[Any]]] = []
 
         def walk(v: VarInfo, t: Ty, path: list[Any], depth: int) -> None:
-            if t == ty or (not assignable and ((ty.kind == "int" and t.kind == "byte")
+            if t == ty or (not assignable and ((ty.kind == "int" and t.intlike)
                                                or (ty is STRING and t.kind == "str"))):
                 out.append((v, path))
             if depth >= 3:
@@ -720,6 +772,9 @@ class Gen:
                     walk(v, ft, path + [("fld", n, ft)], depth + 1)
             elif t.kind == "str" and ty.kind == "char" and index_strings and v.zeroed:
                 walk(v, CHAR, path + [("sidx", t)], depth + 1)
+            elif t.kind == "ptr":
+                assert t.elem is not None
+                walk(v, t.elem, path + [("deref", t.elem)], depth + 1)
 
         for v in self.visible_vars():
             if assignable and not v.assignable:
@@ -751,6 +806,8 @@ class Gen:
                 t = step[1]
                 # a string's element 0 is its length: never write it
                 e = Idx(e, self.index(1, t.maxlen, d, not target), CHAR)
+            elif step[0] == "deref":
+                e = Der(e, step[1])
             else:
                 e = Fld(e, step[1], step[2])
         return e
@@ -766,7 +823,9 @@ class Gen:
         return e
 
     def call_user(self, d: int, result: Ty | None) -> Call | None:
-        rs = [r for r in self.visible_routines() if (r.result == result if result is not None else True)]
+        rs = [r for r in self.visible_routines()
+              if result is None or r.result == result
+              or (result is STRING and r.result is not None and r.result.kind == "str")]
         if not rs:
             return None
         r = self.pick(rs)
@@ -779,7 +838,7 @@ class Gen:
                 if e is None:
                     return None
                 args.append(e)
-            elif prm.ty.kind in ("arr", "rec"):
+            elif prm.ty.kind in ("arr", "rec") or (prm.ty.kind == "ptr" and not self.rcheck):
                 e = self.place(prm.ty, d, assignable=False)
                 if e is None:
                     return None
@@ -795,9 +854,24 @@ class Gen:
 
     def expr(self, ty: Ty, d: int) -> Expr:
         """An expression of type ``ty`` with at most ``d`` levels of operators."""
-        if ty.kind == "byte":
+        if ty.intlike:
             ty = INT
         k = self.int_(0, 9) if d > 0 else self.int_(0, 2)
+        if ty.kind == "ptr":
+            e = self.place(ty, d, assignable=False)
+            if e is None or (self.rcheck and self.chance(15)):
+                if not self.rcheck:
+                    raise AssertionError("a pointer with no variable to copy, under {$R-}")
+                return Nil(ty)                    # only under {$R+}: a later p^ fails with 204
+            return e
+        if ty.kind == "enum":
+            if k <= 3:
+                e = self.place(ty, d, assignable=False)
+                if e is not None:
+                    return e
+            if k >= 8 and d > 0:
+                return Call(self.pick(["Succ", "Pred"]), [self.expr(ty, d - 1)], ty)
+            return self.lit(ty)
         if k <= 1 or ty.kind in ("arr", "rec"):
             e = self.place(ty, d, assignable=False)
             if e is not None:
@@ -850,7 +924,7 @@ class Gen:
         if k == 6:
             return Un(self.pick(["-", "not"]), self.expr(INT, d - 1), INT)
         if k == 7:
-            return Call("Ord", [self.expr(self.pick([CHAR, BOOL]), d - 1)], INT)
+            return Call("Ord", [self.expr(self.pick([CHAR, BOOL] + self.enums()), d - 1)], INT)
         if k == 8:
             name, x = self.pick(["Abs", "Sqr", "Succ", "Pred"]), self.expr(INT, d - 1)
             if "succ-pred-fold" in KNOWN_BUGS and name in ("Succ", "Pred") and x.const() in (MININT, MAXINT):
@@ -867,8 +941,8 @@ class Gen:
     def bool_expr(self, d: int) -> Expr:
         k = self.int_(0, 11)
         if k <= 3:
-            t = self.pick([INT, INT, CHAR, BOOL])
-            op = self.pick(["=", "<>", "<", "<=", ">", ">="])
+            t = self.pick([INT, INT, CHAR, BOOL] + self.enums() + self.pointers())
+            op = self.pick(["=", "<>"] if t.kind == "ptr" else ["=", "<>", "<", "<=", ">", ">="])
             return Bin(op, self.expr(t, d - 1), self.expr(t, d - 1), BOOL)
         if k <= 5:
             return Bin(self.pick(["and", "or", "xor"]), self.expr(BOOL, d - 1), self.expr(BOOL, d - 1), BOOL)
@@ -931,7 +1005,7 @@ class Gen:
         return self.expr(STRING, d)
 
     def str_expr(self, d: int) -> Expr:
-        k = self.int_(0, 2)
+        k = self.int_(0, 2) if d > 0 else 2
         if k == 0:
             # Char + Char is not a string (only a literal or a String operand makes '+' a concatenation)
             a = self.str_operand(d - 1)
@@ -939,6 +1013,10 @@ class Gen:
             return Bin("+", a, b, STRING)
         if k == 1:
             return Call("Copy", [self.str_operand(d - 1), self.expr(INT, d - 1), self.expr(INT, d - 1)], STRING)
+        if self.chance(30):
+            c = self.call_user(d, STRING)
+            if c is not None:
+                return c
         s = self.place(STRING, d, False)
         return s if s is not None else SLit(self.str_value())
 
@@ -973,6 +1051,11 @@ class Gen:
         if k == 14:
             return self.case(d)
         if k == 15:
+            if self.chance(25):
+                s = [t for t in self.types if t.kind == "str"]
+                tgt = self.place(self.pick(s), 2, assignable=True) if s else None
+                if tgt is not None:
+                    return CallS(Call("Str", [self.expr(INT, 2), tgt], INT))
             return self.incdec()
         if k == 16:
             if self.frame.loops > 0:
@@ -989,7 +1072,10 @@ class Gen:
         return self.aggregate_assign()
 
     def assign(self, d: int) -> Stmt:
-        ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET] + [t for t in self.types if t.kind == "str"])
+        ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET]
+                       + [t for t in self.types if t.kind in ("str", "enum", "sub", "ptr")])
+        if ty.kind == "ptr" and ty not in self.pointers():
+            ty = INT
         tgt = self.place(ty, 2, assignable=True)
         r = self.frame.routine
         if r is not None and r.result is not None and self.chance(25):
@@ -999,6 +1085,12 @@ class Gen:
         v = self.expr(ty, 3)
         if ty.kind == "byte" and self.chance(50):
             v = Bin("and", v, Lit(INT, 255), INT)
+        if ty.kind == "sub" and self.chance(70) and v.const() is None:
+            # mostly in range; under {$R+} the rest fail with 201
+            n = ty.hi - ty.lo + 1
+            v = Bin("+", Lit(INT, ty.lo), Call("Abs", [Bin("mod", v, Lit(INT, n), INT)], INT), INT)
+        if ty.kind == "sub" and isinstance(v.const(), int) and not ty.lo <= v.const() <= ty.hi:  # type: ignore[operator]
+            v = Lit(INT, ty.lo)                   # a constant out of range is a compile-time error
         return Assign(tgt, v)
 
     def aggregate_assign(self) -> Stmt:
@@ -1072,8 +1164,11 @@ class Gen:
         return For(var, lo, hi, down, body)
 
     def case(self, d: int) -> Stmt:
-        is_char = self.chance(25)
-        pool = list(range(97, 105)) if is_char else list(range(-3, 9))
+        enums = self.enums()
+        en = self.pick(enums) if enums and self.chance(30) else None
+        is_char = en is None and self.chance(25)
+        pool = (list(range(len(en.members))) if en is not None
+                else list(range(97, 105)) if is_char else list(range(-3, 9)))
         arms: list[tuple[list[tuple[int, int | None]], list[Stmt]]] = []
         used: set[int] = set()
         for _ in range(self.int_(1, 4)):
@@ -1090,7 +1185,9 @@ class Gen:
                 labels.append((a, None if a == b else b))
             if labels:
                 arms.append((labels, self.stmts(d - 1, 1, 2)))
-        if is_char:
+        if en is not None:
+            sel = self.expr(en, 2)
+        elif is_char:
             sel = self.expr(CHAR, 2)
         else:
             e = self.expr(INT, 2)
@@ -1117,7 +1214,8 @@ class Gen:
     def routine(self, depth: int) -> Routine:
         self.routine_count += 1
         is_fn = self.chance(50)
-        result = self.pick([INT, INT, BOOL, CHAR]) if is_fn else None
+        result = self.pick([INT, INT, BOOL, CHAR] + [t for t in self.types if t.kind in ("str", "enum")]) \
+            if is_fn else None
         params = [Param("", "d", INT)]
         for _ in range(self.int_(0, 3)):
             mode = self.pick(["", "", "var", "const"])
@@ -1139,9 +1237,13 @@ class Gen:
                 nr = self.routine(depth + 1)
                 r.nested.append(nr)
                 fr.routines.append(nr)
-        r.body = self.stmts(2, 1, 4)
+        r.body = self.news(r.locals) + self.stmts(2, 1, 4)
         self.frames.pop()
         return r
+
+    def news(self, vs: list[tuple[str, Ty]]) -> list[Stmt]:
+        """Every pointer variable points somewhere before anything reads it."""
+        return [CallS(Call("New", [Var(n, t)], INT)) for n, t in vs if t.kind == "ptr"]
 
     def program(self) -> Program:
         self.rcheck = self.chance(50)
@@ -1161,12 +1263,17 @@ class Gen:
             r = self.routine(0)
             routines.append(r)
             main.routines.append(r)
-        body = self.stmts(3, 1, 6)
+        news = self.news(self.globals)
+        body = news + self.stmts(3, 1, 6)
         # Print every global scalar at the end: the final state is part of the output.
         finals: list[tuple[Expr, int | None]] = []
         for n, t in self.globals:
-            if t.kind in ("int", "byte", "bool", "char", "str"):
+            if t.kind in ("int", "byte", "sub", "bool", "char", "str"):
                 finals += [(Var(n, t), None), (Lit(CHAR, 32), None)]
+            elif t.kind == "enum":
+                finals += [(Call("Ord", [Var(n, t)], INT), None), (Lit(CHAR, 32), None)]
+            elif t.kind == "ptr":
+                finals += [(Der(Var(n, t), INT), None), (Lit(CHAR, 32), None)]
         if finals:
             body.append(Write(finals, True))
         self.frames.pop()

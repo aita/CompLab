@@ -41,12 +41,12 @@ let match_mem text =
     then Some (ins, rest.[1], rest.[13])
     else None
 
-let emit_function (f : function_) (code : instr list) (colour : (int, int) Hashtbl.t) (offsets : (int, int) Hashtbl.t) =
+let emit_function ?(globl = false) (f : function_) (code : instr list) (colour : (int, int) Hashtbl.t) (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
   let framed = needs_frame f code in
   let out = ref [] in
   let add l = out := l :: !out in
-  if f.name = "sable_main" then add ("    .globl " ^ f.name);
+  if globl || f.name = "sable_main" then add ("    .globl " ^ f.name);
   add "    .p2align 2";
   let name t = reg_name ~colour t in
   let col t = Option.value ~default:t (Hashtbl.find_opt colour t) in
@@ -95,7 +95,7 @@ let emit_module (m : module_) (code : (string, instr list) Hashtbl.t) (colours :
   List.iter
     (fun (f : function_) ->
       let colour = Option.value ~default:(Hashtbl.create 1) (Hashtbl.find_opt colours f.name) in
-      List.iter add (emit_function f (Hashtbl.find code f.name) colour offsets))
+      List.iter add (emit_function ~globl:(List.mem f.name m.exports) f (Hashtbl.find code f.name) colour offsets))
     m.functions;
   let ro = List.filter (fun d -> d.readonly) m.data in
   let data = List.filter (fun d -> (not d.readonly) && d.init <> None) m.data in
@@ -109,6 +109,7 @@ let emit_module (m : module_) (code : (string, instr list) Hashtbl.t) (colours :
           (fun d ->
             let init = Option.get d.init in
             add (p2 d);
+            if List.mem d.label m.exports then add ("    .globl " ^ d.label);
             add (d.label ^ ":");
             let n = String.length init in
             let k = ref 0 in
@@ -123,6 +124,9 @@ let emit_module (m : module_) (code : (string, instr list) Hashtbl.t) (colours :
     [ (".section .rodata", ro); (".data", data) ];
   if bss <> [] then begin
     add "    .bss";
-    List.iter (fun d -> add (p2 d); add (d.label ^ ":"); add (Printf.sprintf "    .zero %d" d.dsize)) bss
+    List.iter (fun d ->
+        add (p2 d);
+        if List.mem d.label m.exports then add ("    .globl " ^ d.label);
+        add (d.label ^ ":"); add (Printf.sprintf "    .zero %d" d.dsize)) bss
   end;
   String.concat "\n" (List.filter (fun x -> x <> "") (List.rev !lines)) ^ "\n"

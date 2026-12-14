@@ -142,7 +142,12 @@ type data = {
   readonly : bool;
 }
 
-type module_ = { functions : function_ list; data : data list; main : string }
+type module_ = {
+  functions : function_ list;
+  data : data list;
+  main : string;
+  exports : string list;  (** labels made .globl (a unit's interface and its init), in order *)
+}
 
 (* -------------------------------------------------------- constructors *)
 

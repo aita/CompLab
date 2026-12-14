@@ -891,7 +891,7 @@ let init_units fl =
   let i = info fl in
   if i.unit <> "" then begin
     let flag = tmp fl in
-    emit fl (Q.Addr { dst = flag; sym = i.unit ^ "$inited" });
+    emit fl (Q.Addr { dst = flag; sym = i.unit ^ "$.inited" });
     let done_ = tmp fl in
     emit fl (Q.Load { dst = done_; base = flag; off = 0; width = 1 });
     let first = new_block fl in
@@ -1030,13 +1030,13 @@ let lower_ex (info : info) : lowered =
   let exports =
     if info.unit <> "" then begin
       (* the one-byte flag that makes U$init run once (appendix B §1.6) *)
-      add_data ms { Q.label = info.unit ^ "$inited"; dsize = 1; dalign = 1; init = None; readonly = false };
+      add_data ms { Q.label = info.unit ^ "$.inited"; dsize = 1; dalign = 1; init = None; readonly = false };
       main.label
       :: List.map (function ExRoutine r -> r.label | ExVar v -> global_label v) info.exports
     end
     else []
   in
   let funcs = List.map (run ms) info.routines in
-  { m = { Q.functions = funcs; data = List.rev ms.data; main = main.label }; exports }
+  { m = { Q.functions = funcs; data = List.rev ms.data; main = main.label; exports }; exports }
 
 let lower info = (lower_ex info).m
