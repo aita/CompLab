@@ -340,7 +340,7 @@ partial def store (target : A.Expr) (v : Operand) (t : Ty) : LM Unit := do
     -- レジスタに置いた 1 バイトの変数は、メモリのバイトと同じく 256 で回る
     match v with
     | .temp _ => if width (← tys) t == 1 then emit (.bin r .and v (imm 255)) else emit (.copy r v)
-    | .imm _ => emit (.copy r v)
+    | .imm n => if width (← tys) t == 1 then emit (.copy r (imm (n % 256))) else emit (.copy r v)
     return
   let (b, o) ← place target
   emit (.store b o v (width (← tys) t))

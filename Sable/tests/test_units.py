@@ -170,3 +170,10 @@ def test_loop_depth_ignores_forward_ifs() -> None:
     _, m = front(src)
     code = select(m.functions[-1], [])
     assert max(loop_depth(code)) == 1
+
+
+def test_byte_constant_in_register_wraps() -> None:
+    from sable.driver import front
+    from sable.quadinterp import run
+    _, m = front("program b; {$R-} var g: Byte; begin g := -1; writeln(g) end.")
+    assert run(m).output == b"255\n"

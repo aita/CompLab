@@ -456,7 +456,9 @@ class FnLower:
         r = self.is_reg(target)
         if r is not None:
             # A one-byte variable kept in a register wraps like the byte in memory would.
-            if width(t) == 1 and not isinstance(v, Imm):
+            if width(t) == 1 and isinstance(v, Imm):
+                self.emit(Q.Copy(r, Imm(v.value & 255)))
+            elif width(t) == 1:
                 self.emit(Q.Bin(r, Op.AND, v, Imm(255)))
             else:
                 self.emit(Q.Copy(r, v))
