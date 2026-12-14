@@ -531,4 +531,4 @@ r.pas:4:11: 'Stack.store' is not declared
 
 ---
 
-[← 11. Lean による検査器](11-lean.md) ／ [目次](index.md)
+[← 19. 脱出した変数のレジスタ昇格](19-promote.md) ／ [目次](index.md) ／ [付録 B. ユニットと動的リンクの仕様 →](B-units-dynlink.md)

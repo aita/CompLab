@@ -1260,7 +1260,7 @@ class Gen:
             t = self.any_type()
             r.locals.append((n := self.fresh("l"), t))
             fr.vars.append(VarInfo(n, t, True))
-        if depth < 1 and self.routine_count < self.max_routines:
+        if depth < 2 and self.routine_count < self.max_routines:
             for _ in range(self.int_(0, 1)):
                 nr = self.routine(depth + 1)
                 r.nested.append(nr)

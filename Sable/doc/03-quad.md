@@ -710,7 +710,7 @@ $ python3 -m sable examples/gcd.pas --interp
 
 ## 12. 形を整える — `cfg.tidy`
 
-`compile_source` は下降の直後に `cfg.tidy` をかけます。
+`compile_module` は下降の直後に `cfg.tidy` をかけます。
 
 ```python
 def tidy(f: Q.Function) -> None:

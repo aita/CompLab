@@ -87,7 +87,20 @@ class _Reload:
     slot: int
 
 
-type _Item = Q.Quad | _Save | _Reload
+@dataclass(eq=False, slots=True)
+class _Fill:
+    """``v := load [s]`` where v may not hold the value (in a nested routine)."""
+    slot: int
+    needed: bool = True
+
+
+@dataclass(eq=False, slots=True)
+class _Kill:
+    """After a call that may write ``s``: v no longer holds the value."""
+    slot: int
+
+
+type _Item = Q.Quad | _Save | _Reload | _Fill | _Kill
 
 
 class Promotion:
@@ -151,6 +164,14 @@ class Promotion:
                         bad.add(addr[t][0])
         self.promotable = {s for s in owner if s not in bad}
         self.size = size
+        self.owner = owner
+        # Slots that keep their value while any routine that names them with a
+        # base runs: no routine stores to them through a base, and their
+        # address goes nowhere. The link slots are such slots (lowering stores
+        # one only in its owner's entry block), and a frame pointer loaded from
+        # one is the same all through an activation of the loading routine.
+        written = set().union(*direct_w.values()) if direct_w else set()
+        self.stable = self.promotable - written
         # What each routine may read and write, with what it calls, to a fixpoint.
         self.may_r = {n: rd & self.promotable for n, rd in direct_r.items()}
         self.may_w = {n: wr & self.promotable for n, wr in direct_w.items()}
@@ -174,7 +195,11 @@ class Promotion:
     # ------------------------------------------------------------ rewriting
 
     def rewrite(self, f: Q.Function) -> int:
-        """Promote the promotable slots of ``f``; returns how many."""
+        """Promote the promotable slots of ``f``, its own and its parents'; returns how many."""
+        return self.rewrite_own(f) + self.rewrite_outer(f)
+
+    def rewrite_own(self, f: Q.Function) -> int:
+        """Promote the promotable slots of ``f``'s own frame; returns how many."""
         cand = sorted(s for s in f.slots if s in self.promotable)
         if not cand:
             return 0
@@ -226,25 +251,7 @@ class Promotion:
         vslot = {t: s for s, t in v.items()}
         addr = {t: s for t, s in own.items() if s in promoted}
 
-        # Temps whose every definition leaves a value in 0..255.
-        def byte(q: Q.Quad) -> bool:
-            match q:
-                case Q.Load(width=1):
-                    return True
-                case Q.Bin(op=op) if op in Q.RELS:
-                    return True
-                case Q.Bin(op=Op.AND, a=a, b=bb):
-                    return any(isinstance(x, Imm) and 0 <= x.value <= 255 for x in (a, bb))
-                case Q.Copy(src=Imm(value=x)):
-                    return 0 <= x <= 255
-            return False
-        in_range: dict[int, bool] = {}
-        for t in [*f.params, *([f.link] if f.link is not None else [])]:
-            in_range[t] = False
-        for b in f.blocks.values():
-            for q in b.body:
-                for t in Q.defs(q):
-                    in_range[t] = in_range.get(t, True) and byte(q)
+        in_range = _in_range(f)
 
         items: dict[int, list[_Item]] = {}
         writes: dict[int, set[int]] = {}
@@ -259,13 +266,7 @@ class Promotion:
                 elif isinstance(q, Q.Store) and q.base in addr:
                     s = addr[q.base]
                     wr.add(s)
-                    src = q.src
-                    if self.size[s] == 1 and isinstance(src, Imm):
-                        its.append(Q.Copy(v[s], Imm(src.value & 255)))
-                    elif self.size[s] == 1 and not (isinstance(src, int) and in_range.get(src, False)):
-                        its.append(Q.Bin(v[s], Op.AND, src, Imm(255)))
-                    else:
-                        its.append(Q.Copy(v[s], src))
+                    its.append(self._assign(v[s], s, q.src, in_range))
                 elif isinstance(q, Q.Call):
                     r, w = self.touches(q.fn)
                     its.extend(_Save(s) for s in slots if s in r or s in w)
@@ -299,37 +300,7 @@ class Promotion:
         for p, ss in entry_saves.items():
             items[p].extend(_Save(s) for s in sorted(ss))
 
-        # Where memory already holds v, a save is not needed (a may analysis of "v changed").
-        def dirty(b: int, state: frozenset[int], decide: bool) -> frozenset[int]:
-            st = set(state)
-            for it in items[b]:
-                if isinstance(it, _Save):
-                    if decide:
-                        it.needed = it.slot in st
-                    st.discard(it.slot)
-                elif isinstance(it, _Reload):
-                    pass
-                else:
-                    for t in Q.defs(it):
-                        if t in vslot:
-                            st.add(vslot[t])
-            return frozenset(st)
-
-        out_d: dict[int, frozenset[int]] = {b: frozenset() for b in order}
-        in_d: dict[int, frozenset[int]] = {}
-        changed = True
-        while changed:
-            changed = False
-            for b in order:
-                sd: frozenset[int] = frozenset()
-                for p in preds[b]:
-                    sd |= out_d[p]
-                in_d[b] = sd
-                new = dirty(b, sd, False)
-                if new != out_d[b]:
-                    out_d[b], changed = new, True
-        for b in order:
-            dirty(b, in_d[b], True)
+        _decide_saves(items, order, preds, vslot)
 
         named: set[int] = set()
         for blk in f.blocks.values():
@@ -344,7 +315,7 @@ class Promotion:
                     a = f.new_temp()
                     body += [Q.FrameAddr(a, it.slot), Q.Load(v[it.slot], a, 0, _width(self.size[it.slot]))]
                     named.add(it.slot)
-                else:
+                elif not isinstance(it, (_Fill, _Kill)):
                     body.append(it)
             blk.body = body
         ensure_entry_has_no_preds(f)
@@ -353,6 +324,265 @@ class Promotion:
             if s not in named and s not in self.foreign:
                 del f.slots[s]
         return len(slots)
+
+    def _assign(self, v: int, s: int, src: Q.Operand, in_range: dict[int, bool]) -> Q.Quad:
+        """``v := src`` for ``store [s] := src``: a one-byte slot truncates."""
+        if self.size[s] == 1 and isinstance(src, Imm):
+            return Q.Copy(v, Imm(src.value & 255))
+        if self.size[s] == 1 and not (isinstance(src, int) and in_range.get(src, False)):
+            return Q.Bin(v, Op.AND, src, Imm(255))
+        return Q.Copy(v, src)
+
+    def rewrite_outer(self, f: Q.Function) -> int:
+        """Promote, in a nested routine ``f``, the promotable slots of the
+        routines around it that ``f`` names through its static link, and
+        compute the static-link chains once, at the entry; returns how many
+        slots."""
+        if f.link is None:
+            return 0
+        ndefs: dict[int, int] = {}
+        for t in [*f.params, f.link]:
+            ndefs[t] = ndefs.get(t, 0) + 1
+        for b in f.blocks.values():
+            for q in [*b.phis, *b.body]:
+                for t in Q.defs(q):
+                    ndefs[t] = ndefs.get(t, 0) + 1
+        if ndefs[f.link] != 1:
+            return 0
+        # The frame each base temp holds, as the link slots followed from f's static link.
+        fa: dict[int, Q.FrameAddr] = {}
+        bases: set[int] = set()
+        for b in f.blocks.values():
+            for q in b.body:
+                if isinstance(q, Q.FrameAddr) and q.base is not None:
+                    bases.add(q.base)
+                    if ndefs[q.dst] == 1:
+                        fa[q.dst] = q
+        key: dict[int, tuple[int, ...]] = {f.link: ()}
+        changed = True
+        while changed:
+            changed = False
+            for b in f.blocks.values():
+                for q in b.body:
+                    if isinstance(q, Q.Load) and q.dst in bases and q.dst not in key and ndefs[q.dst] == 1 \
+                            and q.base in fa and q.off == 0 and q.width == 8:
+                        a = fa[q.base]
+                        if a.slot in self.stable and a.base in key:
+                            key[q.dst] = (*key[a.base], a.slot)
+                            changed = True
+        chains = {t: k for t, k in key.items() if k}
+        steps = {s for k in chains.values() for s in k}
+        where: dict[int, tuple[int, ...]] = {}
+        mixed: set[int] = set()
+        for b in f.blocks.values():
+            for q in b.body:
+                if isinstance(q, Q.FrameAddr) and q.base is not None and q.slot is not None \
+                        and q.slot in self.promotable and self.owner[q.slot] != f.name:
+                    k = key.get(q.base)
+                    if k is None or where.setdefault(q.slot, k) != k:
+                        mixed.add(q.slot)
+        slots = sorted(s for s in where if s not in mixed and s not in steps)
+        if not slots and not chains:
+            return 0
+        remove_unreachable(f)
+        ensure_entry_has_no_preds(f)
+        order = reachable(f)
+        preds = {b: [p for p in ps if p in f.blocks] for b, ps in Q.predecessors(f).items()}
+        promoted = set(slots)
+        v = {s: f.new_temp() for s in slots}
+        vslot = {t: s for s, t in v.items()}
+        # The chains, once, at the entry.
+        need = {k[:i] for k in [*chains.values(), *(where[s] for s in slots)] for i in range(1, len(k) + 1)}
+        frame: dict[tuple[int, ...], int] = {(): f.link}
+        hoist: list[Q.Quad] = []
+        for k in sorted(need, key=lambda k: (len(k), k)):
+            a, h = f.new_temp(), f.new_temp()
+            hoist += [Q.FrameAddr(a, k[-1], frame[k[:-1]]), Q.Load(h, a, 0, 8)]
+            frame[k] = h
+        base = {s: frame[where[s]] for s in slots}
+        addr: dict[int, int] = {}
+        for b in f.blocks.values():
+            for q in b.body:
+                if isinstance(q, Q.FrameAddr) and q.base is not None and q.slot in promoted:
+                    addr[q.dst] = q.slot
+        in_range = _in_range(f)
+
+        items: dict[int, list[_Item]] = {}
+        written: set[int] = set()
+        for blk in f.blocks.values():
+            its: list[_Item] = []
+            for q in blk.body:
+                if isinstance(q, Q.FrameAddr) and q.dst in addr:
+                    continue
+                if isinstance(q, Q.Load) and q.base in addr:
+                    s = addr[q.base]
+                    its += [_Fill(s), Q.Copy(q.dst, v[s])]
+                elif isinstance(q, Q.Store) and q.base in addr:
+                    s = addr[q.base]
+                    written.add(s)
+                    its.append(self._assign(v[s], s, q.src, in_range))
+                elif isinstance(q, Q.Load) and q.dst in chains:
+                    its.append(Q.Copy(q.dst, frame[chains[q.dst]]))
+                elif isinstance(q, Q.Call):
+                    r, w = self.touches(q.fn)
+                    its.extend(_Save(s) for s in slots if s in r or s in w)
+                    its.append(q)
+                    its.extend(_Kill(s) for s in slots if s in w)
+                else:
+                    its.append(q)
+            items[blk.id] = its
+        for blk in f.blocks.values():
+            if isinstance(blk.term, Q.Ret):
+                items[blk.id].extend(_Save(s) for s in slots if s in written)
+
+        # Loads on entry to the loops that use or assign a slot and call nothing that may write it.
+        num = {b: i for i, b in enumerate(order)}
+        entry_fills: dict[int, set[int]] = {}
+        for b in order:
+            for h in Q.successors(f.blocks[b].term):
+                if num[h] > num[b]:
+                    continue
+                loop = {h, b}
+                stack = [b] if b != h else []
+                while stack:
+                    x = stack.pop()
+                    for p in preds[x]:
+                        if p not in loop:
+                            loop.add(p)
+                            stack.append(p)
+                for s in slots:
+                    if any(isinstance(it, _Fill) and it.slot == s
+                           or not isinstance(it, (_Save, _Reload, _Fill, _Kill)) and v[s] in Q.defs(it)
+                           for x in loop for it in items[x]) \
+                            and not any(isinstance(it, _Kill) and it.slot == s for x in loop for it in items[x]):
+                        for p in preds[h]:
+                            if p not in loop:
+                                entry_fills.setdefault(p, set()).add(s)
+        for p, ss in entry_fills.items():
+            items[p].extend(_Fill(s) for s in sorted(ss))
+
+        # Where v holds the variable's value (a must analysis): a load is needed only where it does not.
+        full = frozenset(slots)
+
+        def valid(b: int, state: frozenset[int], decide: bool) -> frozenset[int]:
+            st = set(state)
+            for it in items[b]:
+                if isinstance(it, _Fill):
+                    if decide:
+                        it.needed = it.slot not in st
+                    st.add(it.slot)
+                elif isinstance(it, _Kill):
+                    st.discard(it.slot)
+                elif isinstance(it, (_Save, _Reload)):
+                    pass
+                else:
+                    for t in Q.defs(it):
+                        if t in vslot:
+                            st.add(vslot[t])
+            return frozenset(st)
+
+        out_v: dict[int, frozenset[int]] = {b: full for b in order}
+        in_v: dict[int, frozenset[int]] = {}
+        changed = True
+        while changed:
+            changed = False
+            for b in order:
+                sv: frozenset[int] = frozenset() if b == f.entry else full
+                for p in preds[b]:
+                    sv &= out_v[p]
+                in_v[b] = sv
+                new = valid(b, sv, False)
+                if new != out_v[b]:
+                    out_v[b], changed = new, True
+        for b in order:
+            valid(b, in_v[b], True)
+        # Where v stops holding the value along an edge, memory must hold it.
+        for b in order:
+            lost: set[int] = set()
+            for h in Q.successors(f.blocks[b].term):
+                lost |= out_v[b] - in_v[h]
+            items[b].extend(_Save(s) for s in sorted(lost))
+
+        _decide_saves(items, order, preds, vslot)
+
+        for blk in f.blocks.values():
+            body: list[Q.Quad] = []
+            for it in items[blk.id]:
+                if isinstance(it, _Save):
+                    if it.needed:
+                        a = f.new_temp()
+                        body += [Q.FrameAddr(a, it.slot, base[it.slot]),
+                                 Q.Store(a, 0, v[it.slot], _width(self.size[it.slot]))]
+                elif isinstance(it, _Fill):
+                    if it.needed:
+                        a = f.new_temp()
+                        body += [Q.FrameAddr(a, it.slot, base[it.slot]),
+                                 Q.Load(v[it.slot], a, 0, _width(self.size[it.slot]))]
+                elif isinstance(it, (_Kill, _Reload)):
+                    pass
+                else:
+                    body.append(it)
+            blk.body = body
+        f.blocks[f.entry].body[:0] = hoist
+        return len(slots)
+
+
+def _decide_saves(items: dict[int, list[_Item]], order: list[int], preds: dict[int, list[int]],
+                  vslot: dict[int, int]) -> None:
+    """Where memory already holds v, a save is not needed (a may analysis of "v changed")."""
+    def dirty(b: int, state: frozenset[int], decide: bool) -> frozenset[int]:
+        st = set(state)
+        for it in items[b]:
+            if isinstance(it, _Save):
+                if decide:
+                    it.needed = it.slot in st
+                st.discard(it.slot)
+            elif isinstance(it, (_Reload, _Fill, _Kill)):
+                pass
+            else:
+                for t in Q.defs(it):
+                    if t in vslot:
+                        st.add(vslot[t])
+        return frozenset(st)
+
+    out_d: dict[int, frozenset[int]] = {b: frozenset() for b in order}
+    in_d: dict[int, frozenset[int]] = {}
+    changed = True
+    while changed:
+        changed = False
+        for b in order:
+            sd: frozenset[int] = frozenset()
+            for p in preds[b]:
+                sd |= out_d[p]
+            in_d[b] = sd
+            new = dirty(b, sd, False)
+            if new != out_d[b]:
+                out_d[b], changed = new, True
+    for b in order:
+        dirty(b, in_d[b], True)
+
+
+def _in_range(f: Q.Function) -> dict[int, bool]:
+    """Temps whose every definition leaves a value in 0..255."""
+    def byte(q: Q.Quad) -> bool:
+        match q:
+            case Q.Load(width=1):
+                return True
+            case Q.Bin(op=op) if op in Q.RELS:
+                return True
+            case Q.Bin(op=Op.AND, a=a, b=bb):
+                return any(isinstance(x, Imm) and 0 <= x.value <= 255 for x in (a, bb))
+            case Q.Copy(src=Imm(value=x)):
+                return 0 <= x <= 255
+        return False
+    in_range: dict[int, bool] = {}
+    for t in [*f.params, *([f.link] if f.link is not None else [])]:
+        in_range[t] = False
+    for b in f.blocks.values():
+        for q in b.body:
+            for t in Q.defs(q):
+                in_range[t] = in_range.get(t, True) and byte(q)
+    return in_range
 
 
 def _width(size: int) -> Literal[1, 8]:

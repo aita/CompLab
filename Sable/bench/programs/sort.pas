@@ -76,7 +76,7 @@ begin
   end
 end;
 
-function Check(n: Integer): Integer;
+function Verify(n: Integer): Integer;
 var i, h: Integer;
 begin
   h := 0;
@@ -86,7 +86,7 @@ begin
     if (i > 1) and (a[i - 1] > a[i]) then h := h + 1000;
     h := (h * 7 + a[i]) mod 1000000007
   end;
-  Check := h
+  Verify := h
 end;
 
 var n, r, rep, check: Integer;
@@ -98,7 +98,7 @@ begin
     Fill(n, rep);
     QuickSort(1, n);
     HeapSort(n);
-    check := (check + Check(n)) mod 1000000007
+    check := (check + Verify(n)) mod 1000000007
   end;
   WriteLn(check)
 end.

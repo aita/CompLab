@@ -134,28 +134,32 @@ def binop (d : Temp) (o : Op) (a0 b0 : Operand) : M Unit := do
   let rb ← reg b
   op s!"{aluName o} `d0, `s0, `s1" [d] [ra, rb]
 
+def load (d b : Temp) (o : Int) (w : Nat) : M Unit := do
+  let ins := if w == 1 then "lbu" else "ld"
+  if fits12 o then
+    op s!"{ins} `d0, {o}(`s0)" [d] [b]
+  else
+    let t ← tmp
+    op s!"li `d0, {o}" [t] []
+    op "add `d0, `s0, `s1" [t] [b, t]
+    op s!"{ins} `d0, 0(`s0)" [d] [t]
+
+def store (b : Temp) (o : Int) (s : Operand) (w : Nat) : M Unit := do
+  let ins := if w == 1 then "sb" else "sd"
+  let sr ← reg s
+  if fits12 o then
+    op s!"{ins} `s0, {o}(`s1)" [] [sr, b]
+  else
+    let t ← tmp
+    op s!"li `d0, {o}" [t] []
+    op "add `d0, `s0, `s1" [t] [b, t]
+    op s!"{ins} `s0, 0(`s1)" [] [sr, t]
+
 def quad : Quad → M Unit
   | .bin d o a b => binop d o a b
   | .copy d s => to d s
-  | .load d b o w => do
-    let ins := if w == 1 then "lbu" else "ld"
-    if fits12 o then
-      op s!"{ins} `d0, {o}(`s0)" [d] [b]
-    else
-      let t ← tmp
-      op s!"li `d0, {o}" [t] []
-      op "add `d0, `s0, `s1" [t] [b, t]
-      op s!"{ins} `d0, 0(`s0)" [d] [t]
-  | .store b o s w => do
-    let ins := if w == 1 then "sb" else "sd"
-    let sr ← reg s
-    if fits12 o then
-      op s!"{ins} `s0, {o}(`s1)" [] [sr, b]
-    else
-      let t ← tmp
-      op s!"li `d0, {o}" [t] []
-      op "add `d0, `s0, `s1" [t] [b, t]
-      op s!"{ins} `s0, 0(`s1)" [] [sr, t]
+  | .load d b o w => load d b o w
+  | .store b o s w => store b o s w
   | .frameAddr d s b => do
     let base := b.getD FP
     match s with
@@ -163,7 +167,9 @@ def quad : Quad → M Unit
     | some sl => op "addi `d0, `s0, {off}" [d] [base] none (some sl)
   | .addr d n => op s!"la `d0, {n}" [d] []
   | .call d fn args lk => do
-    if args.length > 8 then throw s!"call {fn}: more than 8 arguments"
+    -- 9 個目からはスタック：sp, sp+8, ... に置いてから a0..a7 を埋める
+    for (a, i) in (args.drop 8).zip (List.range (args.length - 8)) do
+      store SP (8 * (i : Int)) a 8
     let mut used : Array Temp := #[]
     for (a, r) in args.zip ARGS do
       to r a
@@ -214,8 +220,10 @@ def run (f : Function) (order : Array BlockId) : M Unit := do
     let t ← tmp
     modify fun st => { st with saves := st.saves.push (s, t) }
     mv t s
-  if f.params.length > 8 then throw s!"{f.name}: more than 8 parameters"
   for (p, r) in f.params.zip ARGS do mv p r
+  -- 9 個目からは呼出し元が自分の sp（＝こちらの fp）に置いた：fp, fp+8, ... から読む
+  for (p, i) in (f.params.drop 8).zip (List.range (f.params.length - 8)) do
+    load p FP (8 * (i : Int)) 8
   if let some l := f.link then mv l T2
   let bm := Cfg.blockMap f
   for k in [0:order.size] do

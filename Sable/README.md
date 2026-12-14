@@ -36,6 +36,13 @@ and the allocator, liveness and the Lean checker work on all three
 unchanged. These two are assembled and linked with GNU `as` and `ld`
 ([chapter 18](doc/18-targets.md)).
 
+`lean/` also holds **`sablec`**, a second compiler written in Lean alone: the
+`-O0` path from source to RISC-V assembly, byte-for-byte the same as the
+Python's `-O0` output, whose register allocation goes through the proved
+checker on every run ([chapter 17](doc/17-sablec.md)). And **property tests**
+(`tests/props/`, Hypothesis) generate random programs and require every
+configuration to agree with the interpreter ([chapter 16](doc/16-props.md)).
+
 The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
 
 ```
@@ -128,6 +135,7 @@ configurations and send every certificate to the Lean checker.
 | `sable/quad.py`, `lower.py`, `quadinterp.py` | the IR, lowering, the interpreter |
 | `sable/ssa/` | dominators, SSA construction and destruction |
 | `sable/opt/`, `sable/loop/` | the scalar and loop optimisations |
+| `sable/opt/promote.py` | register promotion of the variables nested routines share |
 | `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
 | `sable/target/`, `runtime/aarch64/`, `runtime/x86_64/` | the machines: RISC-V, AArch64, x86-64 |

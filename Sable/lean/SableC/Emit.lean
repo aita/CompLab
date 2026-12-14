@@ -5,6 +5,7 @@
       fp -  8   ra
       fp - 16   呼出し元の fp
       fp - ...  スロット：逃げる変数、一時領域、spill
+      sp + ...  外向きの引数：呼出しの 9 個目から（sp, sp+8, ...）
       sp        （16 バイト境界）
   スロットのオフセットは割付が spill スロットを足した後に決まるので、選択した命令は `{off}` とスロット ID を持つ。
   12 ビットに収まらないオフセットは、そのために予約した t6 で作る。
@@ -22,7 +23,17 @@ open Assem Std
 
 def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
 
-/-- スロットの fp からのオフセット（ra と古い fp が 16 バイト）と、フレームの大きさ。`quadinterp.frame_layout` と同じ。 -/
+/-- 呼出しの 9 個目からの引数を置く、フレームの底（sp から上）の大きさ：最も多い呼出しに合わせる。
+    `quadinterp.outgoing_size` と同じ。 -/
+def outgoingSize (f : Function) : Nat := Id.run do
+  let mut n := 0
+  for b in f.blocks do
+    for q in b.body do
+      if let .call _ _ args _ := q then n := max n (args.length - 8)
+  return 8 * n
+
+/-- スロットの fp からのオフセット（ra と古い fp が 16 バイト）と、フレームの大きさ（スロットと、
+    その下の外向きの引数の領域）。`quadinterp.frame_layout` と同じ。 -/
 def frameLayout (f : Function) : Array (SlotId × Int) × Nat := Id.run do
   let mut off := 16
   let mut offs : Array (SlotId × Int) := #[]
@@ -31,7 +42,7 @@ def frameLayout (f : Function) : Array (SlotId × Int) × Nat := Id.run do
     off := off + s.size
     off := (off + a - 1) / a * a
     offs := offs.push (s.id, -(off : Int))
-  return (offs, (off + 15) / 16 * 16)
+  return (offs, (off + outgoingSize f + 15) / 16 * 16)
 
 def needsFrame (f : Function) (code : Array Instr) : Bool :=
   !f.slots.isEmpty || code.any fun i => match i with

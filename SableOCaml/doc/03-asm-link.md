@@ -154,7 +154,8 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 | `prog.pas`（または `.json` の Quad） | ソース |
 | `-o out.s` | アセンブリの出力先（既定はソースの隣の `.s`） |
 | `-O` / `-O0` | SSA の最適化あり（既定）／なし。同時には指定できない |
-| `--regalloc irc\|naive`, `--k N` | レジスタ割り付け。`N` は 9..25（外れると Python と同じ文で終了コード 2） |
+| `--target riscv64\|aarch64\|x86_64` | 出力する機械（既定は `riscv64`） |
+| `--regalloc irc\|naive`, `--k N` | レジスタ割り付け。`N` は 9..25（riscv64）、9..27（aarch64）、9..14（x86_64）（外れると Python と同じ文で終了コード 2） |
 | `--dump quad,ssa,opt,dessa,asm,alloc`, `--stats` | 各段の出力、各パスの統計（標準エラー） |
 | `--interp` | Quad の解釈系で実行（ユニットは 1 つのモジュールにまとめてから） |
 | `--exe FILE`, `--run` | 実行形式を書く／書いて qemu で動かす |
@@ -166,10 +167,9 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 プログラムの `.s` の隣に書きます。`--exe` は静的リンク、`--dynamic` はユニットごとの共有ライブラリに
 します。`-c` はファイル 1 つだけを、ランタイム抜きの `.s` にします。
 
-ユニットの公開する記号（interface のルーチンと変数、`U$init`）は `.globl` にしなければなりません。
-バックエンドが公開の一覧を受け取るようになるまでの間、ドライバの `add_exports` が、Python の
-`emit_module` が置くのと同じ場所（ルーチンは `.p2align 2` の前、変数は `.p2align` の後）に
-`.globl` の行を足します。すでに `.globl` があれば何もしません。
+ユニットの公開する記号（interface のルーチンと変数、`U$.init`）は `.globl` になります。
+バックエンドの `Emit.emit_module` が `m.exports` を見て、Python の `emit_module` と同じ場所（ルーチンは
+`.p2align 2` の前、変数は `.p2align` の後）に `.globl` の行を書きます。
 
 `--viz`, `--cert`, `--verify`, `--serve` は Python にしかありません（可視化と Lean の証明書は
 Sable の側の機能です）。`argparse` の誤りの文（`sablec: error: ...`、終了コード 2）は Python と同じ
@@ -247,4 +247,4 @@ OCaml が作った実行形式の隣に置いて動かし、その逆もしま�
 
 ---
 
-[目次](index.md)
+[← 2. Quad IR と中間・後半部](02-ir-back.md) ／ [目次](index.md) ／ [4. 3 つの機械 →](04-targets.md)

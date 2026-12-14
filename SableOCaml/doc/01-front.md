@@ -157,3 +157,7 @@ Python との比較は開発用のスクリプトで行います（Python は試
   Quad（`quadnorm.py` で並びをそろえる）と診断を Python と比べます。
 - `test/front/random_vs_python.py`：Sable の `tests/props/gen.py` の乱数プログラムで比べます。
 - `test/identity/compare.sh`：アセンブリと実行形式のバイト単位の比較（[3章](03-asm-link.md)）。
+
+---
+
+[目次](index.md) ／ [2. Quad IR と中間・後半部 →](02-ir-back.md)
