@@ -385,8 +385,6 @@ class Checker:
                 r.result = rt
                 r.result_var = VarSym(d.name.id, rt, r.level, "result", owner=r,
                                       escapes=isinstance(rt, T.StringT))
-            if len(r.params) + (1 if r.returns_string else 0) > 8:
-                self.err(d.pos, "at most 8 parameters (Sable passes them all in a0..a7)")
         if d.body is None:
             return
         if r.defined:

@@ -10,6 +10,12 @@ order of ``cfg.layout``; at a return the result goes to the result register
 and the callee-saved temps go back. A call is one instruction that reads the
 argument registers it uses and defines every caller-saved register.
 
+Arguments past the eighth go on the stack, the same way on every target: the
+caller stores the ninth at its sp, the tenth at sp+8, ... (the outgoing area
+at the bottom of its frame, ``quadinterp.outgoing_size``) before it fills the
+argument registers, and the callee, whose fp is that sp, loads them at entry
+from fp, fp+8, ...
+
 A conditional branch lists both of its successors in ``jumps``; when neither
 is the next block, the fall-through gets a label of its own (``.f``), as in
 ``select.py``.
@@ -81,8 +87,10 @@ class BaseSelector:
             x = self.tmp()
             self.saves.append((s, x))
             self.mv(x, s)
-        for i, p in enumerate(f.params):
+        for i, p in enumerate(f.params[:8]):
             self.mv(p, t.args[i])
+        for i, p in enumerate(f.params[8:]):       # the caller stored them at its sp: our fp
+            self.quad(Q.Load(p, t.fp, 8 * i, 8))
         if f.link is not None:
             self.mv(f.link, t.link)
         for k, b in enumerate(order):
@@ -98,7 +106,9 @@ class BaseSelector:
     def call(self, d: int | None, fn: str, args: list[Operand], lk: Operand | None) -> None:
         t = self.t
         used = []
-        for i, a in enumerate(args):
+        for i, a in enumerate(args[8:]):           # past the eighth: at sp, sp+8, ...
+            self.store_arg(8 * i, a)
+        for i, a in enumerate(args[:8]):
             self.to(t.args[i], a)
             used.append(t.args[i])
         if lk is not None:
@@ -107,6 +117,10 @@ class BaseSelector:
         self.op(self.call_asm(fn), list(t.caller), used)
         if d is not None:
             self.mv(d, t.ret)
+
+    def store_arg(self, off: int, a: Operand) -> None:
+        """An argument past the eighth into the outgoing area, at sp + ``off``."""
+        raise NotImplementedError
 
     def call_asm(self, fn: str) -> str:
         raise NotImplementedError

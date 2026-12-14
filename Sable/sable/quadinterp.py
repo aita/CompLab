@@ -25,15 +25,29 @@ class OutOfFuel(Exception):
     pass
 
 
+def outgoing_size(f: Q.Function) -> int:
+    """The bytes at the bottom of the frame where the routine stores the
+    arguments past the eighth of its calls (8 each, at sp, sp+8, ...): as
+    many as its largest call needs."""
+    n = 0
+    for b in f.blocks.values():
+        for q in b.body:
+            if isinstance(q, Q.Call):
+                n = max(n, len(q.args) - 8)
+    return 8 * n
+
+
 def frame_layout(f: Q.Function) -> tuple[dict[int, int], int]:
-    """Offsets of slots below the frame pointer (ra and the old fp take 16 bytes)."""
+    """Offsets of slots below the frame pointer (ra and the old fp take 16
+    bytes), and the size of the frame: the slots and, below them, at the
+    stack pointer, the outgoing arguments (``outgoing_size``)."""
     off = 16
     offsets: dict[int, int] = {}
     for sid, s in f.slots.items():
         off += s.size
         off = (off + s.align - 1) // s.align * s.align
         offsets[sid] = -off
-    return offsets, (off + 15) // 16 * 16
+    return offsets, (off + outgoing_size(f) + 15) // 16 * 16
 
 
 class Interp:

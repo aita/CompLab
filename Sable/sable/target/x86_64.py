@@ -8,10 +8,11 @@ not a register, so that no colour is 0 (the Lean checker wants 1..31).
 
 The convention is System V's, adjusted to Sable:
 
-* arguments in rdi, rsi, rdx, rcx, r8, r9, and then r10, r11: Sable allows 8
-  parameters, and the two remaining caller-saved registers that are not rax
-  keep every argument in a register, so calls look the same as on the other
-  targets (no stack arguments, no change to the frame);
+* arguments in rdi, rsi, rdx, rcx, r8, r9, and then r10, r11: the two
+  remaining caller-saved registers that are not rax keep eight arguments in
+  registers, so calls look the same as on the other targets; the ninth and
+  later go on the stack as there (``common``): at [rsp], [rsp+8], ... before
+  the call, which the callee finds at [rbp], [rbp+8], ...;
 * the result in rax;
 * the static link in rax too: it is caller-saved, never an argument, and
   free at the moment of a call (the result comes back in it only after).
@@ -97,6 +98,9 @@ class Selector(BaseSelector):
             self.op(f"mov `d0.d, {v}", [d], [])     # writing the low half clears the high half
         else:
             self.op(f"movabs `d0, {v}", [d], [])
+
+    def store_arg(self, off: int, a: Operand) -> None:
+        self.quad(Q.Store(RSP, off, a, 8))
 
     def call_asm(self, fn: str) -> str:
         return f"call {fn}"
