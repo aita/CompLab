@@ -27,6 +27,10 @@ Python で書いたコンパイラの中身を、Lean で証明することは�
 書いています。実行する速い実装だけが、Lean に同梱の `Std.HashMap`・`Std.HashSet` を使います（§8.1）。`sorry` も、自前の `axiom` も、
 `native_decide` もありません。定理が使う公理は Lean の標準の 3 つ（`propext`、`Quot.sound`、
 `Classical.choice`）だけで、これは `#print axioms` で確かめられます。
+検査器の型と関数（`RegallocCert`・`checkRegalloc`・`DomCert`・`checkDom` とその速い実装など）には
+`/-- -/` の説明を付けてあります。Lean だけのコンパイラ `sablec`（[17 章](17-sablec.md)）の側を
+Lean らしい形に直したとき（17 章 §7）も、こちらは説明を足しただけで、定理の文と、それぞれが使う
+公理（`#print axioms` の出力）は 1 つも変わっていません。
 
 ---
 

@@ -32,7 +32,9 @@ lake build sablec
 | `SableC/Back.lean` | 後半の入口 `SableC.Back.compile` | `compiler.compile_module` |
 
 依存は 11 章と同じく、Lean 4.15.0 に同梱のもの（`Lean.Data.Json`、`Std.Data.HashMap` など）だけです。
-`sorry` はありません。停止性の証明が面倒なところは `partial def` にしています。
+`sorry` はありません。停止性の証明が面倒なところ（再帰下降の構文解析、AST を下る意味解析と下降の
+相互再帰、型の表をたどる関数）は `partial def` にしています。どこを `partial` に残したかは §7 に
+まとめました。
 
 ---
 
@@ -42,19 +44,19 @@ lake build sablec
 
 ```lean
 match SableC.Front.compile text with                       -- ソース → Quad IR
-| .error e => ...                                          -- ファイル名:行:桁: メッセージ
+| .error ds => for d in ds do IO.eprintln s!"{src}:{d}"    -- ファイル名:行:桁: メッセージ
 | .ok m =>
   if let some q := a.quad then
     IO.FS.writeFile q (SableC.QuadJson.render m)           -- --emit-quad
   match SableC.Back.compile m a.k with                     -- Quad IR → .s
-  | .error e => ...
+  | .error e => IO.eprintln s!"sablec: {e}"                -- BackError の文
   | .ok asm => IO.FS.writeFile (a.out.getD (defaultOut src)) asm
 ```
 
 ```
-SableC.Front.compile : String → Except String SableC.Module
+SableC.Front.compile : String → Except FrontError SableC.Module     -- FrontError = List Diag
     構文解析 ─ 意味解析 ─ 下降
-SableC.Back.compile  : SableC.Module → (k : Nat := 25) → Except String String
+SableC.Back.compile  : SableC.Module → (k : Nat := 25) → Except BackError String
     tidy ─ 命令選択 ─ IRC ─ checkRegalloc ─ emit
 ```
 
@@ -193,14 +195,15 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) := do
   let result := Regalloc.applyColour r.code r.colour
   let cert := Regalloc.certificate r.code r.colour colours result
   if !Sable.checkRegalloc cert then
-    throw s!"{f.name}: register allocation rejected by the checker: {why}"
+    throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
   ...
   return (f, result, r.nextSlot)
 ```
 
 `certificate` は、Python が JSON に書く証明書と同じものを、検査器の型 `Sable.RegallocCert` で直接
 作ります。中身は、割付前の命令列、生存集合、色、割付後の命令列 `result` です。それを 11 章の
-`checkRegalloc` に渡し、`false` ならその関数の名前を付けて止まります。JSON を通さないので、11 章 §8 に
+`checkRegalloc` に渡し、`false` ならその関数の名前と、通らなかった検査の名前を付けて止まります
+（`BackError.rejected`。表示は `P.Q: register allocation rejected by the checker: ...`）。JSON を通さないので、11 章 §8 に
 書いた「JSON の読み込みは証明していない」という穴も、ここにはありません。
 
 肝心なのは、**emit が受け取るのは `result` そのもの**だということです。
@@ -373,7 +376,100 @@ Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で�
 
 ---
 
-## 7. まだしないこと
+## 7. Lean らしい書き方に直す
+
+最初の版は、Python を 1 関数ずつ写すことを優先したので、Python の形がそのまま残っていました。
+字句の種類・演算子・引数の渡し方・組み込み手続きを文字列で持ち、`if name == "inc" ...` と
+文字列を比べて場合分けしていました。`partial def` が 67 個、`while` が 26 個ありました。
+出力を 1 バイトも変えずに、これを Lean らしい形に直しました。
+
+**文字列の印を帰納型にする。** 次のものを帰納型にし、表示する綴りは 1 つの関数にまとめました。
+メッセージに出る綴りは、その関数だけが作ります。
+
+| 型 | 構成子 | 綴りの関数 | 前は |
+|---|---|---|---|
+| `Kw`（`Lexer.lean`） | `begin`、`if_`、`while_` など 38 個 | `Kw.spelling` | `.keyword` の字句の文字列 |
+| `Punct`（`Lexer.lean`） | `assign`、`dotdot`、`lparen` など 22 個 | `Punct.spelling` | `.sym` の字句の文字列 |
+| `TokKind`（`Lexer.lean`） | `ident name`、`int v`、`kw k`、`sym s`、`directive body` … | — | 種類 `K` と値 `TokVal` の 2 つの欄 |
+| `A.UnOp`・`A.BinOp`（`Ast.lean`） | `neg`、`not`、`add`、`in_`、`shl` … | `spelling` | `op : String` |
+| `A.ParamMode`（`Ast.lean`） | `val`、`var`、`const` | — | `"val"` `"var"` `"const"` |
+| `VarKind`（`Semant.lean`） | `local_`、`param`、`result`、`typedConst` | — | `"local"` など |
+| `Builtin`（`Semant.lean`） | `write`、`inc`、`break_` など 27 個 | `Builtin.name` | 名前の文字列 |
+| `CallTarget.cast`（`Semant.lean`） | 型変換 `Char(65)` | — | 組み込みの名前 `"cast"` |
+| `TyKind`（`Types.lean`） | `int`、`enum`、`pointer` … | — | 番号 `tag : Nat` |
+| `Regalloc.MoveState` | `idle`、`work`、`active` … | — | `UInt8` の定数 |
+
+Lean の予約語と重なる構成子は、AST の `if_`・`while_` と同じく末尾に `_` を付けます。
+意味解析の組み込み手続きは、`if name == "read" || name == "readln" then ...` の連なりから、
+`match b with | .read | .readln => ...` になりました。`match` は全ての構成子を尽くしているかを
+Lean が確かめるので、前にあった「unknown builtin」の枝は要らなくなりました。
+
+**誤りを型にする。** 前半の誤りは `Diag`（位置とメッセージの構造体）で、前半全体は
+`Except FrontError Module`（`FrontError := List Diag`）を返します。`toString` が `行:桁: メッセージ`
+を作り、`sablec` はその前にファイル名を付けます。後半の誤りは帰納型 `BackError` です。
+
+```lean
+inductive BackError where
+  | kTooSmall
+  | missingBlock (fn : String) (b : BlockId)
+  | rejected (fn : String) (why : List String)
+  | noConvergence (fn : String)
+  ...
+instance : ToString BackError where
+  toString
+    | .missingBlock fn b => s!"{fn}: missing block {b}"
+    | .rejected fn why => s!"{fn}: register allocation rejected by the checker: {", ".intercalate why}"
+    ...
+```
+
+**モナドに名前を付ける。** 各段の状態は、名前のついたモナドに持ちます。
+
+| モナド | 定義 | 誤り |
+|---|---|---|
+| `LexM` | `StateT LexState (Except Diag)` | 最初の誤りで止まる |
+| `ParseM` | `StateT PState (Except Diag)` | 最初の誤りで止まる |
+| `CheckM` | `StateM CState` | 投げずに `errors` に集め、最後に位置順に並べる |
+| `LowerM` | `StateT LState (Except Diag)` | 内部の誤りだけ |
+| `SelectM` | `StateT St (Except BackError)` | — |
+
+IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
+
+**再帰とループ。** 次のものは `partial` をやめました。
+
+- 字句解析は全部。空白・数字・識別子を読む `readWhile` と注釈の読み飛ばしは、残りの文字数で抑えた
+  `for` にしました。注釈の後で `next` を呼び直していた再帰は、`repeat` の中で空白と注釈を飛ばす形に
+  しました。
+- `isDesignator`、`constRoot`、`addressTaken`（式を下る構造的な再帰）。
+- `typeExpr`、`checkInit`、`encodeInit`（`List.attach` で要素が元の節より小さいことを持ち回す
+  整礎再帰。`typeExpr` だけは `decreasing_by` に 2 行を書きました）。
+- `parseArgs`（引数のリストの構造的な再帰）、`identList` などの、もともと再帰していないもの。
+
+`partial` に残したのは次のものです。再帰下降の構文解析（`expr` から `factor` を通って `expr` に
+戻る相互再帰。字句の位置が進むことで止まりますが、それを型に書くと全ての関数に証明が要ります）、
+意味解析と下降の式・文の相互再帰（引数の `List` を `for` で回しながら `expr` を呼ぶので、構造的な
+再帰にならない）、型の表をたどる `baseOf`・`sizeOf`・`alignOf`・`showTy`（型は表の添字なので、
+構造に沿った再帰ではない）。数は 67 から 53 になりました。
+
+`while` は 26 から 11 になりました。区切りのついた並び（`a, b, c` や `s1; s2`）は `sepBy1` に
+まとめ、`emit` のバイト列の 16 個ずつの区切りは `for k in [0:init.size:16]` にしました。残る
+`while` は、生存解析の不動点の反復、整列した配列の併合、IRC の作業リスト、深さ優先探索のスタック、
+命令の書式の `` `d0 `` を探す走査、区切り記号が続く間だけ読む構文解析（`sepBy1` の中など）の
+ように、`while` で書くのがいちばん素直なものです。
+
+ほかに、モジュールの中だけで使う補助の定義は `private` にし、公開する定義には `/-- -/` の説明を
+付けました。
+
+**確かめ方。** 直す前の `sablec`・`sablec-front`・`sablec-back`・`sable-check` を取っておき、
+直した後のものと、同じ入力で出力をすべて比べました。入力は、例題（ユニットも）、`lean/tests/front`、
+`bench/programs`、`tests/front.sh` の誤りのあるプログラム 48 本、例題の字句を 1 つ消す・入れ替える・
+足す・途中で切るの 600 本、組み込み手続きの使い方を誤ったもの 18 本（1 本に 89 個の誤り）、
+`bench/big.py` の n = 200 です。それぞれについて K = 25 と 9 の `.s`、`--emit-quad` の JSON、標準
+エラー、終了コードを比べ、約 8400 個のファイルがすべてバイト単位で同じでした。速さも変わりません
+（n = 2000 で K = 25 が 1.14 s → 1.12 s、K = 9 が 0.53 s → 0.52 s。5 回の平均）。
+
+---
+
+## 8. まだしないこと
 
 - **SSA と最適化**（4〜6 章）。`sablec` は `-O0` の道筋だけです。Lean 版の SSA 構築などは
   ありません。
