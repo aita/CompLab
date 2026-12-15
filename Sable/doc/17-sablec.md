@@ -8,13 +8,13 @@ Python を使わずに `.pas` から RISC-V のアセンブリまでを作りま
 cd lean
 lake build sablec
 .lake/build/bin/sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json]
-                         [-O] [--dump quad,ssa,opt,dessa,asm,alloc] [--skip PASS,...]
+                         [-O | -O0] [--dump quad,ssa,opt,dessa,asm,alloc] [--skip PASS,...]
 ```
 
-`-O` を付けると、Python の `-O` と同じ SSA と最適化の道筋を通ります。その出力も、全ての段の
-ダンプと `.s` が Python とバイト単位で同じです（§9）。
+既定は Python と同じく `-O` で、Python の `-O` と同じ SSA と最適化の道筋を通ります。その出力も、
+全ての段のダンプと `.s` が Python とバイト単位で同じです（§9）。
 
-段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
+`-O0` の段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
 **バイト単位で同じ**です。全例題（48 本）を K = 25 と K = 9 でコンパイルし、96 組すべてで `cmp` が一致します。
 この比較は試験（`lean/tests/sablec.sh` と `tests/test_sablec.py`）が毎回行います（§5）。そのうえで、レジスタ割付の結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
 通してから書き出します。つまり `sablec` が出すコードには、**毎回**定理 `regalloc_sound` が当てはまります
@@ -128,15 +128,19 @@ bad.pas:5:3: cannot assign to this expression
 $ echo $?
 1
 $ sablec gcd.pas --k 8
-sablec: --k must be between 9 and 25: a0..a7 are needed for every call
-usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
-$ sablec gcd.pas -o
-sablec: argument -o: expected one argument
-usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
+usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP]
+              [--emit-quad JSON] [--skip PASSES] [source]
+sablec: error: --k must be between 9 and 25: a0..a7 are needed for every call
+$ sablec gcd.pas -O -O0
+usage: sablec [-h] ...
+sablec: error: argument -O0: not allowed with argument -O
 ```
 
-値を取るオプション（`-o`・`--k`・`--emit-quad`）に値がないときは、Python の argparse と同じ文と
-終了コード 2 です。`-o` を省いたときの出力の名前も Python（`Path.with_suffix(".s")`）と同じで、
+コマンド行は Python の argparse と同じに読みます（`SableC/ArgParse.lean`、SableOCaml の
+`pyargparse.ml` と同じ写し）：長いオプションの一意な頭（`--du` は `--dump`）、`--k=9`、`-cO`、
+`--k` の値は Python の `int()`（`+9`、`1_0`）、`-O` と `-O0` は互いに排他。誤りは使い方と
+`sablec: error: …` で終了コード 2、`cannot read` のファイル名は pathlib の綴りです。
+Python だけのオプション（`--target aarch64`、`--run` など）は誤りとして断ります。`-o` を省いたときの出力の名前も Python（`Path.with_suffix(".s")`）と同じで、
 ファイル名の最後の拡張子を `.s` に替えます（`a.pas` → `a.s`、`E.PAS` → `E.s`、`a.txt` → `a.s`、
 拡張子がなければ足す）。
 
@@ -332,11 +336,12 @@ _start:\n\
 
 ## 5. Python とバイト単位で同じ
 
-`sablec` の出力は、Python の `python3 -m sable prog.pas -O0 --k K` の出力と、ファイルとして同じです。
+`sablec -O0` の出力は、Python の `python3 -m sable prog.pas -O0 --k K` の出力と、ファイルとして同じです
+（`-O` は §9）。
 
 ```
 $ for k in 25 9; do for p in examples/*.pas; do ...
-    sablec $p -o l.s --k $k; python3 -m sable $p -O0 --k $k -o p.s; cmp -s l.s p.s || echo DIFF
+    sablec $p -O0 -o l.s --k $k; python3 -m sable $p -O0 --k $k -o p.s; cmp -s l.s p.s || echo DIFF
   done; done
 96 compared, 0 differ
 ```
@@ -739,7 +744,7 @@ hypothesis で作ったランダムなプログラム 150 本（K = 25 と 9）�
 ## 10. まだしないこと
 
 - **実行形式を作ること**（`--run`、`--exe`、`--interp`、`--toolchain`）と**動的リンク**（§8.3）。
-- **ナイーブな割付器**（`--regalloc naive`）、`--viz`、`--cert`（`--dump` は -O の段だけ。§9）。
+- **ナイーブな割付器**（`--regalloc naive`）、`--viz`、`--cert`、`--stats`。
 - **ほかの機械**（`--target`）。割り付けの後の長い分岐の選び直し（[18 章 §7](18-targets.md)）は、
   RISC-V の分だけ写しました（§3、§5）。
 - **スピルとフレームの証明**。§3 のとおり、定理が当てはまるのはスピル後の命令列の割付までです。

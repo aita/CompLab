@@ -1,11 +1,17 @@
 /-
   sablec：Lean だけで書いた Sable コンパイラ。ソースから RISC-V のアセンブリまで、Python を使わない。
-    前半 SableC.Front.compile ：ソース → 構文解析 → 意味解析 → 下降 → Quad IR
-    後半 SableC.Back.compile  ：tidy → 命令選択 → IRC（証明済みの検査器で確かめる）→ emit
-  Python 版の `-O0 --regalloc irc` と同じ段を持つ（SSA と最適化はない）。
+    前半 SableC.Front.compile    ：ソース → 構文解析 → 意味解析 → 下降 → Quad IR
+    後半 -O  SableC.Opt.compile  ：in-place・展開・昇格 → SSA → 最適化 →（検査器）→ SSA から出る
+                                   → 命令選択 → IRC（検査器）→ emit
+         -O0 SableC.Back.compile ：tidy → 命令選択 → IRC（証明済みの検査器で確かめる）→ emit
+  Python 版（`python3 -m sable`、--target riscv64・--regalloc irc）と同じ .s を書く。既定は Python と同じ -O。
 
-  使い方: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
-  -o を省くと prog.s（Python と同じく最後の拡張子を .s に替えた名前、`defaultOut`）に書く。誤りは 行:桁: メッセージ で標準エラーへ、終了コード 1。
+  使い方: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP] [--emit-quad JSON]
+                 [--skip PASSES] [source]
+  コマンド行は Python の argparse と同じに読む（`SableC.ArgParse`：頭だけの長いオプション、`--k=9`、
+  `-cO`、値は Python の `int()`、誤りは使い方と `sablec: error: …` で終了コード 2）。
+  -o を省くと prog.s（Python と同じく最後の拡張子を .s に替えた名前、`defaultOut`）に書く。
+  誤りは ファイル:行:桁: メッセージ で標準エラーへ、終了コード 1。
 
   ユニットを使うプログラムは、使う全てのユニットと一緒にコンパイルし、ユニットごとの .s
   （ユニット名の小文字 + .s、ランタイムなし）をプログラムの .s の隣に書く（Python の `__main__.py`）。
@@ -15,73 +21,112 @@
 import SableC.Front
 import SableC.Back
 import SableC.QuadJson
+import SableC.ArgParse
 import SableC.Opt.Pipeline
 
 /-- コマンド行の引数。 -/
 structure Args where
   src : Option String := none
   out : Option String := none
-  k : Nat := 25
+  k : Option Int := none
   quad : Option String := none
-  /-- -O（SSA と最適化）。既定は -O0。 -/
-  opt : Bool := false
-  /-- `--dump` の段（-O のとき）。 -/
-  dumps : List String := []
-  /-- `--skip` で外すパス（-O の段ごとの比較のため）。 -/
-  skip : List String := []
+  /-- -O（SSA と最適化）。既定は Python と同じく -O。 -/
+  opt : Bool := true
+  /-- `--dump` の値（読むのはソースを読んだ後。Python と同じ）。 -/
+  dump : String := ""
+  /-- `--skip` で外すパス（-O の段ごとの比較のため。sablec だけのオプション）。 -/
+  skip : String := ""
   /-- `-c`：このファイルだけをコンパイルする。 -/
   compileOnly : Bool := false
   /-- `-I DIR`：ユニットを探すディレクトリ（書いた順）。 -/
   search : Array String := #[]
+  /-- Python だけのオプション（最初のもの）。 -/
+  unsupported : Option String := none
 
-/-- 使い方の 1 行。 -/
+/-- 使い方。 -/
 def usage : String :=
-  "usage: sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json] [-O | -O0] [--dump STAGES] [--skip PASSES]"
+  "usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP]\n" ++
+  "              [--emit-quad JSON] [--skip PASSES] [source]"
 
-/-- argparse が値と見ずにオプションと見る引数か：`-` で始まり、`-` だけでも負の数でもない。 -/
-def optionLike (s : String) : Bool :=
-  let isNum (t : String) := !t.isEmpty && t.all Char.isDigit
-  s.startsWith "-" && s != "-" && !(isNum (s.drop 1)) &&
-    !(match (s.drop 1).splitOn "." with
-      | [i, f] => (i.isEmpty || isNum i) && isNum f
-      | _ => false)
+/-- `-h`。 -/
+def help : String :=
+  usage ++ "\n\nSable to RISC-V (RV64IM), written in Lean only: the same .s as python3 -m sable.\n\n" ++
+  "positional arguments:\n" ++
+  "  source                a .pas program or unit\n\n" ++
+  "options:\n" ++
+  "  -h, --help            show this help message and exit\n" ++
+  "  -o OUTPUT             write assembly here (default: next to the source, .s)\n" ++
+  "  -c                    compile this file alone (a unit, or a program without its units) to assembly\n" ++
+  "  -I DIR                look for units here too, after the source's directory\n" ++
+  "  -O                    SSA optimisations (default)\n" ++
+  "  -O0                   no SSA, no optimisation\n" ++
+  "  --k K                 number of registers the allocator may use (9..25; default: all of them)\n" ++
+  "  --dump DUMP           comma-separated stages to print: " ++ ",".intercalate SableC.Opt.stages ++ "\n" ++
+  "  --emit-quad JSON      write the Quad IR, as lowered, as JSON\n" ++
+  "  --skip PASSES         leave these -O passes out (to compare with lean/tests/pyopt.py)\n"
 
-/-- コマンド行の引数を読む。値を取るオプションの値がなければ Python（argparse）と同じ文。 -/
-def parseArgs : List String → Args → Except String Args
-  | [], a => .ok a
-  | o :: rest, a =>
-    if o == "-O" then parseArgs rest { a with opt := true }
-    else if o == "-O0" then parseArgs rest { a with opt := false }
-    else if o == "-c" then parseArgs rest { a with compileOnly := true }
-    else if o.startsWith "-I" && o.length > 2 then parseArgs rest { a with search := a.search.push (o.drop 2) }
-    else if o == "-o" || o == "-I" || o == "--k" || o == "--emit-quad" || o == "--dump" || o == "--skip" then
-      match rest with
-      | v :: rest =>
-        if optionLike v then .error s!"argument {o}: expected one argument"
-        else match o with
-          | "-o" => parseArgs rest { a with out := some v }
-          | "-I" => parseArgs rest { a with search := a.search.push v }
-          | "--k" => match v.toNat? with
-            | some k =>
-              if 9 ≤ k ∧ k ≤ 25 then parseArgs rest { a with k := k }
-              else .error "--k must be between 9 and 25: a0..a7 are needed for every call"
-            | none => .error s!"argument --k: invalid int value: '{v}'"
-          | "--dump" =>
-            let ds := (v.splitOn ",").filter (· != "")
-            match ds.filter (!SableC.Opt.stages.contains ·) with
-            | [] => parseArgs rest { a with dumps := ds }
-            | bad => .error s!"unknown stage(s) {", ".intercalate bad}"
-          | "--skip" =>
-            let ps := (v.splitOn ",").filter (· != "")
-            match ps.filter (!SableC.Opt.passNames.contains ·) with
-            | [] => parseArgs rest { a with skip := ps }
-            | bad => .error s!"unknown pass(es) {", ".intercalate bad}"
-          | _ => parseArgs rest { a with quad := some v }
-      | [] => .error s!"argument {o}: expected one argument"
-    else if optionLike o then .error s!"unknown option '{o}'"
-    else match a.src with
-      | none => parseArgs rest { a with src := some o }
-      | some _ => .error "only one source file"
+/-- Python の argparse が知っているオプション（その順に。頭の一致と "ambiguous option" は全てで決まるので、
+    sablec がしないもの（`--target` など）もここに置く）。最後の `--skip` は sablec だけ。 -/
+def options : Array SableC.ArgParse.OptSpec := #[
+  ⟨["-h", "--help"], false⟩, ⟨["-o"], true⟩, ⟨["-c"], false⟩, ⟨["-I"], true⟩, ⟨["-O"], false⟩, ⟨["-O0"], false⟩,
+  ⟨["--regalloc"], true⟩, ⟨["--target"], true⟩, ⟨["--k"], true⟩, ⟨["--dump"], true⟩, ⟨["--stats"], false⟩,
+  ⟨["--viz"], true⟩, ⟨["--cert"], true⟩, ⟨["--verify"], false⟩, ⟨["--run"], false⟩, ⟨["--exe"], true⟩,
+  ⟨["--toolchain"], true⟩, ⟨["--dynamic"], false⟩, ⟨["--dynamic-linker"], true⟩, ⟨["-rpath"], true⟩,
+  ⟨["--interp"], false⟩, ⟨["--emit-quad"], true⟩, ⟨["--serve"], false⟩, ⟨["--port"], true⟩, ⟨["--skip"], true⟩]
+
+/-- `choices=` の誤り（Python 3.13 の文）。 -/
+private def choice (i : Nat) (v : String) (cs : List String) : Except String Unit :=
+  if cs.contains v then .ok ()
+  else .error s!"argument {"/".intercalate options[i]!.names}: invalid choice: {SableC.ArgParse.pyRepr v} (choose from {", ".intercalate (cs.map SableC.ArgParse.pyRepr)})"
+
+/-- `-h` を読んだしるし（`checkValue` がこれで読むのを止める）。 -/
+def helpSentinel : String := "\x00help"
+
+/-- 値の検査（Python の `type=int` と `choices=`）。読む順に呼ばれる。 -/
+def checkValue (i : Nat) (v : Option String) : Except String Unit :=
+  let v := v.getD ""
+  match options[i]!.names.head! with
+  | "-h" => .error helpSentinel             -- -h は読んだところで終わる（後の誤りは出ない）
+  | "--regalloc" => choice i v ["irc", "naive"]
+  | "--target" => choice i v ["riscv64", "aarch64", "x86_64"]
+  | "--toolchain" => choice i v ["sable", "gnu"]
+  | "--k" | "--port" =>
+    if (SableC.ArgParse.pythonInt v).isSome then .ok ()
+    else .error s!"argument {options[i]!.names.head!}: invalid int value: {SableC.ArgParse.pyRepr v}"
+  | _ => .ok ()
+
+/-- 1 つのアクションを引数に。 -/
+def takeAction (a : Args) (i : Nat) (v : Option String) : Args :=
+  let v' := v.getD ""
+  let unsup (o : String) := { a with unsupported := a.unsupported <|> some o }
+  match options[i]!.names.head! with
+  | "-o" => { a with out := v }
+  | "-c" => { a with compileOnly := true }
+  | "-I" => { a with search := a.search.push v' }
+  | "-O" => { a with opt := true }
+  | "-O0" => { a with opt := false }
+  | "--k" => { a with k := SableC.ArgParse.pythonInt v' }
+  | "--dump" => { a with dump := v' }
+  | "--emit-quad" => { a with quad := v }
+  | "--skip" => { a with skip := v' }
+  -- Python の既定の値なら何もしない。--toolchain は --run がなければ効かない。--port は --serve がなければ
+  | "--regalloc" => if v' == "irc" then a else unsup s!"--regalloc {v'}"
+  | "--target" => if v' == "riscv64" then a else unsup s!"--target {v'}"
+  | "--toolchain" | "--port" => a
+  | o => unsup o
+
+/-- コマンド行を読む。`.error` は argparse の誤り（使い方と `sablec: error: …`、終了コード 2）。
+    `-h` は `.ok none`。 -/
+def parseArgs (argv : List String) : Except String (Option Args) := do
+  let p ← match SableC.ArgParse.parse options [[4, 5]] checkValue argv with
+    | .ok p => pure p
+    | .error e => if e == helpSentinel then return none else throw e
+  if !p.extras.isEmpty then throw s!"unrecognized arguments: {" ".intercalate p.extras.toList}"
+  let a := p.actions.foldl (fun a (i, v) => takeAction a i v) ({} : Args)
+  if let some o := a.unsupported then throw s!"{o} is Python Sable's only (python3 -m sable)"
+  -- Python は空の文字列を偽と見る：ファイルなし
+  let nonempty (x : Option String) := x.filter (· != "")
+  return some { a with src := p.positional, out := nonempty a.out, quad := nonempty a.quad }
 
 /-- 既定の出力の名前：Python の `Path(src).with_suffix(".s")` と同じく、ファイル名の最後の拡張子
     （先頭でも末尾でもない最後の `.` から）を `.s` に替える。拡張子がなければ足す。
@@ -99,26 +144,42 @@ def defaultOut (src : String) : String :=
 def withoutRuntime (asm : String) : String :=
   if asm.endsWith SableC.runtimeSource then asm.dropRight SableC.runtimeSource.length else asm
 
-/-- 1 つのモジュールの .s（-O0 は `Back.compile`、-O は `Opt.compile`）と、-O の段ごとのダンプ。
+/-- 1 つのモジュールの .s（-O は `Opt.compile`、-O0 は `Opt.compileO0` = `Back.compile` の .s）と、
+    段ごとのダンプ（-O0 は quad・asm・alloc だけ、Python と同じ）。
     `runtime` でなければランタイムを付けない（ユニットと `-c`）。 -/
-def compileModule (a : Args) (m : SableC.Module) (runtime : Bool) :
+def compileModule (opt : Bool) (cfg : SableC.Opt.Config) (m : SableC.Module) (runtime : Bool) :
     Except String (String × List (String × Array String)) := do
-  if a.opt then
-    let out ← SableC.Opt.compile m { k := a.k, skip := a.skip, dumps := a.dumps }
-    return (if runtime then out.asm else withoutRuntime out.asm, out.dumps)
-  match SableC.Back.compile m a.k (runtime := runtime) with
-  | .ok asm => return (asm, [])
-  | .error e => throw (toString e)
+  let out ← if opt then SableC.Opt.compile m cfg else SableC.Opt.compileO0 m cfg
+  return (if runtime then out.asm else withoutRuntime out.asm, out.dumps)
 
-/-- `sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json] [-O | -O0] [--dump STAGES] [--skip PASSES]` -/
+/-- argparse の誤り：使い方と `sablec: error: …` を標準エラーへ、終了コード 2。 -/
+def argError (msg : String) : IO UInt32 := do
+  IO.eprintln usage
+  IO.eprintln s!"sablec: error: {msg}"
+  return 2
+
+/-- `sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP] [--emit-quad JSON] [--skip PASSES] [source]` -/
 def main (argv : List String) : IO UInt32 := do
-  let a ← match parseArgs argv {} with
-    | .ok a => pure a
-    | .error e => IO.eprintln s!"sablec: {e}\n{usage}"; return 2
-  let some src := a.src | IO.eprintln usage; return 2
+  let a ← match parseArgs argv with
+    | .ok (some a) => pure a
+    | .ok none => IO.print help; return 0
+    | .error e => return ← argError e
+  -- Python と同じ順：K の範囲、ソースの有無、ソースを読む、--dump の段
+  let k := a.k.getD 25
+  if !(9 ≤ k && k ≤ 25) then return ← argError "--k must be between 9 and 25: a0..a7 are needed for every call"
+  let some src0 := a.src | return ← argError "a source file is required"
+  -- Path(a.source)：文の中のファイル名は pathlib の綴り
+  let src := SableC.Front.normPath src0
   let text ← match ← SableC.Front.readSource src with
     | .ok t => pure t
     | .error e => IO.eprintln s!"sablec: cannot read {src}: {e}"; return 1
+  let dumps := (a.dump.splitOn ",").filter (· != "")
+  let bad := (dumps.filter (!SableC.Opt.stages.contains ·)).eraseDups.mergeSort (· < ·)
+  if !bad.isEmpty then return ← argError s!"unknown stage(s) {", ".intercalate bad}"
+  let skip := (a.skip.splitOn ",").filter (· != "")
+  let badp := skip.filter (!SableC.Opt.passNames.contains ·)
+  if !badp.isEmpty then return ← argError s!"unknown pass(es) {", ".intercalate badp}"
+  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps }
   -- プログラム（かユニット）と、それが使うユニット。-c ならファイル自身のものだけ
   let parts ← match ← SableC.Front.frontFile src text a.search.toList (full := !a.compileOnly) with
     | .ok ps => pure ps
@@ -133,15 +194,10 @@ def main (argv : List String) : IO UInt32 := do
   if let some q := a.quad then
     let m := if let [p] := parts then p.module else SableC.Front.merge (parts.map (·.module))
     IO.FS.writeFile q (SableC.QuadJson.render m)
-  if a.opt then
-    let missing := SableC.Opt.unported.filter (!a.skip.contains ·)
-    if !missing.isEmpty then
-      IO.eprintln s!"sablec: -O is not complete yet: {", ".intercalate missing} not ported (add --skip with them to run the rest)"
-      return 2
   -- 全てのモジュールをコンパイルしてから書く。ランタイムを持つのはプログラムの .s だけ
   let mut outs := #[]
   for p in parts do
-    match compileModule a p.module (runtime := !alone && !p.isUnit) with
+    match compileModule a.opt cfg p.module (runtime := !alone && !p.isUnit) with
     | .error e =>
       IO.eprintln s!"sablec: {e}"
       return 1

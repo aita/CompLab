@@ -52,18 +52,19 @@ def outOfReach (f : Function) (code : Array Assem.Instr) : Bool :=
     | _ => false
   short && maxSize f code > 1024
 
-/-- 1 関数を割付けまで。返すのは spill スロットを足した関数と、検査器が受理した割付後の命令列。
+/-- 1 関数を割付けまで。返すのは spill スロットを足した関数と、検査器が受理した割付後の命令列、
+    次の spill スロット、（ダンプのために）選んだ命令列と割付けの結果。
     Python の `compiler.compile_module` と同じく、まず短い条件分岐で選び（900 命令を超えれば長い形）、
     割付け後の関数が分岐の届く範囲を超えれば、長い条件分岐で選び直して、元のスロットから割り付け直す。
     spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。 -/
 def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
-    Except BackError (Function × Array Assem.Instr × Nat) := do
+    Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
   let f ← Cfg.tidy f0
   let colours ← Assem.colours k
   -- 色になっている呼ばれ側保存レジスタだけを temp へ移す（Python の compiler.py と同じ）
   let callee := Assem.CALLEE.filter colours.contains
   let attempt (f : Function) (long : Bool) (nextSlot : Nat) :
-      Except BackError (Function × Array Assem.Instr × Nat) := do
+      Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
     let (instrs, nt) ← Select.select f callee long
     let r ← Regalloc.allocate f.name instrs k nt nextSlot
     let result := Regalloc.applyColour r.code r.colour
@@ -71,11 +72,12 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
     if !Sable.checkRegalloc cert then
       throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
     let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
-    return (f', result, r.nextSlot)
-  let (f', result, ns) ← attempt f false nextSlot
+    return (f', result, r.nextSlot, instrs, r)
+  let first ← attempt f false nextSlot
+  let (f', result, ns, _) := first
   -- temp の番号も 1 回目の続きから（Python の `f.new_temp` は関数の数を進める）
   if outOfReach f' result then attempt { f with nextTemp := f'.nextTemp } true ns
-  else return (f', result, ns)
+  else return first
 
 /-- モジュール全体を .s の本文にする。`runtime` なら後にランタイム（crt0.s と rt.s）をつなぐ
     （Python の `Output.asm`）。でなければモジュールだけ（`Output.program`：ユニットと `-c`）。 -/
@@ -86,7 +88,7 @@ def compile (m : SableC.Module) (k : Nat := 25) (runtime : Bool := true) : Excep
   let mut fs : Array Function := #[]
   let mut codes : Array (Array Assem.Instr) := #[]
   for f in m.functions do
-    let (f', code, ns) ← compileFunction f k nextSlot
+    let (f', code, ns, _) ← compileFunction f k nextSlot
     nextSlot := ns
     fs := fs.push f'
     codes := codes.push code
