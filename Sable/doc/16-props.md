@@ -19,13 +19,14 @@
 | `tests/test_props_asm.py` | `li` の列、GNU as との比較、復号して符号化し直す往復 |
 | `tests/test_props_regalloc.py` | でたらめな機械語の関数でのレジスタ割り付け |
 | `tests/test_props_units.py` | ユニットへの分割、静的リンクと動的リンク |
+| `tests/test_props_opt.py` | 3 つのターゲットでの `-O`・`-O0` と解釈実行器、3 つの実装の `.s` の同一性 |
 
 ---
 
 ## 1. 動かし方
 
 ```
-$ python3 -m pytest -q tests/test_props_*.py                 # 既定（dev）。40 秒ほど
+$ python3 -m pytest -q tests/test_props_*.py                 # 既定（dev）。2 分ほど
 $ python3 -m pytest -q -m "not slow"                          # qemu を使う重い性質を外す
 $ SABLE_HYPOTHESIS_PROFILE=ci python3 -m pytest -q tests/test_props_*.py
 $ SABLE_HYPOTHESIS_PROFILE=thorough python3 -m pytest -q tests/test_props_*.py   # 10 倍。数十分
@@ -37,7 +38,7 @@ $ SABLE_HYPOTHESIS_PROFILE=thorough python3 -m pytest -q tests/test_props_*.py  
 |---|---|---|
 | `dev`（既定） | 各試験に書いた数 | 1 例 5 秒の期限。見つけた反例は `.hypothesis/` に覚えておき、次の実行で最初に試す |
 | `ci` | 同じ | 乱数を固定（`derandomize`）。毎回同じ例になるので、CI が気まぐれに落ちない。期限なし、例の保存なし |
-| `thorough` | 10 倍 | 期限なし。夜に回すためのもの |
+| `thorough` | 10 倍 | 期限なし。夜に回すためのもの。`test_props_opt.py` は K もでたらめに選ぶ |
 
 qemu で実行ファイルを動かす性質には `@pytest.mark.slow` を付けました（`pyproject.toml` に登録してあります）。
 既定の実行に含まれますが、`-m "not slow"` で外せます。
@@ -60,16 +61,18 @@ qemu で実行ファイルを動かす性質には `@pytest.mark.slow` を付け
 
 | 性質 | 例の数 | 時間 | 基準 |
 |---|---|---|---|
-| `test_every_pass_keeps_the_meaning` | 60 | 16 s | 下降直後の Quad を解釈した出力と終了コード |
-| `test_folding_agrees_with_run_time` | 60 | 2.5 s | 定数を変数に置き換えた同じプログラム |
-| `test_machine_code_agrees_with_interpreter`（slow） | 40 | 4.5 s | 解釈実行器 |
-| `test_certificates_are_accepted` | 25 | 4 s | Python の検査と Lean の `sable-check` |
-| `test_parser_round_trip` | 150 | 2 s | 印字して読み直した構文木 |
+| `test_every_pass_keeps_the_meaning` | 60 | 35 s | 下降直後の Quad を解釈した出力と終了コード |
+| `test_folding_agrees_with_run_time` | 60 | 4 s | 定数を変数に置き換えた同じプログラム |
+| `test_machine_code_agrees_with_interpreter`（slow） | 40 | 9 s | 解釈実行器 |
+| `test_certificates_are_accepted` | 25 | 10 s | Python の検査と Lean の `sable-check` |
+| `test_parser_round_trip` | 150 | 3 s | 印字して読み直した構文木 |
 | `test_parser_round_trip_examples` | 全例題 | 1 s | 同上 |
 
 **各パスが意味を保つ。** 生成したプログラムを下降し、`reference` で解釈して出力と終了コードを得ます。
-それから `tests/test_examples.py` と同じ順で SSA 化、`sccp`・`copyprop`・`dvnt`・`dce`・ループ最適化・
-`addrfold`、SSA から出る、を 1 つずつ掛け、**掛けるたびに**解釈し直して比べます。最後に `-O` の
+それから `compile_module` の `-O` と同じ順で、その場の更新（`inplace`）、末尾再帰とインライン展開、
+レジスタ昇格（`promote`）、SSA 化、`sccp`・`copyprop`・`dvnt`・`loadvn`・`divconst`・`divchecks`・`dce`・
+ループ最適化・`addrfold`、SSA から出る、ラッチの写しの融合、shrink-wrapping（`peel_entry` を含む）を
+1 つずつ掛け、**掛けるたびに**解釈し直して比べます（`oracle.each_pass`）。最後に `-O` の
 全体を通したものと `-O0` も比べます。どのパスで変わったかが分かるので、失敗の報告がそのまま
 「`dvnt` の後で違う」のように場所を指します。
 
@@ -180,6 +183,34 @@ slow の方では機械語まで進めます。1 本のままのプログラム�
 （`link_units`）したもの、ユニットを動的リンク（`link_dynamic`、[15 章](15-dynlink.md)）したものの 3 つを
 qemu で動かし、どれも解釈実行器と同じ出力になることを確かめます。
 
+### 2.7 最適化器を狙う性質 — `test_props_opt.py`
+
+| 性質 | 例の数 | 時間 | 基準 |
+|---|---|---|---|
+| `test_every_target_agrees_with_interpreter`（slow） | 8 | 10 s | 解釈実行器（`--interp` と同じもの） |
+| `test_three_implementations_agree` | 10 | 4 s | Python の `.s` |
+
+どちらも §2.1 と同じ生成器のプログラムを使います。生成器は §3 の「最適化器が触るもの」を作るように
+広げてあり、§2.1 の各パスの性質と証明書の性質も、そのまま同じプログラムで最適化器を試します。
+
+**3 つのターゲットで端から端まで。** 道具のそろったターゲット（riscv64 は qemu と自前のリンカ、
+aarch64 は qemu と GNU の道具、x86_64 はそのまま）ごとに、`-O` と `-O0` を、ターゲットの最大の K と
+K=9 で（`thorough` では 9〜27 からでたらめに選んだ K も、ターゲットの範囲に収めて）コンパイルして動かし、
+出力と終了コードが解釈実行器と同じことを確かめます。K=9 は退避と再計算（[8 章](08-regalloc.md) §12）を
+たくさん起こします。
+
+**3 つの実装の同一性。** 同じプログラムを Python（プロセスの中で `compile_module`）、SableOCaml の
+`_build/default/bin/sablec.exe`、Lean の `lean/.lake/build/bin/sablec` で `-O` と `-O0` の riscv64 に
+コンパイルし、`.s` がバイト単位で同じことを確かめます。ビルドされていない実装は飛ばし、両方とも
+なければ試験ごと飛ばします。例題の `.s` は `test_sablec.py` と `SableOCaml/test/identity/compare.sh` が
+比べていますが、例題は人が書いたものだけです。この性質がバグ 9（§5）を見つけました。
+
+生成器を広げたときに、`thorough` で `test_props_programs.py`・`test_props_opt.py`・`test_props_units.py` と
+`test_targets.py` のでたらめなプログラムの性質を回しました（約 4400 本、18 分。各パスの性質が 600 本で
+8 分）。それとは別に、同じ生成器で各パスの性質を 2100 本、3 つの実装の同一性を 1300 本、3 つの
+ターゲットの `-O`・`-O0` を最大の K、K=9、でたらめな K で 1200 本、試験の外の小さなスクリプトで
+回しました。見つかったのはバグ 9 だけで、ほかは全て解釈実行器と同じ結果でした。
+
 ---
 
 ## 3. 生成器 — 型が合い、必ず止まる
@@ -218,6 +249,75 @@ qemu で動かし、どれも解釈実行器と同じ出力になることを確
 「乱数が 0 のときが一番単純」になるように書きました。`pick` は最初の要素へ、`chance` は「しない」へ、
 繰り返しの回数は 0 回へ縮みます。そのため選択肢の並びは単純なものを先に置いてあります。乱数を 0 に
 寄せると、文が減り、式が浅くなり、リテラルが 0 に近づきます。
+
+### 最適化器が触るもの
+
+最適化器のバグは、最適化が働く形のプログラムでしか出ません。レビューで、生成器の作るプログラムには
+入れ子の手続きが浅く少なく、定数も命令の即値に収まるものがほとんどで、入れ子の手続きを消す処理の
+バグ（[21 章](21-backopt.md) §5、`examples/deadnest.pas`）は Python から OCaml と Lean へそのまま移され、
+手で書いた生成器で初めて見つかった、と指摘されました。そこで生成器に次の形を足しました。どれも
+`chance` で選ぶので、縮小すると消えます。
+
+| 形 | 生成器 | 試す最適化 |
+|---|---|---|
+| 4 段までの入れ子の手続き（各 0〜2 個）。外の手続きの局所変数を静的リンクで読み書きする | `routine` | `promote`、インライン展開 |
+| 呼ばれない手続き（入れ子の 2 割、外側の 1 割）。その中にも入れ子がある | `routine`・`program` | 呼ばれない入れ子の削除 |
+| 何も呼ばない小さな Integer の手続き `L…`（入れ子なら親の局所変数を書く） | `small_routine("leaf")` | インライン展開 |
+| 自分を呼んで終わる手続き `T…`（主プログラムから深さ 3〜39） | `small_routine("tail")` | 末尾再帰、`peel_entry`、shrink-wrapping |
+| 同じ場所を 2 つの `var` 引数に（4 割）。手続きが名前でも変える大域変数を `var` で | `call_user` | `loadvn`、`promote`、その場の更新 |
+| `^Integer` のほか、レコード・集合・文字列へのポインタ。`New` のし直し、`p := q`、`if p <> nil` | `pointer_stmt` | `loadvn`（別名） |
+| 変数・配列の要素・`p^` のレコードへの `with` | `with_` | 番地の計算 |
+| 下限が 0 から遠い配列（−1000、4096、2⁴⁰ など）、20 要素までの配列 | `gen_types` | `addrfold`、帰納変数 |
+| `set of 0..255`（32 バイト）と文字列の `S := S + [x]`、`s := s + c`（範囲外の要素も） | `update` | その場の更新 |
+| 定数での `div`・`mod`（2 の冪、奇数、負、`MinInt`、`MaxInt`、2⁶²） | `int_expr`・`pure_int` | `divconst`、`divchecks` |
+| `Break` や `Exit` で抜ける `for` | `search` | ループ最適化 |
+| 広い範囲と遠い値の `case`（2⁴⁰ や −2⁶² の近く） | `wide_case` | 比較の連鎖、SCCP |
+| 10〜22 個の値を同時に生かし、呼び出しをまたいで印字する（多くは即値に入らない定数） | `pressure` | K=9 の退避と再計算 |
+| 9 個以上の引数 | `routine` | 呼び出しの規約 |
+
+プログラムの最後の印字も広げました。レコードと配列は葉まで（配列は先頭 8 要素まで）、ポインタの先も、
+集合は `for` で要素を 1 つずつ印字します。間違った値が大域変数のどこに残っても出力に出ます。
+
+**効いているかの確かめ。** `deadnest` の直し（`sable/opt/inline.py`）を試験の中だけで元に戻し、
+`compile_module`（`-O`）を生成したプログラムに掛けると、広げた生成器は 356 例目で `KeyError` を
+起こしました（広げる前の生成器では 2794 例目。どちらも 1 回ずつ回した数で、乱数次第で前後します）。縮小した結果は次のとおりで、呼ばれない `P6` の中の `F10` の中の `P11` が、`P6` の
+局所変数 `l7` を書きます（`P6` が消えると、`l7` のスロットもなくなります）。
+
+```
+procedure P5(d: Integer);
+  procedure P6(d: Integer);
+  var l7: Integer;
+    function F10(d: Integer; p8: TR2; p9: Integer): Integer;
+      procedure P11(d: Integer);
+      begin
+        if d > 0 then
+          begin
+            l7 := d div F10(d - 1, p8, d)
+          end
+      end;
+    begin
+      if d > 0 then
+        begin
+          l7 := d
+        end
+    end;
+  begin
+    if d > 0 then
+      begin
+        l7 := d
+      end
+  end;
+begin
+  if d > 0 then
+    begin
+      Write
+    end
+end;
+```
+
+各パスの性質（§2.1）はこれを見つけません。`P11` は一度も実行されないので、解釈実行器はスロットが
+ないことに気づきません。落ちるのは命令選択でスロットを引くときなので、機械語や証明書を作る性質が
+見つけます。
 
 ### 縮小の例
 
@@ -267,12 +367,15 @@ end.
 - `hoist=True` で同じリテラルを 1 つの変数にまとめるとき、鍵を「種類と値」にしていたので、
   別の列挙型の最初の要素（`te1m0` と `te2m0`、どちらも 0）が同じ変数になり、`thorough` の実行で
   「`TE1` と `TE2` は比べられない」という誤りになった。鍵を型の名前とリテラルの文字列にしました。
+- 集合をその場で更新する文（`update`）で、範囲外の要素を試すために生の Integer の式を要素にしたところ、
+  それが定数に畳まれると「定数の集合の要素が範囲外」というコンパイルの誤りになった。定数のときは
+  `and 255`（`and 63`）を掛けた要素にしました。
 
 ---
 
 ## 5. 見つけたコンパイラのバグ
 
-見つけたバグは 8 つで、**すべて直っています**。性質の試験を書いた作業ではコンパイラを直さず
+見つけたバグは 9 つで、**すべて直っています**。性質の試験を書いた作業ではコンパイラを直さず
 （意味解析、下降、リンカは他の作業と重なっていたため）、それぞれ最小のプログラムを `examples/` に
 回帰試験として置いて報告しました。直したのはその後の別の作業です。
 
@@ -290,6 +393,7 @@ end.
 | 6 | Byte の値引数の値が置き場所で変わる | （コードを読んで） | `byteparam.pas` | `lower`（呼び出しの引数） |
 | 7 | 実行時の `Chr` が値をバイトに切り詰めない | 畳み込みと実行時の計算 | `chrwrap.pas` | `lower`（`Chr`）、Lean と OCaml の下降も |
 | 8 | メモリの集合が左、レジスタの集合が右の比較 | 機械語と解釈実行器 | `setleft.pas`、`setmix.pas` | `lower.set_value`・`semant`（集合の演算の型）、Lean と OCaml も |
+| 9 | Lean の `sablec -O0` が `tidy` を 2 回掛け、ブロックのラベルが 1 つ消える | 3 つの実装の同一性 | `whilefalse.pas`（`test_sablec.py`） | Lean の `Back.compileFunction`（`tidied`） |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -408,6 +512,32 @@ end.
 結果も大きな集合にする）、代入、値引数で使います。回帰試験は `examples/setmix.pas` で、
 すべての形を解釈実行器と機械語で比べます。
 
+**バグ 9 — Lean の `sablec -O0` でブロックのラベルが 1 つ消える**（`examples/whilefalse.pas`）。
+`test_three_implementations_agree` が最初の実行で見つけました。Hypothesis が縮めたもの（使われない
+型の宣言が 4 つ、このループ、最後の `WriteLn`）から、手で削ると次になります。
+
+```
+program WhileFalse;
+var c: Integer;
+begin
+  while (c < 1) and False do
+    c := c + 1;
+  WriteLn(c)
+end.
+```
+
+下降した直後は `B0: jump B2`、`B2: if %32 < 1 goto B5 else B4`、`B5: jump B4` です。`tidy` のジャンプの
+短絡（`thread_jumps`）はブロックを 1 回ずつ順に見るので、`B0` の `jump B2` を見た時点では `B2` はまだ
+分岐で、短絡しません。後で `B2` の両方の行き先が `B4` になり、`B2` は `jump B4` だけのブロックになります。
+`tidy` は 1 回では動かなくなる点（不動点）まで行かないのです。Python と OCaml は `-O0` で `tidy` を
+1 回掛け、`B2` のラベルが `.s` に残ります。Lean の `compileO0` は `quad` のダンプのために `tidy` を掛け、
+`Back.compileFunction` の中でもう一度掛けていたので、2 回目に `B0` が `B4` へ直に飛び、`B2` が
+届かないブロックとして消えました。動作は同じで、`.s` が 1 行違うだけです。例題の `.s` は
+`test_sablec.py` が比べていましたが、この形の例題がありませんでした。**直し方：** `Back.compileFunction`
+に `tidied` を足し、`compileO0` は `tidy` したものを渡して 2 度目を掛けないようにしました（Python の
+`tidy` を直して不動点まで回すと、Python・OCaml・Lean の全ての例題の `.s` が変わるので、基準の
+Python に合わせました）。
+
 ---
 
 ## 6. 残っていること
@@ -417,6 +547,9 @@ end.
 - ユニットの分割は「型と大域変数」「手続きの組」「主プログラム」の形だけです。interface と
   implementation で公開する名前を絞る形、ユニットの初期化部、修飾名 `U.x` はまだ生成しません。
 - 入力（`Read`・`ReadLn`）を使うプログラムは生成しません。標準入力はいつも空です。
+- 3 つの実装の同一性は、1 本のプログラムの riscv64 の `.s` だけを比べます。ユニットに分けたもの、
+  ほかのターゲット、`--dump` と `--cert` の同一性は、例題についてだけ `SableOCaml/test/identity/compare.sh`
+  と `test_sablec.py` が確かめています。
 
 ---
 

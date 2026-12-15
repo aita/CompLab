@@ -16,7 +16,7 @@ from __future__ import annotations
 import sys
 
 from . import ast as A
-from .lexer import K, Token, lex
+from .lexer import BLANKS, K, Token, lex
 from .source import CompileError, Pos
 
 REL_OPS = ("=", "<>", "<", "<=", ">", ">=")
@@ -55,7 +55,7 @@ class Parser:
         while self.toks[self.i].kind is K.DIRECTIVE:
             text = str(self.toks[self.i].value).upper()
             for part in text.split(","):
-                part = part.strip()
+                part = part.strip(BLANKS)
                 if part in ("R+", "R-"):
                     self.rcheck = part == "R+"
             self.i += 1

@@ -18,7 +18,11 @@ type ty =
   | TEnum of { ename : string; members : string list }
   | TSub of { base : ty; lo : int64; hi : int64; sname : string }
   | TArray of { index : ty; elem : ty; aname : string }
-  | TRecord of { mutable fields : (string * (int * ty)) list; mutable size : int; rname : string }
+  | TRecord of { mutable fields : (string * (int * ty)) list; mutable size : int; rname : string;
+                mutable ralign : int }
+      (* ralign: the largest alignment of a field, kept (computed from the
+         fields at each use, records of records took time exponential in
+         their nesting) *)
   | TSet of { sbase : ty; setname : string }
   | TPointer of { mutable target : ty option; pname : string }   (* None until resolved *)
   | TString of { maxlen : int }
@@ -68,7 +72,7 @@ let rec size_of t =
 let rec align_of t =
   match t with
   | TArray { elem; _ } -> align_of elem
-  | TRecord { fields; _ } -> List.fold_left (fun m (_, (_, ft)) -> max m (align_of ft)) 1 fields
+  | TRecord { ralign; _ } -> ralign
   | TString _ -> 1
   | TSet _ -> 8
   | _ -> size_of t

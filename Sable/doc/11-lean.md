@@ -12,7 +12,7 @@ Python で書いたコンパイラの中身を、Lean で証明することは�
 |---|---|
 | `SableProof/Mach.lean` | 抽象的な命令意味論（割付の前後で共通） |
 | `SableProof/Liveness.lean` | 後継の計算と、生存集合の後不動点の検査 |
-| `SableProof/Remat.lean` | 再実体化（`-O`）の検査：作り直せる形の表、コピーと元の命令の対応、到達できる状態（`Reach`）とコピーの値の定理 |
+| `SableProof/Remat.lean` | 再実体化（`-O`）の検査：作り直せる形の表、コピーと元の命令の対応、`input` との照合（鎖・`Aligned`）、到達できる状態（`Reach`）とコピーと鎖の値の定理 |
 | `SableProof/Coloring.lean` | 干渉・彩色・割付後の命令列・命令のメタデータの検査と、模倣の定理、再実体化の定理。末尾に速い実装 |
 | `SableProof/Dom.lean` | 支配木の検査と、「木の祖先は支配者」の定理 |
 | `SableProof/Fast.lean` | 速い実装の部品（HashMap・HashSet）と、支配木の検査の速い実装 |
@@ -162,8 +162,9 @@ inductive Event (V M : Type) where
 **再実体化。**`-O` の割付は、定数・記号の番地・フレームの番地を持つ temp をスピルするとき、定義を消して
 使う命令の直前で同じ命令をやり直します（[8 章 §12](08-regalloc.md)）。`instrs` は書き換えた後の命令列
 なので、上の検査はコピーが元と同じ値を作ることを見ません。証明書の `remat`（作り直した temp ごとに、
-元の命令 `def` と、`instrs` に残るコピーの temp `copies`）があれば、`Remat.lean` の `rematChecks` で
-次も確かめます（`remat` がなければ何もしません）。
+元の命令 `def` と、`instrs` に残るコピーの temp `copies`）、`removed`（定義を消した temp）、`input`
+（割付けに渡された命令列。IRC の証明書にはいつもある）を、`Remat.lean` の `rematChecks` で
+次のように確かめます。
 
 15. 元の命令は `jumps` のない `oper` で、定義は 1 つ、使用は無しか fp だけ、asm は機械ごとの作り直せる形
     の表（`rematArchOf`：fp の番号と、何も読まない形・fp だけを読む形の並び。形は文字列の断片と
@@ -173,6 +174,14 @@ inductive Event (V M : Type) where
 17. コピーの temp を使う命令はちょうど 1 つで、どの定義よりも後ろにあり、最初の定義の次からその命令までに
     ラベルがない（よそから飛び込めない）。作り直した temp そのものは `instrs` に現れない。
 18. 元の命令の使用（fp）を定義する命令が `instrs` にない。
+19. 作り直した temp の鎖（`rematChain`：その temp と、鎖の temp を `input` で定義する move の元）の temp を
+    `input` で定義する命令は、鎖の中からの move か元の命令（定義先だけ違う）だけで、作り直した temp の
+    定義と元の命令の定義が `input` にある。元の命令の使用を `input` も定義せず、コピーは `input` の temp でない。
+20. `removed` の temp はどれかの鎖の temp で、`instrs` に現れない。
+21. `instrs` は `input` から、定義が `removed` の temp だけの命令を除き、コピーとスピルのコード（`input` が
+    名指さないスロットの命令）を入れ、残す命令の定義をスピルの新しい temp に、使用をそれか、使用の temp を
+    鎖に持つコピーに付け替えただけ（`alignGo`。書き落とした項やコピーはここで拒否されます）。
+    `input` がなければ（素朴な割付け）、`remat` と `removed` は空でなければなりません。
 
 ### 定理
 
@@ -229,6 +238,26 @@ theorem remat_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
 `regalloc_sound_regs` で `result` の出来事の列は `instrs` と同じなので、割付後のプログラムについても
 同じことが言えます（`remat_sound_result`）。
 
+`input` については次の 2 つです。
+
+```lean
+theorem remat_origin ... {q : Prog} (hq : cert.input = some q) (fuel : Nat) (e0 : Temp → V) (m0 : M)
+    {a : String} {args : List V} (hev : Event.op a args ∈ run sem q fuel 0 e0 m0) :
+    ∃ (ds us : List Temp) (js : Option (List String)), (∃ i : Nat, q[i]? = some (Instr.oper a ds us js)) ∧
+      args.length = us.length ∧
+      ∀ r ∈ cert.remat, r.temp ∈ rematChain q r.temp ∧
+        ∀ x ∈ rematChain q r.temp, ∀ k : Nat, us[k]? = some x → ∀ m,
+          args[k]? = some (rematValue sem r.orig e0 m) ∨ ∃ z ∈ rematChain q r.temp, args[k]? = some (e0 z)
+
+theorem remat_aligned (cert : RegallocCert) (hc : checkRegalloc cert = true) {q : Prog}
+    (hq : cert.input = some q) : Aligned (mkEnv q cert.instrs cert.remat cert.removed) q cert.instrs
+```
+
+`input` を同じ入口から実行したとき、鎖の temp を読む値は元の命令の値（コピーの運ぶ値と同じ）か、まだ
+定義していない鎖の temp の入口の値です（不変条件 `origin_inv`：鎖の temp を書くのは鎖の中からの move か
+元の命令だけ、検査 19）。`Aligned` は「入れる・除く・付け替えて残す」の 3 つの規則で作る関係で、
+`alignGo` が受理すればこの関係にあります（`alignGo_sound`）。
+
 ### 証明の形
 
 不変条件は次の 1 行です。
@@ -273,10 +302,11 @@ def Agree (p : Prog) (lo : List (List Temp)) (c : Temp → Temp) (i : Nat) (e e'
 - **x0**：実機では x0 への書込みは捨てられ、読むと常に 0 ですが、モデルでは普通の temp です。
   x0 を色に使わないこと（検査 7）と、命令選択が x0 を定義に置かないことで食い違いを避けています。
 - **メモリ**：スタックの枠は抽象的なメモリの中にあり、割付はそれに触れません。スピル書換えは
-  別の検査器の仕事で、まだありません（`-O` の再実体化だけは検査 15〜18 で確かめます）。
-- **再実体化の元の定義**：証明書には選択直後の命令列がないので、`remat` の言う元の命令が本当に
-  消した定義だったこと、作り直したのがその temp の全ての使用だったことは信用しています。`remat` を
-  書かなければ、コピーはただの命令として扱われます。
+  別の検査器の仕事で、まだありません（`-O` の再実体化は検査 15〜21 で確かめ、スピルのコードは
+  検査 21 で「`input` が名指さないスロットの命令」として入っていることだけを見ます）。
+- **再実体化の入力**：`input` が割付けに渡された命令列であることは信用しています。`remat_aligned` は
+  命令の対応を言うだけで、`input` と `instrs` が同じ値を計算することを 1 つの定理として示しては
+  いません。
 
 ---
 

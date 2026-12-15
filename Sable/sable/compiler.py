@@ -177,10 +177,9 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         dumps["asm"].append("\n".join(tg.format_instr(i) for i in instrs))
         dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name]) for i in code[f.name]))
         if opt.optimize and opt.regalloc == "irc":
-            # the peephole optimiser, then scheduling, over the allocated code; the
-            # certificate is made again from what they leave (doc/21-backopt.md §17, §18)
+            # the peephole optimiser, then scheduling, over the allocated code. The
+            # certificate stays the allocator's: these two are not in it (doc/21-backopt.md §19)
             from .peephole import peephole
-            from .regalloc import certificate
             from .sched import schedule
             copies = {t for _, cs in res.rebuilt.values() for t in cs}
             spills = set(f.slots) - set(slots)
@@ -188,7 +187,6 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             dumps["peep"].append("\n".join(tg.format_instr(i, colours[f.name]) for i in code[f.name]))
             code[f.name], st["scheduled"] = schedule(code[f.name], tg, colours[f.name])
             dumps["sched"].append("\n".join(tg.format_instr(i, colours[f.name]) for i in code[f.name]))
-            cert["regalloc"] = certificate(code[f.name], colours[f.name], tg.colours(opt.k), tg.name, res.rebuilt)
             if trace is not None:
                 from .regalloc import apply_colour
                 ftrace["sched"] = [tg.format_instr(i) for i in apply_colour(code[f.name], colours[f.name])]

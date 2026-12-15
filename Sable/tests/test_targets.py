@@ -310,12 +310,12 @@ class Spy:
 
         def spy_rewrite(f: Any, code: list[R.Instr], spilled: list[int], fresh: set[int], target: Any = None,
                         remat: dict[int, R.Oper] | None = None, cheap: set[int] | None = None,
-                        rebuilt: Any = None) -> list[R.Instr]:
+                        rebuilt: Any = None, removed: Any = None) -> list[R.Instr]:
             for t in spilled:
                 if cheap and remat and t in cheap and t in remat:
                     i = remat[t]
                     self.rebuilt.add((target.name, i.asm.split()[0], i.asm.count("\n") + 1, bool(i.src)))
-            return rewrite(f, code, spilled, fresh, target, remat, cheap, rebuilt)
+            return rewrite(f, code, spilled, fresh, target, remat, cheap, rebuilt, removed)
 
         RA.allocate, RA.rewrite = spy_allocate, spy_rewrite  # type: ignore[assignment]
         return self
