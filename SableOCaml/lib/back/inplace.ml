@@ -125,7 +125,7 @@ let bit p s x known =
     let pa = tmp p in
     let b = tmp p in
     let lo = tmp p in
-    ( [ bin hi SHR x (Imm 3L); bin pa ADD (Temp s) (Temp hi); Load { dst = b; base = pa; off = 0; width = 1 };
+    ( [ bin hi SHR x (Imm 3L); bin pa ADD (Temp s) (Temp hi); Load { dst = b; base = pa; off = 0L; width = 1 };
         bin lo AND x (Imm 7L) ],
       pa, b, lo, Imm 1L )
   end
@@ -137,7 +137,7 @@ let bit p s x known =
     let b = tmp p in
     let lo = tmp p in
     ( [ bin inr LTU x (Imm 256L); bin hi SHR x (Imm 3L); bin idx AND (Temp hi) (Imm 31L);
-        bin pa ADD (Temp s) (Temp idx); Load { dst = b; base = pa; off = 0; width = 1 }; bin lo AND x (Imm 7L) ],
+        bin pa ADD (Temp s) (Temp idx); Load { dst = b; base = pa; off = 0L; width = 1 }; bin lo AND x (Imm 7L) ],
       pa, b, lo, Temp inr )
   end
 
@@ -152,7 +152,7 @@ let set_bit p s x on known =
       let nm = tmp p in
       qs @ [ bin nm XOR (Temp m) (Imm (-1L)); bin nb AND (Temp b) (Temp nm) ]
   in
-  qs @ [ Store { base = pa; off = 0; src = Temp nb; width = 1 } ]
+  qs @ [ Store { base = pa; off = 0L; src = Temp nb; width = 1 } ]
 
 let known_aligned p body t i =
   match t with
@@ -166,7 +166,7 @@ let known_aligned p body t i =
 let splice (body : quad array) i n (qs : quad list) =
   Array.concat [ Array.sub body 0 i; Array.of_list qs; Array.sub body (i + n) (Array.length body - i - n) ]
 
-let zero_stores b n = List.init (n / 8) (fun k -> Store { base = b; off = 8 * k; src = Imm 0L; width = 8 })
+let zero_stores b n = List.init (n / 8) (fun k -> Store { base = b; off = Int64.of_int (8 * k); src = Imm 0L; width = 8 })
 
 (* ------------------------------------------------------------ rewrites *)
 
@@ -187,7 +187,7 @@ let append p (blk : block) (body : quad array) j args : block option =
             match stores with
             | [ i0; i1 ] -> (
               match body.(i0), body.(i1) with
-              | Store { off = 0; src = Imm 1L; _ }, Store { off = 1; src = c; _ } ->
+              | Store { off = 0L; src = Imm 1L; _ }, Store { off = 1L; src = c; _ } ->
                 let redefined = match c with Temp c -> defined_in body c i1 j | Imm _ -> false in
                 if redefined || not (same_place body a k (Temp dst) j) || not (quiet body (k + 1) j None) then None
                 else begin
@@ -201,13 +201,13 @@ let append p (blk : block) (body : quad array) j args : block option =
                   let pa = tmp p in
                   let n1 = tmp p in
                   let keep = List.filteri (fun i _ -> i < j && i <> k && i <> i0 && i <> i1) (Array.to_list body) in
-                  blk.body <- keep @ [ Load { dst = n; base = dst; off = 0; width = 1 } ];
+                  blk.body <- keep @ [ Load { dst = n; base = dst; off = 0L; width = 1 } ];
                   blk.term <- Branch { rel = GEU; a = Temp n; b = mx; then_ = full.id; else_ = app.id };
                   app.body <-
-                    [ bin pa ADD (Temp dst) (Temp n); Store { base = pa; off = 1; src = c; width = 1 };
-                      bin n1 ADD (Temp n) (Imm 1L); Store { base = dst; off = 0; src = Temp n1; width = 1 } ];
+                    [ bin pa ADD (Temp dst) (Temp n); Store { base = pa; off = 1L; src = c; width = 1 };
+                      bin n1 ADD (Temp n) (Imm 1L); Store { base = dst; off = 0L; src = Temp n1; width = 1 } ];
                   app.term <- Jump { target = after.id };
-                  full.body <- [ Store { base = dst; off = 0; src = mx; width = 1 } ];
+                  full.body <- [ Store { base = dst; off = 0L; src = mx; width = 1 } ];
                   full.term <- Jump { target = after.id };
                   Some after
                 end

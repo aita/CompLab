@@ -256,7 +256,14 @@ let run_exn ~stdin ~fuel (m : module_) (rt_out : rt option ref) (steps : int ref
   let get fr t =
     match Hashtbl.find_opt fr.env t with Some v -> v | None -> failwith (Printf.sprintf "%s: %%%d undefined" fr.fn.name t) in
   let value fr = function Imm v -> v | Temp t -> get fr t in
-  let addr fr t off = Int64.to_int (get fr t) + off in
+  let addr fr t off =
+    (* past OCaml's 63 bits the address is bad anyway: say so as check would *)
+    let a = Int64.add (get fr t) off in
+    if Int64.compare a (Int64.of_int max_int) > 0 || Int64.compare a (Int64.of_int min_int) < 0 then
+      raise (Memory_error (if Int64.compare a 0L < 0 then Printf.sprintf "bad address -%#Lx" (Int64.neg a)
+                           else Printf.sprintf "bad address %#Lx" a))
+    else Int64.to_int a
+  in
   (* enter block [b] of [fr]: its φ-functions with the values on the edge from [prev] *)
   let enter fr prev b =
     if b.phis <> [] then begin

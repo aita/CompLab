@@ -299,7 +299,7 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
                            us)
                     in
                     let fold =
-                      (match offs with [ o ] -> o <> 0 | _ -> false)
+                      (match offs with [ o ] -> o <> 0L | _ -> false)
                       && List.for_all
                            (function
                              | RQ (Load { base; _ }) -> base = dst
@@ -319,9 +319,9 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
                       if fold then begin
                         let moved = new_temp f in
                         pre.body <- pre.body @ [ Bin { dst = moved; op = ADD; a = Temp start;
-                                                       b = Imm (Int64.of_int (List.hd offs)) } ];
+                                                       b = Imm (List.hd offs) } ];
                         List.iter
-                          (function RQ (Load r) -> r.off <- 0 | RQ (Store r) -> r.off <- 0 | _ -> ())
+                          (function RQ (Load r) -> r.off <- 0L | RQ (Store r) -> r.off <- 0L | _ -> ())
                           us;
                         moved
                       end

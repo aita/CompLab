@@ -77,7 +77,7 @@ let analyse (m : module_) : t =
       let access t off width into =
         match Hashtbl.find_opt addr t with
         | Some (s, based) ->
-          if off <> 0 || Some width <> Hashtbl.find_opt size s then Hashtbl.replace bad s ();
+          if off <> 0L || Some width <> Hashtbl.find_opt size s then Hashtbl.replace bad s ();
           if based then into := IS.add s !into
         | None -> ()
       in
@@ -351,13 +351,13 @@ let rewrite_own (p : t) (f : function_) : int =
                 if needed then begin
                   let a = new_temp f in
                   add (FrameAddr { dst = a; slot = Some s; base = None });
-                  add (Store { base = a; off = 0; src = Temp (vt s); width = width_of (size s) });
+                  add (Store { base = a; off = 0L; src = Temp (vt s); width = width_of (size s) });
                   Hashtbl.replace named s ()
                 end
               | Reload s ->
                 let a = new_temp f in
                 add (FrameAddr { dst = a; slot = Some s; base = None });
-                add (Load { dst = vt s; base = a; off = 0; width = width_of (size s) });
+                add (Load { dst = vt s; base = a; off = 0L; width = width_of (size s) });
                 Hashtbl.replace named s ()
               | Q q -> add q
               | Fill _ | Kill _ -> ())
@@ -410,7 +410,7 @@ let rewrite_outer (p : t) (f : function_) : int =
           (fun b ->
             List.iter
               (function
-                | Load { dst; base; off = 0; width = 8 }
+                | Load { dst; base; off = 0L; width = 8 }
                   when Hashtbl.mem bases dst && (not (Hashtbl.mem key dst)) && ndef dst = 1 && Hashtbl.mem fa base -> (
                   match Hashtbl.find fa base with
                   | Some ls, bt when IS.mem ls p.stable && Hashtbl.mem key bt ->
@@ -483,7 +483,7 @@ let rewrite_outer (p : t) (f : function_) : int =
               let pre, last = split k in
               Hashtbl.replace frame k h;
               [ FrameAddr { dst = a; slot = Some last; base = Some (Hashtbl.find frame pre) };
-                Load { dst = h; base = a; off = 0; width = 8 } ])
+                Load { dst = h; base = a; off = 0L; width = 8 } ])
             keys
         in
         let base s = Hashtbl.find frame (Hashtbl.find where s) in
@@ -654,13 +654,13 @@ let rewrite_outer (p : t) (f : function_) : int =
                   if needed then begin
                     let a = new_temp f in
                     add (FrameAddr { dst = a; slot = Some s; base = Some (base s) });
-                    add (Store { base = a; off = 0; src = Temp (vt s); width = width_of (size s) })
+                    add (Store { base = a; off = 0L; src = Temp (vt s); width = width_of (size s) })
                   end
                 | Fill { slot = s; needed } ->
                   if needed then begin
                     let a = new_temp f in
                     add (FrameAddr { dst = a; slot = Some s; base = Some (base s) });
-                    add (Load { dst = vt s; base = a; off = 0; width = width_of (size s) })
+                    add (Load { dst = vt s; base = a; off = 0L; width = width_of (size s) })
                   end
                 | Kill _ | Reload _ -> ()
                 | Q q -> add q)

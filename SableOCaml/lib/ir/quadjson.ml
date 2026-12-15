@@ -15,9 +15,9 @@ let quad_json (q : quad) : Json.t =
   | Bin { dst; op; a; b } -> k "bin" [ ("dst", int dst); ("op", str (spelling op)); ("a", o a); ("b", o b) ]
   | Copy { dst; src } -> k "copy" [ ("dst", int dst); ("src", o src) ]
   | Load { dst; base; off; width } ->
-    k "load" [ ("dst", int dst); ("base", int base); ("off", int off); ("width", int width) ]
+    k "load" [ ("dst", int dst); ("base", int base); ("off", Json.Int off); ("width", int width) ]
   | Store { base; off; src; width } ->
-    k "store" [ ("base", int base); ("off", int off); ("src", o src); ("width", int width) ]
+    k "store" [ ("base", int base); ("off", Json.Int off); ("src", o src); ("width", int width) ]
   | FrameAddr { dst; slot; base } -> k "frameaddr" [ ("dst", int dst); ("slot", opt int slot); ("base", opt int base) ]
   | Addr { dst; sym } -> k "addr" [ ("dst", int dst); ("sym", str sym) ]
   | Call { dst; fn; args; link } ->
@@ -96,8 +96,8 @@ let read_item (j : Json.t) : item =
   match Json.to_string_v (m "k") with
   | "bin" -> Q (Bin { dst = i "dst"; op = get_op (m "op"); a = o "a"; b = o "b" })
   | "copy" -> Q (Copy { dst = i "dst"; src = o "src" })
-  | "load" -> Q (Load { dst = i "dst"; base = i "base"; off = i "off"; width = width (m "width") })
-  | "store" -> Q (Store { base = i "base"; off = i "off"; src = o "src"; width = width (m "width") })
+  | "load" -> Q (Load { dst = i "dst"; base = i "base"; off = Json.to_int64 (m "off"); width = width (m "width") })
+  | "store" -> Q (Store { base = i "base"; off = Json.to_int64 (m "off"); src = o "src"; width = width (m "width") })
   | "frameaddr" -> Q (FrameAddr { dst = i "dst"; slot = oi "slot"; base = oi "base" })
   | "addr" -> Q (Addr { dst = i "dst"; sym = Json.to_string_v (m "sym") })
   | "call" ->

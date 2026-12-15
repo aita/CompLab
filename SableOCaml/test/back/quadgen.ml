@@ -35,9 +35,9 @@ let module_gen : module_ G.t =
             return (Bin { dst = d; op; a; b }));
         (3, let* d = var and* s = opnd in return (Copy { dst = d; src = s }));
         (2, let* d = var and* o = int_range 0 7 and* w = oneofl [ 1; 8 ] in
-            return (Load { dst = d; base; off = o * 8; width = w }));
+            return (Load { dst = d; base; off = Int64.of_int (o * 8); width = w }));
         (2, let* s = opnd and* o = int_range 0 7 and* w = oneofl [ 1; 8 ] in
-            return (Store { base; off = o * 8; src = s; width = w }));
+            return (Store { base; off = Int64.of_int (o * 8); src = s; width = w }));
         (1, let* d = var and* a = opnd and* b = opnd in
             return (Call { dst = Some d; fn = "P.h"; args = [ a; b ]; link = None }));
         (1, let* a = opnd in return (Call { dst = None; fn = "__rt_write_int"; args = [ a; Imm 0L ]; link = None }));
@@ -195,8 +195,8 @@ let nested_gen : module_ G.t =
   in
   let expand op =
     match op with
-    | `Load (d, s) -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Load { dst = d; base = a; off = 0; width = width s } ]
-    | `Store (s, x) -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Store { base = a; off = 0; src = x; width = width s } ]
+    | `Load (d, s) -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Load { dst = d; base = a; off = 0L; width = width s } ]
+    | `Store (s, x) -> let a = fresh () in [ FrameAddr { dst = a; slot = Some s; base = None }; Store { base = a; off = 0L; src = x; width = width s } ]
     | `CallG (d, g, k) ->
       let fp = fresh () in
       [ FrameAddr { dst = fp; slot = None; base = None };
@@ -247,17 +247,17 @@ let nested_gen : module_ G.t =
       if gi <> 0 then ([], [])
       else
         let a = fr () and fp = fr () and k1 = fr () and r = fr () in
-        ( [ FrameAddr { dst = a; slot = Some 5; base = None }; Store { base = a; off = 0; src = Temp 33; width = 8 } ],
+        ( [ FrameAddr { dst = a; slot = Some 5; base = None }; Store { base = a; off = 0L; src = Temp 33; width = 8 } ],
           [ FrameAddr { dst = fp; slot = None; base = None };
             Bin { dst = k1; op = SUB; a = Temp 32; b = Imm 1L };
             Call { dst = Some r; fn = "P.F.G0.H"; args = [ Temp k1 ]; link = Some (Temp fp) };
             Bin { dst = 34; op = ADD; a = Temp 34; b = Temp r } ] )
     in
     let read s = let a = fr () and x = fr () in
-      [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Load { dst = x; base = a; off = 0; width = width s };
+      [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Load { dst = x; base = a; off = 0L; width = width s };
         Bin { dst = 34; op = ADD; a = Temp 34; b = Temp x } ] in
     let write s = let a = fr () in
-      [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Store { base = a; off = 0; src = Temp 34; width = width s } ] in
+      [ FrameAddr { dst = a; slot = Some s; base = Some 33 }; Store { base = a; off = 0L; src = Temp 34; width = width s } ] in
     let b0 =
       save_link @ [ Bin { dst = 34; op = ADD; a = Temp 32; b = Imm c } ] @ List.concat_map read reads
       @ List.concat_map write writes
@@ -285,16 +285,16 @@ let nested_gen : module_ G.t =
     let fr () = let t = !n in incr n; t in
     let chain () =
       let a = fr () and fp = fr () in
-      ([ FrameAddr { dst = a; slot = Some 5; base = Some 33 }; Load { dst = fp; base = a; off = 0; width = 8 } ], fp)
+      ([ FrameAddr { dst = a; slot = Some 5; base = Some 33 }; Load { dst = fp; base = a; off = 0L; width = 8 } ], fp)
     in
     let acc (w, s) =
       let code, fp = chain () in
       let a = fr () in
-      if w then code @ [ FrameAddr { dst = a; slot = Some s; base = Some fp }; Store { base = a; off = 0; src = Temp 34; width = width s } ]
+      if w then code @ [ FrameAddr { dst = a; slot = Some s; base = Some fp }; Store { base = a; off = 0L; src = Temp 34; width = width s } ]
       else
         let x = fr () in
         code
-        @ [ FrameAddr { dst = a; slot = Some s; base = Some fp }; Load { dst = x; base = a; off = 0; width = width s };
+        @ [ FrameAddr { dst = a; slot = Some s; base = Some fp }; Load { dst = x; base = a; off = 0L; width = width s };
             Bin { dst = 34; op = ADD; a = Temp 34; b = Temp x } ]
     in
     let call_code =
@@ -324,8 +324,8 @@ let nested_gen : module_ G.t =
   let v = mk_function ~name:"P.V" ~params:[ 32 ] ~entry:0 ~next_temp:35 ~next_block:1 () in
   Ordered_table.replace v.blocks 0
     { id = 0; phis = [];
-      body = [ Load { dst = 33; base = 32; off = 0; width = 8 }; Bin { dst = 34; op = ADD; a = Temp 33; b = Imm 7L };
-               Store { base = 32; off = 0; src = Temp 34; width = 8 } ];
+      body = [ Load { dst = 33; base = 32; off = 0L; width = 8 }; Bin { dst = 34; op = ADD; a = Temp 33; b = Imm 7L };
+               Store { base = 32; off = 0L; src = Temp 34; width = 8 } ];
       term = Ret { value = None } };
   let main = mk_function ~has_calls:true ~name:"sable_main" ~params:[] ~entry:0 ~next_temp:32 ~next_block:1 () in
   Ordered_table.replace main.blocks 0

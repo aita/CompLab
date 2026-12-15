@@ -212,7 +212,7 @@ let frame_of fl level : Q.temp option =
     while !r.level > level do
       let d = tmp fl in
       let a = slot_addr ~base:!fp fl (Hashtbl.find fl.ms.link_slot !r.rid) in
-      emit fl (Q.Load { dst = d; base = a; off = 0; width = 8 });
+      emit fl (Q.Load { dst = d; base = a; off = 0L; width = 8 });
       fp := d;
       r := (match !r.parent with Some p -> p | None -> assert false)
     done;
@@ -235,15 +235,15 @@ let ref_ptr fl (l : loc) : Q.temp =
   | Ref p ->
       let d = tmp fl in
       let a = loc_addr fl p in
-      emit fl (Q.Load { dst = d; base = a; off = 0; width = 8 });
+      emit fl (Q.Load { dst = d; base = a; off = 0L; width = 8 });
       d
   | _ -> assert false
 
-let var_place fl (v : var_sym) : Q.temp * int =
+let var_place fl (v : var_sym) : Q.temp * int64 =
   match var_loc fl v with
-  | Ref _ as l -> (ref_ptr fl l, 0)
+  | Ref _ as l -> (ref_ptr fl l, 0L)
   | Reg _ -> failwith (v.vname ^ " lives in a register and has no address")
-  | l -> (loc_addr fl l, 0)
+  | l -> (loc_addr fl l, 0L)
 
 let read_var fl (v : var_sym) : Q.operand =
   match var_loc fl v with
@@ -267,19 +267,19 @@ let scale fl (k : Q.operand) es : Q.operand =
   end
   else Q.Temp (bin fl Q.MUL k (imm_i es))
 
-let rec place fl (e : expr) : Q.temp * int =
+let rec place fl (e : expr) : Q.temp * int64 =
   let e = unaliased fl e in
   match e.e with
   | Name _ -> (
       match Hashtbl.find (info fl).refs e.eid with
-      | SWithField { with_id; windex; woffset; _ } -> (Hashtbl.find fl.withs (with_id, windex), woffset)
+      | SWithField { with_id; windex; woffset; _ } -> (Hashtbl.find fl.withs (with_id, windex), Int64.of_int woffset)
       | SVar v -> var_place fl v
       | _ -> failwith "place of a name that is not a variable")
   | Field (b, n, _) -> (
       match ty fl b with
       | TRecord { fields; _ } ->
           let base, off = place fl b in
-          (base, off + fst (List.assoc n fields))
+          (base, Int64.add off (Int64.of_int (fst (List.assoc n fields))))
       | _ -> assert false)
   | Index (b, ix, rc) -> (
       let bt = ty fl b in
@@ -291,30 +291,30 @@ let rec place fl (e : expr) : Q.temp * int =
         | _ -> assert false
       in
       match const_opt fl ix with
-      | Some v -> (base, off + (Int64.to_int (Int64.sub (ordinal_value v) lo) * es))
+      | Some v -> (base, Int64.add off (Int64.mul (Int64.sub (ordinal_value v) lo) (Int64.of_int es)))
       | None ->
           let i = value fl ix in
           let k, lo_off =
             if rc then begin
               let k = if lo <> 0L then Q.Temp (bin fl Q.SUB i (imm lo)) else i in
               emit fl (Q.Check { code = 201; rel = Q.LEU; a = k; b = imm (Int64.sub hi lo) });
-              (k, 0)
+              (k, 0L)
             end
-            else (i, Int64.to_int lo * es)
+            else (i, Int64.mul lo (Int64.of_int es))
           in
           let scaled = scale fl k es in
-          (bin fl Q.ADD (tw base) scaled, off - lo_off))
+          (bin fl Q.ADD (tw base) scaled, Int64.sub off lo_off))
   | Deref (b, rc) ->
       let p = as_temp fl (value fl b) in
       if rc then emit fl (Q.Check { code = 204; rel = Q.NE; a = tw p; b = imm 0L });
-      (p, 0)
+      (p, 0L)
   | _ ->
       (* an aggregate value that is not a variable (a string function's result, a literal) *)
-      (as_temp fl (value fl e), 0)
+      (as_temp fl (value fl e), 0L)
 
 and address fl (e : expr) : Q.temp =
   let b, o = place fl e in
-  if o = 0 then b else bin fl Q.ADD (tw b) (imm_i o)
+  if o = 0L then b else bin fl Q.ADD (tw b) (imm o)
 
 and is_reg fl (e : expr) : Q.temp option =
   let e = unaliased fl e in
@@ -393,14 +393,14 @@ and set_value fl e st =
       if is_small_set st then begin
         (* 32 bytes to a register: elements 0..63 are the first 8 bytes *)
         let d = tmp fl in
-        emit fl (Q.Load { dst = d; base = as_temp fl v; off = 0; width = 8 });
+        emit fl (Q.Load { dst = d; base = as_temp fl v; off = 0L; width = 8 });
         tw d
       end
       else begin
         (* a register to 32 bytes: the bits are bytes 0..7, little-endian; the rest are empty *)
         let m = temp_slot fl 32 8 "set" in
         rt_proc fl "memzero" [ tw m; imm 32L ];
-        emit fl (Q.Store { base = m; off = 0; src = v; width = 8 });
+        emit fl (Q.Store { base = m; off = 0L; src = v; width = 8 });
         tw m
       end
   | _ -> v
@@ -518,7 +518,7 @@ and value ?(want_result = true) fl (e : expr) : Q.operand =
 and load_place fl (e : expr) : Q.operand =
   let t = ty fl e in
   let b, o = place fl e in
-  if not (is_scalar t) then (if o = 0 then Q.Temp b else Q.Temp (bin fl Q.ADD (tw b) (imm_i o)))
+  if not (is_scalar t) then (if o = 0L then Q.Temp b else Q.Temp (bin fl Q.ADD (tw b) (imm o)))
   else begin
     let d = tmp fl in
     emit fl (Q.Load { dst = d; base = b; off = o; width = width t });
@@ -656,8 +656,8 @@ and string_addr fl (e : expr) : Q.temp =
       (* a Char where a string is wanted: a one-character string in the frame *)
       let c = value fl e in
       let d = temp_slot fl 2 1 "char" in
-      emit fl (Q.Store { base = d; off = 0; src = imm 1L; width = 1 });
-      emit fl (Q.Store { base = d; off = 1; src = c; width = 1 });
+      emit fl (Q.Store { base = d; off = 0L; src = imm 1L; width = 1 });
+      emit fl (Q.Store { base = d; off = 1L; src = c; width = 1 });
       d
 
 (* --------------------------------------------------------------- calls *)
@@ -812,7 +812,7 @@ and builtin fl (e : expr) name (args : arg list) : Q.operand =
       | TString _ ->
           let d = tmp fl in
           let a = string_addr fl x in
-          emit fl (Q.Load { dst = d; base = a; off = 0; width = 1 });
+          emit fl (Q.Load { dst = d; base = a; off = 0L; width = 1 });
           tw d
       | _ -> imm 1L)
   | "copy" ->
@@ -980,11 +980,11 @@ let init_units fl =
     let flag = tmp fl in
     emit fl (Q.Addr { dst = flag; sym = i.unit ^ "$.inited" });
     let done_ = tmp fl in
-    emit fl (Q.Load { dst = done_; base = flag; off = 0; width = 1 });
+    emit fl (Q.Load { dst = done_; base = flag; off = 0L; width = 1 });
     let first = new_block fl in
     fl.cur.term <- Q.Branch { rel = Q.NE; a = tw done_; b = imm 0L; then_ = fl.exit.id; else_ = first.id };
     start fl first;
-    emit fl (Q.Store { base = flag; off = 0; src = imm 1L; width = 1 })
+    emit fl (Q.Store { base = flag; off = 0L; src = imm 1L; width = 1 })
   end;
   List.iter (fun label -> ignore (call fl ~result:false label [])) i.inits
 
@@ -1003,7 +1003,7 @@ let run ms (r : routine_sym) : Q.function_ =
     let l = tmp fl in
     f.link <- Some l;
     match Hashtbl.find_opt ms.link_slot r.rid with
-    | Some s -> let a = slot_addr fl s in emit fl (Q.Store { base = a; off = 0; src = tw l; width = 8 })
+    | Some s -> let a = slot_addr fl s in emit fl (Q.Store { base = a; off = 0L; src = tw l; width = 8 })
     | None -> ()
   end;
   if returns_string r then begin
@@ -1019,7 +1019,7 @@ let run ms (r : routine_sym) : Q.function_ =
         match Hashtbl.find_opt ms.var_slot p.vid with
         | Some s ->
             let a = slot_addr fl s in
-            emit fl (Q.Store { base = a; off = 0; src = tw pt; width = 8 });
+            emit fl (Q.Store { base = a; off = 0L; src = tw pt; width = 8 });
             Hashtbl.replace fl.loc p.vid (Ref (Frame (s, r.level)))
         | None -> Hashtbl.replace fl.loc p.vid (Ref (Reg pt))
       end
@@ -1028,7 +1028,7 @@ let run ms (r : routine_sym) : Q.function_ =
         | Some s ->
             Hashtbl.replace fl.loc p.vid (Frame (s, r.level));
             let dst = slot_addr fl s in
-            if is_scalar p.vty then emit fl (Q.Store { base = dst; off = 0; src = tw pt; width = width p.vty })
+            if is_scalar p.vty then emit fl (Q.Store { base = dst; off = 0L; src = tw pt; width = width p.vty })
             else (
               match p.vty with
               | TString { maxlen } -> rt_proc fl "str_assign" [ tw dst; imm_i maxlen; tw pt ]
@@ -1042,10 +1042,10 @@ let run ms (r : routine_sym) : Q.function_ =
         let s = Hashtbl.find ms.var_slot v.vid in
         let rp = match fl.result_ptr with Some p -> p | None -> assert false in
         let a = slot_addr fl s in
-        emit fl (Q.Store { base = a; off = 0; src = tw rp; width = 8 });
+        emit fl (Q.Store { base = a; off = 0L; src = tw rp; width = 8 });
         Hashtbl.replace fl.loc v.vid (Ref (Frame (s, r.level)));
         (* the caller's buffer starts as the empty string *)
-        emit fl (Q.Store { base = rp; off = 0; src = imm 0L; width = 1 })
+        emit fl (Q.Store { base = rp; off = 0L; src = imm 0L; width = 1 })
       end
       else if r.level = 0 && v.escapes then Hashtbl.replace fl.loc v.vid (Global (global_label v))
       else
@@ -1054,7 +1054,7 @@ let run ms (r : routine_sym) : Q.function_ =
             Hashtbl.replace fl.loc v.vid (Frame (s, r.level));
             let a = slot_addr fl s in
             if size_of v.vty <= 8 && is_scalar v.vty then
-              emit fl (Q.Store { base = a; off = 0; src = imm 0L; width = width v.vty })
+              emit fl (Q.Store { base = a; off = 0L; src = imm 0L; width = width v.vty })
             else rt_proc fl "memzero" [ tw a; imm_i (size_of v.vty) ]
         | None ->
             let t = tmp fl in

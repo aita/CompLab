@@ -5,7 +5,9 @@
    exactly one terminator, and a Branch names both of its targets.
 
    Immediates are [int64]: values are 64-bit two's complement, as on RV64.
-   Temps, block ids, slot ids, offsets and sizes are OCaml [int]s.
+   Load and store offsets are [int64] too: Python's are unbounded, and an
+   array's lower bound times its element size can pass OCaml's 63 bits.
+   Temps, block ids, slot ids and sizes are OCaml [int]s.
 
    Instructions are variants with inline records whose fields are mutable,
    since the Python passes update instructions in place.  Instructions are
@@ -93,8 +95,8 @@ type phi = { mutable pdst : temp; mutable pargs : (block_id * operand) list }
 type quad =
   | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
   | Copy of { mutable dst : temp; mutable src : operand }
-  | Load of { mutable dst : temp; mutable base : temp; mutable off : int; mutable width : int }
-  | Store of { mutable base : temp; mutable off : int; mutable src : operand; mutable width : int }
+  | Load of { mutable dst : temp; mutable base : temp; mutable off : int64; mutable width : int }
+  | Store of { mutable base : temp; mutable off : int64; mutable src : operand; mutable width : int }
   (** The address of a frame slot.  With [base] None, of the current frame;
       otherwise [base] holds the frame pointer of an enclosing routine.
       With [slot] None, the frame pointer itself. *)
@@ -266,8 +268,8 @@ let show_quad q =
   match q with
   | Bin { dst; op; a; b } -> Printf.sprintf "%%%d = %s %s %s" dst (s a) (spelling op) (s b)
   | Copy { dst; src } -> Printf.sprintf "%%%d = %s" dst (s src)
-  | Load { dst; base; off; width } -> Printf.sprintf "%%%d = load%d [%%%d + %d]" dst width base off
-  | Store { base; off; src; width } -> Printf.sprintf "store%d [%%%d + %d] = %s" width base off (s src)
+  | Load { dst; base; off; width } -> Printf.sprintf "%%%d = load%d [%%%d + %Ld]" dst width base off
+  | Store { base; off; src; width } -> Printf.sprintf "store%d [%%%d + %Ld] = %s" width base off (s src)
   | FrameAddr { dst; slot; base } ->
     let where = match base with None -> "fp" | Some b -> "%" ^ string_of_int b in
     Printf.sprintf "%%%d = frameaddr %s" dst where
