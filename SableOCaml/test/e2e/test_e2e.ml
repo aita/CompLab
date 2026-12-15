@@ -19,9 +19,14 @@
 let sablec = ref ""
 let examples = ref ""
 
-let temp_dir () =
-  let f = Filename.temp_file "sable_e2e" "" in
-  Sys.remove f; Sys.mkdir f 0o755; f
+(* [Sys.mkdir] fails if the name exists, so picking a fresh name and making
+   the directory is one atomic step; parallel jobs just try another name. *)
+let rec temp_dir () =
+  let d = Filename.concat (Filename.get_temp_dir_name ())
+      (Printf.sprintf "sable_e2e%06x%06x" (Unix.getpid () land 0xffffff) (Random.bits () land 0xffffff)) in
+  match Sys.mkdir d 0o755 with
+  | () -> d
+  | exception Sys_error _ when Sys.file_exists d -> temp_dir ()
 
 let read_file f = In_channel.with_open_bin f In_channel.input_all
 let write_file f s = Out_channel.with_open_bin f (fun oc -> output_string oc s)
