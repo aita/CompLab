@@ -59,7 +59,7 @@ structure RegallocCert where
   /-- 作り直した temp（-O の再実体化）：元の命令とコピー。検査は `Remat.lean`。 -/
   remat : List RematEntry := []
   /-- 物理レジスタの数：これより小さい temp はレジスタ。実数を使う関数では 64
-      （32..63 が浮動小数点のレジスタ。doc/22-real.md §5）。 -/
+      （32..63 が浮動小数点のレジスタ。doc/23-real.md §5）。 -/
   physical : Nat := 32
   /-- レジスタのクラスごとの色（整数のレジスタ、浮動小数点のレジスタ）。1 クラスなら空。 -/
   classes : List (List Temp) := []

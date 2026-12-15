@@ -21,7 +21,7 @@ The convention is AAPCS64's, simplified the way RISC-V's is:
 
 That gives 27 colours (9 temps, 8 arguments, 10 callee-saved), K = 9..27.
 
-Reals (doc/22-real.md) are in d0..d31, temps 32..63, as AAPCS64 has them:
+Reals (doc/23-real.md) are in d0..d31, temps 32..63, as AAPCS64 has them:
 arguments and the result in d0..d7, d8..d15 callee-saved (their low 64 bits,
 all that a double uses), d16..d31 caller-saved temps: 32 colours. A real
 constant is read from the literal pool (``adrp`` and ``ldr`` through x16);

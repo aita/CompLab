@@ -400,7 +400,7 @@ function degreeOf(st, n) {
   }
   return nb.size + pre.size;
 }
-// temps below PHYS are registers: 64 when the module has reals (doc/22-real.md §5)
+// temps below PHYS are registers: 64 when the module has reals (doc/23-real.md §5)
 function PHYS() { return (D.functions[0].regalloc && D.functions[0].regalloc.physical) || 32; }
 const NAME = (r) => D.functions[0].regalloc ? D.functions[0].regalloc.names[r] : "x" + r;
 const T = (n) => n < PHYS() ? NAME(n) : "%" + n;

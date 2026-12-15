@@ -1,4 +1,4 @@
-# 22. 実数 — `runtime/sysreal.pas`・`fclass.py`ほか
+# 23. 実数 — `runtime/sysreal.pas`・`fclass.py`ほか
 
 `Real` は IEEE 754 の binary64（C の `double`）です。言語としての決まり（リテラル、変換、組み込み関数、
 `Write` の書式、実行時エラー 207）は[付録 A](A-language.md) の §3・§6〜§9 にあります。この章は、実数を

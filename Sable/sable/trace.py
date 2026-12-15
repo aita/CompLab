@@ -49,7 +49,7 @@ def regalloc_trace(selected: list[R.Instr], res: Result, target: Target | None =
         g["precolored"] = {str(k): v for k, v in g["precolored"].items()}
         g["cost"] = {str(k): v for k, v in g["cost"].items()}
         if "real" in g:
-            # the floating-point registers' graph (doc/22-real.md §5): the page draws
+            # the floating-point registers' graph (doc/23-real.md §5): the page draws
             # the two classes' graphs side by side as one, which has no edge between them
             fg = graph(g.pop("real"))
             for key in ("nodes", "edges", "moves", "colours"):

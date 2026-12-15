@@ -117,7 +117,7 @@ copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit
 sqrt sin cos arctan exp ln trunc round int frac pi""".split()
 
 # The routines of the real-number library (sable/runtime/sysreal.pas), a unit
-# that every module that uses Real uses without saying so (doc/22-real.md).
+# that every module that uses Real uses without saying so (doc/23-real.md).
 REAL_UNIT = "SysReal"
 # Built-ins that only SysReal sees: a real's bits as an integer and back, and a
 # run-time error of a constant code.

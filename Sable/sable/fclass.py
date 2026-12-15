@@ -1,4 +1,4 @@
-"""Which temps hold reals: the register class of every temp (doc/22-real.md §4).
+"""Which temps hold reals: the register class of every temp (doc/23-real.md §4).
 
 Quad IR has no types: a temp holds 64 bits, and a real is a temp that holds
 the bits of a double. Instruction selection needs to know which temps to put

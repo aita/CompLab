@@ -388,7 +388,7 @@ def test_remat_accepts_exactly_constants_and_addresses(target: str) -> None:
     one temp from a constant or a symbol's address alone, or a frame address from
     fp alone (the shapes above, written apart from the targets' own lists); never a
     load (x86-64's ``mov .. ptr [rip + ..]`` has no register source either) except
-    of a real constant from the read-only literal pool (doc/22-real.md)."""
+    of a real constant from the read-only literal pool (doc/23-real.md)."""
     import re
     tg = get(target)
     plain, framed = REMAT_SHAPES[target]

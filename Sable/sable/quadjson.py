@@ -52,7 +52,7 @@ def quad_json(q: Q.Quad | Q.Term) -> dict[str, Any]:
 
 
 def module_json(m: Q.Module) -> dict[str, Any]:
-    # reals (doc/22-real.md): the routines with real arguments or results, and the
+    # reals (doc/23-real.md): the routines with real arguments or results, and the
     # routines whose temps 32..63 are floating-point registers; absent when none
     sig = {"fsig": {k: [list(a), r] for k, (a, r) in sorted(m.fsig.items())}} if m.fsig else {}
     return {

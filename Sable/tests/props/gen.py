@@ -30,7 +30,7 @@ divisor that is 0 when the program runs gives error 200, and under ``{$R+}``
 an index out of range gives error 201.
 
 * **Reals.** A quarter of the programs have Real variables, fields,
-  parameters and results (doc/22-real.md): arithmetic mixed with integers,
+  parameters and results (doc/23-real.md): arithmetic mixed with integers,
   the built-in functions, comparisons, Trunc and Round, and Write with a
   width and decimals. Sable folds a real constant expression too, and rejects
   one that overflows, a constant real division by zero, and a constant Trunc

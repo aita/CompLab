@@ -58,7 +58,7 @@ def slotAsm (asm : String) : Option Nat → String
 def slotLit (s : String) : Piece := .lit (s ++ " @slot ")
 
 /-- Python の `sable/target/*.py` の `remat_ops`・`frame_ops` と、命令選択が作る asm の形。
-    実数の定数（doc/22-real.md §5）は、RISC-V では予約した t6 を通して作り、AArch64 と x86-64 では
+    実数の定数（doc/23-real.md §5）は、RISC-V では予約した t6 を通して作り、AArch64 と x86-64 では
     読み出し専用のリテラルプールから読む（x16 も割り付けない）。 -/
 def rematArchOf : String → Option RematArch
   | "riscv64" => some

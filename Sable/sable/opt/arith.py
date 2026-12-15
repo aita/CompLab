@@ -36,7 +36,7 @@ check of overflow. A real division by a power of two, ``x / c`` with
 c = ±2^k, becomes ``x * (1/c)`` when 1/c is a double too: both are the
 same real number, rounded once, so the result is the same bits for every x
 (NaN, infinities and -0 included). Any other divisor stays a division
-(doc/22-real.md §6). Other constants keep ``div`` and ``rem`` in the Quad IR;
+(doc/23-real.md §6). Other constants keep ``div`` and ``rem`` in the Quad IR;
 the x86-64 selector divides by them with a multiplication by a reciprocal
 (``magic``), where ``idiv`` costs 40 cycles and more. On RISC-V and AArch64
 the measure is executed instructions, and there the 5 instructions of the

@@ -81,7 +81,7 @@ class Target:
     # of the one that builds a frame address from fp alone
     remat_ops: frozenset[str] = frozenset()
     frame_ops: frozenset[str] = frozenset()
-    # The floating-point registers, temps 32..63 (doc/22-real.md): their names,
+    # The floating-point registers, temps 32..63 (doc/23-real.md): their names,
     # the argument registers, the caller-saved ones that are not arguments, the
     # callee-saved ones, the move, and the naive allocator's scratch registers.
     fnames: list[str] = []
@@ -134,7 +134,7 @@ class Target:
 
     def fcolours(self, k: int) -> list[int]:
         """The floating-point colours for ``--k k``: the same rule as ``colours``,
-        with at most as many as there are (doc/22-real.md §5)."""
+        with at most as many as there are (doc/23-real.md §5)."""
         alloc = self.fallocatable
         if k >= len(alloc):
             return list(alloc)

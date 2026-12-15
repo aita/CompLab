@@ -1,5 +1,5 @@
 """RV64IMD instruction encodings: the six formats, the base instructions, and
-the D extension's that Sable uses (doc/22-real.md).
+the D extension's that Sable uses (doc/23-real.md).
 
 Every RISC-V instruction is 32 bits in one of six formats, which differ only
 in where the immediate's bits go::

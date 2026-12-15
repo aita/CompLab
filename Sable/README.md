@@ -110,7 +110,7 @@ names `U.x`), each compiled to its own assembly. `Real` is IEEE 754 double,
 with `Sqrt`, `Sin`, `Cos`, `ArcTan`, `Exp`, `Ln`, `Trunc`, `Round` and Turbo
 Pascal's `Write` formats; the math functions and the formatting are written in
 Pascal, so that every implementation and every machine prints the same bits
-([chapter 22](doc/22-real.md)). There are no files. [Appendix A](doc/A-language.md) has all of it;
+([chapter 23](doc/23-real.md)). There are no files. [Appendix A](doc/A-language.md) has all of it;
 [chapter 14](doc/14-units.md) is about units.
 
 ## The pipeline

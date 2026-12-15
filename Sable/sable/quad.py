@@ -370,7 +370,7 @@ class Function:
     has_calls: bool = False
     loop_depth: dict[BlockId, int] = field(default_factory=dict)
     # the module uses reals: temps 32..63 are the floating-point registers, and
-    # virtual temps start at 64 instead of 32 (doc/22-real.md)
+    # virtual temps start at 64 instead of 32 (doc/23-real.md)
     fregs: bool = False
     # the virtual temps that selection put in floating-point registers (fclass)
     freal: set[Temp] = field(default_factory=set)

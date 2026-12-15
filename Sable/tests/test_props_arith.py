@@ -44,7 +44,7 @@ CANONICAL = 0x7FF8000000000000
 def rv64d(op: Q.Op, a: int, b: int) -> int:
     """The D extension, from the manual: IEEE 754 in round-to-nearest-even. Where the
     hardware keeps a NaN's sign (fneg.d, fabs.d), Quad IR takes the canonical NaN,
-    and fcvt.l.d of a value out of range is checked before (doc/22-real.md §3)."""
+    and fcvt.l.d of a value out of range is checked before (doc/23-real.md §3)."""
     x, y = dbl(a), dbl(b)
     match op:
         case Q.Op.FADD:

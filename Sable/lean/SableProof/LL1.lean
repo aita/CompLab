@@ -164,7 +164,7 @@ def part6 : Grammar := [
   (OptWidth, [colon, Expr, OptDecimals]), (OptWidth, []) ]
 
 open T N in
-/-- 実数（doc/22-real.md）：割り算の `/` と、`Write` の `x:幅:桁`。 -/
+/-- 実数（doc/23-real.md）：割り算の `/` と、`Write` の `x:幅:桁`。 -/
 def part7 : Grammar := [
   (MulOp, [slash]),
   (OptDecimals, [colon, Expr]), (OptDecimals, []) ]

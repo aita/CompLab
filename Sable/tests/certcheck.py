@@ -12,7 +12,7 @@ def check_regalloc(c: dict[str, Any]) -> None:
         if i["kind"] == "label":
             where.setdefault(i["label"], k)
     colour: dict[int, int] = {t: r for t, r in c["color"]}
-    phys: int = c.get("physical", 32)   # 64 with the floating-point registers (doc/22-real.md)
+    phys: int = c.get("physical", 32)   # 64 with the floating-point registers (doc/23-real.md)
     assert phys in (32, 64), "physical is 32 or 64"
     assert all(0 < r < phys for r in c["allocatable"]), "allocatable contains zero or a non-physical register"
     if "classes" in c:

@@ -32,7 +32,7 @@ idiv b``). ``idiv`` traps on a zero divisor and on INT_MIN / -1, where RV64
 gives -1 (or the dividend) and INT_MIN (or 0), so a divisor that is not a
 known constant is tested first.
 
-Reals (doc/22-real.md) are in xmm0..xmm15, temps 32..47, with SSE2's scalar
+Reals (doc/23-real.md) are in xmm0..xmm15, temps 32..47, with SSE2's scalar
 double instructions: arguments and the result in xmm0..xmm7 as in System V,
 and all sixteen caller-saved (System V has no callee-saved xmm register).
 They are two-address too (``movapd t, a ; addsd t, b``). A compare is
