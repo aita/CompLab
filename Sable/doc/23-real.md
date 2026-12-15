@@ -98,8 +98,8 @@ NaN のビットだけは機械で違います（x86-64 の 0/0 は符号ビッ�
 `0.35:0:1` は `0.3` です（0.35 の 2 進の値は 0.35 より少し小さい）。Turbo Pascal の 6 バイトの `Real` とは
 値そのものが違うので、末尾の桁まで Turbo Pascal と同じにはなりません。
 
-解釈実行器は `SysReal` も Quad IR として実行するので、別の実装は持っていません。OCaml と Lean の版も
-移植したときには同じ `sysreal.pas` をコンパイルすればよく、数学関数を書き直す必要はありません。
+解釈実行器は `SysReal` も Quad IR として実行するので、別の実装は持っていません。OCaml 版と Lean の
+`sablec` も同じ `sysreal.pas` をコンパイルするので、数学関数を書き直してはいません。
 
 ---
 
@@ -301,12 +301,18 @@ fdlibm が保証する誤差（1 ulp 未満）のとおりです。fdlibm は正
 - `tests/test_props_arith.py`：RISC-V の命令を 1 つずつ実行するモデル（`tests/props/rv64.py`）に D 拡張の
   命令を足し、選択した命令が Quad IR の演算と同じ値を出すことを確かめます。
 
-OCaml 版と Lean の `sablec` は、まだ Real を移植していません（どちらも Real を使わないプログラムでは
-今までどおり Python とバイト単位で同じです。実行時ライブラリの `__rt_error207` だけは入れてあります）。
-それらと Python を比べる試験（`lean/tests/*.sh`、`tests/test_sablec.py`、
-`SableOCaml/test/back/oracle.py`、`SableOCaml/test/front/front_vs_python.sh`）は、
-`examples/reals.list` に挙げた例題と、`/` を使う誤りのプログラムを飛ばし、でたらめなプログラムは
-`programs(reals=False)` で作ります。移植したらこれらを外します。
+OCaml 版（3 つの機械）と Lean の `sablec`（RISC-V）も Real を持ち、Python とバイト単位で同じ `.s`、
+`sysreal.s`、ダンプ、2 つのクラスの証明書、`--viz` の記録を出します。リテラルの値と `Write` の書式に使う
+最短の 10 進表記（Python の `repr`）は、どちらも正確な有理数の計算で自前に持っています
+（`SableOCaml/lib/ir/pyfloat.ml`、`lean/SableC/Real.lean`）。Python と比べる試験（`lean/tests/*.sh`、
+`tests/test_sablec.py`、`SableOCaml/test/back/oracle.py`、`SableOCaml/test/front/front_vs_python.sh`、
+`tests/test_props_opt.py` の 3 つの実装の比較）は、実数の例題とでたらめなプログラムも含めて全てを比べます。
+
+Sable 自身のアセンブラとリンカ（`--toolchain sable`、既定。[13 章](13-asm.md)）は、3 つの機械の浮動小数点の
+命令を符号化します：RISC-V の D 拡張、AArch64 の `d` レジスタの命令（`fadd`、`fcvtzs`、`scvtf`、`fmov`、
+`ldr`/`str` の `d`、リテラルプールの `ldr d`）、x86-64 の SSE2（`addsd`、`ucomisd`、`cvttsd2si`、`movq`、
+`movsd`、`sqrtsd` ほか）。どれも `tests/test_asm_targets.py` と性質の試験で GNU の `as` とバイト単位で
+比べています（OCaml の `lib/asm` も同じ）。
 
 見つけたバグ：Payne–Hanek の部分積が 64 ビットで折り返して、大きな引数の `Sin`・`Cos` が libm と
 大きく違っていました（§2。§7 の掃引で見つけたもの）。
@@ -324,7 +330,7 @@ OCaml 版と Lean の `sablec` は、まだ Real を移植していません（�
 | `select.py` `arg_places`・`target/common.py` `BaseSelector` | 命令選択と呼び出し規約（§4） |
 | `regalloc.py` `allocate`・`certificate`、`target/__init__.py` `fcolours` | クラスごとの割り付け、証明書（§5） |
 | `opt/arith.py` `real_reciprocal` | 2 の冪の割り算（§6） |
-| `asm/isa.py`・`asm/assembler.py` | D 拡張の命令の符号化（[13 章](13-asm.md)） |
+| `asm/isa.py`・`asm/assembler.py`、`asm/a64.py`・`asm/x64.py` | 浮動小数点の命令の符号化（[13 章](13-asm.md)） |
 
 ---
 

@@ -16,7 +16,6 @@ pass=0; fail=0
 
 for src in "$root"/examples/*.pas; do
   name=$(basename "$src" .pas)
-  grep -qx "$name" "$root/examples/reals.list" && continue   # Real はまだ移植していない
   json="$work/$name.json"
   if ! "$exe" "$src" "$json" 2> "$work/$name.err"; then
     echo "FAIL $name: front end rejected it: $(head -3 "$work/$name.err")"; fail=$((fail+1)); continue
@@ -107,7 +106,7 @@ check_error syntax "program p; begin writeln(1) writeln(2) end."
 check_error lexer "program p; begin writeln('abc) end."
 check_error charcode "program p; begin writeln(#300) end."
 check_error hex "program p; var a: Integer; begin a := $ end."
-# check_error real "program p; var a: Integer; begin a := / 2 end."   # '/' と Real：sablec はまだ Real を移植していない（doc/23-real.md §9）
+check_error real "program p; var a: Integer; begin a := / 2 end."
 check_error count "program p; const a: array[1..3] of Integer = (1, 2); begin end."
 check_error sorted $'program p;\nvar a: Integer;\nbegin x := 1; y := 2;\n  z := 3; a := true; WriteLn(a div 0) end.'
 check_error types $'program p;\ntype C = (Red, Green); R = record a, a: Integer end; P = ^Q;\nvar c: C; s: set of 0..300; r: R; arr: array[1..3] of Integer;\nbegin c := 1; arr[5] := 0; r.b := 1; c := Red + Green end.'
@@ -116,7 +115,7 @@ check_error builtins $'program p;\nvar s: string; i: Integer; c: Char;\nbegin St
 check_error hexchar "program a; begin writeln(#\$) end."
 check_error untyped "program a; const P = (1, 2); begin end."
 check_error constparam "program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end."
-# check_error realdiv "program p; var a: Integer; begin a := 1 / 2 end."   # '/' と Real：sablec はまだ Real を移植していない（doc/23-real.md §9）
+check_error realdiv "program p; var a: Integer; begin a := 1 / 2 end."
 check_error dup "program p; var a: Integer; a: Char; procedure a; begin end; begin end."
 # 前半の見直しで直したもの（examples にない、誤りになるべきプログラム）
 check_error caserange "program p; var x: Integer; begin x := 7; case x of 5..3: ; 7: end end."

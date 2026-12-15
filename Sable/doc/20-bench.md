@@ -711,9 +711,6 @@ Sable の版と同じ線形合同法です。**C 版は `-ffp-contract=off` で�
 `Sqrt` の前の範囲検査（gcc は `sqrtsd` 1 命令）が違います。この表の数は、
 §12 までの幾何平均には入れていません。
 
-`bench/run.py` の OCaml 版と Lean 版のコンパイル時間は、実数をまだ持たないので `aobench` を飛ばします
-（`NO_REALS`）。
-
 ---
 
 | 場所 | 中身 |
