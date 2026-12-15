@@ -74,6 +74,7 @@ class Mem:
     base: int           # 0..30 or SP
     offset: int | Reg   # an immediate or an index register
     pre: bool           # [base, #imm]!: write the address back first
+    shift: int = 0      # [base, index, lsl #n]: the index shifted left by n
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +149,11 @@ def memory(s: str) -> Mem:
         if pre:
             raise ValueError(f"bad memory operand: {s}")
         return Mem(base, 0, False)
+    if m2 := re.fullmatch(r"(\w+)\s*,\s*lsl\s+#?(\d+)", off):
+        o = operand(m2.group(1))
+        if isinstance(o, Reg) and not o.w and o.num != SP and not pre:
+            return Mem(base, o, False, int(m2.group(2)))
+        raise ValueError(f"bad memory operand: {s}")
     o = operand(off)
     if isinstance(o, Imm):
         return Mem(base, o.value, pre)
@@ -351,8 +357,10 @@ def load_store(name: str, t: Reg, ops: list[Operand]) -> int:
         if not isinstance(post, Imm) or m.offset != 0 or m.pre:
             raise EncodeError("bad post-index")
         return LDST_IMM9 | common | field(post.value, 9, True, "offset") << 12 | IMM9_MODE["post"] << 10
-    if isinstance(m.offset, Reg):
-        return LDST_REG | common | rd(m.offset) << 16
+    if isinstance(m.offset, Reg):                               # S (bit 12): index << size
+        if m.shift not in (0, size):
+            raise EncodeError(f"{name} scales its index by lsl #{size}, not #{m.shift}")
+        return LDST_REG | common | rd(m.offset) << 16 | (m.shift == size and size > 0) << 12
     off = m.offset
     if m.pre:
         return LDST_IMM9 | common | field(off, 9, True, "offset") << 12 | IMM9_MODE["pre"] << 10
