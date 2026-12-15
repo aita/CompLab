@@ -1,0 +1,262 @@
+{
+ "version": 1,
+ "functions": [
+  {
+   "name": "R",
+   "regalloc": {
+    "allocatable": [
+     5,
+     6,
+     7,
+     28,
+     29,
+     30,
+     10,
+     11,
+     12,
+     13,
+     14,
+     15,
+     16,
+     17
+    ],
+    "instrs": [
+     {
+      "kind": "oper",
+      "asm": "li `d0, 6",
+      "defs": [
+       40
+      ],
+      "uses": [],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "add `d0, `s0, `s1",
+      "defs": [
+       10
+      ],
+      "uses": [
+       40,
+       10
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "addi `d0, `s0, {off}",
+      "defs": [
+       41
+      ],
+      "uses": [
+       8
+      ],
+      "jumps": null,
+      "slot": 0
+     },
+     {
+      "kind": "oper",
+      "asm": "sd `s0, 0(`s1)",
+      "defs": [],
+      "uses": [
+       10,
+       41
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "ret",
+      "defs": [],
+      "uses": [
+       10,
+       8
+      ],
+      "jumps": []
+     }
+    ],
+    "live_out": [
+     [
+      8,
+      10,
+      40
+     ],
+     [
+      8,
+      10
+     ],
+     [
+      8,
+      10,
+      41
+     ],
+     [
+      8,
+      10
+     ],
+     []
+    ],
+    "color": [
+     [
+      40,
+      5
+     ],
+     [
+      41,
+      6
+     ]
+    ],
+    "result": [
+     {
+      "kind": "oper",
+      "asm": "li `d0, 6",
+      "defs": [
+       5
+      ],
+      "uses": [],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "add `d0, `s0, `s1",
+      "defs": [
+       10
+      ],
+      "uses": [
+       5,
+       10
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "addi `d0, `s0, {off}",
+      "defs": [
+       6
+      ],
+      "uses": [
+       8
+      ],
+      "jumps": null,
+      "slot": 0
+     },
+     {
+      "kind": "oper",
+      "asm": "sd `s0, 0(`s1)",
+      "defs": [],
+      "uses": [
+       10,
+       6
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "ret",
+      "defs": [],
+      "uses": [
+       10,
+       8
+      ],
+      "jumps": []
+     }
+    ],
+    "target": "riscv64",
+    "remat": [
+     {
+      "temp": 33,
+      "def": {
+       "kind": "oper",
+       "asm": "li `d0, 6",
+       "defs": [
+        33
+       ],
+       "uses": [],
+       "jumps": null
+      },
+      "copies": [
+       40
+      ]
+     },
+     {
+      "temp": 34,
+      "def": {
+       "kind": "oper",
+       "asm": "addi `d0, `s0, {off}",
+       "defs": [
+        34
+       ],
+       "uses": [
+        8
+       ],
+       "jumps": null,
+       "slot": 0
+      },
+      "copies": [
+       41
+      ]
+     }
+    ],
+    "removed": [
+     33,
+     34
+    ],
+    "input": [
+     {
+      "kind": "oper",
+      "asm": "li `d0, 5",
+      "defs": [
+       33
+      ],
+      "uses": [],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "add `d0, `s0, `s1",
+      "defs": [
+       10
+      ],
+      "uses": [
+       33,
+       10
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "addi `d0, `s0, {off}",
+      "defs": [
+       34
+      ],
+      "uses": [
+       8
+      ],
+      "jumps": null,
+      "slot": 0
+     },
+     {
+      "kind": "oper",
+      "asm": "sd `s0, 0(`s1)",
+      "defs": [],
+      "uses": [
+       10,
+       34
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "ret",
+      "defs": [],
+      "uses": [
+       10,
+       8
+      ],
+      "jumps": []
+     }
+    ]
+   }
+  }
+ ]
+}
