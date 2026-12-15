@@ -289,6 +289,48 @@ def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) (order : List T
     remat := remat
     cheap := ← ST.mkRef #[] }
 
+/-- 作り直す temp の費用（Python の `IRC.build` の後半、doc/08-regalloc.md §12）：spill したら、
+    使う所ごとにその命令、store はなく、定義が消える。それが store と load（今の費用 `cost`）より
+    安いか同じなら、(temp, 新しい費用) を返す。消える定義は、move ならその元が他で使われていないとき
+    その元の定義も（`deadDefs`）。ST の外の純粋な関数にしてある：ST の中の長いループはスタックを伸ばす。 -/
+def rematCosts (code : Array Instr) (depth : Array Nat) (remat : HashMap Nat Nat) (cost : Array Float) :
+    Array (Nat × Float) := Id.run do
+  if remat.isEmpty then return #[]
+  let mut used : HashMap Nat Float := {}
+  let mut count : HashMap Nat Nat := {}
+  let mut made : HashMap Nat (Instr × Float) := {}
+  for k in [0:code.size] do
+    let i := code[k]!
+    let w := Float.pow 10.0 (min depth[k]! 300).toFloat
+    for n in i.uses do
+      count := count.insert n (count.getD n 0 + 1)
+      if remat.contains n then used := used.insert n (used.getD n 0.0 + w)
+    for n in i.defs do
+      if remat.contains n then made := made.insert n (i, w)
+  let mut out : Array (Nat × Float) := #[]
+  for (n, size) in remat.toList do
+    -- 消える定義の重み（鎖をたどる。鎖は定義が 1 つの temp の move なので有限）。
+    -- Python は w₁ + (w₂ + (… + w·大きさ)) と右から足す：同じ順に足す
+    let mut terms : Array Float := #[]
+    let mut t := n
+    for _ in [0:code.size + 1] do
+      match made[t]? with
+      | some (.move _ _ s, w) =>
+        terms := terms.push w
+        if count.getD s 0 == 1 && made.contains s then t := s
+        else
+          terms := terms.push 0.0
+          break
+      | some (_, w) =>
+        terms := terms.push (w * (remat.getD t 1).toFloat)
+        break
+      | none => break
+    let saved := if terms.isEmpty then 0.0 else terms.pop.foldr (· + ·) terms.back!
+    let x := used.getD n 0.0 * size.toFloat - saved
+    let again := if 0.0 > x then 0.0 else x
+    if again ≤ cost[n]! then out := out.push (n, again)
+  return out
+
 namespace G
 variable (g : G σ)
 
@@ -351,52 +393,13 @@ private def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ U
       node g y
       addEdge g x y
 
-/-- 作り直す temp の費用（Python の `IRC.build` の後半、doc/08-regalloc.md §12）：spill したら、
-    使う所ごとにその命令、store はなく、定義が消える。それが store と load より安いか同じなら、
-    それを費用にして `cheap` に入れる。消える定義は、move ならその元が他で使われていないとき
-    その元の定義も（`deadDefs`）。 -/
-private def rematCosts (code : Array Instr) (depth : Array Nat) : ST σ Unit := do
-  if g.remat.isEmpty then return
-  let mut used : HashMap Nat Float := {}
-  let mut count : HashMap Nat Nat := {}
-  let mut made : HashMap Nat (Instr × Float) := {}
-  for k in [0:code.size] do
-    let i := code[k]!
-    let w := Float.pow 10.0 (min depth[k]! 300).toFloat
-    for n in i.uses do
-      count := count.insert n (count.getD n 0 + 1)
-      if g.remat.contains n then used := used.insert n (used.getD n 0.0 + w)
-    for n in i.defs do
-      if g.remat.contains n then made := made.insert n (i, w)
-  for (n, size) in g.remat.toList do
-    -- 消える定義の重み（鎖をたどる。鎖は定義が 1 つの temp の move なので有限）
-    -- Python は w₁ + (w₂ + (… + w·大きさ)) と右から足す：同じ順に足す
-    let mut terms : Array Float := #[]
-    let mut t := n
-    for _ in [0:code.size + 1] do
-      match made[t]? with
-      | some (.move _ _ s, w) =>
-        terms := terms.push w
-        if count.getD s 0 == 1 && made.contains s then t := s
-        else
-          terms := terms.push 0.0
-          break
-      | some (_, w) =>
-        terms := terms.push (w * (g.remat.getD t 1).toFloat)
-        break
-      | none => break
-    let saved := if terms.isEmpty then 0.0 else terms.pop.foldr (· + ·) terms.back!
-    let x := used.getD n 0.0 * size.toFloat - saved
-    let again := if 0.0 > x then 0.0 else x
-    if again ≤ (← at! g.cost n) then
-      setAt g.cost n again
-      g.cheap.modify (·.push n)
-
 private def build (code : Array Instr) (liveOut : Array (Array Nat)) (recursion : Bool) : ST σ Unit := do
   let depth := loopDepth code recursion
   for k in [0:code.size] do
     buildInstr g code[k]! liveOut[k]! depth[k]!
-  rematCosts g code depth
+  for (n, c) in rematCosts code depth g.remat (← g.cost.get) do
+    setAt g.cost n c
+    g.cheap.modify (·.push n)
 
 /-! ### 作業リスト -/
 
