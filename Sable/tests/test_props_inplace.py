@@ -1,4 +1,4 @@
-"""In-place updates of strings and sets (sable/opt/inplace.py, doc/21-backopt.md §9)
+"""In-place updates of strings and sets (sable/opt/inplace.py, doc/21-backopt.md §6)
 on random programs over 32-byte sets and short strings: the interpreter gives
 the same output after the rewrite, and after the whole of -O, as on freshly
 lowered code; and (slow) the machine code of -O on every target with its tools

@@ -205,7 +205,7 @@ let frameless (b : block) = frameless_body b.body
 let peel_max = 8
 
 (** Give the entry of a routine whose recursion became a loop the test of the
-    loop's head, for shrink_wrap (cfg.py's peel_entry, doc/21-backopt.md §12),
+    loop's head, for shrink_wrap (cfg.py's peel_entry, doc/21-backopt.md §9),
     if that head has at most [peel_max] quads. Returns whether it did; the
     caller (Back.compile) undoes it with [restore] when shrink-wrapping does
     not follow. *)

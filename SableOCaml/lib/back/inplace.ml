@@ -1,5 +1,5 @@
 (* Strings and sets in memory updated in place at -O (port of
-   Sable/sable/opt/inplace.py; doc/21-backopt.md §9, F): a character appended
+   Sable/sable/opt/inplace.py; doc/21-backopt.md §6, F): a character appended
    to a string, a set operation written to its destination, a set constructor
    built in its destination, elements added to or removed from a set in
    memory, and single-element set_range, set_in and small aligned memzero

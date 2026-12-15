@@ -1,4 +1,4 @@
-"""Strings and sets in memory updated in place (doc/21-backopt.md §9, F).
+"""Strings and sets in memory updated in place (doc/21-backopt.md §6, F).
 
 Lowering builds every string or large-set value in a frame temporary and
 copies it to its destination: ``s := s + c`` concatenates ``s`` and a

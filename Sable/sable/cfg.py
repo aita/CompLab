@@ -207,7 +207,7 @@ PEEL_MAX = 8
 
 def peel_entry(f: Q.Function) -> bool:
     """Give the entry of a routine whose recursion became a loop (opt/inline.py)
-    the test of the loop's head (doc/21-backopt.md §12), for shrink_wrap.
+    the test of the loop's head (doc/21-backopt.md §9), for shrink_wrap.
 
     The entry, and the blocks after it that only it enters, jump to a head H
     entered from elsewhere too (the loop), which makes no call and ends in a
