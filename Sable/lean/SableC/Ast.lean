@@ -67,7 +67,8 @@ inductive Expr where
   | strLit (n : Nat) (pos : Pos) (value : String)      -- 1 文字なら Char として使える
   | nilLit (n : Nat) (pos : Pos)
   | name (n : Nat) (pos : Pos) (nm : Name)
-  | field (n : Nat) (pos : Pos) (base : Expr) (name : String)
+  /-- `name` は小文字の綴り、`text` は書かれたとおり（修飾名 `U.x` のメッセージに出る）。 -/
+  | field (n : Nat) (pos : Pos) (base : Expr) (name : String) (text : String)
   | index (n : Nat) (pos : Pos) (base : Expr) (index : Expr) (rcheck : Bool)  -- a[i, j] は Index(Index(a, i), j)
   | deref (n : Nat) (pos : Pos) (base : Expr) (rcheck : Bool)
   | call (n : Nat) (pos : Pos) (fn : Expr) (args : List Arg)
@@ -180,5 +181,23 @@ structure Program where
   block : Block
   /-- `uses` 節のユニット名（書いた順）。 -/
   uses : List Name := []
+
+/-- ユニット `unit U; interface ... implementation ... [begin ... end].`（付録 B §1.1）。
+    `iface` の手続きは見出しだけ（本体なし）。`impl` が none なのは interface だけを読んだとき
+    （使う側に要るのはそれだけ。付録 B §1.4）。 -/
+structure UnitDef where
+  pos : Pos
+  name : Name
+  /-- interface の `uses` 節（書いた順）。 -/
+  uses : List Name
+  iface : List Decl
+  impl : Option (List Decl)
+  /-- 初期化部の文の並び（なければ none）。 -/
+  init : Option (List Stmt)
+
+/-- 1 つのファイル：プログラムかユニット。 -/
+inductive CompUnit where
+  | program (p : Program)
+  | unit (u : UnitDef)
 
 end SableC.A

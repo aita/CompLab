@@ -7,7 +7,7 @@ Python を使わずに `.pas` から RISC-V のアセンブリまでを作りま
 ```
 cd lean
 lake build sablec
-.lake/build/bin/sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
+.lake/build/bin/sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json]
 ```
 
 段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
@@ -18,12 +18,12 @@ lake build sablec
 
 | ファイル | 中身 | 対応する Python |
 |---|---|---|
-| `SableCMain.lean` | `sablec` の本体（引数の解釈と、前半・後半の呼び出し） | `__main__.py` |
+| `SableCMain.lean` | `sablec` の本体（引数の解釈と、前半・後半の呼び出し、ユニットごとの `.s`） | `__main__.py` |
 | `SableC/Quad.lean` | 前半と後半の境界の型（Quad IR） | `quad.py` |
 | `SableC/Source.lean` `Lexer.lean` `Ast.lean` `Parser.lean` | 字句解析・構文木・LL(1) の再帰下降 | `source.py` `lexer.py` `ast.py` `parser.py` |
 | `SableC/Types.lean` `Semant.lean` | 型、意味解析、逃避解析 | `types.py` `semant.py` |
 | `SableC/Lower.lean` | 下降（AST → Quad IR） | `lower.py` |
-| `SableC/Front.lean` | 前半の入口 `SableC.Front.compileFile`（`compile`） | `driver.front` |
+| `SableC/Front.lean` | 前半の入口 `SableC.Front.frontFile`（ユニットを探して読む。§8）、`merge` | `driver.py` |
 | `SableC/QuadJson.lean` `QuadRead.lean` | Quad IR の JSON の読み書き（[`lean/QUAD.md`](../lean/QUAD.md)） | `quadjson.py` |
 | `SableC/Cfg.lean` | 到達不能ブロックの除去、ジャンプの短絡、配置 | `cfg.py` |
 | `SableC/Assem.lean` `Select.lean` | 命令の形と命令選択 | `assem.py` `select.py` |
@@ -43,20 +43,23 @@ lake build sablec
 `SableCMain.lean` の中心は、前半と後半をつなぐ数行です。
 
 ```lean
-match ← SableC.Front.compileFile src text with             -- ソース → Quad IR
-| .error ds => for d in ds do IO.eprintln s!"{src}:{d}"    -- ファイル名:行:桁: メッセージ
-| .ok m =>
-  if let some q := a.quad then
-    IO.FS.writeFile q (SableC.QuadJson.render m)           -- --emit-quad
-  match SableC.Back.compile m a.k with                     -- Quad IR → .s
-  | .error e => IO.eprintln s!"sablec: {e}"                -- BackError の文
-  | .ok asm => IO.FS.writeFile (a.out.getD (defaultOut src)) asm
+let parts ← match ← SableC.Front.frontFile src text a.search.toList (full := !a.compileOnly) with
+  | .ok ps => pure ps                                       -- ソース → モジュールごとの Quad IR
+  | .error e => for l in e.lines do IO.eprintln l; return 1 -- ファイル名:行:桁: メッセージ
+...
+for p in parts do                                           -- Quad IR → .s（モジュールごと）
+  match SableC.Back.compile p.module a.k (runtime := !alone && !p.isUnit) with
+  | .error e => IO.eprintln s!"sablec: {e}"; return 1       -- BackError の文
+  | .ok asm => outs := outs.push asm
 ```
 
+ユニットを使わないプログラムでは `parts` はプログラムの 1 つだけで、`.s` もランタイムをつないだ
+1 つです。
+
 ```
-SableC.Front.compileFile : String → String → IO (Except FrontError SableC.Module)
-    構文解析 ─（uses のユニットのファイルを探す。§8）─ 意味解析 ─ 下降      -- FrontError = List Diag
-SableC.Back.compile  : SableC.Module → (k : Nat := 25) → Except BackError String
+SableC.Front.frontFile : String → String → List String → Bool → IO (Except Located (List Part))
+    構文解析 ─（uses のユニットのファイルを探して読む。§8）─ 意味解析 ─ 下降   -- Located = ファイル + List Diag
+SableC.Back.compile  : SableC.Module → (k : Nat := 25) → (runtime : Bool := true) → Except BackError String
     tidy ─ 命令選択 ─ IRC ─ checkRegalloc ─（届かなければ長い分岐で選び直し）─ emit
 ```
 
@@ -348,14 +351,15 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
   `sablec` は、ここで Python と違う `.s` を出していました。大きな関数では、Sable 自身のリンカが
   `branch offset -4128 does not fit in 13 bits` で断る `.s` にもなりました。
 
-試験は 4 本あります（数は例題が 48 本のときのもの）。
+試験は 5 本あります（数は例題が 48 本のときのもの）。
 
 | スクリプト | 何をつなぐか | 結果 |
 |---|---|---|
-| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 163 passed |
+| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。`examples/units` のプログラムは全てのモジュールを 1 つにまとめた Quad で。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 175 passed |
 | `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 97 passed |
 | `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 96 passed |
-| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて）を pytest から。誤りの報告の形も | 193 passed |
+| `bash lean/tests/units.sh` | ユニット（§8）。`examples/units` の 6 本を K = 25 と 9 で：書いた `.s` の名前と中身が全て Python と同じ、静的にリンクして qemu で `.out` と `.code` のとおり、`--emit-quad` も同じ。各ファイルの `-c`。`lean/tests/units/` の 36 の場合の各ファイルを、`-c` ありとなしで：終了コード、誤りの文とその順序とファイル名、`.s` が全て同じ | 246 passed |
+| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットも）を pytest から。誤りの報告の形も | 258 passed |
 
 `back.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`（なければ 0）と
 比べます。`sablec.sh` と `test_sablec.py` はそれに加えて、K = 25 と 9 の `.s` を Python の `-O0` の
@@ -513,29 +517,136 @@ IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
 
 ---
 
-## 8. まだしないこと
+## 8. ユニット
+
+[14 章](14-units.md)のユニットも、Python と同じにコンパイルします。ユニットを使うプログラムは、
+使う全てのユニット（間接に使うものも）と一緒にコンパイルし、ユニットごとの `.s`（ユニット名の
+小文字 + `.s`、ランタイムなし）をプログラムの `.s` の隣に書きます。プログラムの `.s` だけが
+ランタイムを持ちます。どの `.s` も Python の `-O0` の `.s` とバイト単位で同じです。
+
+```
+$ sablec examples/units/adt.pas -o out/adt.s
+$ ls out
+adt.s  intqueue.s  intstack.s
+$ python3 -m sable.asm out/adt.s out/intstack.s out/intqueue.s -o adt
+$ qemu-riscv64 ./adt < examples/units/adt.in; echo "exit=$?"
+...
+7
+Runtime error 201
+exit=201
+```
+
+`sablec` 自身はリンクしません（§9）。上のように Sable のアセンブラとリンカ（[13 章](13-asm.md)）で
+つなぎます。`-c` は 1 つのファイルだけ（ユニットでもプログラムでも）を、ランタイムなしの 1 つの
+`.s` にします。そのとき、使うユニットは `implementation` の手前までしか読みません。`-c` なしで
+ユニットを渡すと、使うユニットの implementation まで調べたうえで、そのユニットの `.s` だけを書きます。
+ユニットは、`uses` を書いたファイルのディレクトリ、次に `-I DIR` の順に探します。`--emit-quad` は、
+全てのモジュールを Python の `merge` と同じく 1 つにまとめて書きます（スロットの番号をずらす）。
+`sablec-front` も同じものを書くので、`lean/tests/front.sh` はそれを Python の後半で走らせます。
+
+### 8.1 前半 — `Front.frontFile`
+
+Python の `driver.Units` を、名前のついたモナドにしました。
+
+```lean
+private abbrev UnitsM := StateT Units (ExceptT Located IO)   -- ファイルを読み、誤りはファイルつき
+
+structure Located where     -- Python の CompileError と、その path
+  path : String
+  diags : FrontError
+```
+
+`Units` は、読み終えたユニット（小文字の名前 → 添字）、読んだ順の列（どのユニットも、それが使う
+ユニットより後）、interface を読んでいる途中のユニットの列（循環の検出）、そして**全てのモジュールで
+分け合う表** `shared : Info` を持ちます。`load`・`interface`・`loadUses` は、ファイルをまたいで
+互いを呼ぶ再帰なので `partial` です（止まるのは、読んだユニットを 2 度読まず、途中のものは循環の
+誤りにするから）。
+
+Python では、ユニットを読むのは意味解析の中です（`Checker.use_units` が `load` を呼ぶ）。Lean の
+意味解析は `StateM` の純粋な関数なので、ファイルを読めません。そこで順序を入れ替え、`Front` が先に
+`uses` の各ユニットを読み、読み終えたもの（名前 → `UnitSym` の添字）を検査器に渡します。
+`use_units` は検査器がいちばん初めにすることで、ユニットを読むのはそこだけなので、入れ替えても
+起きることは同じです。`uses A, A` の 2 度目は読まず、検査器が `'A' is already declared in this scope`
+を集めます。読むときの誤り（見つからない、循環、別の名前を宣言している、…）はそこで止まり、
+それまでに集めた誤りは捨てます。これも Python（例外で抜ける）と同じです。
+
+Python のユニットは、意味解析の表（節がキーの辞書）と記号のオブジェクトを全てのモジュールで
+分け合います（`Info.share`）。Lean では記号も型も `Info` の配列の添字なので、1 つの `Info` を
+コンパイル全体に通し、モジュールごとのもの（手続きの並び、`main`、大域変数、`unit`、`inits`、
+`exports`）だけを付け替えます。
+
+```lean
+def Info.fresh (I : Info) : Info := { I with routines := #[], main := 0, globals := #[], unit := "", ... }
+def Info.withOwn (shared own : Info) : Info := { shared with routines := own.routines, main := own.main, ... }
+```
+
+節の番号は全てのファイルで通しにします（`parseCompUnit text ifaceOnly firstId` が次の番号も返す）。
+ユニットの interface を調べ終えた検査器の状態 `CState` は取っておき、implementation はその続きから、
+そのときの `shared` を付けて調べます（Python は `Checker` のオブジェクトを取っておく）。下降は全ての
+モジュールを調べ終えてから、`shared.withOwn own` で 1 つずつします。
+
+`uses` の層には、Python の `UnitSym` と同じく、ユニットの名前（`Sym.unit u`）と interface が宣言した
+名前を入れます。修飾名 `U.x` は、Python と同じく構文木を書き換えずに表で読み替えます。読み替えた
+名前の節には `Field` と同じ番号を使うので、型・定数・呼出しの表は Python が `Field` に写していた分も
+含めて 1 つで済み、下降は `Info.unalias` を通すだけです。
+
+```lean
+private def unalias (e : Expr) : CheckM Expr := do
+  let .field n _ (.name _ bp bn) f ft := e | return e
+  if let some nm := (← get).info.alias[n]? then return .name n nm.pos nm
+  let some (.unit u) ← lookup bn.id | return e        -- U がほかの名前に隠されていれば、ただの欄
+  let nm : Name := ⟨bp, f, s!"{bn.text}.{ft}"⟩         -- 'U.x' is not declared のための綴り
+  modInfo fun I => { I with alias := I.alias.insert n nm, qual := I.qual.insert n u }
+  return .name n bp nm
+```
+
+`isDesignator`・`constRoot`・`addressTaken` は、`Field` の場合に「修飾名なら名前として扱う」を
+足しただけで、構造的な再帰のままです（§7）。ほかは Python のとおりです。ユニットの最上位の変数は
+いつもメモリに置く、interface の見出しは本体と字句まで比べる（`'P' does not match its heading in
+the interface`）、本体のないものは `'F' is declared in the interface but not implemented`、ラベルは
+`U$R`・`U$x`・`U$.C.k`・`U$S.n`、初期化は `U$.init` と 1 バイトの `U$.inited`（`Lower.initUnits`）、
+`Module.exports` のラベルに `.globl`。
+
+### 8.2 誤り
+
+誤りは、それが書かれたファイルの名前で出ます（Python の `CompileError.path`）。ファイル名は
+Python の `pathlib` の綴りにします（`./a//b.pas` は `a/b.pas`）。
+
+```
+$ sablec lean/tests/units/circular/main.pas
+lean/tests/units/circular/c.pas:3:6: circular unit reference: A -> B -> C -> A
+$ sablec lean/tests/units/qualify/main.pas
+lean/tests/units/qualify/main.pas:6:3: 'U.Nope' is not declared
+lean/tests/units/qualify/main.pas:6:4: cannot assign to this expression
+lean/tests/units/qualify/main.pas:6:16: type 'U.T' used as a value
+...
+lean/tests/units/qualify/main.pas:6:49: cannot assign to 'U'
+lean/tests/units/qualify/main.pas:6:65: unit 'U' used as a value
+```
+
+`unit 'U' not found`、`u.pas declares unit 'Foo', not 'U'`、`foo.pas is a program, not unit 'Foo'`、
+`cannot read u.pas: not a UTF-8 text file`、ユニットのファイルの字句・構文の誤り、interface と
+implementation の誤りも、文・順序・ファイル名が Python と同じです。`lean/tests/units/` の 36 の場合
+（SableOCaml の `test/front/units` の 31 に 5 つ足したもの）の各ファイルを、`-c` ありとなしで
+コンパイルし、終了コード、標準エラー、書いた `.s` を Python と比べます（`lean/tests/units.sh` と
+`tests/test_sablec.py`）。
+
+### 8.3 写していないもの
+
+- **リンク**。`sablec` はアセンブリを書くだけで、`--run`・`--exe`・`--interp` はありません（§9）。
+  Python の `link_units`・`link_many` の代わりは、上の `python3 -m sable.asm` か GNU as/ld です。
+- **動的リンク**（`--dynamic`、付録 B §2、[15 章](15-dynlink.md)）。ユニット名 `Sablert` を断る
+  （`unit Sablert would be libsablert.so, the run-time library: rename the unit`）のは Python の
+  `link_dynamic` の検査なので、これも `sablec` にはありません。静的なコンパイルでは、Python も
+  `Sablert` という名前のユニットをそのままコンパイルし、`sablert.s` を書きます。`sablec` も同じです。
+
+---
+
+## 9. まだしないこと
 
 - **SSA と最適化**（4〜6 章）。`sablec` は `-O0` の道筋だけです。Lean 版の SSA 構築などは
   ありません。
-- **ユニットと動的リンク**（付録 B、[14 章](14-units.md)）。Python 側のユニットの仕組み（ユニットを探して
-  読む `Units`、interface と implementation の 2 段の検査、`U$` のラベル、`Module.exports`、`.globl` の
-  付け方、ユニットごとの出力、`-c`・`-I`）は写していません。Lean の `SableC.Module` には `exports` の
-  欄がなく、`sablec` が書くのは、ランタイムをつないだ 1 つの `.s` だけです。ただし、ユニットを使う
-  プログラムを黙って別物としてコンパイルはしません。単一ファイルのプログラムの意味が Python と
-  同じになるように、構文のうちユニットに関わる部分は Python と同じに読みます。
-  - `unit`・`interface`・`implementation` は予約語です（`var unit: Integer` は Python と同じく
-    `identifier expected but 'unit' found`）。
-  - `uses A, B;` は読み捨てません。Python の `use_units` は最初の名前で必ず止まる（見つからなければ
-    誤り、見つかればそのユニットを読む）ので、`sablec` も最初の名前だけを見ます。ソースと同じ
-    ディレクトリに `a.pas`（名前は小文字）が通常のファイルとしてなければ、Python と同じ
-    `unit 'A' not found` です。あれば `unit 'A': units are not supported by sablec, compile with
-    python3 -m sable` で止まります（Python はそのユニットをコンパイルします）。`sablec` に `-I` は
-    ありません。
-  - ファイルそのものがユニット（`unit U; interface ...`）なら、`units are not supported by sablec:
-    compile units with python3 -m sable` で止まります。
-  - 型の名前の `U.T`（引数と結果の型、変数や欄の型、`^U.T`）は Python と同じに読みます。`sablec` には
-    ユニットがないので `U` がユニットであることはなく、Python のユニットを使わないときと同じ
-    `'integer.foo' is not a type`・`type 'u.t' in '^u.t' is not declared` になります。
+- **実行形式を作ること**（`--run`、`--exe`、`--interp`、`--toolchain`）と**動的リンク**（§8.3）。
 - **ナイーブな割付器**（`--regalloc naive`）、`--dump`、`--viz`、`--cert`。
 - **ほかの機械**（`--target`）。割り付けの後の長い分岐の選び直し（[18 章 §7](18-targets.md)）は、
   RISC-V の分だけ写しました（§3、§5）。

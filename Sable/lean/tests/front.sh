@@ -36,6 +36,30 @@ for src in "$root"/examples/*.pas; do
   done
 done
 
+# examples/units のプログラム：使うユニットと一緒に読み、全てのモジュールを 1 つにまとめた Quad JSON
+# （Python の --emit-quad と同じ merge）を Python の後半で動かす
+for src in "$root"/examples/units/*.pas; do
+  grep -qiE '^[[:space:]]*program[[:space:]]' "$src" || continue
+  name=units/$(basename "$src" .pas)
+  json="$work/units.json"
+  if ! "$exe" "$src" "$json" 2> "$work/units.err"; then
+    echo "FAIL $name: front end rejected it: $(head -3 "$work/units.err")"; fail=$((fail+1)); continue
+  fi
+  input=/dev/null
+  [ -f "${src%.pas}.in" ] && input="${src%.pas}.in"
+  want_code=0
+  [ -f "${src%.pas}.code" ] && want_code=$(cat "${src%.pas}.code")
+  for opt in -O0 -O; do
+    got=$(cd "$root" && python3 -m sable "$json" $opt --run < "$input" 2> "$work/units$opt.err"); code=$?
+    if [ "$got" == "$(cat "${src%.pas}.out")" ] && [ "$code" == "$want_code" ]; then
+      pass=$((pass+1))
+    else
+      echo "FAIL $name $opt: exit $code (want $want_code)"; head -5 "$work/units$opt.err"
+      fail=$((fail+1))
+    fi
+  done
+done
+
 # lean/tests/front/*.pas：Python の前半＋後半（-O0）と同じ出力・終了コードになること
 for src in "$here"/tests/front/*.pas; do
   name=$(basename "$src" .pas)
@@ -122,7 +146,8 @@ check_error crlines $'program p;\rvar x: Integer;\r\nbegin\r  x := \'a\'\rend.'
 check_error crstring $'program p; begin WriteLn(\'a\rb\') end.'
 check_error reprbackslash "program p; begin WriteLn(1) 'a\\b' end."
 check_error reprctl $'program p; begin WriteLn(1) \'a\tb\xc2\xa0c\xc3\xa9\' end.'
-# ユニット（sablec にはない）：予約語の unit・interface・implementation、見つからない uses、修飾名 U.T
+# ユニット：予約語の unit・interface・implementation、見つからない uses、修飾名 U.T（ユニットのファイルが
+# ないとき。ユニットを読む試験は lean/tests/units.sh）
 check_error kwunit "program p; var unit: Integer; begin unit := 1; WriteLn(unit) end."
 check_error kwiface "program p; var interface: Integer; begin end."
 check_error kwimpl "program p; procedure implementation; begin end; begin end."

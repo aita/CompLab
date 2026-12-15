@@ -40,14 +40,21 @@ def A.BinOp.toArith? : A.BinOp → Option Op
   | .and => some .and | .or => some .or | .xor => some .xor | .shl => some .shl | .shr => some .shr
   | .eq | .ne | .lt | .le | .gt | .ge | .in_ => none
 
-/-- 静的データのラベル。型つき定数は手続きのもの（二つの手続きがそれぞれ `k` を持てる）。 -/
+/-- 静的データのラベル：主プログラムでは G.x と C.k、ユニット U では U$x と U$.C.k（付録 B §1.5）。
+    型つき定数は手続きのもの（二つの手続きがそれぞれ `k` を持てる）。ユニットでは、コンパイラが作る
+    `U$.` の名前の下に置き、どのルーチンの `U$R` ともぶつからない。 -/
 def globalLabel (I : Info) (v : VarSym) : String :=
-  if v.kind != .typedConst then "G." ++ v.name
-  else match v.owner with
+  let unit := match v.owner with | some o => (I.rt o).unit | none => ""
+  let pre := if unit != "" then unit ++ "$" else ""
+  if v.kind != .typedConst then (if unit != "" then pre ++ v.name else "G." ++ v.name)
+  else
+    let cpre := if unit != "" then pre ++ ".C." else "C."
+    match v.owner with
     | some o =>
       let R := I.rt o
-      if R.level == 0 then "C." ++ v.name else s!"C.{R.label.drop 2}.{v.name}"
-    | none => "C." ++ v.name
+      if R.level == 0 then cpre ++ v.name
+      else s!"{cpre}{R.label.drop (if unit != "" then pre.length else 2)}.{v.name}"
+    | none => cpre ++ v.name
 
 /-- 即値（64 ビットに丸める）。 -/
 def imm (v : Int) : Operand := .imm (wrap v)
@@ -122,7 +129,7 @@ private def newSlot (owner : RId) (size align : Nat) (name : String := "") : Low
 private def string (s : String) : LowerM String := do
   let st ← get
   if let some l := st.strings[s]? then return l
-  let label := s!"S.{st.strings.size}"
+  let label := s!"{st.info.unit}{if st.info.unit != "" then "$" else ""}S.{st.strings.size}"
   let raw := latin1 s
   let init := ByteArray.mk ((raw.length.toUInt8 :: raw).toArray)
   let d : Data := { label, size := raw.length + 1, align := 1, init := some init, readonly := true }
@@ -282,6 +289,7 @@ private def scale (k : Operand) (es : Int) : LowerM Operand := do
   return .temp (← bin .mul k (imm es))
 
 private def isReg (e : A.Expr) : LowerM (Option Temp) := do
+  let e := (← info).unalias e
   if let .name .. := e then
     if let some (.var v) := (← info).refs[e.nid]? then
       if let .reg t ← varLoc v then return some t
@@ -327,7 +335,7 @@ mutual
 
 /-- メモリにある指示子：そのアドレスを「基底 + 定数オフセット」で。 -/
 private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
-  match e with
+  match (← info).unalias e with
   | .name .. =>
     match (← info).refs[e.nid]? with
     | some (.withField w k off _) =>
@@ -335,7 +343,7 @@ private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
       return (t, off)
     | some (.var v) => varPlace v
     | _ => bug "place of a name"
-  | .field _ _ b n =>
+  | .field _ _ b n _ =>
     let bt ← ty b
     let (base, off) ← place b
     let some (fo, _) := (← tys).field? bt n | bug "field"
@@ -461,11 +469,12 @@ private partial def setCompare (op : A.BinOp) (l r : A.Expr) (t f : BlockId) : L
 private partial def in_ (l r0 : A.Expr) (t f : BlockId) : LowerM Unit := do
   let st ← ty r0
   let I ← info
-  let r := match r0 with
-    | .name .. => match I.refs[r0.nid]? with
+  let r0' := I.unalias r0
+  let r := match r0' with
+    | .name .. => match I.refs[r0'.nid]? with
       | some (.const _ _ (.set c)) => c
-      | _ => r0
-    | _ => r0
+      | _ => r0'
+    | _ => r0'
   if let .setCons _ _ elems := r then
     let allConst := elems.all fun (x, y) => I.consts.contains x.nid && y.all (I.consts.contains ·.nid)
     if allConst then
@@ -510,6 +519,7 @@ private partial def value (e : A.Expr) : LowerM Operand := do
       emit (.addr a (← string s))
       return .temp a
     return imm v.ord
+  let e := I.unalias e
   match e with
   | .name .. =>
     if I.calls.contains e.nid then return ← callExpr e []
@@ -938,6 +948,23 @@ end
 
 -- ------------------------------------------------------------------ 手続き
 
+/-- sable_main と U$.init の始め（付録 B §1.6）：
+
+      if U$.inited <> 0 then return;  U$.inited := 1;   （U$.init だけ）
+      uses に書いた各ユニット V の V$.init を、書いた順に呼ぶ -/
+private def initUnits : LowerM Unit := do
+  let I ← info
+  if I.unit != "" then
+    let flag ← globalAddr s!"{I.unit}$.inited"
+    let done ← tmp
+    emit (.load done flag 0 1)
+    let first ← newBlock
+    curTerm (.branch .ne (.temp done) (imm 0) (← get).exit first)
+    start first
+    emit (.store flag 0 (imm 1) 1)
+  for label in I.inits do
+    discard <| call label [] (result := false)
+
 /-- 一つの手続きを Function に下ろす。 -/
 private def run (r : RId) : LowerM Function := do
   let I ← info
@@ -1015,6 +1042,7 @@ private def run (r : RId) : LowerM Function := do
       emit (.copy t (imm 0))           -- 局所変数は 0 から始まる（Sable の規則）
   for g in I.globals do
     setLoc g (.global (globalLabel I (I.var g)))
+  if r == I.main then initUnits
   for s in R.body.getD [] do stmt s
   jumpTo ex
   match R.resultVar with
@@ -1064,10 +1092,21 @@ def module : LowerM Module := do
                       align := (max (ts.alignOf V.type) 8).toNat,
                       init := some (ByteArray.mk (encodeInit I init V.type).toArray) }
     modify fun st => { st with data := st.data.push d }
+  let mut exports := #[]
+  if I.unit != "" then
+    -- U$.init を 1 回だけ走らせる 1 バイトの印（付録 B §1.6）
+    modify fun st => { st with data := st.data.push { label := s!"{I.unit}$.inited", size := 1, align := 1,
+                                                       init := none } }
+    exports := exports.push (I.rt I.main).label
+    for sym in I.exports do
+      match sym with
+      | .routine r => exports := exports.push (I.rt r).label
+      | .var v => exports := exports.push (globalLabel I (I.var v))
+      | _ => pure ()
   let mut funcs := #[]
   for r in I.routines do
     funcs := funcs.push (← run r)
-  return { functions := funcs, data := (← get).data, main := "sable_main" }
+  return { functions := funcs, data := (← get).data, main := (I.rt I.main).label, exports }
 
 end Lower
 

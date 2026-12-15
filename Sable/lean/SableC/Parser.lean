@@ -262,7 +262,7 @@ partial def designator : ParseM Expr := do
     | .sym .dot =>
       skip
       let f ← ident
-      e := .field (← fresh) p e f.id
+      e := .field (← fresh) p e f.id f.text
       h ← grow (h + 1) p
     | .sym .lbrack =>
       let rc := (← get).rcheck
@@ -318,7 +318,7 @@ private def simpleType : ParseM TypeExpr := do
     return .tsubrange p lo (← simpleExpr)
   match lo with
   | .name _ _ nm => return .tname p nm.id
-  | .field _ _ (.name _ _ u) f => return .tname p f (some u.id)     -- U.T
+  | .field _ _ (.name _ _ u) f _ => return .tname p f (some u.id)     -- U.T
   | _ => fail "type expected" (some p)
 
 mutual
@@ -544,24 +544,8 @@ private def paramGroup : ParseM Param := do
   while ← atIdent do decls := decls.push (← decl)
   return decls
 
-mutual
-
-/-- ブロック：const・type・var の節と手続きの宣言の後に複文。 -/
-partial def block : ParseM Block := do
-  let p := (← tok).pos
-  let mut decls := #[]
-  repeat
-    match (← tok).kind with
-    | .kw .const => decls ← declSection constDecl decls
-    | .kw .type_ => decls ← declSection typeDecl decls
-    | .kw .var => decls ← declSection varDecl decls
-    | .kw .procedure | .kw .function => decls := decls.push (← routine)
-    | _ => break
-  let (_, body) ← compound
-  return .mk p decls.toList body
-
-/-- 手続き・関数の宣言（`forward` なら本体なし）。 -/
-partial def routine : ParseM Decl := do
+/-- 手続きの見出し `procedure P(...);`・`function F(...): T;`（最後の `;` まで）。 -/
+private def heading : ParseM (Name × List Param × Option TypeExpr) := do
   let isFn := (← advance).isKw .function
   let name ← ident
   let mut params := #[]
@@ -574,17 +558,57 @@ partial def routine : ParseM Decl := do
     let _ ← sym .colon
     result := some (← typeRef)
   let _ ← sym .semi
+  return (name, params.toList, result)
+
+mutual
+
+/-- 宣言部：const・type・var の節と手続きの宣言。`headings` なら（ユニットの interface）手続きは
+    見出しだけ（Python の `Parser.decls`）。 -/
+partial def decls (headings : Bool := false) : ParseM (List Decl) := do
+  let mut decls := #[]
+  repeat
+    match (← tok).kind with
+    | .kw .const => decls ← declSection constDecl decls
+    | .kw .type_ => decls ← declSection typeDecl decls
+    | .kw .var => decls ← declSection varDecl decls
+    | .kw .procedure | .kw .function =>
+      if headings then
+        let (name, params, result) ← heading
+        decls := decls.push (.routine name.pos name params result none)
+      else decls := decls.push (← routine)
+    | _ => break
+  return decls.toList
+
+/-- ブロック：宣言部の後に複文。 -/
+partial def block : ParseM Block := do
+  let p := (← tok).pos
+  let ds ← decls
+  let (_, body) ← compound
+  return .mk p ds body
+
+/-- 手続き・関数の宣言（`forward` なら本体なし）。 -/
+partial def routine : ParseM Decl := do
+  let (name, params, result) ← heading
   let body ← if ← atKw [.forward] then do skip; pure none
     else some <$> nested block
   let _ ← sym .semi
-  return .routine name.pos name params.toList result body
+  return .routine name.pos name params result body
 
 end
 
+/-- '.' の後には何も書けない。 -/
+private def eof : ParseM Unit := do
+  let t ← tok
+  if t.kind != .eof then fail s!"end of file expected but {t.describe} found"
+
+/-- `uses A, B;` -/
+private def usesClause : ParseM (List Name) := do
+  let _ ← kw .uses
+  let names ← identList
+  let _ ← sym .semi
+  return names
+
 private def program : ParseM Program := do
-  -- ユニットは Python 版だけ（doc/17 §8）。黙って別物として読まず、はっきり断る
-  if ← atKw [.unit] then
-    fail "units are not supported by sablec: compile units with python3 -m sable"
   let p := (← kw .program).pos
   let name ← ident
   if ← atSym .lparen then
@@ -592,24 +616,51 @@ private def program : ParseM Program := do
     let _ ← identList
     let _ ← sym .rparen
   let _ ← sym .semi
-  let mut uses := []
-  if ← atKw [.uses] then
-    skip
-    uses ← identList
-    let _ ← sym .semi
+  let uses ← if ← atKw [.uses] then usesClause else pure []
   let b ← block
   let _ ← sym .dot
-  -- '.' の後には何も書けない
-  let t ← tok
-  if t.kind != .eof then fail s!"end of file expected but {t.describe} found"
+  eof
   return ⟨p, name.text, b, uses⟩
+
+/-- `unit U; interface [uses] {宣言・見出し} implementation {宣言} (begin 文 end | end).`
+    `ifaceOnly` なら `implementation` を読んだところで止まる（使う側はそれより先を読まない）。 -/
+private def unit (ifaceOnly : Bool) : ParseM UnitDef := do
+  let p := (← kw .unit).pos
+  let name ← ident
+  let _ ← sym .semi
+  let _ ← kw .interface
+  let uses ← if ← atKw [.uses] then usesClause else pure []
+  let iface ← decls (headings := true)
+  let _ ← kw .implementation
+  if ifaceOnly then return ⟨p, name, uses, iface, none, none⟩
+  let impl ← decls
+  let init ← if ← atKw [.begin] then some <$> (·.2) <$> compound
+    else do let _ ← kw .end_; pure none
+  let _ ← sym .dot
+  eof
+  return ⟨p, name, uses, iface, some impl, init⟩
+
+/-- compUnit = program | unit。 -/
+private def compUnit (ifaceOnly : Bool) : ParseM CompUnit := do
+  if ← atKw [.unit] then return .unit (← unit ifaceOnly)
+  return .program (← program)
 
 end Parser
 
-/-- 構文解析：ソースの文字列から AST へ。最初の誤りで止まる。 -/
+/-- 構文解析：ソースの文字列からプログラムの AST へ（Python の `parse`）。最初の誤りで止まる。 -/
 def parse (text : String) : Except Diag A.Program := do
   let toks ← lex text
   let go : ParseM A.Program := do Parser.skipDirectives; Parser.program
   return (← go.run { toks }).1
+
+/-- プログラムかユニット（Python の `parse_comp_unit`）。ユニットは `ifaceOnly` なら interface だけ。
+    節の通し番号は `firstId` から振り、次に使える番号も返す（1 回のコンパイルの全てのファイルで
+    番号が重ならないように：意味解析の表は全てのファイルで分け合う）。 -/
+def parseCompUnit (text : String) (ifaceOnly : Bool := false) (firstId : Nat := 0) :
+    Except Diag (A.CompUnit × Nat) := do
+  let toks ← lex text
+  let go : ParseM A.CompUnit := do Parser.skipDirectives; Parser.compUnit ifaceOnly
+  let (cu, st) ← go.run { toks, nextId := firstId }
+  return (cu, st.nextId)
 
 end SableC
