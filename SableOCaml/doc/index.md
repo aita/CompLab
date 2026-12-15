@@ -21,7 +21,7 @@ SableOCaml は、Turbo Pascal に似た言語 Sable を RISC-V（RV64IM、Linux 
 ```
 $ dune build                      # bin/sablec.exe, bin/sableas.exe
 $ dune test                       # 全てのテスト（qemu-riscv64 がなければ実行のテストは飛ばす）
-$ ./_build/default/bin/sablec.exe examples/gcd.pas --run
+$ ./_build/default/bin/sablec.exe examples/gcd.pas -o /tmp/gcd.s --run   # 既定では examples/gcd.s を書く
 $ ./_build/default/bin/sablec.exe examples/units/diamond.pas --run --dynamic
 $ ./_build/default/bin/sablec.exe examples/gcd.pas --target aarch64 --run   # qemu-aarch64
 $ test/identity/compare.sh        # Python の Sable とのバイト単位の比較（Python が要る）
@@ -48,7 +48,8 @@ Python の写しですが、OCaml らしく書くことにしています。出�
   レコードの上に畳み込んで作ります。
 - **順序の守り方**。出力に順序が出る表は、Python の dict と同じ意味の `Ordered_table`（挿入順、
   置き換えでは動かない）と、CPython の set と同じ反復順の `Probe_set` です。`Hashtbl` の反復順は
-  挿入順ではないので、出力に届く反復には使いません。順序によらない集まり（ループの体、callee-saved の
-  集合、反転する分岐）は `Set.Make (Int)` です。temp・ブロック・スロットの番号は作る順で決まるので、
+  挿入順ではないので、出力に届く反復には使いません。順序によらない集まり（`layout.ml` の自然ループの体、callee-saved の
+  集合、反転する分岐）は `Set.Make (Int)` です（SSA のループ最適化のループの体 `Forest.loop.blocks` は、
+  反復順が出力に届くので `Probe_set` です）。temp・ブロック・スロットの番号は作る順で決まるので、
   OCaml の引数の右から左の評価に頼らず、作る呼び出しは `let` で順に並べ、`List.map`・`concat_map`・
   `fold_left` のように前から評価するものだけを使います。誤りの並べ替えは安定な整列です。

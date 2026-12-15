@@ -57,8 +57,8 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | 17 | [Lean だけのコンパイラ](17-sablec.md) | `lean/SableC/`。`sablec` は Python を使わずに `.pas` から `.s` まで。出力は Python の `-O0` とバイト単位で同じで、割付は毎回証明済みの検査器を通す |
 | 18 | [3 つの機械](18-targets.md) | `target/`。AArch64 と x86-64 を足す。`Target` の抽象、即値、2 番地と precolour、RV64 の除算の意味、レジスタの数とスピル |
 | 19 | [脱出した変数のレジスタ昇格](19-promote.md) | `opt/promote.py`。入れ子の手続きと共有する変数を持ち主の中で temp にする。手続き値がないから分かること、呼び出しの要約、測定 |
-| 20 | [ベンチマーク](20-bench.md) | `bench/run.py`・`bench/programs/`。gcc と比べた命令数と時間、3 つのコンパイラのコンパイル時間、負けている所と次に入れる最適化の順位 |
-| 21 | [順位表の後で](21-backopt.md) | `cfg.py`・`loop/opts.py`・`opt/inline.py`ほか。ループの回転、ループの中の定数と `jal`、軽いフレームと shrink-wrapping、番地の帰納変数と LFTR、末尾再帰とインライン展開。gcc -O2 との比が 2.25 から 1.56 に |
+| 20 | [ベンチマーク](20-bench.md) | `bench/run.py`・`bench/programs/`。gcc と比べた命令数と時間、3 つのコンパイラのコンパイル時間、負けている所と次に入れる最適化の順位、21 章の後の測り直し（§9・§10） |
+| 21 | [順位表の後で](21-backopt.md) | `cfg.py`・`loop/opts.py`・`opt/inline.py`・`opt/inplace.py`・`ssa/destruct.py`ほか。ループの回転、ループの中の定数と `jal`、軽いフレームと shrink-wrapping、番地の帰納変数と LFTR、末尾再帰とインライン展開、文字列と集合のその場の更新、ラッチの写しの融合、入れ子の手続きの展開、ループで始まる手続きの shrink-wrapping。gcc -O2 との比（RISC-V の幾何平均）が 2.25 から 0.89 に（C 版の `words` と `sets` もその場で更新するように直した後の比では 1.13） |
 
 ### 付録
 

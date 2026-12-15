@@ -41,7 +41,7 @@ the GNU RISC-V binutils for some cross-checks; for the other targets,
 
 ```
 dune build
-./_build/default/bin/sablec.exe examples/gcd.pas --run
+./_build/default/bin/sablec.exe examples/gcd.pas -o /tmp/gcd.s --run   # without -o: examples/gcd.s and examples/gcd
 ./_build/default/bin/sablec.exe examples/units/diamond.pas --run --dynamic
 ./_build/default/bin/sablec.exe examples/gcd.pas --target aarch64 --run </dev/null   # qemu-aarch64
 ./_build/default/bin/sablec.exe examples/gcd.pas --target x86_64 --run </dev/null    # natively on x86-64
