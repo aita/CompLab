@@ -3,9 +3,9 @@ instructions slides over the allocated code, and a table of rules rewrites
 what it sees.
 
 It works on the instructions over temps that the allocator returns, with
-their colours, so that the allocator's certificate (doc/08-regalloc.md §10)
-is made again from the rewritten code and still describes what is emitted.
-Every rule asks the colours, never the temps' numbers, whether two operands
+their colours. The certificate (doc/08-regalloc.md §10, §12) stays the
+allocator's: it describes the code before this pass and the scheduler, which
+nothing certifies (doc/21-backopt.md §19). Every rule asks the colours, never the temps' numbers, whether two operands
 are the same register, so the decisions do not depend on how temps are
 named.
 

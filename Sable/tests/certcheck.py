@@ -134,6 +134,15 @@ REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
 }
 
 
+# The spill code of each machine (Target.spill_load and spill_store; spillLoad and
+# spillStore in rematArchOf): fp, the load and the store.
+SPILL: dict[str, tuple[int, str, str]] = {
+    "riscv64": (8, "ld `d0, {off}(`s0)", "sd `s0, {off}(`s1)"),
+    "aarch64": (30, "ldr `d0, [`s0, {off}]", "str `s0, [`s1, {off}]"),
+    "x86_64": (6, "mov `d0, qword ptr [`s0{off}]", "mov qword ptr [`s1{off}], `s0"),
+}
+
+
 def cert_asm(i: dict[str, Any]) -> str:
     """The asm the Lean checker reads: with the slot, if any (Cert.lean)."""
     asm: str = i["asm"]
@@ -235,20 +244,26 @@ def origin_ok(q: list[dict[str, Any]], cs: list[int], o: dict[str, Any]) -> bool
             return False
         root = True
     first = any(i["kind"] != "label" and cs[0] in i["defs"] for i in q)
-    return root and first
+    # every temp of the chain is virtual: a move from an argument or callee-saved
+    # register (a value at entry) is not a definition by the original
+    return root and first and all(t >= 32 for t in cs)
 
 
 def check_input(c: dict[str, Any]) -> None:
     """The rematerialisation against the code the allocator was given (``input``,
     doc/08-regalloc.md §12): each listed temp's definitions there are its original
     (through moves), and ``instrs`` is ``input`` with only this: the definitions
-    of the temps ``removed`` (of the chains) taken out, listed copies and spill code (an instruction with a
-    slot ``input`` does not name) put in, and operands renamed to a copy of the
+    of the temps ``removed`` (of the chains) taken out, listed copies and spill
+    code (the machine's spill load or store, at a slot ``input`` does not name) put in, and operands renamed to a copy of the
     operand's chain or to a new temp that spill code loads or stores."""
     rs = c.get("remat", [])
     if "input" not in c:
+        # only the naive allocator's certificate has no input, and it names no virtual temp
         assert not rs and not c.get("removed"), "rematerialisation without input"
+        assert all(t < 32 for i in c["instrs"] if i["kind"] != "label" for t in i["defs"] + i["uses"]), \
+            "certificate without input names a virtual temp"
         return
+    fp, load, store = SPILL[c.get("target", "riscv64")]
     q, p = c["input"], c["instrs"]
     qtemps = {t for i in q if i["kind"] != "label" for t in i["defs"] + i["uses"]}
     qslots = {i["slot"] for i in q if i.get("slot") is not None}
@@ -267,14 +282,27 @@ def check_input(c: dict[str, Any]) -> None:
     assert not gone & {t for i in p if i["kind"] != "label" for t in i["defs"] + i["uses"]}, \
         "a removed temp still occurs"
 
-    spill = {t for i in p if i.get("slot") is not None and i["slot"] not in qslots for t in i["defs"] + i["uses"]}
+    def new_temp(t: int) -> bool:
+        return t >= 32 and t not in qtemps and t not in owner
+
+    def spill_code(i: dict[str, Any]) -> bool:
+        """The machine's spill load (fp to a new temp) or store (a new temp to fp)
+        at a slot ``input`` does not name, and nothing else."""
+        if i["kind"] != "oper" or i.get("jumps") is not None or i.get("slot") is None or i["slot"] in qslots:
+            return False
+        if i["asm"] == load:
+            return len(i["defs"]) == 1 and i["uses"] == [fp] and new_temp(i["defs"][0])
+        if i["asm"] == store:
+            return i["defs"] == [] and len(i["uses"]) == 2 and i["uses"][1] == fp and new_temp(i["uses"][0])
+        return False
+
+    spill = {t for i in p if spill_code(i) for t in i["defs"] + i["uses"] if t >= 32}
 
     def new(t: int) -> bool:
-        return t >= 32 and t not in qtemps and t not in owner and t in spill
+        return new_temp(t) and t in spill
 
     def put_in(i: dict[str, Any]) -> bool:
-        return i["kind"] == "oper" and (i.get("slot") is not None and i["slot"] not in qslots
-                                        or any(x in owner for x in i["defs"]))
+        return spill_code(i) or (i["kind"] == "oper" and any(x in owner for x in i["defs"]))
 
     def removable(i: dict[str, Any]) -> bool:
         return i["kind"] != "label" and len(i["defs"]) == 1 and i["defs"][0] in gone

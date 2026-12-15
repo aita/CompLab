@@ -223,9 +223,12 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   dump c "sched" (shown code2)
   let r := { r0 with code := code2 }
   let result := Regalloc.applyColour r.code r.colour
-  -- `input` のない（素朴な割付けと同じ形の）証明書：`remat` も `removed` も載せない
-  let post := { Regalloc.certificate r.code r.colour colours result with input := none }
-  if !c.verify && !Sable.checkRegalloc post then
+  -- 変形した後の命令の証明書：`remat` も `removed` も載せず、`input` はその命令列自身（作り直しはなく、
+  -- (h) の対応は自明）。証明書（`--cert`、`--verify`）には入らないので、`--verify` でも止めずに確かめる
+  -- （外の検査器はこれを見ないため）。外れれば内部の誤りで、終了コード 1。試験用に色を壊したとき
+  -- （`debugBadColour`）だけは、`--verify` の道（証明書の拒否、終了コード 3）を見るために確かめない
+  let post := Regalloc.certificate r.code r.colour colours result #[] r.code
+  if !c.debugBadColour && !Sable.checkRegalloc post then
     throw (toString (BackError.rejected f'.name ((Sable.regallocChecks post).filter (!·.2) |>.map (·.1))))
   let report : FnReport := {
     name := f'.name

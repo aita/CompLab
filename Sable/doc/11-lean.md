@@ -176,12 +176,14 @@ inductive Event (V M : Type) where
 18. 元の命令の使用（fp）を定義する命令が `instrs` にない。
 19. 作り直した temp の鎖（`rematChain`：その temp と、鎖の temp を `input` で定義する move の元）の temp を
     `input` で定義する命令は、鎖の中からの move か元の命令（定義先だけ違う）だけで、作り直した temp の
-    定義と元の命令の定義が `input` にある。元の命令の使用を `input` も定義せず、コピーは `input` の temp でない。
+    定義と元の命令の定義が `input` にあり、鎖の temp は全て仮想 temp（32 以上）。元の命令の使用を `input` も定義せず、コピーは `input` の temp でない。
 20. `removed` の temp はどれかの鎖の temp で、`instrs` に現れない。
-21. `instrs` は `input` から、定義が `removed` の temp だけの命令を除き、コピーとスピルのコード（`input` が
-    名指さないスロットの命令）を入れ、残す命令の定義をスピルの新しい temp に、使用をそれか、使用の temp を
+21. `instrs` は `input` から、定義が `removed` の temp だけの命令を除き、コピーとスピルのコード（機械のスピルの
+    load/store の形そのままで、`input` が名指さないスロット、土台は fp、読み書きするのは新しい仮想 temp
+    1 つ）を入れ、残す命令の定義をスピルの新しい temp に、使用をそれか、使用の temp を
     鎖に持つコピーに付け替えただけ（`alignGo`。書き落とした項やコピーはここで拒否されます）。
-    `input` がなければ（素朴な割付け）、`remat` と `removed` は空でなければなりません。
+    `input` がなければ（素朴な割付け）、`remat` と `removed` は空で、命令は仮想 temp を名指せません
+    （IRC の証明書は常に `input` を持ちます）。
 
 ### 定理
 
@@ -247,14 +249,16 @@ theorem remat_origin ... {q : Prog} (hq : cert.input = some q) (fuel : Nat) (e0 
       args.length = us.length ∧
       ∀ r ∈ cert.remat, r.temp ∈ rematChain q r.temp ∧
         ∀ x ∈ rematChain q r.temp, ∀ k : Nat, us[k]? = some x → ∀ m,
-          args[k]? = some (rematValue sem r.orig e0 m) ∨ ∃ z ∈ rematChain q r.temp, args[k]? = some (e0 z)
+          args[k]? = some (rematValue sem r.orig e0 m) ∨
+            ∃ z ∈ rematChain q r.temp, 32 ≤ z ∧ args[k]? = some (e0 z)
 
 theorem remat_aligned (cert : RegallocCert) (hc : checkRegalloc cert = true) {q : Prog}
-    (hq : cert.input = some q) : Aligned (mkEnv q cert.instrs cert.remat cert.removed) q cert.instrs
+    (hq : cert.input = some q) : ∃ ra, rematArchOf cert.target = some ra ∧
+      Aligned (mkEnv ra q cert.instrs cert.remat cert.removed) q cert.instrs
 ```
 
 `input` を同じ入口から実行したとき、鎖の temp を読む値は元の命令の値（コピーの運ぶ値と同じ）か、まだ
-定義していない鎖の temp の入口の値です（不変条件 `origin_inv`：鎖の temp を書くのは鎖の中からの move か
+定義していない鎖の temp（仮想 temp、`32 ≤ z`）の入口の値です（不変条件 `origin_inv`：鎖の temp を書くのは鎖の中からの move か
 元の命令だけ、検査 19）。`Aligned` は「入れる・除く・付け替えて残す」の 3 つの規則で作る関係で、
 `alignGo` が受理すればこの関係にあります（`alignGo_sound`）。
 
@@ -303,7 +307,8 @@ def Agree (p : Prog) (lo : List (List Temp)) (c : Temp → Temp) (i : Nat) (e e'
   x0 を色に使わないこと（検査 7）と、命令選択が x0 を定義に置かないことで食い違いを避けています。
 - **メモリ**：スタックの枠は抽象的なメモリの中にあり、割付はそれに触れません。スピル書換えは
   別の検査器の仕事で、まだありません（`-O` の再実体化は検査 15〜21 で確かめ、スピルのコードは
-  検査 21 で「`input` が名指さないスロットの命令」として入っていることだけを見ます）。
+  検査 21 でスピルの load/store の形と新しいスロット・新しい temp であることだけを見て、store した
+  スロットから load していることは見ません）。
 - **再実体化の入力**：`input` が割付けに渡された命令列であることは信用しています。`remat_aligned` は
   命令の対応を言うだけで、`input` と `instrs` が同じ値を計算することを 1 つの定理として示しては
   いません。

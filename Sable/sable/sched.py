@@ -4,9 +4,10 @@ the straight-line runs of the allocated code, after the peephole optimiser.
 The code is the allocator's, over temps, with its colours; dependences are
 between registers (a temp's colour, or the machine register itself), so the
 order of the uses and definitions of each register is kept up to the order
-of two reads. That is what keeps the allocator's certificate, made again
-from the scheduled code, valid: the checker's liveness and interference are
-about registers through the colours, and they come out the same.
+of two reads, so the colouring stays valid: liveness and interference through
+the colours come out the same (Lean's sablec checks this on the scheduled
+code; Python and OCaml do not). The certificate stays the allocator's and does
+not cover this pass (doc/21-backopt.md §19).
 
 A run ends at a barrier, which stays where it is: a label, a jump or branch,
 a call, a return, anything that may stop the program (a call to ``__rt_``,

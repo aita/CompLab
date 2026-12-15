@@ -509,6 +509,119 @@
       ],
       "jumps": []
      }
+    ],
+    "input": [
+     {
+      "kind": "move",
+      "asm": "mv `d0, `s0",
+      "defs": [
+       32
+      ],
+      "uses": [
+       10
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "move",
+      "asm": "mv `d0, `s0",
+      "defs": [
+       33
+      ],
+      "uses": [
+       11
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "label",
+      "label": ".L1"
+     },
+     {
+      "kind": "oper",
+      "asm": "beqz `s0, .L3",
+      "defs": [],
+      "uses": [
+       33
+      ],
+      "jumps": [
+       ".L3",
+       ".L2"
+      ]
+     },
+     {
+      "kind": "label",
+      "label": ".L2"
+     },
+     {
+      "kind": "oper",
+      "asm": "rem `d0, `s0, `s1",
+      "defs": [
+       34
+      ],
+      "uses": [
+       32,
+       33
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "move",
+      "asm": "mv `d0, `s0",
+      "defs": [
+       32
+      ],
+      "uses": [
+       33
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "move",
+      "asm": "mv `d0, `s0",
+      "defs": [
+       33
+      ],
+      "uses": [
+       34
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "j .L1",
+      "defs": [],
+      "uses": [],
+      "jumps": [
+       ".L1"
+      ]
+     },
+     {
+      "kind": "label",
+      "label": ".L3"
+     },
+     {
+      "kind": "move",
+      "asm": "mv `d0, `s0",
+      "defs": [
+       10
+      ],
+      "uses": [
+       32
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "ret",
+      "defs": [],
+      "uses": [
+       10,
+       1,
+       8
+      ],
+      "jumps": []
+     }
     ]
    }
   }

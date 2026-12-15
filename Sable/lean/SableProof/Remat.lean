@@ -51,6 +51,10 @@ structure RematArch where
   fp : Temp
   plain : List Shape
   frame : List Shape
+  /-- スピルの load と store の asm（スロットの前まで。Python の `Target.spill_load`・`spill_store`）。
+      検査 (h) が「入れたスピルのコード」と認めるのはこの 2 つの形だけ。 -/
+  spillLoad : String := ""
+  spillStore : String := ""
 
 /-- フレームのスロット（証明書の `slot`）を asm の一部にする：`{off}` の値はスロットで決まるので、
     スロットの違う 2 つの命令は違う命令である（検査 (b) がコピーと元を比べるとき、スロットも比べる）。
@@ -64,12 +68,12 @@ def slotLit (s : String) : Piece := .lit (s ++ " @slot ")
 /-- Python の `sable/target/*.py` の `remat_ops`・`frame_ops` と、命令選択が作る asm の形。 -/
 def rematArchOf : String → Option RematArch
   | "riscv64" => some
-      { fp := 8,
+      { fp := 8, spillLoad := "ld `d0, {off}(`s0)", spillStore := "sd `s0, {off}(`s1)",
         plain := [{ first := [.lit "li `d0, ", .int] }, { first := [.lit "la `d0, ", .sym] }],
         frame := [{ first := [.lit "addi `d0, `s0, ", .int] },
                   { first := [slotLit "addi `d0, `s0, {off}", .int] }] }
   | "aarch64" => some
-      { fp := 30,
+      { fp := 30, spillLoad := "ldr `d0, [`s0, {off}]", spillStore := "str `s0, [`s1, {off}]",
         plain := [{ first := [.lit "mov `d0, #", .int] },
                   { first := [.lit "movz `d0, #", .int, .optInt ", lsl #"],
                     more := [.lit "\n    movk `d0, #", .int, .optInt ", lsl #"] },
@@ -79,7 +83,7 @@ def rematArchOf : String → Option RematArch
         frame := [{ first := [.lit "add `d0, `s0, #", .int] },
                   { first := [slotLit "add `d0, `s0, {off}", .int] }] }
   | "x86_64" => some
-      { fp := 6,
+      { fp := 6, spillLoad := "mov `d0, qword ptr [`s0{off}]", spillStore := "mov qword ptr [`s1{off}], `s0",
         plain := [{ first := [.lit "xor `d0.d, `d0.d"] }, { first := [.lit "mov `d0, ", .int] },
                   { first := [.lit "mov `d0.d, ", .int] }, { first := [.lit "movabs `d0, ", .int] },
                   { first := [.lit "lea `d0, [rip + ", .sym, .lit "]"] }],
@@ -485,12 +489,13 @@ end Copy
 
   (e) 作り直した temp の鎖（`rematChain`：その temp と、鎖の temp を定義する move の元を繰り返し
       足したもの）の temp を `input` で定義する命令は、鎖の中からの move か、元の命令（定義先だけ違う）
-      だけ。作り直した temp そのものと、鎖のどれかを元の命令で定義する命令が `input` にある。
+      だけ。作り直した temp そのものと、鎖のどれかを元の命令で定義する命令が `input` にある。鎖の temp は
+      全て仮想 temp（引数レジスタなど、入口で値を持つ物理レジスタからの move は鎖に入れない）。
   (f) 元の命令の使用（fp）を `input` も定義しない。コピーの temp は `input` に現れない。
   (g) `removed` の temp はどれかの鎖の temp で、`instrs` に現れない。
   (h) `instrs` は `input` から次のことだけでできる（`alignGo`、`Aligned`）：定義が `removed` の temp
       1 つだけの命令を除く、コピー（`remat` のコピーを定義する命令）と spill のコード（`input` が名指さない
-      スロットの命令）を入れる、残す命令の定義を spill のコードが読み書きする新しい temp に、使用をそれか、
+      スロットへの、機械のスピルの load か store の形の命令で、新しい仮想 temp だけを読み書きする）を入れる、残す命令の定義を spill のコードが読み書きする新しい temp に、使用をそれか、
       使用の temp を鎖に持つ `remat` のコピーに付け替える。
 
   定理 `origin_value`：受理されれば、`input` を入口の環境 `e0` から実行して到達するどの状態でも、
@@ -525,9 +530,10 @@ def originOk (q : Prog) (r : RematEntry) : Bool :=
   | .oper a [_] us none =>
     let cs := rematChain q r.temp
     decide (r.temp ∈ cs) && chainClosed q cs a us && q.any (fun i => decide (r.temp ∈ i.defs)) &&
-      q.any fun i => match i with
+      (q.any fun i => match i with
         | .oper _ ds _ _ => ds.any fun d => decide (d ∈ cs)
-        | _ => false
+        | _ => false) &&
+      cs.all fun z => decide (32 ≤ z)
   | _ => false
 
 /-- asm の後ろのスロット（` @slot N` の `N`。`slotAsm`）。 -/
@@ -544,21 +550,39 @@ structure AlignEnv where
   owner : Temp → Option (List Temp)
   removed : Temp → Bool
   spilled : Temp → Bool
+  /-- fp と、スピルの load・store の asm（`RematArch`）。 -/
+  fp : Temp
+  spillLoad : String
+  spillStore : String
 
 namespace AlignEnv
 
 variable (env : AlignEnv)
 
-/-- spill で作った新しい temp（`input` になく、コピーでもなく、spill のコードが読み書きする仮想 temp）。 -/
-def fresh (t : Temp) : Bool := decide (32 ≤ t) && !env.inInput t && (env.owner t).isNone && env.spilled t
+/-- `input` になく、コピーでもない仮想 temp。 -/
+def newTemp (t : Temp) : Bool := decide (32 ≤ t) && !env.inInput t && (env.owner t).isNone
 
-/-- 入れた命令：コピーの定義か、`input` が名指さないスロットの命令（spill の load と store）。 -/
-def putIn : Instr → Bool
-  | .oper a ds _ _ =>
-    (match slotOfAsm a with
-      | some n => !env.inputSlot n
-      | none => false) || ds.any fun d => (env.owner d).isSome
+/-- asm が `tmpl` に `input` の名指さないスロットを付けたものか。 -/
+def spillAsm (tmpl a : String) : Bool :=
+  match slotOfAsm a with
+  | some n => decide (a = tmpl ++ " @slot " ++ n) && !env.inputSlot n
+  | none => false
+
+/-- スピルのコード：`input` の名指さないスロットへの、機械のスピルの load（fp から新しい temp へ）か
+    store（新しい temp を fp からへ）。`jumps` はなく、ほかの temp を読み書きしない。 -/
+def spillCode : Instr → Bool
+  | .oper a [d] [b] none => env.spillAsm env.spillLoad a && decide (b = env.fp) && env.newTemp d
+  | .oper a [] [u, b] none => env.spillAsm env.spillStore a && decide (b = env.fp) && env.newTemp u
   | _ => false
+
+/-- spill で作った新しい temp（`input` になく、コピーでもなく、スピルのコードが読み書きする仮想 temp）。 -/
+def fresh (t : Temp) : Bool := env.newTemp t && env.spilled t
+
+/-- 入れた命令：コピーの定義か、スピルのコード。 -/
+def putIn (j : Instr) : Bool :=
+  env.spillCode j || match j with
+    | .oper _ ds _ _ => ds.any fun d => (env.owner d).isSome
+    | _ => false
 
 /-- 除いてよい命令：定義が `removed` の temp 1 つだけ。 -/
 def removable : Instr → Bool
@@ -631,8 +655,9 @@ theorem alignGo_sound (env : AlignEnv) : ∀ (q p : Prog), alignGo env q p = tru
     exact .remove h.1 (alignGo_sound env q' [] h.2)
 termination_by q p => q.length + p.length
 
-/-- `input`（`q`）、`instrs`（`p`）、`remat`、`removed` から (h) で見るものを作る（HashSet と HashMap で引く）。 -/
-def mkEnv (q p : Prog) (rs : List RematEntry) (removed : List Temp) : AlignEnv :=
+/-- 機械の表 `ra`、`input`（`q`）、`instrs`（`p`）、`remat`、`removed` から (h) で見るものを作る
+    （HashSet と HashMap で引く）。 -/
+def mkEnv (ra : RematArch) (q p : Prog) (rs : List RematEntry) (removed : List Temp) : AlignEnv :=
   let qt : Std.HashSet Temp := q.foldl (fun s i => (i.defs ++ i.uses).foldl (·.insert ·) s) {}
   let qs : Std.HashSet String := q.foldl (fun s i => match i with
     | .oper a _ _ _ => match slotOfAsm a with
@@ -643,17 +668,23 @@ def mkEnv (q p : Prog) (rs : List RematEntry) (removed : List Temp) : AlignEnv :
     let cs := rematChain q r.temp
     r.copies.foldl (fun m c => if m.contains c then m else m.insert c cs) m) {}
   let rm : Std.HashSet Temp := removed.foldl (·.insert ·) {}
-  let sp : Std.HashSet Temp := p.foldl (fun s i => match i with
-    | .oper a ds us _ => match slotOfAsm a with
-      | some n => if qs.contains n then s else (ds ++ us).foldl (·.insert ·) s
-      | none => s
-    | _ => s) {}
-  { inInput := qt.contains, inputSlot := qs.contains, owner := fun t => own[t]?, removed := rm.contains,
-    spilled := sp.contains }
+  let base : AlignEnv :=
+    { inInput := qt.contains
+      inputSlot := qs.contains
+      owner := fun t => own[t]?
+      removed := rm.contains
+      spilled := fun _ => false
+      fp := ra.fp
+      spillLoad := ra.spillLoad
+      spillStore := ra.spillStore }
+  let sp : Std.HashSet Temp := p.foldl (fun s i =>
+    if base.spillCode i then ((i.defs ++ i.uses).filter (32 ≤ ·)).foldl (·.insert ·) s else s) {}
+  { base with spilled := sp.contains }
 
 /-- `input` に対する検査 (e)〜(h)（名前つき）。 -/
-def inputChecks (p q : Prog) (rs : List RematEntry) (removed : List Temp) : List (String × Bool) :=
-  let env := mkEnv q p rs removed
+def inputChecks (ra : RematArch) (p q : Prog) (rs : List RematEntry) (removed : List Temp) :
+    List (String × Bool) :=
+  let env := mkEnv ra q p rs removed
   let pt : Std.HashSet Temp := p.foldl (fun s i => (i.defs ++ i.uses).foldl (·.insert ·) s) {}
   [ ("rematerialised temp is not defined in input by its original", rs.all (originOk q)),
     ("operand of a rematerialised instruction is redefined in input",
@@ -664,13 +695,18 @@ def inputChecks (p q : Prog) (rs : List RematEntry) (removed : List Temp) : List
     ("removed temp still occurs", removed.all fun t => !pt.contains t),
     ("instrs is not input with rematerialisation and spill code", alignGo env q p) ]
 
-/-- 再実体化の検査（名前つき）：コピー (a)〜(d) と、`input` があれば (e)〜(h)。`input` がなければ
-    （素朴な割付け）、作り直しがあってはならない。 -/
+/-- 再実体化の検査（名前つき）：コピー (a)〜(d) と、`input` があれば (e)〜(h)。`input` がないのは
+    素朴な割付けの証明書だけで、そこには作り直しも仮想 temp もない（IRC の証明書から `input` を
+    `remat`・`removed` ごと落としても、仮想 temp が残るので拒否される）。 -/
 def rematChecks (target : String) (p : Prog) (input : Option Prog) (removed : List Temp)
     (rs : List RematEntry) : List (String × Bool) :=
   copyChecks target p rs ++ match input with
-    | none => [("rematerialisation without input", rs.isEmpty && removed.isEmpty)]
-    | some q => inputChecks p q rs removed
+    | none => [("rematerialisation without input", rs.isEmpty && removed.isEmpty),
+               ("certificate without input names a virtual temp",
+                 p.all fun i => (i.defs ++ i.uses).all fun t => decide (t < 32))]
+    | some q => match rematArchOf target with
+      | none => [("rematerialisation on an unknown target", false)]
+      | some ra => inputChecks ra p q rs removed
 
 /-! ## 鎖の値 -/
 
@@ -743,30 +779,31 @@ theorem origin_inv {cs : List Temp} {a : String} {us : List Temp}
 
 theorem originOk_spec {r : RematEntry} (h : originOk q r = true) :
     ∃ a d us, r.orig = .oper a [d] us none ∧ r.temp ∈ rematChain q r.temp ∧
-      chainClosed q (rematChain q r.temp) a us = true := by
+      chainClosed q (rematChain q r.temp) a us = true ∧ ∀ z ∈ rematChain q r.temp, 32 ≤ z := by
   unfold originOk at h
   split at h
   · rename_i a d us horig
-    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
-    exact ⟨a, d, us, horig, h.1.1.1, h.1.1.2⟩
+    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
+    exact ⟨a, d, us, horig, h.1.1.1.1, h.1.1.1.2, h.2⟩
   · cases h
 
 /-- 検査が通れば：`input` を入口の環境 `e0` から実行して到達するどの状態でも、作り直した temp の
     鎖の temp の値は、元の命令を `e0` で実行した値（どのメモリででも同じ）か、鎖のどれかの temp の
-    入口の値（まだ定義していない）。 -/
+    入口の値。鎖の temp は全て仮想 temp なので、後者は「まだどこでも定義していない仮想 temp」の値で、
+    引数レジスタなど入口で意味のある値ではない。 -/
 theorem origin_value {target : String} {p : Prog} {removed : List Temp} {rs : List RematEntry}
     (hc : (rematChecks target p (some q) removed rs).all (·.2) = true)
     (hpure : ∀ ra, rematArchOf target = some ra → RematPure sem ra)
     {r : RematEntry} (hr : r ∈ rs) {pc : Nat} {e : Temp → V} {m : M}
     (hreach : Reach sem q e0 m0 pc e m) :
     r.temp ∈ rematChain q r.temp ∧ ∀ x ∈ rematChain q r.temp, ∀ m' : M,
-      e x = rematValue sem r.orig e0 m' ∨ ∃ z ∈ rematChain q r.temp, e x = e0 z := by
+      e x = rematValue sem r.orig e0 m' ∨ ∃ z ∈ rematChain q r.temp, 32 ≤ z ∧ e x = e0 z := by
   simp only [rematChecks, List.all_append, Bool.and_eq_true] at hc
   obtain ⟨hcp, hin⟩ := hc
-  simp only [inputChecks, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hin
-  obtain ⟨hE, hF, -⟩ := hin
-  obtain ⟨a, d, us, horig, hmem, hcl⟩ := originOk_spec (List.all_eq_true.1 hE r hr)
   obtain ⟨ra, ha, hok⟩ := copyChecks_orig hcp hr
+  simp only [ha, inputChecks, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hin
+  obtain ⟨hE, hF, -⟩ := hin
+  obtain ⟨a, d, us, horig, hmem, hcl, hvirt⟩ := originOk_spec (List.all_eq_true.1 hE r hr)
   rw [horig] at hok
   have hfix : ∀ x ∈ us, ∀ (pc : Nat) (ins : Instr), q[pc]? = some ins → x ∉ ins.defs := by
     intro x hx pc ins hq hxd
@@ -775,17 +812,22 @@ theorem origin_value {target : String} {p : Prog} {removed : List Temp} {rs : Li
     simp [hxd] at this
   refine ⟨hmem, fun x hx m' => ?_⟩
   rw [horig]
-  exact (origin_inv hcl hfix (hpure ra ha a us hok) hreach).2 x hx m'
+  rcases (origin_inv hcl hfix (hpure ra ha a us hok) hreach).2 x hx m' with h | ⟨z, hz, h⟩
+  · exact Or.inl h
+  · exact Or.inr ⟨z, hz, hvirt z hz, h⟩
 
 end Origin
 
 /-- 検査が通れば、`instrs` は `input` から (h) の書き換えだけでできている。 -/
 theorem aligned_of_checks {target : String} {p q : Prog} {removed : List Temp} {rs : List RematEntry}
     (hc : (rematChecks target p (some q) removed rs).all (·.2) = true) :
-    Aligned (mkEnv q p rs removed) q p := by
+    ∃ ra, rematArchOf target = some ra ∧ Aligned (mkEnv ra q p rs removed) q p := by
   simp only [rematChecks, List.all_append, Bool.and_eq_true] at hc
-  simp only [inputChecks, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hc
-  exact alignGo_sound _ q p hc.2.2.2.2.2.2
+  cases ha : rematArchOf target with
+  | none => simp [ha] at hc
+  | some ra =>
+    simp only [ha, inputChecks, List.all_cons, List.all_nil, Bool.and_true, Bool.and_eq_true] at hc
+    exact ⟨ra, rfl, alignGo_sound _ q p hc.2.2.2.2.2.2⟩
 
 end Sable
 
