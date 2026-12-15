@@ -59,12 +59,14 @@ LABELS = [f"L{k}" for k in range(4)]
 
 
 def with_labels(draw: st.DrawFn, lines: list[str], pad: st.SearchStrategy[int]) -> list[str]:
-    """The instructions, the labels L0..L3 among them, and padding of random size between."""
+    """The instructions, the labels L0..L3 among them, and padding and alignments between."""
     out = list(lines)
     for lab in LABELS:
         out.insert(draw(st.integers(0, len(out))), f"{lab}:")
     for _ in range(draw(st.integers(0, 3))):
         out.insert(draw(st.integers(0, len(out))), f"    .zero {draw(pad)}")
+    for _ in range(draw(st.integers(0, 2))):                # alignments between jumps and labels
+        out.insert(draw(st.integers(0, len(out))), f"    .p2align {draw(st.integers(1, 5))}")
     return out
 
 
@@ -114,7 +116,8 @@ def x86_instruction(draw: st.DrawFn) -> str:
         case 4:
             return f"mov {draw(mem('qword'))}, {draw(st.sampled_from([b, str(draw(imm))]))}"
         case 5:
-            return f"mov {draw(mem('byte'))}, {draw(st.sampled_from([draw(r8), str(draw(st.integers(-128, 255)))]))}"
+            dest = draw(st.sampled_from([draw(mem('byte')), draw(r8)]))       # mov r8, imm8 is b0+r
+            return f"mov {dest}, {draw(st.sampled_from([draw(r8), str(draw(st.integers(-128, 255)))]))}"
         case 6:
             return f"mov {draw(r32)}, {draw(st.sampled_from([draw(r32), str(draw(st.integers(-(1 << 31), (1 << 32) - 1)))]))}"
         case 7:

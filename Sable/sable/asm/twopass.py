@@ -10,12 +10,16 @@ otherwise. So the passes are:
    macros are expanded first). Numeric labels (``1:``, ``1f``, ``1b``) get
    unique names, as on RISC-V.
 2. **Lay out.** Every item gets an offset, which needs every instruction's size.
-   A jump to a label of the same section starts *short*; the layout is computed,
-   every short jump whose label turns out to be out of reach is made long, and
-   the layout is computed again, until nothing changes. A jump only ever grows,
-   so this ends, and it ends where GNU as does: at the smallest layout in which
-   every short jump reaches. (An alignment can make a later jump's distance
-   shrink when an earlier one grows; the jump stays long, as in GNU as.)
+   A jump to a label of the same section starts *short*, and passes over the
+   items grow the short jumps that do not reach, until a pass grows nothing.
+   A jump only ever grows, so this ends. The passes are GNU as's
+   (``relax_segment`` in gas/write.c), so that the jumps come out the same size
+   as GNU as makes them: one pass walks the items in order, carrying how much the
+   items before have grown (the *stretch*); a label already passed has its new
+   offset, a label ahead its old one plus the stretch, except that an alignment
+   between the jump and the label is assumed to absorb a positive stretch. The
+   result is a layout in which every short jump reaches, but not always the
+   smallest such layout.
 3. **Encode.** Each instruction is encoded in its final form. As on RISC-V,
    every reference to a symbol, even a short jump to the next line, becomes a
    relocation that the linker fills in (``PC8`` for a short jump): the assembler
@@ -68,7 +72,7 @@ class ISA:
     comment: str                                    # what starts a comment
     split: Callable[[str], list[str]]               # operands
     parse: Callable[[str, list[str]], Insn]         # mnemonic, operands -> instruction
-    fill: Callable[[int], bytes]                    # n bytes of padding in code
+    fill: Callable[[int, bool], bytes]              # n bytes of padding in code, after data or not
     widths: dict[str, int]                          # data directives -> bytes
     align_is_p2: bool                               # .align n means 2**n (else n bytes)
     ignored: frozenset[str] = frozenset()           # directives that change nothing here
@@ -79,11 +83,11 @@ class ISA:
 def isa(machine: str) -> ISA:
     from . import a64, x64
     if machine == "aarch64":
-        return ISA("aarch64", "//", a64.split, a64.parse, a64.fill,
+        return ISA("aarch64", "//", a64.split, a64.parse, lambda n, _: a64.fill(n),
                    {".byte": 1, ".hword": 2, ".short": 2, ".half": 2, ".2byte": 2, ".word": 4, ".long": 4,
                     ".4byte": 4, ".dword": 8, ".xword": 8, ".quad": 8, ".8byte": 8}, True, line_comment="#")
     if machine == "x86_64":
-        return ISA("x86_64", "#", split_plain, x64.parse, x64.fill,
+        return ISA("x86_64", "#", split_plain, x64.parse, x64.pad,
                    {".byte": 1, ".word": 2, ".short": 2, ".value": 2, ".2byte": 2, ".long": 4, ".int": 4,
                     ".4byte": 4, ".quad": 8, ".8byte": 8}, False, frozenset({".intel_syntax"}))
     raise ValueError(f"no assembler for {machine}")
@@ -259,7 +263,8 @@ def assemble(text: str, machine: str) -> Object:
                     else:
                         raise AsmError(no, f"a symbol needs 8 bytes: {a}")
                 d.data = bytes(buf)
-                items[sec].append(d)
+                if args:                    # .byte alone is nothing, not even data before an alignment
+                    items[sec].append(d)
             elif op in (".ascii", ".asciz", ".string"):
                 if sec == ".bss":
                     raise AsmError(no, "data in .bss")
@@ -303,6 +308,7 @@ def assemble(text: str, machine: str) -> Object:
         long = relax(its, where, s, m.short)
         pos, size, _ = layout(its, long)
         out = bytearray()
+        after_data = False          # the last item that took room was data, not an instruction
         for k, it in enumerate(its):
             assert s == ".bss" or len(out) == pos[k]
             match it:
@@ -311,17 +317,20 @@ def assemble(text: str, machine: str) -> Object:
                 case Data(data, drefs):
                     if s != ".bss":
                         out += data
+                    after_data = True          # even .ascii "", as GNU as
                     for off, _, sym in drefs:
                         obj.relocs.append(Reloc(s, pos[k] + off, "ABS64", sym))
                 case Space(n):
                     if s != ".bss":
                         out += bytes(n)
+                    after_data = True          # even .zero 0
                 case Align(n):
                     pad = -pos[k] % n
                     if s != ".bss":
-                        out += m.fill(pad) if s == ".text" else bytes(pad)
+                        out += m.fill(pad, after_data) if s == ".text" else bytes(pad)
                 case Line():
                     assert it.insn is not None
+                    after_data = False
                     code = it.insn.encode(long[k])
                     out += code.data
                     for f in code.fixups:
@@ -357,20 +366,56 @@ def layout(items: list[Item], long: list[bool]) -> tuple[list[int], int, dict[st
 
 def relax(items: list[Item], where: dict[str, str], sec: str, short: int) -> list[bool]:
     """Which jumps are long: those to another section or another file from the start,
-    then those whose label is found out of reach, until none is."""
+    then those found out of reach, pass after pass, as GNU as finds them.
+
+    Each pass walks the items in order with ``stretch``, how much the items before
+    have grown in this pass (an alignment can also shrink). A jump measures from
+    the end of its one-byte opcode to its label, as gas does, and is short while
+    that is in -short..short + 1. A label before the jump has its new offset; a
+    label after it its old one, plus the stretch if the stretch is negative or
+    no alignment lies between (an alignment may absorb it); and if that leaves a
+    forward label behind the jump, the jump keeps its size for this pass."""
     long = [True] * len(items)
-    near: list[tuple[int, str, int]] = []                   # (item, label, size of the short form)
+    near: dict[int, str] = {}                               # item -> label, for jumps that start short
     for k, it in enumerate(items):
         if isinstance(it, Line) and it.insn is not None and (t := it.insn.target) is not None \
                 and where.get(t) == sec:
             long[k] = False
-            near.append((k, t, it.insn.size(False)))
+            near[k] = t
+    if not near:
+        return long
+    label_at = {it.name: k for k, it in enumerate(items) if isinstance(it, Label)}
+    region, r = [], 0                                       # alignments before each item
+    for it in items:
+        region.append(r)
+        r += isinstance(it, Align)
+    old, _, _ = layout(items, long)
     while True:
-        pos, _, labels = layout(items, long)
-        grown = False
-        for k, t, size in near:
-            if not long[k] and not -(short + 1) <= labels[t] - (pos[k] + size) <= short:
-                long[k] = True
+        new: list[int] = []
+        stretch, grown = 0, False
+        for k, it in enumerate(items):
+            new.append(old[k] + stretch)
+            growth = 0
+            if isinstance(it, Align):
+                growth = -new[k] % it.n - -old[k] % it.n
+            elif k in near and not long[k]:
+                assert isinstance(it, Line) and it.insn is not None
+                j = label_at[near[k]]
+                address = new[k] + 1                        # after the opcode
+                if j <= k:
+                    target = new[j]
+                else:
+                    target = old[j]
+                    if stretch < 0 or (stretch > 0 and region[j] == region[k]):
+                        target += stretch
+                    elif stretch > 0 and target < address:
+                        continue                            # unknown yet: keep the size for this pass
+                if not -short <= target - address <= short + 1:
+                    long[k] = True
+                    growth = it.insn.size(True) - it.insn.size(False)
+            if growth:
+                stretch += growth
                 grown = True
         if not grown:
             return long
+        old = new

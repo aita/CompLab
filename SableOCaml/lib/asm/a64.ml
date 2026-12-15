@@ -8,8 +8,8 @@ let nop = 0xD503201F
 
 let word_bytes w = String.init 4 (fun k -> Char.chr ((w lsr (8 * k)) land 0xFF))
 
-(* padding in code: nop, or zeros if not whole words *)
-let fill n = if n mod 4 = 0 then String.concat "" (List.init (n / 4) (fun _ -> word_bytes nop)) else String.make n '\000'
+(* padding in code: zeros up to a whole word, then nops, as GNU as pads *)
+let fill n = String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> word_bytes nop))
 
 let cond = [ "eq", 0; "ne", 1; "cs", 2; "hs", 2; "cc", 3; "lo", 3; "mi", 4; "pl", 5; "vs", 6; "vc", 7;
              "hi", 8; "ls", 9; "ge", 10; "lt", 11; "gt", 12; "le", 13; "al", 14; "nv", 15 ]
@@ -38,7 +38,7 @@ type reg = { num : int; w : bool }
 type operand =
   | Reg of reg
   | Imm of imm
-  | Mem of int * [ `Imm of imm | `Reg of reg * int ] * bool  (* base, offset (index, lsl #n), pre-index *)
+  | Mem of int * [ `Imm of imm | `Reg of reg * int option ] * bool  (* base, offset (index, lsl #n), pre-index *)
   | Shift of int                                        (* lsl #n *)
   | Lo12 of string
   | Sym of string
@@ -67,7 +67,11 @@ let rec operand s =
       | Some r -> Reg { num = r; w = true }
       | None ->
           let num = if s <> "" && s.[0] = '#' then String.sub s 1 (String.length s - 1) else s in
-          if is_number num then Imm (parse_imm num)
+          if is_number num then begin
+            let i = parse_imm num in
+            if not (in64 i) then fail "immediate %s does not fit in 64 bits" (show i);   (* not truncated *)
+            Imm i
+          end
           else if s <> "" && s.[0] = '[' then memory s
           else if String.length s > 3 && String.sub s 0 3 = "lsl" && is_space s.[3] then
             let r = strip (String.sub s 3 (String.length s - 3)) in
@@ -100,17 +104,29 @@ and memory s =
   | None -> if pre then bad () else Mem (base, `Imm (parse_imm "0"), false)
   | Some "" -> bad ()
   | Some o ->
-      let o, sh = match String.index_opt o ',' with
-        | None -> (o, None)
+      let word w = w <> "" && String.for_all (fun c -> is_word c && c <> '.' && c <> '$') w in
+      (* an index register, shifted: (\w+) , lsl #n, with no leading zero in n *)
+      let shifted = match String.index_opt o ',' with
+        | None -> None
         | Some p ->
-            (strip (String.sub o 0 p),
-             match operand (strip (String.sub o (p + 1) (String.length o - p - 1))) with
-             | Shift n -> Some n
-             | _ -> bad ()) in
-      match operand o, sh with
-      | Imm i, None -> Mem (base, `Imm i, pre)
-      | Reg r, _ when (not r.w) && r.num <> sp && not pre -> Mem (base, `Reg (r, Option.value sh ~default:0), false)
-      | _ -> bad ()
+            let l = strip (String.sub o 0 p) and r = strip (String.sub o (p + 1) (String.length o - p - 1)) in
+            if word l && String.length r > 3 && String.sub r 0 3 = "lsl" && is_space r.[3] then
+              let d = strip (String.sub r 3 (String.length r - 3)) in
+              let d = if d <> "" && d.[0] = '#' then String.sub d 1 (String.length d - 1) else d in
+              if d <> "" && String.for_all is_digit d && not (String.length d > 1 && d.[0] = '0') then Some (l, d)
+              else None
+            else None in
+      let index r = (not r.w) && r.num <> sp && not pre in
+      match shifted with
+      | Some (l, d) ->
+          (match operand l, int_of_string_opt d with
+           | Reg r, Some k when index r && k <= 63 -> Mem (base, `Reg (r, Some k), false)
+           | _ -> bad ())
+      | None ->
+          match operand o with
+          | Imm i -> Mem (base, `Imm i, pre)
+          | Reg r when index r -> Mem (base, `Reg (r, None), false)
+          | _ -> bad ()
 
 (* ----------------------------------------------------------- encoding *)
 
@@ -200,6 +216,7 @@ let add_sub name d n o rest =
   let s_form = name.[String.length name - 1] = 's' in
   match o with
   | Lo12 sym ->
+      if name <> "add" || rest <> [] then fail ":lo12: is only for add, without a shift";
       let w = addsub_imm lor List.assoc name addsub lor (rd ~sp_ok:true n lsl 5) lor rd ~sp_ok:(not s_form) d in
       { data = word_bytes w; fixups = [ { foff = 0; fkind = Assembler.Add_lo12; fsym = sym; faddend = 0 } ] }
   | Imm i ->
@@ -284,20 +301,25 @@ let load_store name t ops =
   if t.w <> (size < 3) || t.num = sp then fail "%s takes %s register" name (if size < 3 then "a w" else "an x");
   match ops with
   | Mem (base, off, pre) :: post ->
+      let unscaled = String.length name >= 4 && (String.sub name 0 4 = "ldur" || String.sub name 0 4 = "stur") in
+      if unscaled && (post <> [] || pre || (match off with `Reg _ -> true | `Imm _ -> false)) then
+        fail "%s takes [base, #imm] only" name;
       let common = (size lsl 30) lor (opc lsl 22) lor (rd ~sp_ok:true (xr base) lsl 5) lor rd t in
       (match post, off with
        | [ Imm p ], `Imm o when is_zero o && not pre ->
            ldst_imm9 lor common lor (field (small "offset" 9 p) 9 true "offset" lsl 12) lor (1 lsl 10)
        | _ :: _, _ -> fail "bad post-index"
        | [], `Reg (m, sh) ->                                  (* S (bit 12): index << size *)
-           if sh <> 0 && sh <> size then fail "%s scales its index by lsl #%d, not #%d" name size sh;
-           ldst_reg lor common lor (rd m lsl 16) lor (if sh = size && size > 0 then 1 lsl 12 else 0)
+           (match sh with
+            | Some sh when sh <> 0 && sh <> size -> fail "%s scales its index by lsl #%d, not #%d" name size sh
+            | _ -> ());
+           (* an index written with lsl #0 on a byte access still sets S, as in GNU as *)
+           ldst_reg lor common lor (rd m lsl 16) lor (if sh = Some size then 1 lsl 12 else 0)
        | [], `Imm o ->
            let o = small "offset" 9 o in
            if pre then ldst_imm9 lor common lor (field o 9 true "offset" lsl 12) lor (3 lsl 10)
            else
              let scale = 1 lsl size in
-             let unscaled = String.length name >= 4 && (String.sub name 0 4 = "ldur" || String.sub name 0 4 = "stur") in
              if (not unscaled) && o >= 0 && o mod scale = 0 && o / scale < 4096 then ldst_uimm lor common lor ((o / scale) lsl 10)
              else ldst_imm9 lor common lor (field o 9 true "offset" lsl 12))
   | _ -> fail "memory operand expected"
@@ -330,7 +352,7 @@ let encode op ops =
     (match regs ops 1 with [ s ] -> add_sub (if op = "cmp" then "subs" else "adds") (xr zr) s (nth 1) (drop 2) | _ -> assert false)
   else if (List.mem_assoc op logic || List.mem_assoc op negated) && n >= 3 then
     (match regs ops 2 with [ d; s ] -> code (logical op d s (nth 2) (drop 3)) | _ -> assert false)
-  else if op = "tst" then
+  else if op = "tst" && n >= 2 then
     (match regs ops 1 with [ s ] -> code (logical "ands" (xr zr) s (nth 1) (drop 2)) | _ -> assert false)
   else if (op = "neg" || op = "negs" || op = "mvn") && n = 2 then
     (match regs ops 2 with
@@ -368,6 +390,7 @@ let encode op ops =
     (match regs ops 1, nth 1 with
      | [ d ], Cond c ->
          x_only [ d ];
+         if c >= 14 then fail "%s takes a condition other than al and nv" op;     (* no inverse *)
          code (List.assoc (if op = "cset" then "csinc" else "csinv") csel lor (zr lsl 16) lor ((c lxor 1) lsl 12)
                lor (zr lsl 5) lor rd d)
      | _ -> assert false)
@@ -385,7 +408,7 @@ let encode op ops =
     branch_to (bcond lor List.assoc (String.sub op 2 (String.length op - 2)) cond) Assembler.Condbr19 (nth 0)
   else if List.mem_assoc op cbz && n = 2 then
     (match regs ops 1 with [ t ] -> x_only [ t ]; branch_to (List.assoc op cbz lor rd t) Assembler.Condbr19 (nth 1) | _ -> assert false)
-  else if List.mem_assoc op br && n <= 1 then
+  else if List.mem_assoc op br && (n = 1 || (op = "ret" && n = 0)) then
     let r = if n = 1 then List.hd (regs ops 1) else xr 30 in
     code (List.assoc op br lor (rd r lsl 5))
   else if op = "svc" && n = 1 && (match nth 0 with Imm _ -> true | _ -> false) then

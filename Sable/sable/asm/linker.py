@@ -58,12 +58,18 @@ class Machine:
     page: int                           # 0x400000 for the others; AArch64 kernels may have 64 KiB pages
     code_align: int                     # .text's least alignment
     fill: Callable[[int], bytes]        # n bytes of code padding, as GNU ld pads between objects
+    insn_align: int                     # each object's .text's least alignment: where an instruction can start
+
+
+def word_fill(nop: bytes) -> Callable[[int], bytes]:
+    """Padding for fixed-width code: zeros up to the next word, then no-ops (as GNU as pads)."""
+    return lambda n: bytes(n % 4) + nop * (n // 4)
 
 
 MACHINES = {
-    "riscv64": Machine("riscv64", EM_RISCV, BASE, PAGE, 4, lambda n: b"\x13\x00\x00\x00" * (n // 4)),  # nop
-    "aarch64": Machine("aarch64", EM_AARCH64, 0x400000, 0x10000, 4, a64.fill),
-    "x86_64": Machine("x86_64", EM_X86_64, 0x400000, 0x1000, 16, x64.link_fill),
+    "riscv64": Machine("riscv64", EM_RISCV, BASE, PAGE, 4, word_fill(b"\x13\x00\x00\x00"), 4),  # addi x0, x0, 0
+    "aarch64": Machine("aarch64", EM_AARCH64, 0x400000, 0x10000, 4, a64.fill, 4),
+    "x86_64": Machine("x86_64", EM_X86_64, 0x400000, 0x1000, 16, x64.link_fill, 1),
 }
 
 
@@ -129,7 +135,7 @@ def place(objs: list[Object], start: int, order: list[str], synth: dict[str, tup
         if sec not in synth:
             size = 0
             for i, o in enumerate(objs):
-                a = o.align[sec]
+                a = max(o.align[sec], mach.insn_align) if sec == ".text" else o.align[sec]
                 pad = -size % a
                 size += pad
                 if sec != ".bss":
@@ -156,7 +162,7 @@ def symbols(objs: list[Object], part: list[dict[str, int]]) -> tuple[dict[str, i
                 table[name] = a
             elif not name.startswith(".L"):
                 table[name if name not in table else f"{name}.{i}"] = a
-        for g in o.globals:
+        for g in sorted(o.globals):                 # sorted: the same error whatever the hash seed
             if g not in o.symbols:
                 raise LinkError(f".globl {g} is not defined")
     return exported, table

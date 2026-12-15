@@ -1,7 +1,8 @@
 (* The assembler for AArch64 and x86-64: assembly text to a relocatable object.
    A port of Sable/sable/asm/twopass.py, which explains the passes: read the
    lines into items (labels, data, alignments, instructions; macros expanded),
-   lay them out, growing the x86-64 jumps that do not reach until none grows,
+   lay them out, growing the x86-64 jumps that do not reach until none grows
+   (gas's passes, so that the jumps are the size GNU as makes them),
    then encode, every reference to a symbol a relocation. *)
 
 open Assembler
@@ -12,7 +13,7 @@ type isa = {
   line_comment : string;                  (* starts a comment at the start of a line only *)
   split : string -> string list;          (* operands *)
   parse : string -> string list -> Insn.t;
-  fill : int -> string;                   (* n bytes of padding in code *)
+  fill : int -> bool -> string;           (* n bytes of padding in code, after data or not *)
   widths : (string * int) list;           (* data directives -> bytes *)
   align_is_p2 : bool;                     (* .align n means 2**n (else n bytes) *)
   ignored : string list;                  (* directives that change nothing here *)
@@ -32,13 +33,13 @@ let split_plain s =
 
 let isa = function
   | "aarch64" ->
-      { machine = "aarch64"; comment = "//"; line_comment = "#"; split = A64.split; parse = A64.parse; fill = A64.fill;
+      { machine = "aarch64"; comment = "//"; line_comment = "#"; split = A64.split; parse = A64.parse; fill = (fun n _ -> A64.fill n);
         widths = [ ".byte", 1; ".hword", 2; ".short", 2; ".half", 2; ".2byte", 2; ".word", 4; ".long", 4;
                    ".4byte", 4; ".dword", 8; ".xword", 8; ".quad", 8; ".8byte", 8 ];
         align_is_p2 = true; ignored = []; short = 127 }
   | "x86_64" ->
       { machine = "x86_64"; comment = "#"; line_comment = ""; split = split_plain; parse = X64.parse;
-        fill = (fun n -> X64.fill n);
+        fill = X64.pad;
         widths = [ ".byte", 1; ".word", 2; ".short", 2; ".value", 2; ".2byte", 2; ".long", 4; ".int", 4;
                    ".4byte", 4; ".quad", 8; ".8byte", 8 ];
         align_is_p2 = false; ignored = [ ".intel_syntax" ]; short = 127 }
@@ -123,28 +124,61 @@ let layout items long =
     items;
   (pos, !at, labels)
 
+(* Which jumps are long: those to another section or another file from the
+   start, then those found out of reach, pass after pass, as gas finds them.
+   Each pass walks the items in order with the stretch (how much the items
+   before have grown in this pass; an alignment can also shrink). A jump
+   measures from the end of its one-byte opcode to its label and is short while
+   that is in -short..short + 1. A label before the jump has its new offset; a
+   label after it its old one, plus the stretch if the stretch is negative or no
+   alignment lies between; and if that leaves a forward label behind the jump,
+   the jump keeps its size for this pass. *)
 let relax items where sec short =
-  let long = Array.make (Array.length items) true in
-  let near = ref [] in
+  let n = Array.length items in
+  let long = Array.make n true in
+  let near = Array.make n None in
   Array.iteri (fun k it ->
       match it with
-      | Line { insn = Some ({ target = Some t; _ } as i); _ } when Hashtbl.find_opt where t = Some sec ->
+      | Line { insn = Some { target = Some t; _ }; _ } when Hashtbl.find_opt where t = Some sec ->
           long.(k) <- false;
-          near := (k, t, i.size false) :: !near
+          near.(k) <- Some t
       | _ -> ())
     items;
-  let near = List.rev !near in
-  let rec loop () =
-    let pos, _, labels = layout items long in
-    let grown = ref false in
-    List.iter (fun (k, t, size) ->
-        let d = Hashtbl.find labels t - (pos.(k) + size) in
-        if (not long.(k)) && (d < - (short + 1) || d > short) then (long.(k) <- true; grown := true))
-      near;
-    if !grown then loop ()
-  in
-  loop ();
-  long
+  if Array.for_all (( = ) None) near then long
+  else begin
+    let label_at = Hashtbl.create 64 in
+    Array.iteri (fun k it -> match it with Lbl name -> Hashtbl.replace label_at name k | _ -> ()) items;
+    let region = Array.make n 0 and r = ref 0 in           (* alignments before each item *)
+    Array.iteri (fun k it -> region.(k) <- !r; match it with Align _ -> incr r | _ -> ()) items;
+    let modp a m = ((a mod m) + m) mod m in
+    let rec pass old =
+      let next = Array.make n 0 in
+      let stretch = ref 0 and grown = ref false in
+      Array.iteri (fun k it ->
+          next.(k) <- old.(k) + !stretch;
+          let growth = match it, near.(k) with
+            | Align a, _ -> modp (- next.(k)) a - modp (- old.(k)) a
+            | Line { insn = Some i; _ }, Some t when not long.(k) ->
+                let j = Hashtbl.find label_at t in
+                let address = next.(k) + 1 in                (* after the opcode *)
+                let target =
+                  if j <= k then Some next.(j)
+                  else if !stretch < 0 || (!stretch > 0 && region.(j) = region.(k)) then Some (old.(j) + !stretch)
+                  else if !stretch > 0 && old.(j) < address then None    (* unknown yet: keep the size *)
+                  else Some old.(j) in
+                (match target with
+                 | Some t when t - address < - short || t - address > short + 1 ->
+                     long.(k) <- true; i.size true - i.size false
+                 | _ -> 0)
+            | _ -> 0 in
+          if growth <> 0 then (stretch := !stretch + growth; grown := true))
+        items;
+      if !grown then pass next
+    in
+    let old, _, _ = layout items long in
+    pass old;
+    long
+  end
 
 let assemble src machine =
   let m = isa machine in
@@ -196,7 +230,7 @@ let assemble src machine =
           let op, rest = match String.index_opt s ' ' with
             | Some p -> (String.sub s 0 p, String.sub s (p + 1) (String.length s - p - 1))
             | None -> (s, "") in
-          let rest = strip rest in
+          let op = strip op and rest = strip rest in
           let args = if op <> "" && op.[0] = '.' then split_plain rest else m.split rest in
           let arg k = match List.nth_opt args k with Some a -> a | None -> raise (Bad_line "list index out of range") in
           try
@@ -257,7 +291,7 @@ let assemble src machine =
                     drefs := (Buffer.length buf, a) :: !drefs;
                     Buffer.add_string buf (String.make 8 '\000')
                   end else err no ("a symbol needs 8 bytes: " ^ a)) args;
-              add !sec (Data (Buffer.contents buf, List.rev !drefs))
+              if args <> [] then add !sec (Data (Buffer.contents buf, List.rev !drefs))   (* .byte alone is nothing *)
             end
             else if op = ".ascii" || op = ".asciz" || op = ".string" then begin
               if !sec = bss then err no "data in .bss";
@@ -303,7 +337,8 @@ let assemble src machine =
     let its = Array.of_list (List.rev !(items.(s))) in
     let long = relax its where s m.short in
     let pos, size, _ = layout its long in
-    let out = Buffer.create size in
+    let out = Buffer.create (if s = bss then 0 else size) in
+    let after_data = ref false in       (* the last item that took room was data, not an instruction *)
     Array.iteri (fun k it ->
         match it with
         | Lbl name ->
@@ -312,15 +347,19 @@ let assemble src machine =
             Hashtbl.replace symtab name sy
         | Data (d, drefs) ->
             if s <> bss then Buffer.add_string out d;
+            after_data := true;                   (* even .ascii "", as GNU as *)
             List.iter (fun (off, sym) ->
                 relocs := { rsec = s; roff = pos.(k) + off; kind = Abs64; sym; addend = 0; rd = 0 } :: !relocs) drefs
-        | Space n -> if s <> bss then Buffer.add_string out (String.make n '\000')
+        | Space n ->
+            if s <> bss then Buffer.add_string out (String.make n '\000');
+            after_data := true                    (* even .zero 0 *)
         | Align a ->
             let pad = (((- pos.(k)) mod a) + a) mod a in
-            if s <> bss then Buffer.add_string out (if s = text then m.fill pad else String.make pad '\000')
+            if s <> bss then Buffer.add_string out (if s = text then m.fill pad !after_data else String.make pad '\000')
         | Line { insn = Some i; _ } ->
             let c = i.encode long.(k) in
             Buffer.add_string out c.data;
+            after_data := false;
             List.iter (fun (f : Insn.fixup) ->
                 relocs := { rsec = s; roff = pos.(k) + f.foff; kind = f.fkind; sym = f.fsym; addend = f.faddend; rd = 0 }
                           :: !relocs) c.fixups

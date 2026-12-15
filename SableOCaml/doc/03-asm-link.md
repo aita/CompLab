@@ -118,9 +118,11 @@ let hi, s = strip_zeros (shift_right (sub v (of_int lo)) 12) 0 in
 ### 4.1 AArch64 と x86-64
 
 Python の `twopass.py`、`a64.py`、`x64.py`（Sable [13章 §8](../../Sable/doc/13-asm.md)）を写したのが
-`twopass.ml`、`a64.ml`、`x64.ml` です。命令の形の表は同じ順に並べてあり（最初に合った形が GNU as の
-選ぶ形）、x86-64 のジャンプの緩和も同じく「全て短い形から始め、届かないものを長くして配置し直す」
-を止まるまで繰り返します。`Twopass.assemble` は節ごとに項目（ラベル、データ、`.zero`、境界揃え、命令）を
+`twopass.ml`、`a64.ml`、`x64.ml` です。命令の形の表は同じ順に並べてあり（最初に合った形を使う）、
+x86-64 のジャンプの緩和も同じく GNU as（gas の `relax_segment`）の手順です。全て短い形から始め、
+項目を前から順に、それまでの伸び（stretch）を足しながら見て、届かないジャンプを長くするパスを、
+何も伸びなくなるまで繰り返します。境界揃えの詰め物も同じ規則（データの直後は `90` から、88 バイト
+以上は飛び越すジャンプから）で、`.bss` は大きさを数えるだけで、その大きさの領域は取りません。`Twopass.assemble` は節ごとに項目（ラベル、データ、`.zero`、境界揃え、命令）を
 並べ、記号表には Python と同じく節の順（`.text`、`.rodata`、`.data`、`.bss`）、その中は項目の順に
 記号を入れます。誤りの文も Python のものです。
 
@@ -129,8 +131,8 @@ Python の `twopass.py`、`a64.py`、`x64.py`（Sable [13章 §8](../../Sable/do
 （と、64 ビットに収まらないかどうか）で持ち、`between`、`in64` で「何ビットに収まるか」を
 Python の比較と同じに判定します。ビットマスクの判定は `Int64` で行います。
 
-リンカは `Linker.machine`（`em`、番地、ページ、`.text` の最小の境界、`.text` の詰め物）の表で機械の
-違いを吸収します。オブジェクトは `machine` を持ち（RISC-V のアセンブラは `"riscv64"`）、違う機械を
+リンカは `Linker.machine`（`em`、番地、ページ、`.text` の最小の境界、`.text` の詰め物、各オブジェクトの
+`.text` の最小の境界 `insn_align`）の表で機械の違いを吸収します。オブジェクトは `machine` を持ち（RISC-V のアセンブラは `"riscv64"`）、違う機械を
 混ぜると `objects for different machines`、RISC-V 以外を動的リンクしようとすると
 `dynamic linking is RISC-V only (ld-sable.so is RISC-V code)` です。再配置の種類 `Assembler.kind` に
 `Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12` を加え、`patch` が `X64.patch`、`A64.patch` に
@@ -256,7 +258,7 @@ Python も OCaml も `sable: unit Sablert would be libsablert.so, the run-time l
 |---|---|
 | `test/asm/test_asm.ml` | QCheck の性質（下） |
 | `test/asm/test_dynrun.ml` | ランダムな共有ライブラリ群を qemu で動かす。ローダの誤り |
-| `test/asm/test_asm_targets.ml` | AArch64 と x86-64：ランタイムと乱数の命令列を GNU as/ld と比べる、ジャンプの緩和の境目、リンカが断るもの |
+| `test/asm/test_asm_targets.ml` | AArch64 と x86-64：ランタイムと乱数の命令列（ラベル・`.zero`・`.p2align` を挟む）を GNU as/ld と比べる、ジャンプの緩和の境目、レビューで見つかった入力（境界揃えを挟む緩和、詰め物、奇数の大きさのオブジェクト、1 TiB の `.bss`、拒むべき AArch64 の命令）、リンカが断るもの |
 | `test/e2e/test_e2e.ml` | 全ての例題を `sablec` で全ての構成でコンパイルし、qemu で動かす |
 | `test/e2e/test_interop.ml` | Python の作った `.so` と OCaml の作った実行形式を混ぜて動かす |
 | `test/identity/compare.sh` | Python とのバイト単位の比較（開発用。dune のテストではない） |

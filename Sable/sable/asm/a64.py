@@ -46,8 +46,8 @@ COND = {"eq": 0, "ne": 1, "cs": 2, "hs": 2, "cc": 3, "lo": 3, "mi": 4, "pl": 5, 
 
 
 def fill(n: int) -> bytes:
-    """Padding in code: ``nop``, as GNU as pads (zeros if not a whole number of words)."""
-    return NOP.to_bytes(4, "little") * (n // 4) if n % 4 == 0 else bytes(n)
+    """Padding in code, as GNU as pads: zeros up to the next word, then ``nop``s."""
+    return bytes(n % 4) + NOP.to_bytes(4, "little") * (n // 4)
 
 
 # ------------------------------------------------------------------ operands
@@ -74,7 +74,7 @@ class Mem:
     base: int           # 0..30 or SP
     offset: int | Reg   # an immediate or an index register
     pre: bool           # [base, #imm]!: write the address back first
-    shift: int = 0      # [base, index, lsl #n]: the index shifted left by n
+    shift: int | None = None    # [base, index, lsl #n]: the index shifted left by n
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,10 +126,13 @@ def operand(s: str) -> Operand:
     if s in WREG:
         return Reg(WREG[s], True)
     if m := NUMBER.fullmatch(s):
-        return Imm(int(m.group(1), 0))
+        v = int(m.group(1), 0)
+        if not -(1 << 63) <= v < 1 << 64:                  # wider than any register: not truncated
+            raise EncodeError(f"immediate {v} does not fit in 64 bits")
+        return Imm(v)
     if s.startswith("["):
         return memory(s)
-    if m := re.fullmatch(r"(lsl)\s+#?(\d+)", s):
+    if m := re.fullmatch(r"(lsl)\s+#?(0|[1-9]\d*)", s):
         return Shift(m.group(1), int(m.group(2)))
     if s.startswith(":lo12:") and SYMBOL.fullmatch(s[6:]):
         return Lo12(s[6:])
@@ -149,9 +152,9 @@ def memory(s: str) -> Mem:
         if pre:
             raise ValueError(f"bad memory operand: {s}")
         return Mem(base, 0, False)
-    if m2 := re.fullmatch(r"(\w+)\s*,\s*lsl\s+#?(\d+)", off):
+    if m2 := re.fullmatch(r"(\w+)\s*,\s*lsl\s+#?(0|[1-9]\d*)", off):
         o = operand(m2.group(1))
-        if isinstance(o, Reg) and not o.w and o.num != SP and not pre:
+        if isinstance(o, Reg) and not o.w and o.num != SP and not pre and int(m2.group(2)) <= 63:
             return Mem(base, o, False, int(m2.group(2)))
         raise ValueError(f"bad memory operand: {s}")
     o = operand(off)
@@ -268,6 +271,8 @@ def add_sub(name: str, d: Reg, n: Reg, o: Operand, rest: list[Operand]) -> Code:
     x_only(d, n)
     s_form = name.endswith("s")
     if isinstance(o, Lo12):
+        if name != "add" or rest:
+            raise EncodeError(":lo12: is only for add, without a shift")
         word = ADDSUB_IMM | ADDSUB[name] | rd(n, True) << 5 | rd(d, not s_form)
         return Code(word.to_bytes(4, "little"), [Fixup(0, ADD_LO12, o.sym, 0)])
     if isinstance(o, Imm):
@@ -351,6 +356,8 @@ def load_store(name: str, t: Reg, ops: list[Operand]) -> int:
     m = ops[0]
     if not isinstance(m, Mem):
         raise EncodeError("memory operand expected")
+    if name.startswith(("ldur", "stur")) and (len(ops) == 2 or m.pre or isinstance(m.offset, Reg)):
+        raise EncodeError(f"{name} takes [base, #imm] only")
     common = size << 30 | opc << 22 | rd(Reg(m.base), True) << 5 | rd(t)
     if len(ops) == 2:                                           # [base], #imm: post-index
         post = ops[1]
@@ -358,9 +365,10 @@ def load_store(name: str, t: Reg, ops: list[Operand]) -> int:
             raise EncodeError("bad post-index")
         return LDST_IMM9 | common | field(post.value, 9, True, "offset") << 12 | IMM9_MODE["post"] << 10
     if isinstance(m.offset, Reg):                               # S (bit 12): index << size
-        if m.shift not in (0, size):
+        if m.shift not in (None, 0, size):
             raise EncodeError(f"{name} scales its index by lsl #{size}, not #{m.shift}")
-        return LDST_REG | common | rd(m.offset) << 16 | (m.shift == size and size > 0) << 12
+        # an index written with lsl #0 on a byte access still sets S, as in GNU as
+        return LDST_REG | common | rd(m.offset) << 16 | (m.shift == size) << 12
     off = m.offset
     if m.pre:
         return LDST_IMM9 | common | field(off, 9, True, "offset") << 12 | IMM9_MODE["pre"] << 10
@@ -409,7 +417,7 @@ def encode(op: str, ops: list[Operand]) -> Code:
     if (op in LOGIC or op in NEGATED) and n >= 3:
         d, s = regs(ops, 2)
         return word(logical(op, d, s, ops[2], ops[3:]))
-    if op == "tst":
+    if op == "tst" and n >= 2:
         (s,) = regs(ops, 1)
         return word(logical("ands", Reg(ZR), s, ops[1], ops[2:]))
     if op in ("neg", "negs", "mvn") and n == 2:             # sub d, xzr, m ; orn d, xzr, m
@@ -449,6 +457,8 @@ def encode(op: str, ops: list[Operand]) -> Code:
     if op in ("cset", "csetm") and n == 2 and isinstance(ops[1], Cond):      # csinc/csinv d, xzr, xzr, !cond
         (d,) = regs(ops, 1)
         x_only(d)
+        if ops[1].code >= 14:                       # al and nv have no inverse
+            raise EncodeError(f"{op} takes a condition other than al and nv")
         return word(CSEL["csinc" if op == "cset" else "csinv"] | ZR << 16 | (ops[1].code ^ 1) << 12
                     | ZR << 5 | rd(d))
     if op in LDST and n in (2, 3):
@@ -469,7 +479,7 @@ def encode(op: str, ops: list[Operand]) -> Code:
         (t,) = regs(ops, 1)
         x_only(t)
         return branch_to(CBZ[op] | rd(t), CONDBR19, ops[1])
-    if op in BR and n <= 1:
+    if op in BR and (n == 1 or op == "ret" and n == 0):
         (r,) = regs(ops, 1) if n else [Reg(30)]
         return word(BR[op] | rd(r) << 5)
     if op == "svc" and n == 1 and isinstance(ops[0], Imm):

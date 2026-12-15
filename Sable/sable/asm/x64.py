@@ -21,8 +21,11 @@ An x86-64 instruction is a string of bytes, from 1 to 15 long::
   0x83 and 0x6B forms), 32 bits otherwise, 64 bits only in ``movabs``.
 
 The encodings are a table (``FORMS``): for each mnemonic, its operand forms in
-the order GNU as prefers them, so that the first that matches the operands is
-the shortest, and the bytes are the ones GNU as writes.
+the order GNU as prefers them; the first that matches the operands is used.
+For every form in the table the bytes are the ones GNU as 2.42 writes (the
+property tests check this). Inputs outside the table's forms are not all
+refused as GNU as refuses them: a memory operand with no size is taken as a
+qword, for one (doc/13-asm.md, section 8).
 
 Jumps to a label in the same section are *relaxed* by the assembler
 (twopass.py): two bytes (rel8) when the label is near, five or six (rel32)
@@ -69,6 +72,18 @@ def fill(n: int, longest: int = 11) -> bytes:
         out += NOPS[longest]
         n -= longest
     return out + NOPS[n]
+
+
+def pad(n: int, after_data: bool) -> bytes:
+    """What GNU as writes for an alignment in code, ``n`` bytes: a one-byte nop
+    first when data came before it, and a jump over the rest from 88 bytes on."""
+    if after_data and n:
+        return b"\x90" + pad(n - 1, False)
+    if n < 88:
+        return fill(n)
+    if n - 2 <= 127:
+        return bytes([0xEB, n - 2]) + fill(n - 2)
+    return b"\xe9" + (n - 5).to_bytes(4, "little") + fill(n - 5)
 
 
 def link_fill(n: int) -> bytes:
@@ -293,7 +308,7 @@ FORMS["mov"] = [
     F("rm32,r32", "MR", "89"), F("r32,rm32", "RM", "8b"),
     F("rm8,r8", "MR", "88"), F("r8,rm8", "RM", "8a"),
     F("r32,u32", "O", "b8", imm=4), F("rm64,i32", "M", "c7", True, 0, 4), F("r64,i64", "O", "b8", True, imm=8),
-    F("rm32,u32", "M", "c7", False, 0, 4), F("rm8,u8", "M", "c6", False, 0, 1),
+    F("rm32,u32", "M", "c7", False, 0, 4), F("r8,u8", "O", "b0", imm=1), F("rm8,u8", "M", "c6", False, 0, 1),
 ]
 FORMS["movabs"] = [F("r64,i64", "O", "b8", True, imm=8)]
 FORMS["movzx"] = [F("r32,rm8", "RM", "0fb6"), F("r64,rm8", "RM", "0fb6", True)]

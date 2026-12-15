@@ -2,7 +2,8 @@
    (Intel syntax). A port of Sable/sable/asm/x64.py, which explains the
    format: [REX] opcode [ModRM [SIB] [disp]] [imm]. The encodings are a table
    (forms): for each mnemonic, its operand forms in the order GNU as prefers
-   them, so that the first that matches is the one GNU as writes. *)
+   them; the first that matches is used (for the forms of the table, the
+   bytes GNU as writes). *)
 
 open Insn
 
@@ -36,6 +37,17 @@ let fill ?(longest = 11) n =
   Buffer.contents b
 
 let link_fill n = fill ~longest:10 n
+
+(* what GNU as writes for an alignment in code, n bytes: a one-byte nop first
+   when data came before it, and a jump over the rest from 88 bytes on *)
+let rec pad n after_data =
+  if after_data && n > 0 then "\x90" ^ pad (n - 1) false
+  else if n < 88 then fill n
+  else if n - 2 <= 127 then String.make 1 '\xeb' ^ String.make 1 (Char.chr (n - 2)) ^ fill (n - 2)
+  else
+    let le = Bytes.create 4 in
+    Bytes.set_int32_le le 0 (Int32.of_int (n - 5));
+    "\xe9" ^ Bytes.to_string le ^ fill (n - 5)
 
 (* ----------------------------------------------------------- operands *)
 
@@ -224,7 +236,7 @@ let () =
     f "rm32,r32" MR "89"; f "r32,rm32" RM "8b";
     f "rm8,r8" MR "88"; f "r8,rm8" RM "8a";
     f "r32,u32" O "b8" ~imm:4; f "rm64,i32" M "c7" ~w:true ~imm:4; f "r64,i64" O "b8" ~w:true ~imm:8;
-    f "rm32,u32" M "c7" ~imm:4; f "rm8,u8" M "c6" ~imm:1 ];
+    f "rm32,u32" M "c7" ~imm:4; f "r8,u8" O "b0" ~imm:1; f "rm8,u8" M "c6" ~imm:1 ];
   add "movabs" [ f "r64,i64" O "b8" ~w:true ~imm:8 ];
   add "movzx" [ f "r32,rm8" RM "0fb6"; f "r64,rm8" RM "0fb6" ~w:true ];
   add "lea" [ f "r64,m" RM "8d" ~w:true ];
