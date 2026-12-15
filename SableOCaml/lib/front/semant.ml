@@ -17,6 +17,7 @@
 open Source
 open Ast
 open Types
+module Ordered_table = Sable_ir.Ordered_table
 
 (* ---------------------------------------------------------------- values *)
 
@@ -80,16 +81,8 @@ type symbol =
 and unit_sym = { uname : string; unames : names; uinit : string }
 
 (* A scope's names: a Python dict, whose iteration follows first insertion. *)
-and names = { tbl : (string, symbol) Hashtbl.t; mutable order : string list (* reversed *) }
+and names = (string, symbol) Ordered_table.t
 
-let new_names () = { tbl = Hashtbl.create 16; order = [] }
-let names_find n k = Hashtbl.find_opt n.tbl k
-let names_mem n k = Hashtbl.mem n.tbl k
-let names_set n k v =
-  if not (Hashtbl.mem n.tbl k) then n.order <- k :: n.order;
-  Hashtbl.replace n.tbl k v
-let names_values n = List.map (fun k -> Hashtbl.find n.tbl k) (List.rev n.order)
-let names_copy n = { tbl = Hashtbl.copy n.tbl; order = n.order }
 
 let is_ref v =
   v.vkind = Param && (v.vmode = Var || (v.vmode = Const && not (is_scalar v.vty)))
@@ -137,10 +130,10 @@ let share i = { i with routines = []; main = None; globals = []; unit = ""; init
 
 type scope = { sparent : scope option; sroutine : routine_sym option; names : names }
 
-let new_scope parent routine = { sparent = parent; sroutine = routine; names = new_names () }
+let new_scope parent routine = { sparent = parent; sroutine = routine; names = Ordered_table.create () }
 
 let rec lookup s name =
-  match names_find s.names name with
+  match Ordered_table.find_opt s.names name with
   | Some x -> Some x
   | None -> (match s.sparent with Some p -> lookup p name | None -> None)
 
@@ -213,13 +206,13 @@ let err_ c pos msg = ignore (err c pos msg)
 let top_scope () =
   let top = new_scope None None in
   List.iter
-    (fun (n, t) -> names_set top.names n (SType (n, t)))
+    (fun (n, t) -> Ordered_table.replace top.names n (SType (n, t)))
     [ ("integer", TInt); ("longint", TInt); ("byte", byte); ("char", TChar); ("boolean", TBool) ];
-  names_set top.names "false" (SConst { cname_ = "false"; cty = TBool; cvalue = CV (CInt 0L) });
-  names_set top.names "true" (SConst { cname_ = "true"; cty = TBool; cvalue = CV (CInt 1L) });
-  names_set top.names "maxint" (SConst { cname_ = "maxint"; cty = TInt; cvalue = CV (CInt int_max) });
-  names_set top.names "maxlongint" (SConst { cname_ = "maxlongint"; cty = TInt; cvalue = CV (CInt int_max) });
-  List.iter (fun b -> names_set top.names b (SBuiltin b)) builtins;
+  Ordered_table.replace top.names "false" (SConst { cname_ = "false"; cty = TBool; cvalue = CV (CInt 0L) });
+  Ordered_table.replace top.names "true" (SConst { cname_ = "true"; cty = TBool; cvalue = CV (CInt 1L) });
+  Ordered_table.replace top.names "maxint" (SConst { cname_ = "maxint"; cty = TInt; cvalue = CV (CInt int_max) });
+  Ordered_table.replace top.names "maxlongint" (SConst { cname_ = "maxlongint"; cty = TInt; cvalue = CV (CInt int_max) });
+  List.iter (fun b -> Ordered_table.replace top.names b (SBuiltin b)) builtins;
   top
 
 let new_checker ?info ?load () =
@@ -231,14 +224,14 @@ let get_const c (e : expr) = Hashtbl.find_opt c.info.consts e.eid
 let has_const c (e : expr) = Hashtbl.mem c.info.consts e.eid
 
 let declare c (n : name) sym =
-  (match names_find c.scope.names n.id with
+  (match Ordered_table.find_opt c.scope.names n.id with
    | Some prev ->
        (* A routine may follow its own heading (forward, or in a unit's interface), not a body. *)
        let both_routines =
          (match sym, prev with SRoutine _, SRoutine pr -> not pr.defined | _ -> false) in
        if not both_routines then err_ c n.npos (Printf.sprintf "'%s' is already declared in this scope" n.text)
    | None -> ());
-  names_set c.scope.names n.id sym
+  Ordered_table.replace c.scope.names n.id sym
 
 (* [info.alias.get(e, e)] *)
 let unaliased c (e : expr) = match Hashtbl.find_opt c.info.alias e.eid with Some n -> n | None -> e
@@ -265,14 +258,14 @@ let unalias c (e : expr) : expr =
 
 let lookup_name c (e : expr) (n : name) =
   match Hashtbl.find_opt c.qual e.eid with
-  | Some u -> names_find u.unames n.id
+  | Some u -> Ordered_table.find_opt u.unames n.id
   | None -> lookup c.scope n.id
 
 (* A type's name, maybe qualified (U.T). *)
 let lookup_in c unit name =
   match unit with
   | None -> lookup c.scope name
-  | Some u -> (match lookup c.scope u with Some (SUnit us) -> names_find us.unames name | _ -> None)
+  | Some u -> (match lookup c.scope u with Some (SUnit us) -> Ordered_table.find_opt us.unames name | _ -> None)
 
 let touch c (v : var_sym) =
   match c.routine, v.vowner with
@@ -993,7 +986,7 @@ let rec stmt c (s : stmt) =
                 address_taken c r;
                 List.iter
                   (fun (fname, (off, ft)) ->
-                    names_set c.scope.names fname
+                    Ordered_table.replace c.scope.names fname
                       (SWithField { with_id = s.sid; windex = k; woffset = off; wty = ft }))
                   fields;
                 rt
@@ -1251,7 +1244,7 @@ and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
 
 and routine_decl c (d : routine) (parent : routine_sym) =
   let r =
-    match names_find c.scope.names d.rname.id with
+    match Ordered_table.find_opt c.scope.names d.rname.id with
     | Some (SRoutine prev) when (not prev.defined) && prev.level = parent.level + 1 ->
         (* the body of a forward declaration *)
         (match prev.iface with
@@ -1278,7 +1271,7 @@ and routine_decl c (d : routine) (parent : routine_sym) =
         let outer_scope = c.scope and outer_routine = c.routine in
         c.scope <- new_scope (Some c.scope) (Some r);
         c.routine <- Some r;
-        List.iter (fun v -> names_set c.scope.names v.vname (SVar v)) r.params;
+        List.iter (fun v -> Ordered_table.replace c.scope.names v.vname (SVar v)) r.params;
         block c body r;
         r.body <- Some body.body;
         c.scope <- outer_scope;
@@ -1316,8 +1309,8 @@ let use_units c (ns : name list) =
           | Some load -> load n
         in
         let layer = new_scope (Some c.scope) None in
-        names_set layer.names n.id (SUnit u);
-        List.iter (fun k -> names_set layer.names k (Hashtbl.find u.unames.tbl k)) (List.rev u.unames.order);
+        Ordered_table.replace layer.names n.id (SUnit u);
+        Ordered_table.iter (Ordered_table.replace layer.names) u.unames;
         c.scope <- layer;
         c.info.inits <- c.info.inits @ [ u.uinit ]
       end)
@@ -1357,9 +1350,9 @@ let unit_interface c (u : unit_) : unit_sym =
           r.iface <- r.decl;
           c.info.exports <- c.info.exports @ [ ExRoutine r ]
       | _ -> ())
-    (names_values c.scope.names);
+    (Ordered_table.values c.scope.names);
   raise_errors c;
-  { uname = name; unames = names_copy c.scope.names; uinit = init.label }
+  { uname = name; unames = Ordered_table.copy c.scope.names; uinit = init.label }
 
 (* The second half, in the scope the interface left: the implementation's
    declarations and the initialisation part. *)
