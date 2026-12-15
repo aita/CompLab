@@ -34,9 +34,99 @@ let may_alias ((oa, xa, wa) : loc) ((ob, xb, wb) : loc) =
     | OFrame (_, ba), OFrame (_, bb) -> ba <> bb  (* two slots: apart in one frame; two frames may be one *)
     | _ -> false  (* two globals, or a global and a slot *)
 
-let forget (table : (loc, operand) Hashtbl.t) (w : loc) =
-  let gone = Hashtbl.fold (fun k _ acc -> if may_alias k w then k :: acc else acc) table [] in
-  List.iter (Hashtbl.remove table) gone
+(* The table: location -> the value there, indexed so that [forget w] visits
+   only what it removes plus at most 15 offsets of w's own object (doc: the
+   Python [_Table]).  Objects are grouped by what a store to another object
+   does to them: every pointer anchor, the globals, the slots of the frames
+   with one base. *)
+type group = GTemp | GAddr | GFrame of temp
+
+let group_of = function OTemp _ -> GTemp | OAddr _ -> GAddr | OFrame (_, b) -> GFrame b
+
+type table = {
+  vals : (loc, operand) Hashtbl.t;
+  objs : (obj, (int64, (loc, unit) Hashtbl.t) Hashtbl.t) Hashtbl.t;  (* object -> offset -> locations *)
+  groups : (group, (obj, unit) Hashtbl.t) Hashtbl.t;
+  wild : (loc, unit) Hashtbl.t;  (* offsets outside ±offset_max: alias anything *)
+}
+
+let empty () =
+  { vals = Hashtbl.create 16; objs = Hashtbl.create 16; groups = Hashtbl.create 4; wild = Hashtbl.create 4 }
+
+let copy t =
+  let objs = Hashtbl.create (Hashtbl.length t.objs) in
+  Hashtbl.iter
+    (fun o offs ->
+      let offs' = Hashtbl.create (Hashtbl.length offs) in
+      Hashtbl.iter (fun x ks -> Hashtbl.replace offs' x (Hashtbl.copy ks)) offs;
+      Hashtbl.replace objs o offs')
+    t.objs;
+  let groups = Hashtbl.create (Hashtbl.length t.groups) in
+  Hashtbl.iter (fun g os -> Hashtbl.replace groups g (Hashtbl.copy os)) t.groups;
+  { vals = Hashtbl.copy t.vals; objs; groups; wild = Hashtbl.copy t.wild }
+
+let find_or_add tbl k mk =
+  match Hashtbl.find_opt tbl k with
+  | Some v -> v
+  | None -> let v = mk () in Hashtbl.replace tbl k v; v
+
+let put t ((o, x, _) as k : loc) v =
+  if not (Hashtbl.mem t.vals k) then begin
+    if not (inside x) then Hashtbl.replace t.wild k ()
+    else begin
+      Hashtbl.replace (find_or_add (find_or_add t.objs o (fun () -> Hashtbl.create 8)) x (fun () -> Hashtbl.create 2)) k ();
+      Hashtbl.replace (find_or_add t.groups (group_of o) (fun () -> Hashtbl.create 8)) o ()
+    end
+  end;
+  Hashtbl.replace t.vals k v
+
+let drop_obj t o =
+  Hashtbl.iter (fun _ ks -> Hashtbl.iter (fun k () -> Hashtbl.remove t.vals k) ks) (Hashtbl.find t.objs o);
+  Hashtbl.remove t.objs o
+
+(* Remove exactly the locations k with [may_alias k w]. *)
+let forget t ((ow, xw, ww) : loc) =
+  Hashtbl.iter (fun k () -> Hashtbl.remove t.vals k) t.wild;
+  Hashtbl.reset t.wild;
+  if not (inside xw) then begin
+    Hashtbl.reset t.vals; Hashtbl.reset t.objs; Hashtbl.reset t.groups
+  end
+  else begin
+    let gw = group_of ow in
+    let drop_group g =
+      (* a pointer anchor may be anything; a slot of another frame may be ours *)
+      match gw, g with
+      | GTemp, _ | _, GTemp -> true
+      | GFrame a, GFrame b -> a <> b
+      | _ -> false
+    in
+    let gs = Hashtbl.fold (fun g os acc -> if drop_group g then (g, os) :: acc else acc) t.groups [] in
+    List.iter
+      (fun (g, os) ->
+        let gone = Hashtbl.fold (fun o () acc -> if o <> ow then o :: acc else acc) os [] in
+        List.iter (fun o -> drop_obj t o; Hashtbl.remove os o) gone;
+        if Hashtbl.length os = 0 then Hashtbl.remove t.groups g)
+      gs;
+    match Hashtbl.find_opt t.objs ow with
+    | None -> ()
+    | Some offs ->
+      (* the same object: bytes [x, x + width) and [xw, xw + ww) overlap; widths are 1 or 8 *)
+      for i = -7 to ww - 1 do
+        let x = Int64.add xw (Int64.of_int i) in
+        match Hashtbl.find_opt offs x with
+        | None -> ()
+        | Some ks ->
+          let gone = Hashtbl.fold (fun k () acc -> if may_alias k (ow, xw, ww) then k :: acc else acc) ks [] in
+          List.iter (fun k -> Hashtbl.remove ks k; Hashtbl.remove t.vals k) gone;
+          if Hashtbl.length ks = 0 then Hashtbl.remove offs x
+      done;
+      if Hashtbl.length offs = 0 then begin
+        Hashtbl.remove t.objs ow;
+        let os = Hashtbl.find t.groups gw in
+        Hashtbl.remove os ow;
+        if Hashtbl.length os = 0 then Hashtbl.remove t.groups gw
+      end
+  end
 
 (* The blocks that reach y without passing x (y itself only through a cycle),
    or None if there are more than region_max of them. *)
@@ -97,24 +187,25 @@ let loadvn (f : function_) : bool =
   let changed = ref false in
   List.iter
     (fun y ->
-      let table : (loc, operand) Hashtbl.t =
-        if y = d.Dom.entry then Hashtbl.create 16
+      let table =
+        if y = d.Dom.entry then empty ()
         else
           let x = Hashtbl.find d.Dom.idom y in
           match region d x y with
-          | None -> Hashtbl.create 16
+          | None -> empty ()
           | Some r ->
-            let t = Hashtbl.copy (Hashtbl.find exit_tables x) in
+            let t = copy (Hashtbl.find exit_tables x) in
             (try
                Hashtbl.iter
                  (fun b () ->
                    match Hashtbl.find effects b with
-                   | None -> Hashtbl.reset t; raise Exit
+                   | None -> raise Exit
                    | Some eff -> List.iter (forget t) eff)
-                 r
-             with Exit -> ());
-            t
+                 r;
+               t
+             with Exit -> empty ())
       in
+      let table = ref table in
       let blk = block f y in
       blk.body <-
         List.map
@@ -122,18 +213,18 @@ let loadvn (f : function_) : bool =
             match q with
             | Load { dst; base; off; width } -> (
               let k = loc base off width in
-              match Hashtbl.find_opt table k with
+              match Hashtbl.find_opt !table.vals k with
               | Some v -> changed := true; Copy { dst; src = v }
-              | None -> Hashtbl.replace table k (Temp dst); q)
+              | None -> put !table k (Temp dst); q)
             | Store { base; off; src; width } ->
               let k = loc base off width in
-              forget table k;
-              (if width = 8 then Hashtbl.replace table k src
-               else match src with Imm v -> Hashtbl.replace table k (Imm (Int64.logand v 255L)) | Temp _ -> ());
+              forget !table k;
+              (if width = 8 then put !table k src
+               else match src with Imm v -> put !table k (Imm (Int64.logand v 255L)) | Temp _ -> ());
               q
-            | Call _ -> Hashtbl.reset table; q
+            | Call _ -> table := empty (); q
             | _ -> q)
           blk.body;
-      Hashtbl.replace exit_tables y table)
+      Hashtbl.replace exit_tables y !table)
     (preorder d);
   !changed
