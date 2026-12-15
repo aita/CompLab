@@ -11,8 +11,8 @@ lake build sablec
 ```
 
 段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
-**バイト単位で同じ**です。全 31 例題を K = 25 と K = 9 でコンパイルし、62 組すべてで `cmp` が一致します
-（§5）。そのうえで、レジスタ割付の結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
+**バイト単位で同じ**です。全例題（48 本）を K = 25 と K = 9 でコンパイルし、96 組すべてで `cmp` が一致します。
+この比較は試験（`lean/tests/sablec.sh` と `tests/test_sablec.py`）が毎回行います（§5）。そのうえで、レジスタ割付の結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
 通してから書き出します。つまり `sablec` が出すコードには、**毎回**定理 `regalloc_sound` が当てはまります
 （§3）。
 
@@ -23,7 +23,7 @@ lake build sablec
 | `SableC/Source.lean` `Lexer.lean` `Ast.lean` `Parser.lean` | 字句解析・構文木・LL(1) の再帰下降 | `source.py` `lexer.py` `ast.py` `parser.py` |
 | `SableC/Types.lean` `Semant.lean` | 型、意味解析、逃避解析 | `types.py` `semant.py` |
 | `SableC/Lower.lean` | 下降（AST → Quad IR） | `lower.py` |
-| `SableC/Front.lean` | 前半の入口 `SableC.Front.compile` | `driver.front` |
+| `SableC/Front.lean` | 前半の入口 `SableC.Front.compileFile`（`compile`） | `driver.front` |
 | `SableC/QuadJson.lean` `QuadRead.lean` | Quad IR の JSON の読み書き（[`lean/QUAD.md`](../lean/QUAD.md)） | `quadjson.py` |
 | `SableC/Cfg.lean` | 到達不能ブロックの除去、ジャンプの短絡、配置 | `cfg.py` |
 | `SableC/Assem.lean` `Select.lean` | 命令の形と命令選択 | `assem.py` `select.py` |
@@ -43,7 +43,7 @@ lake build sablec
 `SableCMain.lean` の中心は、前半と後半をつなぐ数行です。
 
 ```lean
-match SableC.Front.compile text with                       -- ソース → Quad IR
+match ← SableC.Front.compileFile src text with             -- ソース → Quad IR
 | .error ds => for d in ds do IO.eprintln s!"{src}:{d}"    -- ファイル名:行:桁: メッセージ
 | .ok m =>
   if let some q := a.quad then
@@ -54,10 +54,10 @@ match SableC.Front.compile text with                       -- ソース → Quad
 ```
 
 ```
-SableC.Front.compile : String → Except FrontError SableC.Module     -- FrontError = List Diag
-    構文解析 ─ 意味解析 ─ 下降
+SableC.Front.compileFile : String → String → IO (Except FrontError SableC.Module)
+    構文解析 ─（uses のユニットのファイルを探す。§8）─ 意味解析 ─ 下降      -- FrontError = List Diag
 SableC.Back.compile  : SableC.Module → (k : Nat := 25) → Except BackError String
-    tidy ─ 命令選択 ─ IRC ─ checkRegalloc ─ emit
+    tidy ─ 命令選択 ─ IRC ─ checkRegalloc ─（届かなければ長い分岐で選び直し）─ emit
 ```
 
 2 つの半分は、別々のエージェントが並行して書きました。境界の型 `SableC.Quad` と、その JSON の形
@@ -121,7 +121,16 @@ $ echo $?
 1
 $ sablec gcd.pas --k 8
 sablec: --k must be between 9 and 25: a0..a7 are needed for every call
+usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
+$ sablec gcd.pas -o
+sablec: argument -o: expected one argument
+usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
 ```
+
+値を取るオプション（`-o`・`--k`・`--emit-quad`）に値がないときは、Python の argparse と同じ文と
+終了コード 2 です。`-o` を省いたときの出力の名前も Python（`Path.with_suffix(".s")`）と同じで、
+ファイル名の最後の拡張子を `.s` に替えます（`a.pas` → `a.s`、`E.PAS` → `E.s`、`a.txt` → `a.s`、
+拡張子がなければ足す）。
 
 ---
 
@@ -190,15 +199,25 @@ Lean 版では変数と手続きの記号も表（`vars : Array VarSym`、`rts :
 def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) := do
   let f ← Cfg.tidy f0
   let colours ← Assem.colours k
-  let (instrs, nt) ← Select.select f (Assem.CALLEE.filter colours.contains)
-  let r ← Regalloc.allocate f.name instrs k nt nextSlot
-  let result := Regalloc.applyColour r.code r.colour
-  let cert := Regalloc.certificate r.code r.colour colours result
-  if !Sable.checkRegalloc cert then
-    throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
-  ...
-  return (f, result, r.nextSlot)
+  let callee := Assem.CALLEE.filter colours.contains
+  let attempt (f : Function) (long : Bool) (nextSlot : Nat) := do
+    let (instrs, nt) ← Select.select f callee long
+    let r ← Regalloc.allocate f.name instrs k nt nextSlot
+    let result := Regalloc.applyColour r.code r.colour
+    let cert := Regalloc.certificate r.code r.colour colours result
+    if !Sable.checkRegalloc cert then
+      throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
+    ...
+    return (f', result, r.nextSlot)
+  let (f', result, ns) ← attempt f false nextSlot
+  if outOfReach f' result then attempt { f with nextTemp := f'.nextTemp } true ns
+  else return (f', result, ns)
 ```
+
+最後の 3 行は、[18 章 §7](18-targets.md) の「長い分岐は割り付けの後で決める」です。割り付けた
+命令列にまだ短い条件分岐が残っていて、出力段が書く命令数の上限（`maxSize`、Python の `max_size`）が
+1024 を超えれば、全ての条件分岐を長い形にして選び直し、元のスロットから割り付け直します。
+選び直した方も同じ検査器を通ります。
 
 `certificate` は、Python が JSON に書く証明書と同じものを、検査器の型 `Sable.RegallocCert` で直接
 作ります。中身は、割付前の命令列、生存集合、色、割付後の命令列 `result` です。それを 11 章の
@@ -311,7 +330,7 @@ _start:\n\
 $ for k in 25 9; do for p in examples/*.pas; do ...
     sablec $p -o l.s --k $k; python3 -m sable $p -O0 --k $k -o p.s; cmp -s l.s p.s || echo DIFF
   done; done
-62 compared, 0 differ
+96 compared, 0 differ
 ```
 
 同じになるのは、アルゴリズムの細部まで写したからです。たとえば次のような点です。
@@ -321,20 +340,26 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
 - ブロックの配置は、Python の `dict` の挿入順（= JSON の `blocks` の順）で反復した結果に合わせます。
 - 分岐の落下先のラベル名 `.LP.Gcd.B3.f17` の番号（その時点の命令数）や、スピルのスロットの番号
   （1000000 から）まで同じです。
-- `select` は、命令が 900 を超えると長い分岐の形でやり直します（`1f` を使う形）。
+- `select` は、命令が 900 を超えると長い分岐の形でやり直します（`1f` を使う形）。2 回目の temp の
+  番号は 1 回目の続きからです（Python の `f.new_temp` が関数の数を進めるのと同じ）。
+- 割り付けた後で分岐が届かなければ、長い分岐で選び直します（§3）。スピルのスロットと temp の番号は、
+  Python と同じく 1 回目の続きから取ります。例題では `inplace.pas` の K = 9 がこれに当たります
+  （選択の直後は 900 命令に満たないのに、スピルで 1024 命令を超える）。この選び直しを写す前の
+  `sablec` は、ここで Python と違う `.s` を出していました。大きな関数では、Sable 自身のリンカが
+  `branch offset -4128 does not fit in 13 bits` で断る `.s` にもなりました。
 
-試験は 4 本あります。
+試験は 4 本あります（数は例題が 48 本のときのもの）。
 
 | スクリプト | 何をつなぐか | 結果 |
 |---|---|---|
-| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること | 92 passed |
-| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 63 passed |
-| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9 | 62 passed |
-| `pytest tests/test_sablec.py` | 上と同じものを pytest から。誤りの報告の形も | 63 passed |
+| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 163 passed |
+| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 97 passed |
+| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 96 passed |
+| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて）を pytest から。誤りの報告の形も | 193 passed |
 
-`back.sh` と `sablec.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`
-（なければ 0）と比べます。Python の出力とは比べていません。Python とのバイト単位の比較は、上の
-`cmp` のループで行っています。
+`back.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`（なければ 0）と
+比べます。`sablec.sh` と `test_sablec.py` はそれに加えて、K = 25 と 9 の `.s` を Python の `-O0` の
+`.s` と `cmp` で比べます。上のループは、この試験の中にあります。
 
 ---
 
@@ -388,7 +413,7 @@ Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で�
 
 | 型 | 構成子 | 綴りの関数 | 前は |
 |---|---|---|---|
-| `Kw`（`Lexer.lean`） | `begin`、`if_`、`while_` など 38 個 | `Kw.spelling` | `.keyword` の字句の文字列 |
+| `Kw`（`Lexer.lean`） | `begin`、`if_`、`while_`、`unit` など 41 個 | `Kw.spelling` | `.keyword` の字句の文字列 |
 | `Punct`（`Lexer.lean`） | `assign`、`dotdot`、`lparen` など 22 個 | `Punct.spelling` | `.sym` の字句の文字列 |
 | `TokKind`（`Lexer.lean`） | `ident name`、`int v`、`kw k`、`sym s`、`directive body` … | — | 種類 `K` と値 `TokVal` の 2 つの欄 |
 | `A.UnOp`・`A.BinOp`（`Ast.lean`） | `neg`、`not`、`add`、`in_`、`shl` … | `spelling` | `op : String` |
@@ -402,7 +427,20 @@ Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で�
 Lean の予約語と重なる構成子は、AST の `if_`・`while_` と同じく末尾に `_` を付けます。
 意味解析の組み込み手続きは、`if name == "read" || name == "readln" then ...` の連なりから、
 `match b with | .read | .readln => ...` になりました。`match` は全ての構成子を尽くしているかを
-Lean が確かめるので、前にあった「unknown builtin」の枝は要らなくなりました。
+Lean が確かめるので、前にあった「unknown builtin」の枝は要らなくなりました。この利点を消さないように、
+構成子の上の `match` には `| _ =>` を書きません（`Builtin` の場合分け、定数の畳み込み `fold`、
+`BinOp.toRel?`・`toArith?`）。構成子を 1 つ足せば、扱っていない `match` で必ず止まります。
+
+これらの型は `deriving DecidableEq` だけを導出します（`BEq` は導出しない）。`==` は `DecidableEq` から
+作られる `instBEqOfDecidableEq` になり、`LawfulBEq` が成り立ちます。綴りから構成子を引く表
+`Kw.all`・`Punct.all`・`Builtin.all`・`Op.all` は手で書いた並びなので、それぞれに
+
+```lean
+theorem mem_all (k : Kw) : k ∈ all := by cases k <;> decide
+```
+
+を添えました。構成子を足して並びに入れ忘れると（予約語が識別子になる、組み込みが消える）、ビルドが
+止まります。
 
 **誤りを型にする。** 前半の誤りは `Diag`（位置とメッセージの構造体）で、前半全体は
 `Except FrontError Module`（`FrontError := List Diag`）を返します。`toString` が `行:桁: メッセージ`
@@ -436,19 +474,25 @@ IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
 
 **再帰とループ。** 次のものは `partial` をやめました。
 
-- 字句解析は全部。空白・数字・識別子を読む `readWhile` と注釈の読み飛ばしは、残りの文字数で抑えた
-  `for` にしました。注釈の後で `next` を呼び直していた再帰は、`repeat` の中で空白と注釈を飛ばす形に
-  しました。
+- 字句解析の `partial def` は全部。空白・数字・識別子を読む `readWhile` と注釈の読み飛ばしは、残りの
+  文字数で抑えた `for` にしました。注釈の後で `next` を呼び直していた再帰は、`repeat` の中で空白と
+  注釈を飛ばす形にしました。ただし、これで字句解析の停止が証明されたわけではありません。`next`
+  （空白と注釈を飛ばす）、`string`（`'...'` と `#nn` の並び）、`tokens`（字句を集める）の `repeat` は、
+  構文解析の `skipDirectives` などと同じく `Loop.forIn` で、その中身は `partial` なループです。
+  どの周回も 1 文字以上読み進むので止まりますが、それは型には書いていません。
 - `isDesignator`、`constRoot`、`addressTaken`（式を下る構造的な再帰）。
 - `typeExpr`、`checkInit`、`encodeInit`（`List.attach` で要素が元の節より小さいことを持ち回す
-  整礎再帰。`typeExpr` だけは `decreasing_by` に 2 行を書きました）。
+  整礎再帰。`typeExpr` だけは `decreasing_by` に `simp_wf`・`omega`・`List.sizeOf_lt_of_mem` の
+  数行を書きました）。
+- 型の表で部分範囲の親をたどる `baseOf`。たどる鎖は表の大きさより短い（表に循環はない）ので、
+  表の大きさを燃料にした全域の関数にしました。
 - `parseArgs`（引数のリストの構造的な再帰）、`identList` などの、もともと再帰していないもの。
 
 `partial` に残したのは次のものです。再帰下降の構文解析（`expr` から `factor` を通って `expr` に
 戻る相互再帰。字句の位置が進むことで止まりますが、それを型に書くと全ての関数に証明が要ります）、
 意味解析と下降の式・文の相互再帰（引数の `List` を `for` で回しながら `expr` を呼ぶので、構造的な
-再帰にならない）、型の表をたどる `baseOf`・`sizeOf`・`alignOf`・`showTy`（型は表の添字なので、
-構造に沿った再帰ではない）。数は 67 から 53 になりました。
+再帰にならない）、型の表をたどる `sizeOf`・`alignOf`・`showTy`（配列の要素やポインタの行き先は
+表の添字なので、構造に沿った再帰ではない）。`partial def` の数は 67 から 52 になりました。
 
 `while` は 26 から 11 になりました。区切りのついた並び（`a, b, c` や `s1; s2`）は `sepBy1` に
 まとめ、`emit` のバイト列の 16 個ずつの区切りは `for k in [0:init.size:16]` にしました。残る
@@ -473,11 +517,28 @@ IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
 
 - **SSA と最適化**（4〜6 章）。`sablec` は `-O0` の道筋だけです。Lean 版の SSA 構築などは
   ありません。
-- **ユニットと動的リンク**（付録 B）。Python 側のユニットの仕組み（`Module.exports`、`.globl` の付け方、
-  ユニットごとの出力）は写していません。Lean の `SableC.Module` には `exports` の欄がありません。
-  `sablec` が書くのは、ランタイムをつないだ 1 つの `.s` だけです。
+- **ユニットと動的リンク**（付録 B、[14 章](14-units.md)）。Python 側のユニットの仕組み（ユニットを探して
+  読む `Units`、interface と implementation の 2 段の検査、`U$` のラベル、`Module.exports`、`.globl` の
+  付け方、ユニットごとの出力、`-c`・`-I`）は写していません。Lean の `SableC.Module` には `exports` の
+  欄がなく、`sablec` が書くのは、ランタイムをつないだ 1 つの `.s` だけです。ただし、ユニットを使う
+  プログラムを黙って別物としてコンパイルはしません。単一ファイルのプログラムの意味が Python と
+  同じになるように、構文のうちユニットに関わる部分は Python と同じに読みます。
+  - `unit`・`interface`・`implementation` は予約語です（`var unit: Integer` は Python と同じく
+    `identifier expected but 'unit' found`）。
+  - `uses A, B;` は読み捨てません。Python の `use_units` は最初の名前で必ず止まる（見つからなければ
+    誤り、見つかればそのユニットを読む）ので、`sablec` も最初の名前だけを見ます。ソースと同じ
+    ディレクトリに `a.pas`（名前は小文字）が通常のファイルとしてなければ、Python と同じ
+    `unit 'A' not found` です。あれば `unit 'A': units are not supported by sablec, compile with
+    python3 -m sable` で止まります（Python はそのユニットをコンパイルします）。`sablec` に `-I` は
+    ありません。
+  - ファイルそのものがユニット（`unit U; interface ...`）なら、`units are not supported by sablec:
+    compile units with python3 -m sable` で止まります。
+  - 型の名前の `U.T`（引数と結果の型、変数や欄の型、`^U.T`）は Python と同じに読みます。`sablec` には
+    ユニットがないので `U` がユニットであることはなく、Python のユニットを使わないときと同じ
+    `'integer.foo' is not a type`・`type 'u.t' in '^u.t' is not declared` になります。
 - **ナイーブな割付器**（`--regalloc naive`）、`--dump`、`--viz`、`--cert`。
-- **割り付けの後の長い分岐の選び直し**（[18 章 §7](18-targets.md)）と、**ほかの機械**（`--target`）。`sablec` は選択時の「900 命令」の規則だけを持ちます。例題の `-O0`・IRC では選び直しが起きないので、出力は Python と一致します。
+- **ほかの機械**（`--target`）。割り付けの後の長い分岐の選び直し（[18 章 §7](18-targets.md)）は、
+  RISC-V の分だけ写しました（§3、§5）。
 - **スピルとフレームの証明**。§3 のとおり、定理が当てはまるのはスピル後の命令列の割付までです。
   スピルの書き換え、`{off}` の置き換え、プロローグとエピローグは、Python 版と同じく信用しています。
 
