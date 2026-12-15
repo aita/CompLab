@@ -88,7 +88,11 @@ def regalloc (j : Json) : P RegallocCert := do
       | none => pure "riscv64"
     remat := ← match optField j "remat" with
       | some v => do (← arr v).mapM rematEntry
-      | none => pure [] }
+      | none => pure []
+    removed := ← natsD j "removed"
+    input := ← match optField j "input" with
+      | some v => do pure (some (← (← arr v).mapM instr))
+      | none => pure none }
 
 def succEntry (j : Json) : P (Nat × List Nat) := do
   let (a, b) ← pair j

@@ -69,7 +69,7 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := 
     let (instrs, nt) ← Select.select f callee long
     let r ← Regalloc.allocate f.name instrs k nt nextSlot (trace := trace)
     let result := Regalloc.applyColour r.code r.colour
-    let cert := Regalloc.certificate r.code r.colour colours result r.remat
+    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed
     if check && !Sable.checkRegalloc cert then
       throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
     let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
