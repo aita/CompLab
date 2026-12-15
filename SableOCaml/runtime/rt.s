@@ -15,6 +15,7 @@
     .globl __rt_error201
     .globl __rt_error203
     .globl __rt_error204
+    .globl __rt_error207
     .globl __rt_flush
     .globl __rt_write_char
     .globl __rt_write_str
@@ -77,6 +78,9 @@ __rt_error203:
     j __rt_fail
 __rt_error204:
     li a0, 204
+    j __rt_fail
+__rt_error207:
+    li a0, 207
     j __rt_fail
 __rt_fail:                      # print "Runtime error N" and exit with N
     mv s1, a0

@@ -706,7 +706,7 @@ private partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Boo
     err_ e.pos s!"'{R.name}' takes {R.params.size} arguments, {args.length} given"
   for (a, pv) in args.zip R.params.toList do
     let P ← getVar pv
-    if a.width.isSome then err_ a.pos "a width is allowed only in Write"
+    if a.width.isSome then err_ a.pos "a width is allowed only in Write and Str"
     let aty ← expr a.expr (some P.type)
     let ts ← tys
     if P.mode == .var then
@@ -741,7 +741,7 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
   -- 幅を書けるのは Write だけ（Python の `no_width`、Write の外の全ての組み込みで先に見る）
   unless b matches .write | .writeln do
     for a in args do
-      if a.width.isSome then err_ a.pos "a width is allowed only in Write"
+      if a.width.isSome then err_ a.pos "a width is allowed only in Write and Str"
   /- 引数 1 つ目が値の組み込み（Ord、Chr、…、Copy、Pos）の共通の前半：引数の数（`hi` まで）、
      1 つ目の型と定数値。型が誤りならそこで止める。`k` は型、定数値、型の表、基底の型を受け取る。 -/
   let unary (hi : Nat) (k : Ty → Option CVal → TyTab → Ty → CheckM Ty) : CheckM Ty := do
@@ -806,7 +806,7 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     return ERROR
   | .str =>
     if ← arity 2 2 then
-      intArg args[0]!.expr args[0]!.pos "Str converts an integer"
+      intArg args[0]!.expr args[0]!.pos "Str converts an integer or a real"
       let st ← expr args[1]!.expr
       let ts ← tys
       if !(ts.isString st || ts.isError st) || !(← isDesignator args[1]!.expr) then

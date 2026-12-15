@@ -609,7 +609,7 @@ and check_args c e (r : routine_sym) (args : arg list) stmt : ty =
     let rec zip a p =
       match a, p with
       | a :: ar, p :: pr ->
-          if a.width <> None then err_ c a.apos "a width is allowed only in Write";
+          if a.width <> None then err_ c a.apos "a width is allowed only in Write and Str";
           let at = expr ~want:p.vty c a.aexpr in
           if p.vmode = Var then begin
             if not (is_designator c a.aexpr) then err_ c a.apos "a var argument must be a variable"
@@ -664,7 +664,7 @@ and builtin c e name (args : arg list) stmt : ty =
       TError
     end
     else begin
-      List.iter (fun a -> if a.width <> None then err_ c a.apos "a width is allowed only in Write") args;
+      List.iter (fun a -> if a.width <> None then err_ c a.apos "a width is allowed only in Write and Str") args;
       builtin2 c e name args arity arg
     end
   end
@@ -718,7 +718,7 @@ and builtin2 c e name args arity arg : ty =
   | "str" ->
       if arity 2 2 then begin
         let t = expr c (arg 0) in
-        (match base_of t with TInt | TError -> () | _ -> err_ c (List.hd args).apos "Str converts an integer");
+        (match base_of t with TInt | TError -> () | _ -> err_ c (List.hd args).apos "Str converts an integer or a real");
         let st = expr c (arg 1) in
         if (match st with TString _ | TError -> false | _ -> true) || not (is_designator c (arg 1)) then
           err_ c (List.nth args 1).apos "Str needs a string variable"
