@@ -25,6 +25,7 @@ def colorInstr (c : Temp → Temp) : Instr → Option Instr
 /-- 割付後の命令列：色を代入し、恒等 move を除く。 -/
 def allocate (c : Temp → Temp) (p : Prog) : Prog := p.filterMap (colorInstr c)
 
+/-- `x` が move の src か（move の dst と src は同じ色でよい）。 -/
 def isMoveSrc : Instr → Temp → Bool
   | .move _ _ s, x => decide (x = s)
   | _, _ => false
@@ -34,14 +35,17 @@ def interfOk (c : Temp → Temp) (ins : Instr) (out : List Temp) : Bool :=
   ins.defs.all fun d => out.all fun x =>
     decide (x = d) || isMoveSrc ins x || decide (c d ≠ c x)
 
+/-- 干渉の検査：全ての命令で `interfOk`。 -/
 def checkInterf (c : Temp → Temp) (p : Prog) (lo : List (List Temp)) : Bool :=
   (List.range p.length).all fun i =>
     match p[i]? with
     | some ins => interfOk c ins (liveOutAt lo i)
     | none => true
 
+/-- 命令列に現れる全ての temp。 -/
 def allTemps (p : Prog) : List Temp := p.flatMap fun ins => ins.defs ++ ins.uses
 
+/-- 割付けの証明書（`CERT.md` の regalloc）。 -/
 structure RegallocCert where
   allocatable : List Temp
   instrs : Prog
@@ -68,6 +72,7 @@ structure Arch where
   callPrefixes : List String
   callerSaved : List Temp
 
+/-- 対象の機械の名前から、その機械の命令のメタデータ。 -/
 def archOf : String → Option Arch
   | "riscv64" => some ⟨"mv `d0, `s0", ["call ", "jal ", "jalr "],
       [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17]⟩      -- t0..t5, a0..a7
@@ -101,6 +106,7 @@ def placeholdersOk (nd ns : Nat) (asm : String) : Bool :=
 /-- 名前（ラベル）の一部になる文字。 -/
 def isNameChar (ch : Char) : Bool := ch.isAlphanum || ch == '_' || ch == '.' || ch == '$'
 
+/-- `asmLabels` の本体：`.L` で切った断片の並びから、名前の途中でない `.L…` のラベルを拾う。 -/
 def asmLabelsGo : List String → List String
   | p :: rest =>
     (match rest with
@@ -153,6 +159,7 @@ def regallocChecks (c : RegallocCert) : List (String × Bool) :=
     ("result differs from colored program", decide (c.result = allocate (colorOf c.color) c.instrs)) ]
     ++ metaChecks c
 
+/-- 割付けの検査器：`regallocChecks` が全て通るか。定理 `regalloc_sound` の前提。 -/
 def checkRegalloc (c : RegallocCert) : Bool := (regallocChecks c).all (·.2)
 
 /-! ## 位置の対応 -/
@@ -563,6 +570,7 @@ def checkInterfF (c : Temp → Temp) (pa : Array Instr) (la : Array (List Temp))
 def colorFast (cm : Std.HashMap Nat Temp) (t : Temp) : Temp :=
   if t < 32 then t else (cm[t]?).getD t
 
+/-- `regallocChecks` の速い実装（配列と HashMap）。`regallocChecksF_eq` で等しい。 -/
 def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
   let pa := c.instrs.toArray
   let la := c.liveOut.toArray
@@ -584,6 +592,7 @@ def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
     ("result differs from colored program", decide (c.result = allocate (colorFast cm) c.instrs)) ]
     ++ metaChecks c
 
+/-- `checkRegalloc` の速い実装。`@[csimp]` でこちらが実行される。 -/
 def checkRegallocF (c : RegallocCert) : Bool := (regallocChecksF c).all (·.2)
 
 theorem lookupD_eq_findVal : ∀ (cm : List (Temp × Temp)) (t : Temp), lookupD cm t = findVal cm t

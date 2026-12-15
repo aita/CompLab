@@ -10,6 +10,7 @@ def findVal {β : Type} : List (Nat × β) → Nat → Option β
   | [], _ => none
   | (k, v) :: rest, t => if k = t then some v else findVal rest t
 
+/-- 支配木の証明書：入口、各ブロックの後継、各ブロックの直接支配者。 -/
 structure DomCert where
   entry : Nat
   succ : List (Nat × List Nat)
@@ -18,8 +19,11 @@ structure DomCert where
 
 namespace DomCert
 
+/-- ブロック `u` の後継。 -/
 def succOf (d : DomCert) (u : Nat) : List Nat := (findVal d.succ u).getD []
+/-- ブロック `v` の直接支配者。 -/
 def idomOf (d : DomCert) (v : Nat) : Option Nat := findVal d.idom v
+/-- 全てのブロック。 -/
 def blocks (d : DomCert) : List Nat := d.succ.map (·.1)
 
 /-- `v` から idom を（燃料の分だけ）辿った列。`v` 自身を含む。 -/
@@ -29,6 +33,7 @@ def chain (d : DomCert) (v : Nat) : Nat → List Nat
       | some w => d.chain w n
       | none => [])
 
+/-- idom を辿る燃料（木の高さの上限）。 -/
 def fuel (d : DomCert) : Nat := d.idom.length + 1
 
 end DomCert
@@ -48,6 +53,7 @@ inductive Anc (d : DomCert) : Nat → Nat → Prop where
 /-- `a` は `v` を支配する：入口から `v` への全ての道が `a` を通る。 -/
 def Dominates (d : DomCert) (a v : Nat) : Prop := ∀ l, Path d l v → a ∈ l
 
+/-- 支配木の検査の一覧（名前と結果）。 -/
 def domChecks (d : DomCert) : List (String × Bool) :=
   [ ("entry has an idom", (d.idomOf d.entry).isNone),
     ("some block's idom chain does not reach entry",
@@ -59,6 +65,7 @@ def domChecks (d : DomCert) : List (String × Bool) :=
            | some w => decide (w ∈ d.chain u d.fuel)
            | none => false)) ]
 
+/-- 支配木の検査器：`domChecks` が全て通るか。定理 `dom_sound` の前提。 -/
 def checkDom (d : DomCert) : Bool := (domChecks d).all (·.2)
 
 /-! 補題 -/
