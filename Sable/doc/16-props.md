@@ -512,6 +512,32 @@ end.
 結果も大きな集合にする）、代入、値引数で使います。回帰試験は `examples/setmix.pas` で、
 すべての形を解釈実行器と機械語で比べます。
 
+**バグ 9 — Lean の `sablec -O0` でブロックのラベルが 1 つ消える**（`examples/whilefalse.pas`）。
+`test_three_implementations_agree` が最初の実行で見つけました。Hypothesis が縮めたもの（使われない
+型の宣言が 4 つ、このループ、最後の `WriteLn`）から、手で削ると次になります。
+
+```
+program WhileFalse;
+var c: Integer;
+begin
+  while (c < 1) and False do
+    c := c + 1;
+  WriteLn(c)
+end.
+```
+
+下降した直後は `B0: jump B2`、`B2: if %32 < 1 goto B5 else B4`、`B5: jump B4` です。`tidy` のジャンプの
+短絡（`thread_jumps`）はブロックを 1 回ずつ順に見るので、`B0` の `jump B2` を見た時点では `B2` はまだ
+分岐で、短絡しません。後で `B2` の両方の行き先が `B4` になり、`B2` は `jump B4` だけのブロックになります。
+`tidy` は 1 回では動かなくなる点（不動点）まで行かないのです。Python と OCaml は `-O0` で `tidy` を
+1 回掛け、`B2` のラベルが `.s` に残ります。Lean の `compileO0` は `quad` のダンプのために `tidy` を掛け、
+`Back.compileFunction` の中でもう一度掛けていたので、2 回目に `B0` が `B4` へ直に飛び、`B2` が
+届かないブロックとして消えました。動作は同じで、`.s` が 1 行違うだけです。例題の `.s` は
+`test_sablec.py` が比べていましたが、この形の例題がありませんでした。**直し方：** `Back.compileFunction`
+に `tidied` を足し、`compileO0` は `tidy` したものを渡して 2 度目を掛けないようにしました（Python の
+`tidy` を直して不動点まで回すと、Python・OCaml・Lean の全ての例題の `.s` が変わるので、基準の
+Python に合わせました）。
+
 ---
 
 ## 6. 残っていること
