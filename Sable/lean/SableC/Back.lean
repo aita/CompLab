@@ -58,9 +58,12 @@ def outOfReach (f : Function) (code : Array Assem.Instr) : Bool :=
     割付け後の関数が分岐の届く範囲を超えれば、長い条件分岐で選び直して、元のスロットから割り付け直す。
     spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。
     `check` でなければ（sablec の `--verify`）検査器で止まらず、証明書の検査に任せる。 -/
-def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := false) (check : Bool := true) :
+def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := false) (check : Bool := true)
+    (tidied : Bool := false) :
     Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
-  let f ← Cfg.tidy f0
+  -- `tidied`：呼ぶ側がもう tidy した（Python と同じく 1 回だけ。tidy は 2 回目で変わりうる：
+  -- 1 回目に分岐がジャンプになったブロックへのジャンプは、2 回目で初めて短絡される）
+  let f ← if tidied then pure f0 else Cfg.tidy f0
   let colours ← Assem.colours k
   -- 色になっている呼ばれ側保存レジスタだけを temp へ移す（Python の compiler.py と同じ）
   let callee := Assem.CALLEE.filter colours.contains
