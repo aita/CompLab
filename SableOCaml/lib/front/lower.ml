@@ -17,7 +17,7 @@ open Ast
 open Types
 open Semant
 module Q = Sable_ir.Quad
-module Odict = Sable_ir.Odict
+module Ordered_table = Sable_ir.Ordered_table
 
 type loc = Reg of Q.temp | Frame of int * int (* slot, level *) | Global of string | Ref of loc
 
@@ -179,7 +179,7 @@ let slot_addr ?base fl slot =
 
 let temp_slot fl size align name =
   let s = new_slot fl.ms fl.r size align name in
-  Odict.replace fl.f.slots s (Hashtbl.find fl.ms.slots s);
+  Ordered_table.replace fl.f.slots s (Hashtbl.find fl.ms.slots s);
   slot_addr fl s
 
 let ty fl (e : expr) = Hashtbl.find (info fl).types e.eid
@@ -997,7 +997,7 @@ let run ms (r : routine_sym) : Q.function_ =
     { ms; r; f; cur; bodies = Hashtbl.create 64; loc = Hashtbl.create 32; loops = []; exit;
       withs = Hashtbl.create 8; result_ptr = None }
   in
-  List.iter (fun (s, owner) -> if owner == r then Odict.replace f.slots s (Hashtbl.find ms.slots s))
+  List.iter (fun (s, owner) -> if owner == r then Ordered_table.replace f.slots s (Hashtbl.find ms.slots s))
     (List.rev ms.slot_owner);
   if has_link r then begin
     let l = tmp fl in

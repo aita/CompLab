@@ -126,8 +126,8 @@ type function_ = {
   mutable params : temp list;
   mutable link : temp option;
   mutable entry : block_id;
-  blocks : (block_id, block) Odict.t;
-  slots : (slot_id, slot) Odict.t;
+  blocks : (block_id, block) Ordered_table.t;
+  slots : (slot_id, slot) Ordered_table.t;
   mutable next_temp : int;
   mutable next_block : int;
   mutable has_calls : bool;
@@ -155,7 +155,7 @@ let mk_block id = { id; phis = []; body = []; term = Ret { value = None } }
 
 let mk_function ?(link = None) ?(has_calls = false) ~name ~params ~entry ~next_temp ~next_block
     () =
-  { name; params; link; entry; blocks = Odict.create (); slots = Odict.create ();
+  { name; params; link; entry; blocks = Ordered_table.create (); slots = Ordered_table.create ();
     next_temp; next_block; has_calls; loop_depth = Hashtbl.create 16 }
 
 let new_temp f =
@@ -166,11 +166,11 @@ let new_temp f =
 let new_block f =
   let b = mk_block f.next_block in
   f.next_block <- f.next_block + 1;
-  Odict.replace f.blocks b.id b;
+  Ordered_table.replace f.blocks b.id b;
   b
 
-let block f id = Odict.find f.blocks id
-let blocks f = Odict.values f.blocks
+let block f id = Ordered_table.find f.blocks id
+let blocks f = Ordered_table.values f.blocks
 
 (* ------------------------------------------------------------ utilities *)
 

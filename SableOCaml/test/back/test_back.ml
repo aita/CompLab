@@ -127,7 +127,7 @@ let test_dominators =
               let expected =
                 List.exists (fun p -> Dom.dominates d x p) (Dom.preds d y) && not (Dom.strictly_dominates d x y)
               in
-              Pyset.mem (Hashtbl.find d.frontier x) y = expected)
+              Probe_set.mem (Hashtbl.find d.frontier x) y = expected)
             rpo)
         rpo)
 
@@ -198,7 +198,7 @@ let test_promote =
       let n = Promote.promote m' in
       if List.assoc "P.F" n > 0 then incr promoted_some;
       if List.assoc "P.F.G0.H" n > 0 then incr promoted_inner;
-      let slot4 = (not escapes) || (Odict.mem f.slots 4 && List.assoc "P.F" n <= 3) in
+      let slot4 = (not escapes) || (Ordered_table.mem f.slots 4 && List.assoc "P.F" n <= 3) in
       let got = run m' in
       List.iter
         (fun f -> ignore (Ssa_build.build f); Ssa_build.check_ssa f; ignore (Pipeline.optimize f); Ssa_destruct.destruct f; Cfg.tidy f)

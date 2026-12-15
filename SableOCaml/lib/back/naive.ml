@@ -13,7 +13,7 @@ let spill_ids = ref 1_000_000
 let new_spill_slot (f : Quad.function_) =
   let s = !spill_ids in
   incr spill_ids;
-  Odict.replace f.slots s { Quad.size = 8; align = 8; name = "spill" };
+  Ordered_table.replace f.slots s { Quad.size = 8; align = 8; name = "spill" };
   s
 
 let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list) : instr list =

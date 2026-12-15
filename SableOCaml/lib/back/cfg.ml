@@ -30,8 +30,8 @@ let reachable (f : function_) : block_id list =
 let remove_unreachable (f : function_) : block_id list =
   let keep = Hashtbl.create 16 in
   List.iter (fun b -> Hashtbl.replace keep b ()) (reachable f);
-  let gone = List.filter (fun b -> not (Hashtbl.mem keep b)) (Odict.keys f.blocks) in
-  List.iter (Odict.remove f.blocks) gone;
+  let gone = List.filter (fun b -> not (Hashtbl.mem keep b)) (Ordered_table.keys f.blocks) in
+  List.iter (Ordered_table.remove f.blocks) gone;
   List.iter
     (fun b -> List.iter (fun p -> p.pargs <- List.filter (fun (k, _) -> Hashtbl.mem keep k) p.pargs) b.phis)
     (blocks f);

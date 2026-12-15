@@ -1,6 +1,6 @@
 (* SSA construction: pruned φ placement and renaming (Cytron et al.), a port
    of Sable/sable/ssa/build.py.  The sets Python iterates over (definition
-   sites, frontiers, parameters) are [Pyset]s so that the φs come out in the
+   sites, frontiers, parameters) are [Probe_set]s so that the φs come out in the
    same order. *)
 
 open Sable_ir
@@ -25,8 +25,8 @@ let block_liveness (f : function_) : (block_id, IS.t) Hashtbl.t =
       Hashtbl.replace dfn b.id !d)
     (blocks f);
   let live_in = Hashtbl.create 16 in
-  List.iter (fun b -> Hashtbl.replace live_in b IS.empty) (Odict.keys f.blocks);
-  let order = List.rev (Odict.keys f.blocks) in
+  List.iter (fun b -> Hashtbl.replace live_in b IS.empty) (Ordered_table.keys f.blocks);
+  let order = List.rev (Ordered_table.keys f.blocks) in
   let changed = ref true in
   while !changed do
     changed := false;
@@ -65,38 +65,38 @@ let build (f : function_) : Dom.t =
   ensure_entry_has_no_preds f;
   let d = Dom.dominators f in
   let live = block_liveness f in
-  let params = Pyset.union (Pyset.of_list f.params) (Pyset.of_list (Option.to_list f.link)) in
+  let params = Probe_set.union (Probe_set.of_list f.params) (Probe_set.of_list (Option.to_list f.link)) in
   (* Strictness: what is live on entry and is not a parameter starts at 0. *)
-  let undefined = IS.elements (IS.filter (fun t -> not (Pyset.mem params t)) (Hashtbl.find live f.entry)) in
+  let undefined = IS.elements (IS.filter (fun t -> not (Probe_set.mem params t)) (Hashtbl.find live f.entry)) in
   let eb = block f f.entry in
   eb.body <- List.map (fun t -> Copy { dst = t; src = Imm 0L }) undefined @ eb.body;
   (* φ placement on the iterated dominance frontier. *)
-  let defsites : (temp, Pyset.t) Odict.t = Odict.create () in
+  let defsites : (temp, Probe_set.t) Ordered_table.t = Ordered_table.create () in
   let site t b =
-    let s = match Odict.find_opt defsites t with Some s -> s | None -> let s = Pyset.create () in Odict.replace defsites t s; s in
-    Pyset.add s b
+    let s = match Ordered_table.find_opt defsites t with Some s -> s | None -> let s = Probe_set.create () in Ordered_table.replace defsites t s; s in
+    Probe_set.add s b
   in
   List.iter (fun b -> List.iter (fun q -> List.iter (fun t -> site t b.id) (defs q)) b.body) (blocks f);
-  Pyset.iter (fun t -> site t f.entry) params;
+  Probe_set.iter (fun t -> site t f.entry) params;
   (* the φ placed for each temp: by physical identity *)
   let phi_var : (phi * temp) list ref = ref [] in
-  Odict.iter
+  Ordered_table.iter
     (fun v sites ->
       let has_phi = Hashtbl.create 8 in
-      let pending = ref (List.rev (Pyset.elements sites)) in
+      let pending = ref (List.rev (Probe_set.elements sites)) in
       while !pending <> [] do
         match !pending with
         | [] -> ()
         | x :: rest ->
           pending := rest;
-          Pyset.iter
+          Probe_set.iter
             (fun y ->
               if (not (Hashtbl.mem has_phi y)) && IS.mem v (Hashtbl.find live y) then begin
                 Hashtbl.replace has_phi y ();
                 let yb = block f y in
                 let p = { pdst = v; pargs = [] } in
                 yb.phis <- yb.phis @ [ p ];
-                if not (Pyset.mem sites y) then pending := y :: !pending
+                if not (Probe_set.mem sites y) then pending := y :: !pending
               end)
             (Hashtbl.find d.frontier x)
       done)
@@ -106,7 +106,7 @@ let build (f : function_) : Dom.t =
   let var_of p = List.assq p !phi_var in
   (* Renaming along the dominator tree. *)
   let stacks : (temp, temp list) Hashtbl.t = Hashtbl.create 64 in
-  Pyset.iter (fun t -> Hashtbl.replace stacks t [ t ]) params;
+  Probe_set.iter (fun t -> Hashtbl.replace stacks t [ t ]) params;
   let top t =
     match Hashtbl.find_opt stacks t with
     | Some (x :: _) -> x

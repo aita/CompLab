@@ -63,7 +63,7 @@ let module_gen : module_ G.t =
   let* inits = list_repeat nv imm_gen in
   let* ret = opnd in
   let f = mk_function ~name:"sable_main" ~params:[] ~entry:0 ~next_temp:first_free ~next_block:nb () in
-  Odict.replace f.slots 0 { size = 64; align = 8; name = "buf" };
+  Ordered_table.replace f.slots 0 { size = 64; align = 8; name = "buf" };
   List.iteri
     (fun i (body, t) ->
       let body =
@@ -86,17 +86,17 @@ let module_gen : module_ G.t =
           ( body @ [ Bin { dst = counter; op = SUB; a = Temp counter; b = Imm 1L } ],
             Branch { rel = GT; a = Temp counter; b = Imm 0L; then_ = j; else_ = i + 1 } )
       in
-      Odict.replace f.blocks i { id = i; phis = []; body; term })
+      Ordered_table.replace f.blocks i { id = i; phis = []; body; term })
     (List.combine bodies terms);
   ignore ret;
   (* the helper: P.h(a, b) = (a * 3) xor (b - 1), through a branch *)
   let h = mk_function ~name:"P.h" ~params:[ 32; 33 ] ~entry:0 ~next_temp:36 ~next_block:3 () in
-  Odict.replace h.blocks 0
+  Ordered_table.replace h.blocks 0
     { id = 0; phis = []; body = [ Bin { dst = 34; op = MUL; a = Temp 32; b = Imm 3L } ];
       term = Branch { rel = LT; a = Temp 33; b = Imm 5L; then_ = 1; else_ = 2 } };
-  Odict.replace h.blocks 1
+  Ordered_table.replace h.blocks 1
     { id = 1; phis = []; body = [ Bin { dst = 35; op = SUB; a = Temp 33; b = Imm 1L } ]; term = Jump { target = 2 } };
-  Odict.replace h.blocks 2
+  Ordered_table.replace h.blocks 2
     { id = 2; phis = []; body = [ Bin { dst = 34; op = XOR; a = Temp 34; b = Temp 33 } ]; term = Ret { value = Some (Temp 34) } };
   ignore ret;
   return { functions = [ f; h ]; data = []; main = "sable_main"; exports = [] }
@@ -119,7 +119,7 @@ let cfg_gen : function_ G.t =
            (1, return (Ret { value = None })) ])
   in
   let f = mk_function ~name:"g" ~params:[ 32 ] ~entry:0 ~next_temp:33 ~next_block:n () in
-  List.iteri (fun i t -> Odict.replace f.blocks i { id = i; phis = []; body = []; term = t }) terms;
+  List.iteri (fun i t -> Ordered_table.replace f.blocks i { id = i; phis = []; body = []; term = t }) terms;
   return f
 
 (** A module with nested routines, in the shape lowering gives escaped
@@ -206,10 +206,10 @@ let nested_gen : module_ G.t =
     | `Write x -> [ Call { dst = None; fn = "__rt_write_int"; args = [ x; Imm 0L ]; link = None } ]
   in
   let f = mk_function ~has_calls:true ~name:"P.F" ~params:[] ~entry:0 ~next_temp:0 ~next_block:nb () in
-  Odict.replace f.slots 1 { size = 8; align = 8; name = "a" };
-  Odict.replace f.slots 2 { size = 8; align = 8; name = "b" };
-  Odict.replace f.slots 3 { size = 1; align = 1; name = "c" };
-  Odict.replace f.slots 4 { size = 8; align = 8; name = "d" };
+  Ordered_table.replace f.slots 1 { size = 8; align = 8; name = "a" };
+  Ordered_table.replace f.slots 2 { size = 8; align = 8; name = "b" };
+  Ordered_table.replace f.slots 3 { size = 1; align = 1; name = "c" };
+  Ordered_table.replace f.slots 4 { size = 8; align = 8; name = "d" };
   List.iteri
     (fun i (ops, t) ->
       let body = List.concat_map expand ops in
@@ -235,7 +235,7 @@ let nested_gen : module_ G.t =
           ( body @ [ Bin { dst = counter; op = SUB; a = Temp counter; b = Imm 1L } ],
             Branch { rel = GT; a = Temp counter; b = Imm 0L; then_ = j; else_ = i + 1 } )
       in
-      Odict.replace f.blocks i { id = i; phis = []; body; term })
+      Ordered_table.replace f.blocks i { id = i; phis = []; body; term })
     (List.combine bodies terms);
   f.next_temp <- !next;
   let mk_g gi (reads, writes, after, callee, c) =
@@ -271,10 +271,10 @@ let nested_gen : module_ G.t =
     in
     let g = mk_function ~has_calls:true ~link:(Some 33) ~name:(Printf.sprintf "P.F.G%d" gi) ~params:[ 32 ] ~entry:0
         ~next_temp:!n ~next_block:3 () in
-    Odict.replace g.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 2 } };
-    Odict.replace g.blocks 1 { id = 1; phis = []; body = b1; term = Jump { target = 2 } };
-    Odict.replace g.blocks 2 { id = 2; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
-    if gi = 0 then Odict.replace g.slots 5 { size = 8; align = 8; name = "link" };
+    Ordered_table.replace g.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 2 } };
+    Ordered_table.replace g.blocks 1 { id = 1; phis = []; body = b1; term = Jump { target = 2 } };
+    Ordered_table.replace g.blocks 2 { id = 2; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
+    if gi = 0 then Ordered_table.replace g.slots 5 { size = 8; align = 8; name = "link" };
     g
   in
   let g0 = mk_g 0 (List.nth gs 0) and g1 = mk_g 1 (List.nth gs 1) in
@@ -315,19 +315,19 @@ let nested_gen : module_ G.t =
     let b2 = List.concat_map acc after in
     let h = mk_function ~has_calls:true ~link:(Some 33) ~name:"P.F.G0.H" ~params:[ 32 ] ~entry:0 ~next_temp:!n
         ~next_block:4 () in
-    Odict.replace h.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 3 } };
-    Odict.replace h.blocks 1 { id = 1; phis = []; body = b1; term = Branch { rel = GT; a = Temp 35; b = Imm 0L; then_ = 1; else_ = 2 } };
-    Odict.replace h.blocks 2 { id = 2; phis = []; body = b2; term = Jump { target = 3 } };
-    Odict.replace h.blocks 3 { id = 3; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
+    Ordered_table.replace h.blocks 0 { id = 0; phis = []; body = b0; term = Branch { rel = GT; a = Temp 32; b = Imm 0L; then_ = 1; else_ = 3 } };
+    Ordered_table.replace h.blocks 1 { id = 1; phis = []; body = b1; term = Branch { rel = GT; a = Temp 35; b = Imm 0L; then_ = 1; else_ = 2 } };
+    Ordered_table.replace h.blocks 2 { id = 2; phis = []; body = b2; term = Jump { target = 3 } };
+    Ordered_table.replace h.blocks 3 { id = 3; phis = []; body = []; term = Ret { value = Some (Temp 34) } };
     h
   in
   let v = mk_function ~name:"P.V" ~params:[ 32 ] ~entry:0 ~next_temp:35 ~next_block:1 () in
-  Odict.replace v.blocks 0
+  Ordered_table.replace v.blocks 0
     { id = 0; phis = [];
       body = [ Load { dst = 33; base = 32; off = 0; width = 8 }; Bin { dst = 34; op = ADD; a = Temp 33; b = Imm 7L };
                Store { base = 32; off = 0; src = Temp 34; width = 8 } ];
       term = Ret { value = None } };
   let main = mk_function ~has_calls:true ~name:"sable_main" ~params:[] ~entry:0 ~next_temp:32 ~next_block:1 () in
-  Odict.replace main.blocks 0
+  Ordered_table.replace main.blocks 0
     { id = 0; phis = []; body = [ Call { dst = None; fn = "P.F"; args = []; link = None } ]; term = Ret { value = None } };
   return { functions = [ main; f; g0; g1; h; v ]; data = []; main = "sable_main"; exports = [] }

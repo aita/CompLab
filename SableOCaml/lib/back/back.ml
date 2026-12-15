@@ -111,7 +111,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
         end;
         let colours_k = Target.colours target k in
         let callee = match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> [] in
-        let saved = Odict.bindings f.slots in
+        let saved = Ordered_table.bindings f.slots in
         (* Short conditional branches unless the code, allocated, is too long
            for them (RISC-V's reach ±4 KiB): then select again with long ones,
            and allocate again, without the spill slots of the first try. A
@@ -119,8 +119,8 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
            the frame after all (a spill) is selected and allocated again
            without it. *)
         let restore () =
-          Odict.clear f.slots;
-          List.iter (fun (s, v) -> Odict.replace f.slots s v) saved
+          Ordered_table.clear f.slots;
+          List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved
         in
         let rec attempt long =
           let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = !wrap }) tune in

@@ -59,7 +59,7 @@ let module_json (m : module_) : Json.t =
                      Json.List
                        (List.map
                           (fun (sid, (s : slot)) -> Json.List [ int sid; int s.size; int s.align; str s.name ])
-                          (Odict.bindings f.slots)) );
+                          (Ordered_table.bindings f.slots)) );
                    ( "blocks",
                      Json.List
                        (List.map
@@ -154,13 +154,13 @@ let read_module (j : Json.t) : module_ =
               List.map (fun p -> match read_quad p with Phi p -> p | _ -> Json.error "not a phi") (Json.to_list (bm "phis"))
             in
             let body = List.map read_quad (Json.to_list (bm "body")) in
-            Odict.replace f.blocks id { id; phis; body; term = read_term (bm "term") })
+            Ordered_table.replace f.blocks id { id; phis; body; term = read_term (bm "term") })
           (Json.to_list (m "blocks"));
         List.iter
           (fun s ->
             match Json.to_list s with
             | [ sid; size; align; name ] ->
-              Odict.replace f.slots (Json.to_int sid)
+              Ordered_table.replace f.slots (Json.to_int sid)
                 { size = Json.to_int size; align = Json.to_int align; name = Json.to_string_v name }
             | _ -> Json.error "bad slot")
           (Json.to_list (m "slots"));

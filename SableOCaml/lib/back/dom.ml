@@ -1,5 +1,5 @@
 (* Dominators (Cooper, Harvey and Kennedy), the dominator tree and dominance
-   frontiers (port of Sable/sable/ssa/dom.py).  Frontiers are [Pyset]s,
+   frontiers (port of Sable/sable/ssa/dom.py).  Frontiers are [Probe_set]s,
    built in Python's order, because SSA construction iterates over them. *)
 
 open Sable_ir
@@ -9,7 +9,7 @@ type t = {
   rpo : block_id list;
   idom : (block_id, block_id) Hashtbl.t;  (** the entry maps to itself *)
   children : (block_id, block_id list) Hashtbl.t;
-  frontier : (block_id, Pyset.t) Hashtbl.t;
+  frontier : (block_id, Probe_set.t) Hashtbl.t;
   preds : (block_id, block_id list) Hashtbl.t;
   entry : block_id;
   pre : (block_id, int) Hashtbl.t;  (** preorder number in the dominator tree *)
@@ -43,7 +43,7 @@ let dominators (f : function_) : t =
     (fun b ->
       if Hashtbl.mem num b then
         Hashtbl.replace preds b (List.filter (Hashtbl.mem num) (Hashtbl.find all_preds b)))
-    (Odict.keys f.blocks);
+    (Ordered_table.keys f.blocks);
   let idom = Hashtbl.create 16 in
   Hashtbl.replace idom f.entry f.entry;
   let n x = Hashtbl.find num x in
@@ -79,7 +79,7 @@ let dominators (f : function_) : t =
       Hashtbl.replace children p (Hashtbl.find children p @ [ b ]))
     rest;
   let frontier = Hashtbl.create 16 in
-  List.iter (fun b -> Hashtbl.replace frontier b (Pyset.create ())) rpo;
+  List.iter (fun b -> Hashtbl.replace frontier b (Probe_set.create ())) rpo;
   let fr r = Hashtbl.find frontier r in
   List.iter
     (fun b ->
@@ -88,7 +88,7 @@ let dominators (f : function_) : t =
         List.iter
           (fun p ->
             let rec up r =
-              Pyset.add (fr r) b;
+              Probe_set.add (fr r) b;
               if r <> b then up (Hashtbl.find idom r)
             in
             up p)
@@ -97,7 +97,7 @@ let dominators (f : function_) : t =
         List.iter
           (fun p ->
             let stop = Hashtbl.find idom b in
-            let rec up r = if r <> stop then (Pyset.add (fr r) b; up (Hashtbl.find idom r)) in
+            let rec up r = if r <> stop then (Probe_set.add (fr r) b; up (Hashtbl.find idom r)) in
             up p)
           ps)
     rpo;

@@ -40,7 +40,7 @@ let analyse (m : module_) : t =
   let all_slots = ref [] in
   List.iter
     (fun (f : function_) ->
-      Odict.iter
+      Ordered_table.iter
         (fun s (sl : slot) ->
           Hashtbl.replace owner s f.name;
           Hashtbl.replace size s sl.size;
@@ -207,7 +207,7 @@ let decide_saves items order preds vslot =
 
 (** Promote the promotable slots of [f]'s own frame; returns how many. *)
 let rewrite_own (p : t) (f : function_) : int =
-  let cand = List.sort compare (List.filter (fun s -> IS.mem s p.promotable) (Odict.keys f.slots)) in
+  let cand = List.sort compare (List.filter (fun s -> IS.mem s p.promotable) (Ordered_table.keys f.slots)) in
   if cand = [] then 0
   else begin
     ignore (Cfg.remove_unreachable f);
@@ -367,7 +367,7 @@ let rewrite_own (p : t) (f : function_) : int =
       Ssa_build.ensure_entry_has_no_preds f;
       let e = block f f.entry in
       e.body <- List.map (fun s -> Copy { dst = vt s; src = Imm 0L }) slots @ e.body;
-      List.iter (fun s -> if not (Hashtbl.mem named s || Hashtbl.mem p.foreign s) then Odict.remove f.slots s) slots;
+      List.iter (fun s -> if not (Hashtbl.mem named s || Hashtbl.mem p.foreign s) then Ordered_table.remove f.slots s) slots;
       List.length slots
     end
   end

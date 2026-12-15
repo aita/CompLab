@@ -1,7 +1,7 @@
 (* An insertion-ordered dictionary, with the semantics of a Python dict:
    iteration follows the order of first insertion; replacing the value of a
    present key keeps its position; removing a key and inserting it again puts
-   it at the end.  The ports of the Python passes iterate over [Odict]s where
+   it at the end.  The ports of the Python passes iterate over [Ordered_table]s where
    Python iterates over dicts, so that the output follows the same order. *)
 
 type ('k, 'v) t = {

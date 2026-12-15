@@ -32,7 +32,7 @@ let outgoing_size (f : function_) =
   List.iter
     (fun (_, (b : block)) ->
       List.iter (function Call { args; _ } -> n := max !n (List.length args - 8) | _ -> ()) b.body)
-    (Odict.bindings f.blocks);
+    (Ordered_table.bindings f.blocks);
   8 * !n
 
 (* Offsets of slots below the frame pointer (ra and the old fp take 16
@@ -46,7 +46,7 @@ let frame_layout (f : function_) : (slot_id * int) list * int =
         off := !off + s.size;
         off := (!off + s.align - 1) / s.align * s.align;
         (sid, - !off))
-      (Odict.bindings f.slots)
+      (Ordered_table.bindings f.slots)
   in
   (offsets, (!off + outgoing_size f + 15) / 16 * 16)
 

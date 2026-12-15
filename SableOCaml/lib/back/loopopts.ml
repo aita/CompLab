@@ -14,7 +14,7 @@ let defsite (f : function_) : (temp, block_id * quad) Hashtbl.t =
     (blocks f);
   out
 
-let sorted_blocks l = List.sort compare (Pyset.elements l.blocks)
+let sorted_blocks l = List.sort compare (Probe_set.elements l.blocks)
 
 (* -------------------------------------------------------------- LICM *)
 
@@ -24,7 +24,7 @@ let licm (f : function_) (loops : loop list) : int =
     (fun l ->
       let pre = block f (Option.get l.preheader) in
       let inside = Hashtbl.create 64 in
-      Pyset.iter
+      Probe_set.iter
         (fun b ->
           let blk = block f b in
           List.iter (fun p -> Hashtbl.replace inside p.pdst ()) blk.phis;
@@ -75,13 +75,13 @@ let bound_iv (f : function_) (iv : basic_iv) (d : Dom.t) =
     let i = iv.phi.pdst in
     let exception Done in
     (try
-       Pyset.iter
+       Probe_set.iter
          (fun b ->
            match (block f b).term with
            | Branch { rel; a = Temp a; b = Imm n; then_; else_ } when a = i ->
              List.iter
                (fun (rel, stay) ->
-                 if Pyset.mem iv.loop.blocks stay && List.length (Dom.preds d stay) = 1
+                 if Probe_set.mem iv.loop.blocks stay && List.length (Dom.preds d stay) = 1
                     && Dom.dominates d stay iv.inc_block then begin
                    let set w a = iv.whole <- Some w; iv.after <- Some a; iv.test_ok <- Some stay; raise Done in
                    if iv.step = 1L && rel = NE && c0 <= n then set (c0, n) (c0, Int64.pred n)
@@ -108,7 +108,7 @@ let basic_ivs (f : function_) (l : loop) (d : Dom.t) : basic_iv list =
           | Temp inc when Hashtbl.mem where inc -> (
             let ib, q = Hashtbl.find where inc in
             match q with
-            | Bin { op; a; b; _ } when Pyset.mem l.blocks ib -> (
+            | Bin { op; a; b; _ } when Probe_set.mem l.blocks ib -> (
               let me = Temp phi.pdst in
               let step =
                 match op, a, b with
@@ -156,7 +156,7 @@ let checkelim (f : function_) (loops : loop list) (d : Dom.t) : int =
             | _ -> None)
           | _ -> None
         in
-        Pyset.iter
+        Probe_set.iter
           (fun b ->
             let blk = block f b in
             blk.body <-
@@ -257,7 +257,7 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
         let latch = List.hd l.latches in
         let pre = block f preid and header = block f l.header in
         let inside = Hashtbl.create 64 in
-        Pyset.iter
+        Probe_set.iter
           (fun b ->
             let blk = block f b in
             List.iter (fun p -> Hashtbl.replace inside p.pdst ()) blk.phis;
@@ -375,7 +375,7 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
                 in
                 match pair with
                 | Some (RT (bb, Branch r), o)
-                  when inc_ok o && phi_only && Pyset.mem l.blocks bb && (r.rel = EQ || r.rel = NE)
+                  when inc_ok o && phi_only && Probe_set.mem l.blocks bb && (r.rel = EQ || r.rel = NE)
                        && (r.a = Temp i) <> (r.b = Temp i) -> (
                   let n = if r.a = Temp i then r.b else r.a in
                   match n with
