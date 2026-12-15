@@ -360,7 +360,7 @@ B11:
     %79 = %51 + 72
     jump B6
 
-sable_main inplace=0 tail=0 inlined=0 loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1 quads=(30, 17) rounds=2 spilled=1 coalesced=25
+sable_main inplace=0 tail=0 inlined=0 loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1 quads=(30, 17) merged=4 rounds=2 spilled=1 coalesced=22
 ```
 
 `--stats` の行（標準エラーに出ます）の `loops=2 licm=1 checks=2 strength=2 pointers=2 lftr=1` が、この段のしたことです
@@ -400,26 +400,22 @@ B2:
 B3:
     if %49 == 9 goto B11 else B4
 B4:
-    %54 = %49 + 1
-    %75 = %74 + 8
-    %49 = %54
-    %74 = %75
+    %49 = %49 + 1
+    %74 = %74 + 8
     jump B2
 B6:
     %63 = load8 [%76 + 0]
-    %64 = %59 + %63
+    %59 = %59 + %63
     jump B7
 B7:
     if %76 == %79 goto B9 else B8
 B8:
-    %77 = %76 + 8
-    %59 = %64
-    %76 = %77
+    %76 = %76 + 8
     jump B6
 B9:
     %69 = addr S.0
     call __rt_write_str(%69, 0)
-    call __rt_write_int(%64, 0)
+    call __rt_write_int(%59, 0)
     call __rt_writeln()
     jump B1
 B10:
@@ -436,6 +432,10 @@ B11:
 
 ここでは並列コピーに循環がないので、そのまま並べるだけで済んでいます。循環があると作業用の temp を
 1 つ使って切ります（`examples/swap.pas` がその例です）。
+
+並べた後、`-O` はループのラッチ（頭へ戻るブロック）の末尾のコピー `d := v` のうち、`v` の定義が 1 つで
+`d` と `v` が干渉しないものを、`v` を `d` と呼び直して消します（`--stats` の `merged=4`。[21 章 §10](21-backopt.md)）。
+B4 の `%54 = %49 + 1; %49 = %54` が `%49 = %49 + 1` に、和の `%64` が `%59` になりました。
 
 ## 9. 命令選択
 
@@ -459,10 +459,8 @@ sable_main:
     li %95, 9
     j .Lsable_main.B2
 .Lsable_main.B4:
-    addi %54, %49, 1
-    addi %75, %74, 8
-    mv %49, %54
-    mv %74, %75
+    addi %49, %49, 1
+    addi %74, %74, 8
 .Lsable_main.B2:
     mul %50, %49, %49
     sd %50, 0(%74)
@@ -474,7 +472,7 @@ sable_main:
     mv a0, %69
     li a1, 0
     call __rt_write_str
-    mv a0, %64
+    mv a0, %59
     li a1, 0
     call __rt_write_int
     call __rt_writeln
@@ -505,23 +503,21 @@ sable_main:
     mv s2, s2
     ...
 .Lsable_main.B10:
-    la t1, G.a
-    li t2, 0
-    mv t0, t1
-    li t3, 9
+    la t0, G.a
+    li t4, 0
+    mv t1, t0
+    li t2, 9
     j .Lsable_main.B2
 .Lsable_main.B4:
-    addi t2, t2, 1
-    addi t0, t0, 8
-    mv t2, t2
-    mv t0, t0
+    addi t4, t4, 1
+    addi t1, t1, 8
 .Lsable_main.B2:
-    mul t4, t2, t2
-    sd t4, 0(t0)
+    mul t3, t4, t4
+    sd t3, 0(t1)
 （中略）
 .Lsable_main.B6:
-    ld t3, 0(t1)
-    add s1, t0, t3
+    ld t2, 0(t0)
+    add s1, s1, t2
 （中略）
 .Lsable_main.B9:
     la a0, S.0
@@ -539,15 +535,15 @@ sable_main:
     ret
 ```
 
-`--stats` の `rounds=2 spilled=1 coalesced=25` を読み解くと、こうなります。
+`--stats` の `rounds=2 spilled=1 coalesced=22` を読み解くと、こうなります。
 
-- 和 `%64` は `__rt_write_str` の呼び出しをまたいで生きるので、呼び出しで壊れる `t`・`a` レジスタには
+- 和 `%59` は `__rt_write_str` の呼び出しをまたいで生きるので、呼び出しで壊れる `t`・`a` レジスタには
   置けません。callee-saved の `s1` に塗られました。
-- すると、入口で `s1` の元の値を写した `%84` と `%64` が干渉します。`%84` は関数全体で生きているのに
+- すると、入口で `s1` の元の値を写した `%84` と `%59` が干渉します。`%84` は関数全体で生きているのに
   ほとんど使われないので、**スピル**されました（`spilled=1`）。それが入口の `sd s1, {off}(s0)` と出口の
   `ld s1, {off}(s0)`、つまり callee-saved レジスタの退避と復元です。スピルで命令を書き換えたので、
   割り付けは 2 周しています（`rounds=2`）。
-- 他の `mv` は、両端が同じ色になるよう融合されました（`coalesced=25`）。`mv s2, s2` のような恒等の
+- 他の `mv` は、両端が同じ色になるよう融合されました（`coalesced=22`）。`mv s2, s2` のような恒等の
   move は、次の出力の段で消えます。`{off}` はフレームの大きさが決まってから埋まる番地です。
 
 ## 11. 出力とランタイム
@@ -564,31 +560,30 @@ sable_main:
     sd s1, -24(s0)
 .Lsable_main.B0:
 .Lsable_main.B10:
-    la t1, G.a
-    li t2, 0
-    mv t0, t1
-    li t3, 9
+    la t0, G.a
+    li t4, 0
+    mv t1, t0
+    li t2, 9
     j .Lsable_main.B2
 .Lsable_main.B4:
-    addi t2, t2, 1
-    addi t0, t0, 8
+    addi t4, t4, 1
+    addi t1, t1, 8
 .Lsable_main.B2:
-    mul t4, t2, t2
-    sd t4, 0(t0)
+    mul t3, t4, t4
+    sd t3, 0(t1)
 .Lsable_main.B3:
-    bne t2, t3, .Lsable_main.B4
+    bne t4, t2, .Lsable_main.B4
 .Lsable_main.B11:
-    addi t2, t1, 72
-    li t0, 0
+    addi t1, t0, 72
+    li s1, 0
     j .Lsable_main.B6
 .Lsable_main.B8:
-    addi t1, t1, 8
-    mv t0, s1
+    addi t0, t0, 8
 .Lsable_main.B6:
-    ld t3, 0(t1)
-    add s1, t0, t3
+    ld t2, 0(t0)
+    add s1, s1, t2
 .Lsable_main.B7:
-    bne t1, t2, .Lsable_main.B8
+    bne t0, t1, .Lsable_main.B8
 .Lsable_main.B9:
     la a0, S.0
     li a1, 0
@@ -620,9 +615,9 @@ G.a:
 に置かれます。`_start` がヒープの位置を `brk` で調べてから `sable_main` を呼び、戻ってきたら終了コード
 0 で `exit` します。
 
-1 つめのループは 1 周あたり `mul, sd, bne, addi, addi` の 5 命令、2 つめは `ld, add, bne, addi, mv` の
-5 命令です。`-O0` で同じものをコンパイルすると、`la`（配列の番地）、範囲検査の `li, bleu`、`slli`（8 倍）と
-ループの頭へ戻る `j` が毎周残り、`sable_main` 全体で数えると 53 命令が 35 命令になっています。
+1 つめのループは 1 周あたり `mul, sd, bne, addi, addi` の 5 命令、2 つめは `ld, add, bne, addi` の
+4 命令です。`-O0` で同じものをコンパイルすると、`la`（配列の番地）、範囲検査の `li, bleu`、`slli`（8 倍）と
+ループの頭へ戻る `j` が毎周残り、`sable_main` 全体で数えると 53 命令が 34 命令になっています。
 フレームは `-O` では `sp` を 1 回だけ動かし、`ra`・`s0` を `sp` 相対に置く軽い形です（[21 章 §3](21-backopt.md)）。
 
 ---
