@@ -13,8 +13,9 @@
 # have): there only its last line. "sablec:" and "sableas:" are read as
 # "sable:" and "sable.asm:".
 #
-# Covered: a unit as the source (without -c), -c, --emit-quad bytes, --interp
-# (output, exit code, faults, deep recursion), --toolchain gnu executables,
+# Covered: the fuzzer's regression cases, a unit as the source (without
+# -c), -c, --emit-quad bytes, --interp (output, exit code, faults, deep
+# recursion), --toolchain gnu executables,
 # RISC-V --dump with --stats, running the programs (--run) on the three
 # targets (exit codes, a signal, input), bad command lines and files, Quad
 # JSON written by hand (cases/json), and
@@ -154,6 +155,13 @@ for j in no_main undefined; do
   check code "$cases/json" /dev/null sable "$j.json" --interp
 done
 
+# --- the fuzzer's regression cases (Sable/tests/fuzz/cases, doc/22-fuzz.md):
+# diagnostics, or the assembly and the run
+for f in "$sable"/tests/fuzz/cases/*.pas; do
+  [ -e "$f" ] || continue
+  check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" -o out.s
+  check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" -O0 --interp
+done
 # --- RISC-V --dump with --stats
 for name in gcd queens quicksort sieve words list; do
   for cfg in -O -O0 "-O --regalloc naive" "-O --k 9"; do

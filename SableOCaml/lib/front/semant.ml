@@ -995,7 +995,7 @@ let rec stmt c (s : stmt) =
                 rt
             | _ ->
                 if not (is_error rt) then err_ c r.epos "with needs a record";
-                TRecord { fields = []; size = 0; rname = "" })
+                TRecord { fields = []; size = 0; rname = ""; ralign = 1 })
           recs
       in
       Hashtbl.replace c.info.with_types s.sid rts;
@@ -1076,10 +1076,11 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
             end)
           ([], 0) groups
       in
-      let rec_ = TRecord { fields; size = 0; rname = tname } in
-      let a = align_of rec_ in
-      (match rec_ with TRecord r -> r.size <- max 1 ((off + a - 1) / a * a) | _ -> ());
-      rec_
+      let a = List.fold_left (fun m (_, (_, ft)) -> max m (align_of ft)) 1 fields in
+      let size = max 1 ((off + a - 1) / a * a) in
+      (* as for arrays: sizes stay far from 2^62 *)
+      if size > 1 lsl 26 then err c te.tpos "record is too large"
+      else TRecord { fields; size; rname = tname; ralign = a }
   | TSet b ->
       let bt = type_expr c b "" pending in
       if is_error bt then bt

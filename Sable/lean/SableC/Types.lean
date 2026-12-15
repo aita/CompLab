@@ -22,8 +22,9 @@ inductive TyD where
   | enum (name : String) (members : Array String)
   | subrange (base : Ty) (lo hi : Int) (name : String)      -- base は Int・Char・Bool か列挙型
   | array (index elem : Ty) (name : String)
-  /-- 欄：名前、オフセット、型（宣言順）。 -/
-  | record (fields : Array (String × Int × Ty)) (size : Nat) (name : String)
+  /-- 欄：名前、オフセット、型（宣言順）。align は欄の整列の最大で、持っておく（使うたびに欄から
+  求めると、レコードの入れ子の深さに指数の時間が掛かった）。 -/
+  | record (fields : Array (String × Int × Ty)) (size : Nat) (name : String) (align : Int)
   | set (base : Ty) (name : String)                          -- base の値は 0..255
   | pointer (target : Option Ty) (name : String)            -- none は前方参照が未解決
   | string (maxlen : Nat)
@@ -147,13 +148,13 @@ partial def sizeOf (t : Ty) : Int :=
   | .set .. => if ts.isSmallSet t then 8 else 32
   | .string n => n + 1
   | .array ix el _ => let (lo, hi) := ts.bounds ix; (hi - lo + 1) * sizeOf el
-  | .record _ n _ => n
+  | .record _ n _ _ => n
 
 /-- 整列（バイト）。 -/
 partial def alignOf (t : Ty) : Int :=
   match ts.get t with
   | .array _ el _ => alignOf el
-  | .record fs .. => fs.foldl (fun m (_, _, ft) => max m (alignOf ft)) 1
+  | .record _ _ _ a => a
   | .string _ => 1
   | .set .. => 8
   | _ => ts.sizeOf t
@@ -165,7 +166,7 @@ partial def showTy (t : Ty) : String :=
   | .enum n _ => if n != "" then n else "?"
   | .subrange _ lo hi n => if n != "" then n else s!"{lo}..{hi}"
   | .array ix el n => if n != "" then n else s!"array[{showTy ix}] of {showTy el}"
-  | .record _ _ n => if n != "" then n else "record"
+  | .record _ _ n _ => if n != "" then n else "record"
   | .set b n => if n != "" then n else s!"set of {showTy b}"
   | .pointer tt n => if n != "" then n else "^" ++ (match tt with | some x => showTy x | none => "?")
   | .string n => if n == 255 then "string" else s!"string[{n}]"

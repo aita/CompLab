@@ -54,7 +54,7 @@ def asmInstr : Assem.Instr → Value
 /-- 割付けの結果から、その証明書（Python の `regalloc.certificate`。スロットは `Regalloc.slotNumbers` の番号。Back と Pipeline が検査した
     `Regalloc.certificate` と同じものを、スロットつきで書く）。 -/
 def regallocOf (r : Regalloc.Result) (colours : List Temp) : Value :=
-  let sm := Regalloc.slotNumbers r.code
+  let sm := Regalloc.slotNumbers (r.code ++ r.input)
   let asmInstr (i : Assem.Instr) := asmInstr (Regalloc.numberSlot sm i)
   let remat := r.remat.map fun (t, o, cs) =>
     Value.obj #[("temp", .int t), ("def", asmInstr o), ("copies", nats cs.toList)]
@@ -62,7 +62,9 @@ def regallocOf (r : Regalloc.Result) (colours : List Temp) : Value :=
          ("live_out", .arr ((Liveness.liveness r.code).map fun s => nats s.toList)),
          ("color", natPairs r.colour.toList),
          ("result", .arr ((Regalloc.applyColour r.code r.colour).map asmInstr)), ("target", .str "riscv64")]
-  .obj (fields ++ (if remat.isEmpty then #[] else #[("remat", .arr remat)]))
+  .obj (fields ++ (if remat.isEmpty then #[] else #[("remat", .arr remat)]) ++
+    (if r.removed.isEmpty then #[] else #[("removed", nats r.removed.toList)]) ++
+    #[("input", .arr (r.input.map asmInstr))])
 
 /-! ## 記録（`--viz`） -/
 

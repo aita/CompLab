@@ -191,7 +191,7 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
     let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true) (trace := c.trace))
     let r := if c.debugBadColour then { r with colour := r.colour.map fun (t, _) => (t, colours.headD t) } else r
     let result := Regalloc.applyColour r.code r.colour
-    let cert := Regalloc.certificate r.code r.colour colours result r.remat
+    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed
     if !c.verify && !Sable.checkRegalloc cert then
       throw (toString (BackError.rejected fn.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
     let f' := { fn with slots := fn.slots ++ r.newSlots, nextTemp := r.nextTemp }
@@ -212,29 +212,27 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   let shown (code : Array Assem.Instr) := "\n".intercalate (code.toList.map (Assem.formatInstr · (cm[·]?)))
   dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
   dump c "alloc" (shown r0.code)
-  -- 覗き穴の最適化、そして命令のスケジューリング（21 章 §17、§18）。割付けの証明書は、変形した後の命令から
-  -- 作り直して検査する（作り直した temp のコピーは、命令に定義が残るものだけを載せる）
+  -- 覗き穴の最適化、そして命令のスケジューリング（21 章 §17、§18）。証明書は割付けの出力のもの（上で検査
+  -- 済み）のままで、この 2 つは入らない。変形した後の命令は、色の塗り方が今も正しいこと（生存、干渉、
+  -- `result`）だけを同じ検査器で確かめる。意味が変わらないことは確かめない（21 章 §19）
   let copies : HashSet Temp := r0.remat.foldl (fun s (_, _, cs) => cs.foldl (·.insert ·) s) {}
   let spills : HashSet SlotId := r0.newSlots.foldl (fun s x => s.insert x.id) {}
   let (code1, peeps) := if c.skip.contains "peephole" then (r0.code, 0) else Post.peephole r0.code cm copies spills
   dump c "peep" (shown code1)
   let (code2, moved) := if c.skip.contains "sched" then (code1, 0) else Post.schedule code1 cm
   dump c "sched" (shown code2)
-  let defined : HashSet Temp := code2.foldl (fun s i => i.defs.foldl (·.insert ·) s) {}
-  let remat := r0.remat.filterMap fun (t, o, cs) =>
-    let left := cs.filter defined.contains
-    if left.isEmpty then none else some (t, o, left)
-  let r := { r0 with code := code2, remat }
+  let r := { r0 with code := code2 }
   let result := Regalloc.applyColour r.code r.colour
-  let cert := Regalloc.certificate r.code r.colour colours result r.remat
-  if !c.verify && !Sable.checkRegalloc cert then
-    throw (toString (BackError.rejected f'.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
+  -- `input` のない（素朴な割付けと同じ形の）証明書：`remat` も `removed` も載せない
+  let post := { Regalloc.certificate r.code r.colour colours result with input := none }
+  if !c.verify && !Sable.checkRegalloc post then
+    throw (toString (BackError.rejected f'.name ((Sable.regallocChecks post).filter (!·.2) |>.map (·.1))))
   let report : FnReport := {
     name := f'.name
     stats := stats ++ #[("merged", toString merged)] ++ allocStats r ++
       #[("peephole", toString peeps), ("scheduled", toString moved)]
     cert := if c.cert then some (.obj #[("name", .str f'.name), ("dom", Report.dom dc), ("ssa", Report.ssa sc),
-      ("pcopies", .arr (pcs.map Report.pcopy)), ("regalloc", Report.regallocOf r colours)]) else none
+      ("pcopies", .arr (pcs.map Report.pcopy)), ("regalloc", Report.regallocOf r0 colours)]) else none
     trace := if c.trace then some (.obj #[("name", .str f'.name), ("quad", .str quadShown),
       ("dom", domTrace), ("ssa", .str ssaShown), ("opt", .str optShown),
       ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i))), ("regalloc", Report.regallocTrace r0),
@@ -284,7 +282,7 @@ def compileO0 (m : Module) (c : Config) (runtime : Bool := true) : Except String
       let f ← lift (Cfg.tidy f0)
       let quadShown := showFn (Fn.ofFunction f)
       dump c "quad" quadShown
-      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify))
+      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify) (tidied := true))
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code

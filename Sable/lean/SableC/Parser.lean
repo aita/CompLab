@@ -59,7 +59,7 @@ def skipDirectives : ParseM Unit := do
   repeat
     let .directive body := (← tok).kind | break
     for part in body.toUpper.splitOn "," do
-      let part := part.trim
+      let part := Lexer.trimBlanks part
       if part == "R+" || part == "R-" then
         modify fun st => { st with rcheck := part == "R+" }
     modify fun st => { st with i := st.i + 1 }

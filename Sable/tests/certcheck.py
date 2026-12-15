@@ -7,11 +7,11 @@ from typing import Any
 
 def check_regalloc(c: dict[str, Any]) -> None:
     ins = c["instrs"]
-    where = {}
+    where: dict[str, int] = {}
     for k, i in enumerate(ins):
         if i["kind"] == "label":
             where.setdefault(i["label"], k)
-    colour = {t: r for t, r in c["color"]}
+    colour: dict[int, int] = {t: r for t, r in c["color"]}
 
     def col(t: int) -> int:
         if t < 32:
@@ -43,6 +43,7 @@ def check_regalloc(c: dict[str, Any]) -> None:
             col(t)
     check_metadata(c)
     check_remat(c)
+    check_input(c)
 
 
 # The machine tables of the Lean checker (archOf in lean/SableProof/Coloring.lean):
@@ -135,7 +136,8 @@ REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
 
 def cert_asm(i: dict[str, Any]) -> str:
     """The asm the Lean checker reads: with the slot, if any (Cert.lean)."""
-    return i["asm"] + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
+    asm: str = i["asm"]
+    return asm + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
 
 
 def _int(s: str) -> str | None:
@@ -201,3 +203,101 @@ def check_remat(c: dict[str, Any]) -> None:
                     and i.get("uses", []) == u and cert_asm(i) == asm, f"remat copy %{x} differs from its original"
             assert all(ins[k]["kind"] != "label" for k in range(dpos[0] + 1, upos[0] + 1)), \
                 f"remat copy %{x}: a label between the copy and its use"
+
+
+def remat_chain(q: list[dict[str, Any]], t: int) -> list[int]:
+    """The temps whose value the input's ``t`` may be: ``t`` and, again and again,
+    the source of a move that defines one of them (Remat.lean's ``rematChain``)."""
+    cs = [t]
+    changed = True
+    while changed:
+        changed = False
+        for i in q:
+            if i["kind"] == "move" and i["defs"][0] in cs and i["uses"][0] not in cs:
+                cs.append(i["uses"][0])
+                changed = True
+    return cs
+
+
+def origin_ok(q: list[dict[str, Any]], cs: list[int], o: dict[str, Any]) -> bool:
+    """Every definition in the input of a temp of the chain ``cs`` is a move from
+    the chain or the original instruction ``o`` (but for its destination), the
+    first temp of the chain has one, and so does one temp of the chain by ``o``."""
+    root = False
+    for i in q:
+        if i["kind"] == "label" or not set(i["defs"]) & set(cs):
+            continue
+        if i["kind"] == "move":
+            assert i["uses"][0] in cs
+            continue
+        if not (len(i["defs"]) == 1 and i.get("jumps") is None and cert_asm(i) == cert_asm(o)
+                and i["uses"] == o["uses"]):
+            return False
+        root = True
+    first = any(i["kind"] != "label" and cs[0] in i["defs"] for i in q)
+    return root and first
+
+
+def check_input(c: dict[str, Any]) -> None:
+    """The rematerialisation against the code the allocator was given (``input``,
+    doc/08-regalloc.md §12): each listed temp's definitions there are its original
+    (through moves), and ``instrs`` is ``input`` with only this: the definitions
+    of the temps ``removed`` (of the chains) taken out, listed copies and spill code (an instruction with a
+    slot ``input`` does not name) put in, and operands renamed to a copy of the
+    operand's chain or to a new temp that spill code loads or stores."""
+    rs = c.get("remat", [])
+    if "input" not in c:
+        assert not rs and not c.get("removed"), "rematerialisation without input"
+        return
+    q, p = c["input"], c["instrs"]
+    qtemps = {t for i in q if i["kind"] != "label" for t in i["defs"] + i["uses"]}
+    qslots = {i["slot"] for i in q if i.get("slot") is not None}
+    chains = [remat_chain(q, r["temp"]) for r in rs]
+    owner: dict[int, int] = {}
+    for k, r in enumerate(rs):
+        for x in r["copies"]:
+            owner.setdefault(x, k)
+    for r, cs in zip(rs, chains):
+        assert origin_ok(q, cs, r["def"]), f"remat %{r['temp']}: not defined in input by its original"
+        assert not set(r["def"]["uses"]) & {t for i in q if i["kind"] != "label" for t in i["defs"]}, \
+            f"remat %{r['temp']}: an operand is redefined in input"
+        assert not set(r["copies"]) & qtemps, f"remat %{r['temp']}: a copy is a temp of input"
+    gone = set(c.get("removed", []))
+    assert gone <= {t for cs in chains for t in cs}, "a removed temp is not in a rematerialised temp's chain"
+    assert not gone & {t for i in p if i["kind"] != "label" for t in i["defs"] + i["uses"]}, \
+        "a removed temp still occurs"
+
+    spill = {t for i in p if i.get("slot") is not None and i["slot"] not in qslots for t in i["defs"] + i["uses"]}
+
+    def new(t: int) -> bool:
+        return t >= 32 and t not in qtemps and t not in owner and t in spill
+
+    def put_in(i: dict[str, Any]) -> bool:
+        return i["kind"] == "oper" and (i.get("slot") is not None and i["slot"] not in qslots
+                                        or any(x in owner for x in i["defs"]))
+
+    def removable(i: dict[str, Any]) -> bool:
+        return i["kind"] != "label" and len(i["defs"]) == 1 and i["defs"][0] in gone
+
+    def same(i: dict[str, Any], j: dict[str, Any]) -> bool:
+        if i["kind"] != j["kind"]:
+            return False
+        if i["kind"] == "label":
+            return bool(i["label"] == j["label"])
+        if cert_asm(i) != cert_asm(j) or i.get("jumps") != j.get("jumps") \
+                or len(i["defs"]) != len(j["defs"]) or len(i["uses"]) != len(j["uses"]):
+            return False
+        return all(d == e or new(e) for d, e in zip(i["defs"], j["defs"])) and \
+            all(u == v or new(v) or (v in owner and u in chains[owner[v]]) for u, v in zip(i["uses"], j["uses"]))
+
+    a = b = 0
+    while a < len(q) or b < len(p):
+        if b < len(p) and put_in(p[b]):
+            b += 1
+        elif a < len(q) and removable(q[a]):
+            a += 1
+        elif a < len(q) and b < len(p) and same(q[a], p[b]):
+            a += 1
+            b += 1
+        else:
+            raise AssertionError(f"instrs is not input with rematerialisation and spill code (input {a}, instrs {b})")
