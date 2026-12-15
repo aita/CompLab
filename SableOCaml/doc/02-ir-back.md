@@ -124,8 +124,10 @@ Python のタプルの比較と同じ順です。
 - 文字列と集合のその場の更新（`inplace.ml`）は、展開より前にモジュールに 1 度だけ呼びます。
   Python と同じく、ブロックの命令を前から見て、文の形の書き換え（文字の連結、演算の行き先、構成子、
   要素の出し入れ）を先に、1 つの呼び出しの書き換え（`set_range` の 1 要素、`set_in`、`memzero`）を後に
-  試し、1 つ書き換えるたびに同じブロックを最初から見直します。ブロックの体は書き換えの間だけ配列にし、
-  新しい temp は書き換えを決めた後に Python と同じ順で作ります（失敗した試みは番号を使いません）。
+  試します。書き換えの後は変わった最初の命令から読み続けます。temp ごとの使用と定義の数は手続きごとに
+  1 度数えて（`Hashtbl`）書き換えのたびに直すので、パスは手続きの大きさにほぼ比例する時間で終わります。
+  ブロックの体は書き換えの間だけ配列にし、新しい temp は書き換えを決めた後に Python と同じ順で作ります
+  （失敗した試みは番号を使いません）。
 - ラッチの写しの融合（`Ssa_destruct.merge_latch_copies`）は、Python と同じく `f.blocks` の順にブロックを、
   末尾のコピーを後ろから見て最初に融合できるものを 1 つ選び、生存解析（`Layout.liveness`）からやり直します。
 - 末尾再帰とインライン展開（`inline.ml`）は、`back.ml` が全ての手続きを `Cfg.tidy` した後、昇格の
@@ -136,6 +138,8 @@ Python のタプルの比較と同じ順です。
   入れ子の手続きの展開（`link_slot`、`drop_written_only`）も同じ順で、呼び出しの無くなった入れ子の
   手続きは `m.functions` から消します（そのため `Quad.module_` の `functions` は `mutable` です）。
 - ループの回転・定数の行き先・shrink-wrap（`layout.ml`、ループで始まる手続きの入口への写し `peel_entry` を含む）は Python の `cfg.py` の対応する関数の写しです。
+  shrink-wrapping が続かないときに手続きを戻す `Layout.snapshot`・`restore` は、命令を `Quad.copy_quad`
+  （`Call` と φ も含めて新しく作る）で写します。
   自然ループの体は `Layout.IS.t`（`Set.Make (Int)`）で、結果に順序が出る所では番号順に並べるか、
   順序によらない値（個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
 - 番地の帰納変数（`Loopopts.ivpointers`）の、どの和をポインタにするかは、ループの体を番号順に、
@@ -148,7 +152,16 @@ Python のタプルの比較と同じ順です。
 
 ## 2.2 JSON とインタプリタ
 
-`lib/ir/json.ml` は小さな JSON の読み書きです（yojson は使いません）。数は整数だけを `int64` で読みます。
+`lib/ir/json.ml` は小さな JSON の読み書きです（yojson は使いません）。整数は `int64` で読み、それ以外の数
+（64 ビットを越える整数、小数部や指数のあるもの）は書かれたままの文字列（`Number`）で持ちます。
+即値（`{"imm": v}`）は Python の `read_opnd` と同じく `int(v)`（小数は 0 の方へ切り捨て）を 2^64 を法として
+64 ビットに収めます（`Json.to_wrapped_int64`。Python も `Q.signed` で収めるようにしました）。2^63 以上の
+浮動小数点数は仮数 53 ビット × 2 の冪なので、その剰余も正確に求まります。即値以外の数（temp、`off`、
+大きさなど）は 64 ビットの整数でなければ `number out of range` で止まります（Python は受け付けます）。
+読めない JSON（`unknown op **`、版が 1 でない、など）はファイル名と理由だけを出して終了コード 1 です。
+Python はトレースバックの最後の行（`KeyError: '**'`）を出すので文面は違います。存在しないブロックや
+関数を指す JSON も、Python の `KeyError` に当たる OCaml の例外（`Not_found`）を出して終了コード 1 に
+します（`sablec` の最後の例外処理）。
 書き出しは Python の `json.dumps` の既定（区切り `", "` と `": "`、非 ASCII は `\uXXXX`）と同じ形なので、
 `Quadjson.to_string` の出力は Python の `--emit-quad` と比べられます。
 形式は [Sable/lean/QUAD.md](../../Sable/lean/QUAD.md) のとおりです。
@@ -184,9 +197,9 @@ Quadjson.of_string : string -> module_
 Quadinterp.run : ?stdin:string -> ?fuel:int -> module_ -> Quadinterp.result
 
 (* sable_back *)
-Back.compile_module : optimize:bool -> regalloc:[`Irc|`Naive] -> k:int -> Quad.module_ -> string
-Back.compile : optimize:bool -> regalloc:[`Irc|`Naive] -> k:int -> Quad.module_ -> Back.output
-Back.show_dumps : Back.output -> string list -> string   (* --dump *)
+Back.compile : ?target:Target.t -> optimize:bool -> regalloc:Back.regalloc (Irc | Naive) -> k:int
+               -> Quad.module_ -> Back.output
+Back.show_dumps : Back.output list -> string list -> string   (* --dump：プログラムとユニットの分を合わせて *)
 Back.show_stats : Back.output -> string                  (* --stats *)
 ```
 
@@ -232,11 +245,19 @@ OCaml のビルドは Python に依存しません。
 
 ## 2.6 Python と違うところ
 
-出力が変わる違いはありませんが、Python の任意精度整数と `Int64` が分かれる極端な場合があります。
-`strength_reduce` で `i shl 63` を `i * 2^63` に直すとき、Python は即値 `9223372036854775808`
-（64 ビットの範囲外）を作りますが、OCaml では同じビット列の `-9223372036854775808` になります。
-また `bound_iv`・`checkelim` の範囲計算で `±1` が `Int64` の端を越える場合の比較も、Python とは
-厳密には一致しません。どちらも例題や乱数のテストには現れません。
+出力が変わる違いはありません。Python の任意精度整数と `Int64` が分かれうる所は次のように揃えています。
+
+- 即値は Python でも 64 ビットに収めます。`strength_reduce` の `i shl 63`（`i * -2^63`）、`2^63` 個を越える
+  `case` の範囲、`Lo..Hi` のような部分範囲の検査（`<=u 2^64 - 1`、つまり `-1`）、Quad JSON の即値です
+  （以前は Python が `9223372036854775808` のような範囲外の即値を作り、AArch64 では落ちていました）。
+  `examples/wideranges.pas` がこれらを試します。
+- `checkelim` の範囲（`bound_iv` の `n - 1`・`n + 1` と、定数の足し引き）は、Python の範囲が `Int64` を出て
+  一回りして戻ってきたように見えないよう、128 ビットの 2 の補数（`Loopopts.Wide`）で数えます。
+- `addrfold` の `a - (-2^63)` は、`Int64.neg` が `min_int` のままになる所を Python と同じに扱います。
+- Quad JSON で呼び出しの引数の数が仮引数と違うとき（手で書いた JSON だけ）、Python の `zip` と同じく
+  短い方に合わせます。負の temp のレジスタ名は Python のリストと同じく後ろから数えます。
+
+残る違いは、オフセット（§2.1）と、即値以外の JSON の数が 64 ビットを越えるとき、それに JSON の誤りの文面です（§2.2）。
 
 ---
 

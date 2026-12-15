@@ -210,20 +210,26 @@ let addrfold (f : function_) : bool =
     (fun b ->
       List.iter
         (function
-          | Bin { dst; op = ADD; a = Temp a; b = Imm v } -> Hashtbl.replace sums dst (a, v)
-          | Bin { dst; op = SUB; a = Temp a; b = Imm v } -> Hashtbl.replace sums dst (a, Int64.neg v)
+          | Bin { dst; op = ADD; a = Temp a; b = Imm v } -> Hashtbl.replace sums dst (a, v, false)
+          | Bin { dst; op = SUB; a = Temp a; b = Imm v } ->
+            (* - min_int is 2^63 in Python, min_int again in Int64: [big] says which *)
+            Hashtbl.replace sums dst (a, Int64.neg v, v = Int64.min_int)
           | _ -> ())
         b.body)
     (blocks f);
   let changed = ref false in
   let fold base off set =
     match Hashtbl.find_opt sums base with
-    | Some (nb, c) ->
-      (* Python's sum is unbounded: one that overflows 64 bits is far out of range *)
+    | Some (nb, c, big) ->
+      (* Python's sum is unbounded: one that overflows 64 bits is far out of range.
+         off + 2^63 is an int64 only for a negative off, and then o is that sum. *)
       let o = Int64.add off c in
-      let overflow = Int64.compare off 0L >= 0 = (Int64.compare c 0L >= 0)
-                     && Int64.compare o 0L >= 0 <> (Int64.compare off 0L >= 0) in
-      if (not overflow) && Int64.compare (-2048L) o <= 0 && Int64.compare o 2048L < 0 then (set nb o; changed := true)
+      let exact =
+        if big then Int64.compare off 0L < 0
+        else not (Int64.compare off 0L >= 0 = (Int64.compare c 0L >= 0)
+                  && Int64.compare o 0L >= 0 <> (Int64.compare off 0L >= 0))
+      in
+      if exact && Int64.compare (-2048L) o <= 0 && Int64.compare o 2048L < 0 then (set nb o; changed := true)
     | _ -> ()
   in
   List.iter
