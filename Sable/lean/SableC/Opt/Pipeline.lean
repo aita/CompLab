@@ -170,8 +170,7 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
 /-- モジュール全体を -O でコンパイルする。 -/
 def compile (m : Module) (c : Config) : Except String Output := do
   let go : OptM String := do
-    let maxSlot := m.functions.foldl (fun a f => f.slots.foldl (fun a s => max a (s.id + 1)) a) 0
-    let mut nextSlot := max 1000000 maxSlot
+    let mut nextSlot := Back.firstSpillSlot m
     let mut fs : Array Function := #[]
     let mut codes : Array (Array Assem.Instr) := #[]
     -- モジュール全体のパス：in-place の更新、tidy、末尾再帰と展開（Python の compile_module の頭）
@@ -195,8 +194,7 @@ def compile (m : Module) (c : Config) : Except String Output := do
     quad・asm・alloc の段だけ。 -/
 def compileO0 (m : Module) (c : Config) (runtime : Bool := true) : Except String Output := do
   let go : OptM String := do
-    let maxSlot := m.functions.foldl (fun a f => f.slots.foldl (fun a s => max a (s.id + 1)) a) 0
-    let mut nextSlot := max 1000000 maxSlot
+    let mut nextSlot := Back.firstSpillSlot m
     let mut fs : Array Function := #[]
     let mut codes : Array (Array Assem.Instr) := #[]
     for f0 in m.functions do

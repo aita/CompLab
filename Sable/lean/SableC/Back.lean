@@ -79,12 +79,14 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
   if outOfReach f' result then attempt { f with nextTemp := f'.nextTemp } true ns
   else return first
 
+/-- 最初の spill スロットの ID。モジュール全体で一意（Python と同じく 1000000 から、既存のスロットの後）。 -/
+def firstSpillSlot (m : SableC.Module) : Nat :=
+  max 1000000 (m.functions.foldl (fun a f => f.slots.foldl (fun a s => max a (s.id + 1)) a) 0)
+
 /-- モジュール全体を .s の本文にする。`runtime` なら後にランタイム（crt0.s と rt.s）をつなぐ
     （Python の `Output.asm`）。でなければモジュールだけ（`Output.program`：ユニットと `-c`）。 -/
 def compile (m : SableC.Module) (k : Nat := 25) (runtime : Bool := true) : Except BackError String := do
-  -- spill スロットの ID はモジュール全体で一意（Python と同じく 1000000 から）
-  let maxSlot := m.functions.foldl (fun a f => f.slots.foldl (fun a s => max a (s.id + 1)) a) 0
-  let mut nextSlot := max 1000000 maxSlot
+  let mut nextSlot := firstSpillSlot m
   let mut fs : Array Function := #[]
   let mut codes : Array (Array Assem.Instr) := #[]
   for f in m.functions do
