@@ -118,38 +118,50 @@ let parse (s : string) : t =
 
 (* ----------------------------------------------------------- writing *)
 
-let escape b s =
-  Buffer.add_char b '"';
+(* The code point of the UTF-8 sequence that starts at [i], and its length;
+   a byte that starts no complete sequence stands for itself. *)
+let decode_utf8 s i =
   let n = String.length s in
-  let i = ref 0 in
-  let u cp = Buffer.add_string b (Printf.sprintf "\\u%04x" cp) in
-  while !i < n do
-    let c = Char.code s.[!i] in
-    let cont k = Char.code s.[!i + k] land 0x3f in
-    (if c = 0x22 then Buffer.add_string b "\\\""
-     else if c = 0x5c then Buffer.add_string b "\\\\"
-     else if c = 0x0a then Buffer.add_string b "\\n"
-     else if c = 0x0d then Buffer.add_string b "\\r"
-     else if c = 0x09 then Buffer.add_string b "\\t"
-     else if c = 0x08 then Buffer.add_string b "\\b"
-     else if c = 0x0c then Buffer.add_string b "\\f"
-     else if c < 0x20 || c = 0x7f && false then u c
-     else if c < 0x80 then Buffer.add_char b s.[!i]
-     else
-       let cp, len =
-         if c land 0xe0 = 0xc0 && !i + 1 < n then (((c land 0x1f) lsl 6) lor cont 1, 2)
-         else if c land 0xf0 = 0xe0 && !i + 2 < n then (((c land 0x0f) lsl 12) lor (cont 1 lsl 6) lor cont 2, 3)
-         else if c land 0xf8 = 0xf0 && !i + 3 < n then
-           (((c land 0x07) lsl 18) lor (cont 1 lsl 12) lor (cont 2 lsl 6) lor cont 3, 4)
-         else (c, 1)
-       in
-       if cp >= 0x10000 then begin
-         let v = cp - 0x10000 in
-         u (0xd800 lor (v lsr 10)); u (0xdc00 lor (v land 0x3ff))
-       end else u cp;
-       i := !i + len - 1);
-    incr i
-  done;
+  let c = Char.code s.[i] in
+  let cont k = Char.code s.[i + k] land 0x3f in
+  if c land 0xe0 = 0xc0 && i + 1 < n then (((c land 0x1f) lsl 6) lor cont 1, 2)
+  else if c land 0xf0 = 0xe0 && i + 2 < n then (((c land 0x0f) lsl 12) lor (cont 1 lsl 6) lor cont 2, 3)
+  else if c land 0xf8 = 0xf0 && i + 3 < n then
+    (((c land 0x07) lsl 18) lor (cont 1 lsl 12) lor (cont 2 lsl 6) lor cont 3, 4)
+  else (c, 1)
+
+(* json.dumps with ensure_ascii: a string in quotes, every non-ASCII
+   character as \uXXXX (a surrogate pair past the BMP) *)
+let escape b s =
+  let u cp = Printf.bprintf b "\\u%04x" cp in
+  let rec go i =
+    if i < String.length s then begin
+      let c = s.[i] in
+      let next =
+        match c with
+        | '"' -> Buffer.add_string b "\\\""; i + 1
+        | '\\' -> Buffer.add_string b "\\\\"; i + 1
+        | '\n' -> Buffer.add_string b "\\n"; i + 1
+        | '\r' -> Buffer.add_string b "\\r"; i + 1
+        | '\t' -> Buffer.add_string b "\\t"; i + 1
+        | '\b' -> Buffer.add_string b "\\b"; i + 1
+        | '\012' -> Buffer.add_string b "\\f"; i + 1
+        | c when Char.code c < 0x20 -> u (Char.code c); i + 1
+        | c when Char.code c < 0x80 -> Buffer.add_char b c; i + 1
+        | _ ->
+          let cp, len = decode_utf8 s i in
+          if cp >= 0x10000 then begin
+            let v = cp - 0x10000 in
+            u (0xd800 lor (v lsr 10));
+            u (0xdc00 lor (v land 0x3ff))
+          end else u cp;
+          i + len
+      in
+      go next
+    end
+  in
+  Buffer.add_char b '"';
+  go 0;
   Buffer.add_char b '"'
 
 let rec write b = function

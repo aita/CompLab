@@ -237,15 +237,13 @@ let main () =
     (* Python reads all of stdin here, from a terminal too *)
     set_binary_mode_in stdin true;
     let fuel = 50_000_000 in
-    match Quadinterp.run ~fuel ~stdin:(In_channel.input_all stdin) (Lazy.force m) with
-    | r ->
-        print_string r.output; flush stdout;
-        if r.fault <> "" then Printf.eprintf "%s: --interp: %s\n" "sable" r.fault;
-        exit r.code
-    | exception Quadinterp.Out_of_fuel_after (out, _) ->
-        print_string out; flush stdout;
-        Printf.eprintf "sable: --interp: stopped after %d steps\n" fuel;
-        exit 124
+    let r = Quadinterp.run ~fuel ~stdin:(In_channel.input_all stdin) (Lazy.force m) in
+    print_string r.output; flush stdout;
+    (match r.ending with
+     | Exited _ -> ()
+     | Fault e -> Printf.eprintf "%s: --interp: %s\n" "sable" e
+     | Out_of_fuel -> Printf.eprintf "sable: --interp: stopped after %d steps\n" fuel);
+    exit (Quadinterp.exit_code r.ending)
   end;
   (* merging changed the modules' slots: lower again for the back end *)
   let parts =

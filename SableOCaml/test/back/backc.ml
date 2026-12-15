@@ -17,7 +17,7 @@ let () =
     let m = Quadjson.of_string (read json) in
     let r = Quadinterp.run ~stdin:(In_channel.input_all stdin) m in
     print_string r.output;
-    exit r.code
+    (match r.ending with Out_of_fuel -> failwith "out of fuel" | e -> exit (Quadinterp.exit_code e))
   | json :: o :: ra :: k :: out :: rest ->
     let m = Quadjson.of_string (read json) in
     let r =
