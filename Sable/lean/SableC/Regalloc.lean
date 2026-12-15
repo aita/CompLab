@@ -78,7 +78,7 @@ def loopDepth (code : Array Instr) : Array Nat := Id.run do
 /-- move の状態（Python の 5 つの集合のどれにいるか。`idle` はどれにもいない）。 -/
 inductive MoveState where
   | idle | work | active | coalesced | constrained | frozen
-  deriving BEq, DecidableEq, Inhabited, Repr
+  deriving DecidableEq, Inhabited, Repr
 
 /-- 作業リスト：小さい番号から取り出す（Python の順序と同じ）。 -/
 abbrev Tree := RBTree Nat compare

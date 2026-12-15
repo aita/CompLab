@@ -27,10 +27,6 @@ instance : ToString Diag := ⟨fun d => s!"{d.pos}: {d.msg}"⟩
 /-- 前半（構文解析・意味解析・下降）の誤り：位置つきの診断の並び。 -/
 abbrev FrontError := List Diag
 
-/-- 診断の並びを Python の `CompileError` と同じ形の文字列にする（一行に一つ）。 -/
-def showDiags (ds : List Diag) : String :=
-  "\n".intercalate (ds.map toString)
-
 /-- 位置（行、桁）で安定に並べる（Python の `sorted` と同じく安定）。 -/
 def sortDiags (ds : List Diag) : List Diag :=
   -- 挿入ソート：等しいものは元の順序を保つ

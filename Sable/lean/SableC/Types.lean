@@ -34,7 +34,7 @@ inductive TyD where
 /-- 型の種類（Python の `type(t)`）。 -/
 inductive TyKind where
   | int | bool | char | enum | subrange | array | record | set | pointer | string | nil | error
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 /-- 型の中身の種類。 -/
 def TyD.kind : TyD → TyKind
@@ -87,14 +87,15 @@ def isOrdinal (t : Ty) : Bool :=
   | .int | .bool | .char | .enum | .subrange => true
   | _ => false
 
-/-- 部分範囲型ならその親の型、ほかはそれ自身。 -/
-/- 次の四つは表の中の型をたどる。表は書き換えられる（前方参照のポインタ）ので構造に沿った
-   再帰ではなく、`partial` のままにする（意味解析が作る表に循環はない）。 -/
-
-partial def baseOf (t : Ty) : Ty :=
-  match ts.get t with
-  | .subrange b .. => baseOf b
-  | _ => t
+/-- 部分範囲型ならその親の型、ほかはそれ自身。部分範囲の親をたどる鎖は表の大きさより短い
+    （意味解析が作る表に循環はない）ので、表の大きさを燃料にして全域にする。 -/
+def baseOf (t : Ty) : Ty := go ts.size t
+where
+  go : Nat → Ty → Ty
+    | 0, t => t
+    | n + 1, t => match ts.get t with
+      | .subrange b .. => go n b
+      | _ => t
 
 /-- 順序型の下限と上限。 -/
 def bounds (t : Ty) : Int × Int :=
@@ -132,6 +133,9 @@ def isSmallSet (t : Ty) : Bool :=
 def isScalar (t : Ty) : Bool :=
   if ts.isSet t then ts.isSmallSet t
   else ts.isOrdinal t || ts.isPointer t || ts.isNil t || ts.isError t
+
+/- 次の三つは表の中の型をたどる（配列の要素、レコードの欄、ポインタの行き先）。構造に沿った再帰では
+   ないので `partial` のままにする（意味解析が作る表に循環はない）。 -/
 
 /-- バイト数。 -/
 partial def sizeOf (t : Ty) : Int :=

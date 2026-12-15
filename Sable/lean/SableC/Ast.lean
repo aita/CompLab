@@ -10,7 +10,7 @@ namespace SableC.A
 /-- 単項演算子。 -/
 inductive UnOp where
   | neg | pos | not
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 /-- ソースでの綴り（メッセージに出る）。 -/
 def UnOp.spelling : UnOp → String
@@ -21,7 +21,7 @@ inductive BinOp where
   | eq | ne | lt | le | gt | ge | in_
   | add | sub | or | xor
   | mul | div | mod | and | shl | shr
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 namespace BinOp
 
@@ -51,7 +51,7 @@ end BinOp
 /-- 引数の渡し方。 -/
 inductive ParamMode where
   | val | var | const
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 /-- 名前：位置、小文字に揃えた綴り（`id`）、書かれたとおりの綴り。 -/
 structure Name where

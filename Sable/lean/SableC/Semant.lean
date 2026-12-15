@@ -36,7 +36,7 @@ def CVal.ord : CVal → Int
 /-- 変数の種類。 -/
 inductive VarKind where
   | local_ | param | result | typedConst
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 /-- 変数の記号。`escapes` は逃避解析が書き換える。 -/
 structure VarSym where
@@ -79,7 +79,7 @@ inductive Builtin where
   | write | writeln | read | readln | inc | dec | ord | chr | succ | pred | low | high | length
   | copy | pos | str | upcase | abs | sqr | odd | sizeof | halt | new | dispose | break_ | continue_
   | exit
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 namespace Builtin
 
@@ -97,6 +97,9 @@ def all : List Builtin :=
   [.write, .writeln, .read, .readln, .inc, .dec, .ord, .chr, .succ, .pred, .low, .high, .length,
    .copy, .pos, .str, .upcase, .abs, .sqr, .odd, .sizeof, .halt, .new, .dispose, .break_,
    .continue_, .exit]
+
+/-- `all` に全ての組み込みがある。 -/
+theorem mem_all (b : Builtin) : b ∈ all := by cases b <;> decide
 
 /-- 値を返さない（文としてだけ呼べる）もの。 -/
 def isProc : Builtin → Bool
@@ -174,7 +177,7 @@ def bitAnd (a b : Int) : Int := wrap64 (toU64 a &&& toU64 b)
 def bitOr (a b : Int) : Int := wrap64 (toU64 a ||| toU64 b)
 def bitXor (a b : Int) : Int := wrap64 (toU64 a ^^^ toU64 b)
 
-/-- 定数式の二項演算（Python の `fold`）。0 除算は none。 -/
+/-- 定数式の二項演算（Python の `fold`）。0 除算は none（比較と in も none だが、呼ばれない）。 -/
 def fold (op : A.BinOp) (a b : Int) : Option Int :=
   match op with
   | .add => some (wrap64 (a + b))
@@ -193,7 +196,7 @@ def fold (op : A.BinOp) (a b : Int) : Option Int :=
   | .xor => some (bitXor a b)
   | .shl => some (wrap64 ((toU64 a <<< (toU64 b % 64)) % 2 ^ 64))
   | .shr => some (wrap64 (toU64 a >>> (toU64 b % 64)))
-  | _ => none
+  | .eq | .ne | .lt | .le | .gt | .ge | .in_ => none     -- 呼ぶ側が比較を先に扱う
 
 -- ------------------------------------------------------------------ 検査器
 
@@ -631,7 +634,22 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     unless ts.isInt bt || ts.isError bt do err_ pos msg
   if b.isProc && !stmt then return ← err e.pos s!"'{name}' is a procedure"
   if !b.isProc && stmt then err_ e.pos s!"'{name}' is a function; its value is unused"
-  if b matches .write | .writeln then
+  -- 幅を書けるのは Write だけ（Python の `no_width`、Write の外の全ての組み込みで先に見る）
+  unless b matches .write | .writeln do
+    for a in args do
+      if a.width.isSome then err_ a.pos "a width is allowed only in Write"
+  /- 引数 1 つ目が値の組み込み（Ord、Chr、…、Copy、Pos）の共通の前半：引数の数（`hi` まで）、
+     1 つ目の型と定数値。型が誤りならそこで止める。`k` は型、定数値、型の表、基底の型を受け取る。 -/
+  let unary (hi : Nat) (k : Ty → Option CVal → TyTab → Ty → CheckM Ty) : CheckM Ty := do
+    if !(← arity 1 hi) then return ERROR
+    let a0 := args[0]!
+    let t ← expr a0.expr
+    let v ← constOf a0.expr
+    let ts ← tys
+    if ts.isError t then return t
+    k t v ts (ts.baseOf t)
+  match b with
+  | .write | .writeln =>
     for a in args do
       let t ← expr a.expr
       let ts ← tys
@@ -639,10 +657,6 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
         err_ a.pos s!"cannot write a {ts.showTy t}"
       if let some w := a.width then intArg w w.pos "width must be an integer"
     return ERROR
-  for a in args do
-    if a.width.isSome then err_ a.pos "a width is allowed only in Write"
-  match b with
-  | .write | .writeln => return ERROR      -- 上で済んだ
   | .read | .readln =>
     for a in args do
       let t ← expr a.expr
@@ -720,57 +734,48 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     let (lo, hi) := ts.bounds t
     setConst e (.int (if b == .low then lo else hi))
     return t
-  | .ord | .chr | .succ | .pred | .abs | .sqr | .odd | .upcase | .length | .copy | .pos =>
-    if !(← arity 1 (if b == .copy then 3 else if b == .pos then 2 else 1)) then return ERROR
-    let a0 := args[0]!
-    let t ← expr a0.expr
-    let v ← constOf a0.expr
+  | .ord => unary 1 fun t v ts _ => do
+    if !ts.isOrdinal t then return ← err e.pos "Ord needs an ordinal"
+    if let some v := v then setConst e (.int v.ord)
+    return INTEGER
+  | .chr => unary 1 fun _ v ts bt => do
+    if !ts.isInt bt then return ← err e.pos "Chr needs an integer"
+    if let some (.int v) := v then setConst e (.str (String.singleton (Char.ofNat (toU64 v % 256))))
+    return CHAR
+  | .succ | .pred => unary 1 fun t v ts bt => do
+    if !ts.isOrdinal t then return ← err e.pos s!"{name} needs an ordinal"
+    if let some v := v then
+      let nv := v.ord + (if b == .succ then 1 else -1)
+      setConst e (if ts.isChar bt && 0 ≤ nv && nv ≤ 255 then .str (String.singleton (Char.ofNat nv.toNat)) else .int nv)
+    return t
+  | .abs | .sqr => unary 1 fun _ v ts bt => do
+    if !ts.isInt bt then return ← err e.pos s!"{name} needs an integer"
+    if let some (.int v) := v then setConst e (.int (wrap64 (if b == .abs then v.natAbs else v * v)))
+    return INTEGER
+  | .odd => unary 1 fun _ v ts bt => do
+    if !ts.isInt bt then return ← err e.pos "Odd needs an integer"
+    if let some (.int v) := v then setConst e (.int (bitAnd v 1))
+    return BOOLEAN
+  | .upcase => unary 1 fun _ v ts bt => do
+    if !ts.isChar bt then return ← err e.pos "UpCase needs a Char"
+    if let some (.str s) := v then
+      setConst e (.str (if "a" ≤ s && s ≤ "z" then s.toUpper else s))
+    return CHAR
+  | .length => unary 1 fun t v ts _ => do
+    if !isStringish ts t then return ← err e.pos "Length needs a string"
+    if let some (.str s) := v then setConst e (.int s.length)
+    return INTEGER
+  | .copy => unary 3 fun t _ ts _ => do
+    if args.length != 3 then return ← err e.pos "Copy takes 3 arguments"
+    if !isStringish ts t then err_ e.pos "Copy needs a string"
+    for a in args.drop 1 do intArg a.expr a.pos "Copy's position and count are integers"
+    return STRING
+  | .pos => unary 2 fun t _ _ _ => do
+    if args.length != 2 then return ← err e.pos "Pos takes 2 arguments"
+    let st ← expr args[1]!.expr
     let ts ← tys
-    if ts.isError t then return t
-    let bt := ts.baseOf t
-    match b with
-    | .ord =>
-      if !ts.isOrdinal t then return ← err e.pos "Ord needs an ordinal"
-      if let some v := v then setConst e (.int v.ord)
-      return INTEGER
-    | .chr =>
-      if !ts.isInt bt then return ← err e.pos "Chr needs an integer"
-      if let some (.int v) := v then setConst e (.str (String.singleton (Char.ofNat (toU64 v % 256))))
-      return CHAR
-    | .succ | .pred =>
-      if !ts.isOrdinal t then return ← err e.pos s!"{name} needs an ordinal"
-      if let some v := v then
-        let nv := v.ord + (if b == .succ then 1 else -1)
-        setConst e (if ts.isChar bt && 0 ≤ nv && nv ≤ 255 then .str (String.singleton (Char.ofNat nv.toNat)) else .int nv)
-      return t
-    | .abs | .sqr =>
-      if !ts.isInt bt then return ← err e.pos s!"{name} needs an integer"
-      if let some (.int v) := v then setConst e (.int (wrap64 (if b == .abs then v.natAbs else v * v)))
-      return INTEGER
-    | .odd =>
-      if !ts.isInt bt then return ← err e.pos "Odd needs an integer"
-      if let some (.int v) := v then setConst e (.int (bitAnd v 1))
-      return BOOLEAN
-    | .upcase =>
-      if !ts.isChar bt then return ← err e.pos "UpCase needs a Char"
-      if let some (.str s) := v then
-        setConst e (.str (if "a" ≤ s && s ≤ "z" then s.toUpper else s))
-      return CHAR
-    | .length =>
-      if !isStringish ts t then return ← err e.pos "Length needs a string"
-      if let some (.str s) := v then setConst e (.int s.length)
-      return INTEGER
-    | .copy =>
-      if args.length != 3 then return ← err e.pos "Copy takes 3 arguments"
-      if !isStringish ts t then err_ e.pos "Copy needs a string"
-      for a in args.drop 1 do intArg a.expr a.pos "Copy's position and count are integers"
-      return STRING
-    | _ =>   -- pos
-      if args.length != 2 then return ← err e.pos "Pos takes 2 arguments"
-      let st ← expr args[1]!.expr
-      let ts ← tys
-      if !isStringish ts t || !isStringish ts st then err_ e.pos "Pos needs strings"
-      return INTEGER
+    if !isStringish ts t || !isStringish ts st then err_ e.pos "Pos needs strings"
+    return INTEGER
 
 end
 
@@ -1184,7 +1189,7 @@ def program (prog : A.Program) : CheckM Unit := do
 end Checker
 
 /-- 意味解析。誤りがあれば位置順に並べた診断を返す。 -/
-def check (prog : A.Program) : Except (List Diag) Info :=
+def check (prog : A.Program) : Except FrontError Info :=
   let ((), st) := (Checker.program prog).run {}
   if st.errors.isEmpty then .ok st.info else .error (sortDiags st.errors.toList)
 
