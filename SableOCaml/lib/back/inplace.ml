@@ -62,7 +62,7 @@ let private_ p body t i name size =
   | Imm _ -> None
   | Temp t -> (
     match def_before body t i with
-    | Some (_, FrameAddr { base = None; slot = Some s; _ }) when (try Hashtbl.find p.refs s with Not_found -> 0) = 1 -> (
+    | Some (_, FrameAddr { base = None; slot = Some s; _ }) when Tbl.count p.refs s = 1 -> (
       match Ordered_table.find_opt p.f.slots s with
       | Some sl when sl.name = name && sl.size = size ->
         let n =
@@ -302,27 +302,23 @@ let add p (body : quad array) j fn args : quad array option =
               else begin
                 let pend, b = materialise p how in
                 let on = fn = "__rt_set_union" in
-                let out = ref [] in
-                Array.iteri
-                  (fun i x ->
-                    if i = i0 || i = j then ()
-                    else begin
-                      if i = s1 then out := List.rev_append pend !out;
-                      if List.mem i rest then
-                        match x with
-                        | Call c ->
-                          if on then begin
-                            c.args <- Temp b :: List.tl c.args;
-                            out := x :: !out
-                          end
-                          else
-                            let x = List.nth c.args 1 in
-                            out := List.rev_append (set_bit p b x false (byte body x i)) !out
-                        | _ -> assert false
-                      else out := x :: !out
-                    end)
-                  body;
-                Some (Array.of_list (List.rev !out))
+                (* without the two calls; the bits set where the first was *)
+                let rewrite i x =
+                  if i = i0 || i = j then []
+                  else
+                    (if i = s1 then pend else [])
+                    @
+                    if List.mem i rest then
+                      match x with
+                      | Call c ->
+                        if on then (c.args <- Temp b :: List.tl c.args; [ x ])
+                        else
+                          let x = List.nth c.args 1 in
+                          set_bit p b x false (byte body x i)
+                      | _ -> assert false
+                    else [ x ]
+                in
+                Some (Array.of_list (List.concat (List.mapi rewrite (Array.to_list body))))
               end
             | _ -> None)
       | _ -> None))
@@ -390,7 +386,7 @@ let inplace_module (m : module_) : (string * int) list =
         (fun b ->
           List.iter
             (function
-              | FrameAddr { slot = Some s; _ } -> Hashtbl.replace refs s (1 + try Hashtbl.find refs s with Not_found -> 0)
+              | FrameAddr { slot = Some s; _ } -> Tbl.incr refs s
               | _ -> ())
             b.body)
         (blocks f))
@@ -400,18 +396,18 @@ let inplace_module (m : module_) : (string * int) list =
     List.map
       (fun f ->
         let p = { f; refs; aligned; count = 0 } in
-        let work = ref (Ordered_table.keys f.blocks) in
-        while !work <> [] do
-          let id = List.hd !work in
-          work := List.tl !work;
-          let blk = ref (Some (block f id)) in
-          while !blk <> None do
-            let b = Option.get !blk in
-            match rewrite_block p b with
-            | Some nxt when nxt != b -> work := nxt.id :: !work; blk := None
-            | nxt -> blk := nxt
-          done
-        done;
+        (* rewrite a block until nothing changes; a rewrite that splits it
+           leaves the rest in a new block, which is rewritten next *)
+        let rec work = function
+          | [] -> ()
+          | id :: rest -> rewrite (block f id) rest
+        and rewrite b rest =
+          match rewrite_block p b with
+          | Some nxt when nxt != b -> work (nxt.id :: rest)
+          | Some nxt -> rewrite nxt rest
+          | None -> work rest
+        in
+        work (Ordered_table.keys f.blocks);
         (f.name, p.count))
       m.functions
   in
