@@ -59,7 +59,7 @@ def outOfReach (f : Function) (code : Array Assem.Instr) : Bool :=
     spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。
     `check` でなければ（sablec の `--verify`）検査器で止まらず、証明書の検査に任せる。 -/
 def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := false) (check : Bool := true)
-    (tidied : Bool := false) :
+    (tidied : Bool := false) (fsig : Std.HashMap String FSig := {}) :
     Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
   -- `tidied`：呼ぶ側がもう tidy した（Python と同じく 1 回だけ。tidy は 2 回目で変わりうる：
   -- 1 回目に分岐がジャンプになったブロックへのジャンプは、2 回目で初めて短絡される）
@@ -67,12 +67,14 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := 
   let colours ← Assem.colours k
   -- 色になっている呼ばれ側保存レジスタだけを temp へ移す（Python の compiler.py と同じ）
   let callee := Assem.CALLEE.filter colours.contains
+  -- 実数を使うモジュールでは浮動小数点の呼ばれ側保存レジスタも（Select が、触れない手続きでは除く）
+  let callee := if f.fregs then callee ++ Assem.FCALLEE.filter (Assem.fcolours k).contains else callee
   let attempt (f : Function) (long : Bool) (nextSlot : Nat) :
       Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
-    let (instrs, nt) ← Select.select f callee long
-    let r ← Regalloc.allocate f.name instrs k nt nextSlot (trace := trace)
+    let (instrs, nt, freal) ← Select.select f callee long (fsig := fsig)
+    let r ← Regalloc.allocate f.name instrs k nt nextSlot (trace := trace) (fregs := f.fregs) (freal0 := freal)
     let result := Regalloc.applyColour r.code r.colour
-    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed
+    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed r.phys r.classes
     if check && !Sable.checkRegalloc cert then
       throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
     let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
@@ -94,7 +96,7 @@ def compile (m : SableC.Module) (k : Nat := 25) (runtime : Bool := true) : Excep
   let mut fs : Array Function := #[]
   let mut codes : Array (Array Assem.Instr) := #[]
   for f in m.functions do
-    let (f', code, ns, _) ← compileFunction f k nextSlot
+    let (f', code, ns, _) ← compileFunction f k nextSlot (fsig := m.fsig)
     nextSlot := ns
     fs := fs.push f'
     codes := codes.push code

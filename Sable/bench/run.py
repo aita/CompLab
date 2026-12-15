@@ -48,9 +48,6 @@ OCAML = ROOT.parent / "SableOCaml" / "_build" / "default" / "bin" / "sablec.exe"
 LEAN = ROOT / "lean" / ".lake" / "build" / "bin" / "sablec"
 
 NAMES = ["sieve", "matmul", "sort", "fib", "queens", "nbody", "words", "sets", "nested", "calls", "aobench"]
-# Programs with reals (doc/23-real.md), and the compilers that do not compile them yet
-REALS = {"aobench"}
-NO_REALS: set[str] = {"ocaml", "lean"}
 SABLE = {"O": [], "O0": ["-O0"], "k9": ["--k", "9"], "naive": ["--regalloc", "naive"]}
 GCC = {"gcc-O0": ["-O0"], "gcc-O1": ["-O1"], "gcc-O2": ["-O2"]}
 QEMU = {"riscv64": "qemu-riscv64", "aarch64": "qemu-aarch64"}
@@ -194,10 +191,10 @@ def compile_times(sources: list[Path], work: Path, runs: int) -> dict[str, dict[
             row[name] = best
         s = str(work / "ct.s")
         row["py -O (cli)"] = time_cmd([sys.executable, "-m", "sable", str(src), "-o", s], runs)
-        if OCAML.exists() and not (src.stem in REALS and "ocaml" in NO_REALS):
+        if OCAML.exists():
             row["ocaml -O"] = time_cmd([str(OCAML), str(src), "-o", s], runs)
             row["ocaml -O0"] = time_cmd([str(OCAML), str(src), "-O0", "-o", s], runs)
-        if LEAN.exists() and not (src.stem in REALS and "lean" in NO_REALS):
+        if LEAN.exists():
             row["lean -O"] = time_cmd([str(LEAN), str(src), "-o", s], runs, timeout=300)
             row["lean -O0"] = time_cmd([str(LEAN), str(src), "-O0", "-o", s], runs, timeout=300)
         res[src.stem] = row
@@ -214,12 +211,15 @@ def check_other_compilers(work: Path) -> dict[str, str]:
             notes[tag] = "not built"
             continue
         bad = []
-        for name in [n for n in NAMES if not (n in REALS and tag in NO_REALS)]:
-            s = work / f"{name}.{tag}.s"
+        for name in NAMES:
+            d = work / f"{name}.{tag}"         # a program that uses Real comes with sysreal.s
+            d.mkdir(exist_ok=True)
+            s = d / "a.s"
             check(sh([str(exe), str(PROGS / f"{name}.pas"), *(["-O"] if tag == "ocaml" else []), "-o", str(s)]),
                   f"{tag} {name}")
             x = work / f"{name}.{tag}.exe"
-            check(sh([sys.executable, "-m", "sable.asm", str(s), "-o", str(x)]), f"link {tag} {name}")
+            units = [str(d / "sysreal.s")] if (d / "sysreal.s").exists() else []
+            check(sh([sys.executable, "-m", "sable.asm", str(s), *units, "-o", str(x)]), f"link {tag} {name}")
             p = sh([QEMU["riscv64"], str(x)], PROGS / f"{name}.small.in")
             if p.returncode != 0 or p.stdout != (PROGS / f"{name}.small.out").read_bytes():
                 bad.append(name)

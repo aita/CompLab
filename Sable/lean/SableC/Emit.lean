@@ -57,8 +57,8 @@ def substOff (text : String) (off : Int) : Except BackError String := do
   if fits12 off then return text.replace "{off}" (toString off)
   if text == "addi `d0, `s0, {off}" then
     return s!"li t6, {off}\n    add `d0, `s0, t6"
-  -- (ld|lbu|sd|sb) `[sd]0, {off}(`sN)
-  for ins in ["ld", "lbu", "sd", "sb"] do
+  -- (ld|lbu|sd|sb|fld|fsd) `[sd]0, {off}(`sN)
+  for ins in ["ld", "lbu", "sd", "sb", "fld", "fsd"] do
     for kind in ["s", "d"] do
       for base in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] do
         if text == s!"{ins} `{kind}0, \{off}(`s{base})" then
@@ -82,8 +82,10 @@ def emitInstr (start : String) (framed inside light : Bool) (f : Function) (size
         if fits12 d then out := out.push s!"    addi sp, sp, {d}"
         else out := out ++ #[s!"    li t6, {size - 16}", "    sub sp, sp, t6"]
     return out
-  | .move _ d s =>
-    return if d != s then #[s!"    mv {regName d}, {regName s}"] else #[]
+  | .move a d s =>
+    -- 書式の最初の語（mv か fmv.d）
+    let ins := ((a.split Char.isWhitespace).filter (!·.isEmpty)).headD "mv"
+    return if d != s then #[s!"    {ins} {regName d (phys := f.phys)}, {regName s (phys := f.phys)}"] else #[]
   | .oper a d s _ sl =>
     if a == "ret" then
       let epi := if framed && inside && light then
@@ -96,7 +98,7 @@ def emitInstr (start : String) (framed inside light : Bool) (f : Function) (size
         let some off := offsets[slot]? | throw (.unknownSlot f.name slot)
         substOff a off
       | none => pure a
-    return #["    " ++ subst text d s]
+    return #["    " ++ subst text d s (phys := f.phys)]
 
 /-- 関数 1 つの出力（行の並び）。 -/
 def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId Int) (globl : Bool := false)

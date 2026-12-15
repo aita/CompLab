@@ -58,13 +58,16 @@ def regallocOf (r : Regalloc.Result) (colours : List Temp) : Value :=
   let asmInstr (i : Assem.Instr) := asmInstr (Regalloc.numberSlot sm i)
   let remat := r.remat.map fun (t, o, cs) =>
     Value.obj #[("temp", .int t), ("def", asmInstr o), ("copies", nats cs.toList)]
-  let fields : Array (String × Value) := #[("allocatable", nats colours), ("instrs", .arr (r.code.map asmInstr)),
+  let alloc := if r.classes.isEmpty then colours else r.classes.foldr (· ++ ·) []
+  let fields : Array (String × Value) := #[("allocatable", nats alloc), ("instrs", .arr (r.code.map asmInstr)),
          ("live_out", .arr ((Liveness.liveness r.code).map fun s => nats s.toList)),
          ("color", natPairs r.colour.toList),
          ("result", .arr ((Regalloc.applyColour r.code r.colour).map asmInstr)), ("target", .str "riscv64")]
   .obj (fields ++ (if remat.isEmpty then #[] else #[("remat", .arr remat)]) ++
     (if r.removed.isEmpty then #[] else #[("removed", nats r.removed.toList)]) ++
-    #[("input", .arr (r.input.map asmInstr))])
+    #[("input", .arr (r.input.map asmInstr))] ++
+    (if r.phys == 32 then #[] else #[("physical", .int r.phys)]) ++
+    (if r.classes.isEmpty then #[] else #[("classes", .arr (r.classes.toArray.map fun c => nats c))]))
 
 /-! ## 記録（`--viz`） -/
 
@@ -102,15 +105,18 @@ private def colourOrder (events : Array Regalloc.Event) : Array Nat :=
 /-- 割付けの記録（Python の `regalloc_trace`）。`selected` は選んだ命令列（割付けの前）。 -/
 def regallocTrace (r : Regalloc.Result) : Value :=
   let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, c) => m.insert t c) {}
-  let last := (r.traceRounds.back?.map (·.1)).getD #[]
-  let colour := (colourOrder last).filterMap fun t => (cm.get? t).map fun (c : Nat) => (toString t, Value.int c)
-  .obj #[("names", .arr (Assem.NAMES.map .str)),
+  let last := if r.lastEvents.isEmpty then #[(r.traceRounds.back?.map (·.1)).getD #[]] else r.lastEvents
+  let colour := (last.foldl (fun a e => a ++ colourOrder e) #[]).filterMap fun t =>
+    (cm.get? t).map fun (c : Nat) => (toString t, Value.int c)
+  let fmt (i : Assem.Instr) := Assem.formatInstr i (phys := r.phys)
+  .obj (#[("names", .arr ((Assem.NAMES ++ (if r.phys > 32 then Assem.FNAMES else #[])).map .str)),
          ("rounds", .arr (r.traceRounds.map fun (evs, g) =>
            .obj (#[("events", .arr (evs.map event))] ++ (match g with | some g => #[("graph", graph g)] | none => #[])))),
-         ("code", .arr (r.code.map fun i => .str (Assem.formatInstr i))),
+         ("code", .arr (r.code.map fun i => .str (fmt i))),
          ("live_out", .arr ((Liveness.liveness r.code).map fun s => nats s.toList)),
          ("colour", .obj colour),
-         ("final", .arr ((Regalloc.applyColour r.code r.colour).map fun i => .str (Assem.formatInstr i))),
-         ("spilled", nats r.spilled.toList)]
+         ("final", .arr ((Regalloc.applyColour r.code r.colour).map fun i => .str (fmt i))),
+         ("spilled", nats r.spilled.toList)] ++
+    (if r.phys == 32 then #[] else #[("physical", .int r.phys)]))
 
 end SableC.Opt.Report

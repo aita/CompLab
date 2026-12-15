@@ -16,9 +16,7 @@ from sable.asm import assemble, link
 
 ROOT = Path(__file__).resolve().parent.parent
 SABLEC = ROOT / "lean" / ".lake" / "build" / "bin" / "sablec"
-# Real を使う例題は飛ばす：sablec はまだ Real を移植していない（examples/reals.list）
-REALS = {l for l in (ROOT / "examples" / "reals.list").read_text().splitlines() if l and not l.startswith("#")}
-EXAMPLES = sorted(p for p in (ROOT / "examples").glob("*.pas") if p.stem not in REALS)
+EXAMPLES = sorted((ROOT / "examples").glob("*.pas"))
 
 pytestmark = pytest.mark.skipif(not SABLEC.exists() or shutil.which("qemu-riscv64") is None,
                                 reason="needs lean/.lake/build/bin/sablec and qemu-riscv64")
@@ -31,7 +29,9 @@ def test_sablec(src: Path, k: int, tmp_path: Path) -> None:
     subprocess.run([str(SABLEC), str(src), "-O0", "-o", str(asm), "--k", str(k)], check=True,
                    stdin=subprocess.DEVNULL)
     exe = tmp_path / "a.out"
-    exe.write_bytes(link([assemble(asm.read_text())]))
+    # a program that uses Real comes with SysReal's .s next to it (doc/23-real.md §3)
+    units = [tmp_path / "sysreal.s"] if (tmp_path / "sysreal.s").exists() else []
+    exe.write_bytes(link([assemble(s.read_text()) for s in [asm, *units]]))
     exe.chmod(0o755)
     stdin = src.with_suffix(".in").read_bytes() if src.with_suffix(".in").exists() else b""
     r = subprocess.run(["qemu-riscv64", str(exe)], input=stdin, capture_output=True, timeout=60)
@@ -43,12 +43,17 @@ def test_sablec(src: Path, k: int, tmp_path: Path) -> None:
 @pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
 def test_sablec_same_asm(src: Path, k: int, tmp_path: Path) -> None:
     """sablec's .s is byte-identical to `python3 -m sable -O0` (the long-branch retry included)."""
-    lean, py = tmp_path / "lean.s", tmp_path / "py.s"
+    lean, py = tmp_path / "lean" / "a.s", tmp_path / "py" / "a.s"
+    lean.parent.mkdir()
+    py.parent.mkdir()
     subprocess.run([str(SABLEC), str(src), "-O0", "-o", str(lean), "--k", str(k)], check=True,
                    stdin=subprocess.DEVNULL)
     subprocess.run([sys.executable, "-m", "sable", str(src), "-O0", "--k", str(k), "-o", str(py)],
                    check=True, cwd=ROOT, stdin=subprocess.DEVNULL)
-    assert lean.read_bytes() == py.read_bytes()
+    # with SysReal's .s, for a program that uses Real
+    assert sorted(p.name for p in lean.parent.iterdir()) == sorted(p.name for p in py.parent.iterdir())
+    for p in py.parent.iterdir():
+        assert (lean.parent / p.name).read_bytes() == p.read_bytes(), p.name
 
 
 def test_sablec_reports_errors(tmp_path: Path) -> None:

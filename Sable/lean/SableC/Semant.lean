@@ -12,6 +12,7 @@
 import Std.Data.HashMap
 import SableC.Ast
 import SableC.Types
+import SableC.Real
 
 namespace SableC
 
@@ -22,16 +23,24 @@ abbrev VId := Nat
 /-- 手続きの記号の番号（`Info.rts` の添字）。 -/
 abbrev RId := Nat
 
-/-- 定数の値：整数か文字列（1 文字の文字列は Char）。 -/
+/-- 定数の値：整数か文字列（1 文字の文字列は Char）か実数（double のビット列）。 -/
 inductive CVal where
   | int (v : Int)
   | str (s : String)
+  | real (bits : Int)
   deriving Inhabited, BEq, Repr
 
-/-- Python の `ordinal_value`。 -/
+/-- Python の `ordinal_value`（実数は呼ばれない）。 -/
 def CVal.ord : CVal → Int
   | .int v => v
   | .str s => (s.get 0).toNat
+  | .real _ => 0
+
+/-- 数の定数を実数に（Python の `float(v)`）：整数は変換し、文字列は none。 -/
+def CVal.toReal? : CVal → Option Int
+  | .int v => some (Real.ofInt v)
+  | .real b => some b
+  | .str _ => none
 
 /-- 変数の種類。 -/
 inductive VarKind where
@@ -84,7 +93,9 @@ inductive ConstVal where
 inductive Builtin where
   | write | writeln | read | readln | inc | dec | ord | chr | succ | pred | low | high | length
   | copy | pos | str | upcase | abs | sqr | odd | sizeof | halt | new | dispose | break_ | continue_
-  | exit
+  | exit | sqrt | sin | cos | arctan | exp | ln | trunc | round | int_ | frac | pi
+  /-- SysReal（runtime/sysreal.pas）だけが見るもの：実数のビット列と整数の間、定数の実行時エラー。 -/
+  | realbits | bitsreal | runerror
   deriving Repr, DecidableEq, Inhabited
 
 namespace Builtin
@@ -96,21 +107,27 @@ def name : Builtin → String
   | .pred => "pred" | .low => "low" | .high => "high" | .length => "length" | .copy => "copy"
   | .pos => "pos" | .str => "str" | .upcase => "upcase" | .abs => "abs" | .sqr => "sqr"
   | .odd => "odd" | .sizeof => "sizeof" | .halt => "halt" | .new => "new" | .dispose => "dispose"
-  | .break_ => "break" | .continue_ => "continue" | .exit => "exit"
+  | .break_ => "break" | .continue_ => "continue" | .exit => "exit" | .sqrt => "sqrt" | .sin => "sin"
+  | .cos => "cos" | .arctan => "arctan" | .exp => "exp" | .ln => "ln" | .trunc => "trunc"
+  | .round => "round" | .int_ => "int" | .frac => "frac" | .pi => "pi" | .realbits => "realbits"
+  | .bitsreal => "bitsreal" | .runerror => "runerror"
 
-/-- 全ての組み込み。 -/
+/-- どこでも見える組み込み（Python の `BUILTINS`）。 -/
 def all : List Builtin :=
   [.write, .writeln, .read, .readln, .inc, .dec, .ord, .chr, .succ, .pred, .low, .high, .length,
    .copy, .pos, .str, .upcase, .abs, .sqr, .odd, .sizeof, .halt, .new, .dispose, .break_,
-   .continue_, .exit]
+   .continue_, .exit, .sqrt, .sin, .cos, .arctan, .exp, .ln, .trunc, .round, .int_, .frac, .pi]
 
-/-- `all` に全ての組み込みがある。 -/
-theorem mem_all (b : Builtin) : b ∈ all := by cases b <;> decide
+/-- SysReal だけが見る組み込み（Python の `REAL_UNIT_BUILTINS`）。 -/
+def realUnit : List Builtin := [.realbits, .bitsreal, .runerror]
+
+/-- `all` と `realUnit` に全ての組み込みがある。 -/
+theorem mem_all (b : Builtin) : b ∈ all ∨ b ∈ realUnit := by cases b <;> decide
 
 /-- 値を返さない（文としてだけ呼べる）もの。 -/
 def isProc : Builtin → Bool
   | .write | .writeln | .read | .readln | .inc | .dec | .str | .halt | .new | .dispose | .break_
-  | .continue_ | .exit => true
+  | .continue_ | .exit | .runerror => true
   | _ => false
 
 end Builtin
@@ -172,17 +189,19 @@ structure Info where
   inits : Array String := #[]
   /-- ユニットの interface の変数と手続き：`.globl` にする。 -/
   exports : Array Sym := #[]
+  /-- モジュールが実数を使う：浮動小数点のレジスタを持ち、SysReal を使う（doc/23-real.md）。 -/
+  reals : Bool := false
   deriving Inhabited
 
 namespace Info
 /-- 同じコンパイルの別のモジュールのための Info：節をキーにした表と記号は分け合い、
     モジュールが定義するものの並びは空から（Python の `Info.share`）。 -/
 def fresh (I : Info) : Info :=
-  { I with routines := #[], main := 0, globals := #[], unit := "", inits := #[], exports := #[] }
+  { I with routines := #[], main := 0, globals := #[], unit := "", inits := #[], exports := #[], reals := false }
 /-- 分け合う表は `shared` のもの、モジュールのものは `own` のもの。 -/
 def withOwn (shared own : Info) : Info :=
   { shared with routines := own.routines, main := own.main, globals := own.globals, unit := own.unit,
-                inits := own.inits, exports := own.exports }
+                inits := own.inits, exports := own.exports, reals := own.reals }
 /-- `U.x` を `x` の名前として読む（Python の `info.alias.get(e, e)`）。 -/
 def unalias (I : Info) (e : A.Expr) : A.Expr :=
   match e with
@@ -243,6 +262,22 @@ def fold (op : A.BinOp) (a b : Int) : Option Int :=
   | .shl => some (wrap64 ((toU64 a <<< (toU64 b % 64)) % 2 ^ 64))
   | .shr => some (wrap64 (toU64 a >>> (toU64 b % 64)))
   | .eq | .ne | .lt | .le | .gt | .ge | .in_ => none     -- 呼ぶ側が比較を先に扱う
+  | .rdiv => none                                          -- 実数の割り算は呼ぶ側が扱う
+
+/-- Int(x)、Trunc(x)、Round(x) は `Real` に（Python の `real_int`・`real_trunc`・`real_round`）。 -/
+def realInt := Real.int
+
+/-- 型 `t` の値が実数か、実数を持つか（モジュールは SysReal を使う）。 -/
+partial def hasReal (ts : TyTab) (t : Ty) : Bool :=
+  match ts.get t with
+  | .real => true
+  | .array _ el _ => hasReal ts el
+  | .record fs .. => fs.any fun (_, _, ft) => hasReal ts ft
+  | _ => false
+
+/-- 実数を整数にするには、どうするかを言う。 -/
+def truncHint (ts : TyTab) (dst src : Ty) : String :=
+  if ts.isReal src && ts.isOrdinal dst then ": use Trunc or Round" else ""
 
 -- ------------------------------------------------------------------ 検査器
 
@@ -293,6 +328,7 @@ private def err_ (pos : Pos) (msg : String) : CheckM Unit := discard <| err pos 
 private def constOf (e : Expr) : CheckM (Option CVal) := return (← get).info.consts[e.nid]?
 private def setConst (e : Expr) (v : CVal) : CheckM Unit :=
   modInfo fun I => { I with consts := I.consts.insert e.nid v }
+private def usesReals : CheckM Unit := modInfo fun I => { I with reals := true }
 private def typeOf? (e : Expr) : CheckM (Option Ty) := return (← get).info.types[e.nid]?
 private def refOf? (e : Expr) : CheckM (Option Sym) := return (← get).info.refs[e.nid]?
 private def setRef (e : Expr) (s : Sym) : CheckM Unit := modInfo fun I => { I with refs := I.refs.insert e.nid s }
@@ -328,7 +364,7 @@ private def declare (name : Name) (sym : Sym) : CheckM Unit := do
 private def topScope : HashMap String Sym := Id.run do
   let mut m : HashMap String Sym := {}
   for (n, t) in [("integer", INTEGER), ("longint", INTEGER), ("byte", BYTE), ("char", CHAR),
-                 ("boolean", BOOLEAN)] do
+                 ("boolean", BOOLEAN), ("real", REAL), ("double", REAL)] do
     m := m.insert n (.type_ n t)
   m := m.insert "false" (.const "false" BOOLEAN (.val (.int 0)))
   m := m.insert "true" (.const "true" BOOLEAN (.val (.int 1)))
@@ -469,12 +505,18 @@ private def typeSymOf (a : Expr) : CheckM (Option Ty) := do
     | _ => return none
   | _ => return none
 
+/-- 実数の定数式の値：無限大（と NaN）は誤り（大きすぎる字句と同じ）。 -/
+private def realConst (e : Expr) (p : Pos) (v : Int) : CheckM Unit := do
+  if !Real.isFinite v then err_ p "real constant out of range"
+  else setConst e (.real v)
+
 -- ------------------------------------------------------------------ 式
 
 mutual
 
 private partial def expr (e : Expr) (want : Option Ty := none) (stmt : Bool := false) : CheckM Ty := do
   let t ← expr_ (← unalias e) want stmt
+  if (← tys).isReal t then usesReals
   modInfo fun I => { I with types := I.types.insert e.nid t }
   return t
 
@@ -485,6 +527,9 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
     if v > INT_MAX then return ← err p "integer constant out of range"
     setConst e (.int v)
     return INTEGER
+  | .realLit _ _ v =>
+    setConst e (.real v)
+    return REAL
   | .strLit _ _ s =>
     setConst e (.str s)
     if s.length == 1 then return CHAR
@@ -543,6 +588,9 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
         return INTEGER
       err p s!"'not' on {ts.showTy xt}"
     | .neg | .pos =>
+      if ts.isReal xt then
+        if let some x := xv.bind CVal.toReal? then setConst e (.real (if op == .neg then Real.neg x else x))
+        return REAL
       if !ts.isInt b then return ← err p s!"'{op.spelling}' on {ts.showTy xt}"
       if let some (.int v) := xv then setConst e (.int (wrap64 (if op == .neg then -v else v)))
       return INTEGER
@@ -619,6 +667,14 @@ private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr)
     if !ts.sameOrdinalFamily lt sb && !ts.isError sb then
       return ← err p s!"{sh lt} is not an element type of {sh rt}"
     return BOOLEAN
+  if op.isRel && (ts.isReal lt || ts.isReal rt) then
+    if !(ts.isNumeric lt && ts.isNumeric rt) then return ← err p s!"cannot compare {sh lt} with {sh rt}"
+    if let (some x, some y) := (lv.bind CVal.toReal?, rv.bind CVal.toReal?) then
+      let r := match op with
+        | .eq => Real.eq x y | .ne => !Real.eq x y | .lt => Real.lt x y | .le => Real.le x y
+        | .gt => Real.lt y x | _ => Real.le y x
+      setConst e (.int (if r then 1 else 0))
+    return BOOLEAN
   if op.isRel then
     if ts.isOrdinal lt && ts.isOrdinal rt then
       if !ts.sameOrdinalFamily lt rt then return ← err p s!"cannot compare {sh lt} with {sh rt}"
@@ -647,7 +703,17 @@ private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr)
   if ts.isSet lt && ts.isSet rt && op.isSetArith then
     -- どちらかがメモリの集合なら結果もメモリの集合：要素を落とさない
     return if ts.isSmallSet lt && !ts.isSmallSet rt then rt else lt
-  if ts.isInt lb && ts.isInt rb && !op.isRel && op != .in_ then
+  if [.add, .sub, .mul, .rdiv].contains op && ts.isNumeric lt && ts.isNumeric rt &&
+      (op == .rdiv || ts.isReal lt || ts.isReal rt) then
+    -- 実数の演算：整数のオペランドは先に変換し、/ はいつも実数
+    if let (some x, some y) := (lv.bind CVal.toReal?, rv.bind CVal.toReal?) then
+      if op == .rdiv && Real.eq y 0 then return ← err p "division by zero in a constant expression"
+      realConst e p (match op with
+        | .add => Real.add x y | .sub => Real.sub x y | .mul => Real.mul x y | _ => Real.div x y)
+    return REAL
+  if (op == .div || op == .mod) && (ts.isReal lt || ts.isReal rt) then
+    return ← err p s!"'{op.spelling}' is integer division; '/' divides reals"
+  if ts.isInt lb && ts.isInt rb && !op.isRel && op != .in_ && op != .rdiv then
     if let (some (.int a), some (.int b)) := (lv, rv) then
       match fold op a b with
       | none => return ← err p "division by zero in a constant expression"
@@ -718,7 +784,7 @@ private partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Boo
         noConst a.expr
       addressTaken a.expr
     else if !ts.assignable P.type aty then
-      err_ a.pos s!"argument of type {ts.showTy aty} for {ts.showTy P.type}"
+      err_ a.pos s!"argument of type {ts.showTy aty} for {ts.showTy P.type}{truncHint ts P.type aty}"
     else if P.mode == .const && !ts.isScalar P.type && (← isDesignator a.expr) then
       addressTaken a.expr
   return R.result.getD ERROR
@@ -736,10 +802,17 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     let ts ← tys
     let bt := ts.baseOf t
     unless ts.isInt bt || ts.isError bt do err_ pos msg
+  /- Write と Str の `x:w` と `x:w:d`：整数。`:d` は実数だけ（Python の `format_args`）。 -/
+  let formatArgs (a : Arg) (t : Ty) : CheckM Unit := do
+    if let some w := a.width then intArg w w.pos "width must be an integer"
+    if let some d := a.decimals then intArg d d.pos "decimals must be an integer"
+    if let some d := a.decimals then
+      let ts ← tys
+      unless ts.isReal t || ts.isError t do err_ d.pos "decimals are allowed only for a real"
   if b.isProc && !stmt then return ← err e.pos s!"'{name}' is a procedure"
   if !b.isProc && stmt then err_ e.pos s!"'{name}' is a function; its value is unused"
-  -- 幅を書けるのは Write だけ（Python の `no_width`、Write の外の全ての組み込みで先に見る）
-  unless b matches .write | .writeln do
+  -- 幅を書けるのは Write と Str だけ（Python の `no_width`、ほかの全ての組み込みで先に見る）
+  unless b matches .write | .writeln | .str do
     for a in args do
       if a.width.isSome then err_ a.pos "a width is allowed only in Write and Str"
   /- 引数 1 つ目が値の組み込み（Ord、Chr、…、Copy、Pos）の共通の前半：引数の数（`hi` まで）、
@@ -757,9 +830,9 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     for a in args do
       let t ← expr a.expr
       let ts ← tys
-      if !(ts.isOrdinal t && !ts.isEnum (ts.baseOf t)) && !isStringish ts t && !ts.isError t then
+      if !(ts.isOrdinal t && !ts.isEnum (ts.baseOf t)) && !isStringish ts t && !ts.isError t && !ts.isReal t then
         err_ a.pos s!"cannot write a {ts.showTy t}"
-      if let some w := a.width then intArg w w.pos "width must be an integer"
+      formatArgs a t
     return ERROR
   | .read | .readln =>
     for a in args do
@@ -781,6 +854,26 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
   | .exit =>
     discard <| arity 0 0
     return ERROR
+  | .runerror =>
+    if ← arity 1 1 then
+      discard <| expr args[0]!.expr
+      let c ← constOf args[0]!.expr
+      unless [106, 200, 201, 203, 204, 207].any (fun k => c == some (.int k)) do
+        err_ args[0]!.pos "RunError needs the constant code of a run-time error"
+    return ERROR
+  | .realbits | .bitsreal =>
+    if ← arity 1 1 then
+      let aty ← expr args[0]!.expr
+      let ts ← tys
+      let ab := ts.baseOf aty
+      unless (if b == .realbits then ts.isReal ab || ts.isInt ab else ts.isInt ab) do
+        err_ args[0]!.pos s!"{name} of {ts.showTy aty}"
+    usesReals
+    return if b == .realbits then INTEGER else REAL
+  | .pi =>
+    discard <| arity 0 0
+    setConst e (.real Real.pi)
+    return REAL
   | .inc | .dec =>
     if ← arity 1 2 then
       let a0 := args[0]!
@@ -806,7 +899,13 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     return ERROR
   | .str =>
     if ← arity 2 2 then
-      intArg args[0]!.expr args[0]!.pos "Str converts an integer or a real"
+      let t ← expr args[0]!.expr
+      let ts ← tys
+      let bt := ts.baseOf t
+      unless ts.isInt bt || ts.isError bt || ts.isReal bt do
+        err_ args[0]!.pos "Str converts an integer or a real"
+      formatArgs args[0]! t
+      if args[1]!.width.isSome then err_ args[1]!.pos "a width is allowed only in Write and Str"
       let st ← expr args[1]!.expr
       let ts ← tys
       if !(ts.isString st || ts.isError st) || !(← isDesignator args[1]!.expr) then
@@ -852,10 +951,27 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
       let nv := v.ord + (if b == .succ then 1 else -1)
       setConst e (if ts.isChar bt && 0 ≤ nv && nv ≤ 255 then .str (String.singleton (Char.ofNat nv.toNat)) else .int nv)
     return t
-  | .abs | .sqr => unary 1 fun _ v ts bt => do
+  | .abs | .sqr => unary 1 fun t v ts bt => do
+    if ts.isReal t then
+      if let some (.real x) := v then realConst e e.pos (if b == .abs then Real.abs x else Real.mul x x)
+      return REAL
     if !ts.isInt bt then return ← err e.pos s!"{name} needs an integer"
     if let some (.int v) := v then setConst e (.int (wrap64 (if b == .abs then v.natAbs else v * v)))
     return INTEGER
+  | .sqrt | .sin | .cos | .arctan | .exp | .ln | .trunc | .round | .int_ | .frac => unary 1 fun t v ts _ => do
+    if !ts.isNumeric t then return ← err e.pos s!"{name} needs a real"
+    usesReals                                  -- 整数の引数は実数に変換する
+    let x := v.bind CVal.toReal?
+    if b == .trunc || b == .round then
+      if let some x := x then
+        match (if b == .round then Real.round x else Real.trunc x) with
+        | none => return ← err e.pos "integer constant out of range"
+        | some n => setConst e (.int n)
+      return INTEGER
+    if let some x := x then
+      if b == .int_ then realConst e e.pos (Real.int x)
+      else if b == .frac then realConst e e.pos (Real.sub x (Real.int x))
+    return REAL
   | .odd => unary 1 fun _ v ts bt => do
     if !ts.isInt bt then return ← err e.pos "Odd needs an integer"
     if let some (.int v) := v then setConst e (.int (bitAnd v 1))
@@ -890,7 +1006,9 @@ private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
   match te with
   | .tname p n u =>
     match ← lookupIn u n with
-    | some (.type_ _ t) => return t
+    | some (.type_ _ t) =>
+      if hasReal (← tys) t then usesReals
+      return t
     | _ => err p s!"'{match u with | some u => u ++ "." ++ n | none => n}' is not a type"
   | .tstring _ none => return STRING
   | .tstring p (some e) =>
@@ -1040,7 +1158,7 @@ private partial def stmt (s : Stmt) : CheckM Unit := do
     let tt ← lvalue tgt
     let vt ← expr val (some tt)
     let ts ← tys
-    unless ts.assignable tt vt do err_ p s!"cannot assign {ts.showTy vt} to {ts.showTy tt}"
+    unless ts.assignable tt vt do err_ p s!"cannot assign {ts.showTy vt} to {ts.showTy tt}{truncHint ts tt vt}"
   | .callStmt p c =>
     discard <| expr c none true
     if (← get).info.calls[c.nid]?.isNone then
@@ -1337,6 +1455,10 @@ def program (prog : A.Program) (loaded : HashMap String Nat := {}) : CheckM Unit
 def unitInterface (u : A.UnitDef) (loaded : HashMap String Nat) : CheckM Nat := do
   modify fun st => { st with scope := [topScope] }
   let name := u.name.text
+  if name == "SysReal" then                          -- Python の `REAL_UNIT`
+    modify fun st => { st with scope := match st.scope with
+      | h :: rest => (Builtin.realUnit.foldl (fun m b => m.insert b.name (.builtin b)) h) :: rest
+      | [] => [] }
   let init ← newR { name := "init", label := s!"{name}$.init", level := 0, parent := none, pos := u.pos,
                     unit := name, defined := true }
   modInfo fun I => { I with unit := name, main := init, routines := I.routines.push init }

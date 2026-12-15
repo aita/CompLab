@@ -25,7 +25,6 @@ fi
 
 for src in "$ROOT"/examples/*.pas; do
   x=$(basename "$src" .pas)
-  grep -qx "$x" "$ROOT/examples/reals.list" && continue   # Real はまだ移植していない
   (cd "$ROOT" && python3 -m sable "$src" --emit-quad "$TMP/$x.json" -o /dev/null </dev/null >/dev/null 2>&1)
   if [ ! -s "$TMP/$x.json" ]; then fail=$((fail+1)); echo "FAIL $x (python --emit-quad)"; continue; fi
   want_code=0
