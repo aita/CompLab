@@ -58,6 +58,11 @@ Python はソースを `read_text()` で読みます。つまり UTF-8 を復号
 `\r\n` と `\r` を `\n` にしてから字句解析します。桁はコードポイントで数えるので、日本語のコメントが
 あっても Python と同じ桁になります。
 
+字句は `Lexer.tok` のヴァリアントです。予約語は `KEYWORD of Kw.t`、記号は `SYM of Sym.t` で、
+`Kw.t`・`Sym.t` は閉じたヴァリアント、綴りは `Kw.to_string`・`Sym.to_string` の 1 か所にあります
+（`Sym.all` は長いものが先で、最長一致はこの並びを前から試すだけです）。構文解析は `KEYWORD Kw.Begin` や
+`at_sym st [ Sym.Comma ]` のように構成子で照合し、「`'%s' expected`」の綴りだけを `to_string` で作ります。
+
 整数定数は `Int64` で持ちます。`Lexer.INT of int64 option` の `None` は「`INT_MAX` を超える」の印で、
 意味解析が `integer constant out of range` にします。Python は任意長の整数なので、診断の中で大きな数を
 書くときは `Lexer.big_decimal` で 10 進の文字列を作ります。
@@ -76,9 +81,14 @@ Python と違うところ（意図した差）：
 ```ocaml
 type expr = { eid : int; epos : pos; e : edesc }
 and edesc = Name of name | IntLit of int64 option | Field of expr * string * string
-          | Index of expr * expr * bool | Call of name * expr list | Binary of string * expr * expr | ...
+          | Index of expr * expr * bool | Call of expr * arg list
+          | Unary of unop * expr | Binary of binop * expr * expr | ...
 type stmt = { sid : int; spos : pos; s : sdesc }
 ```
+
+演算子は文字列ではなくヴァリアント（`unop = Neg | Pos | Not`、`binop = Eq | Ne | ... | Shl | Shr`）で、
+綴りは `Ast.unop_text`・`binop_text` にだけあります。意味解析の定数畳み込み（`Semant.fold`）、Quad への
+変換（`Lower.rel`・`arith`）、`Ast_print` の優先順位はどれも構成子の網羅的な照合です。
 
 Python の意味解析は、構文木の節を**同一性**（`id()`）で引く辞書（`info.types[e]` など）に結果を書きます。
 OCaml の構造的な等しさでは同じ形の 2 つの式を区別できないので、式と文には構文解析のときに一意な番号
@@ -112,7 +122,7 @@ OCaml では `(0, 0)` を返して処理を続けます。
 `eid`/`sid` です。
 
 - **辞書の順序**。Python の `dict` は挿入順で、スコープの名前の順がそのまま `exports` などの順になります。
-  OCaml では Hashtbl と挿入順のリストを組にした表（`names`）を使います。
+  OCaml ではスコープの名前の表（`names`）を `Ordered_table`（2.1 節）にしています。
 - **評価順**。OCaml は関数の引数を右から評価します。Quad への変換で temp やブロックの番号を Python と
   同じにするため、命令を出す呼び出しは必ず `let` で順番に並べています。
 - **誤り**。Python と同じく、誤りは集めておいて最後に位置順（同じ位置なら出た順）に並べて報告します
