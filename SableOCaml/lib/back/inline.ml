@@ -155,7 +155,7 @@ let link_slot (m : module_) (f : function_) : int option =
     let entry = block f f.entry in
     let rec find = function
       | [] -> None
-      | Store { base; src = Temp s; off = 0; width = 8 } :: rest when s = l -> (
+      | Store { base; src = Temp s; off = 0L; width = 8 } :: rest when s = l -> (
         match List.find_opt (function FrameAddr { dst; _ } -> dst = base | _ -> false) entry.body with
         | Some (FrameAddr { base = None; slot = Some sl; _ }) -> Some sl
         | _ -> find rest)
@@ -173,8 +173,8 @@ let link_slot (m : module_) (f : function_) : int option =
                match q with
                | Store { base; src; off; width } when List.mem base addrs ->
                  incr stores;
-                 src = Temp l && g == f && off = 0 && width = 8
-               | Load { base; off; width; _ } when List.mem base addrs -> off = 0 && width = 8
+                 src = Temp l && g == f && off = 0L && width = 8
+               | Load { base; off; width; _ } when List.mem base addrs -> off = 0L && width = 8
                | q -> not (List.exists (fun t -> List.mem t addrs) (Quad.uses q))
              in
              List.for_all

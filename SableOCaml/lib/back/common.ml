@@ -145,7 +145,7 @@ let run s =
   List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; if wrap = None then mv s x r) s.callee_saved;
   List.iteri (fun i p -> if i < 8 then mv s p (List.nth t.args i)) f.params;
   (* the caller stored the ninth and later at its sp: our fp *)
-  List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = 8 * (i - 8); width = 8 })) f.params;
+  List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = Int64.of_int (8 * (i - 8)); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t.link) f.link;
   let pres = Hashtbl.create 8 in
   Hashtbl.iter (fun _ p -> Hashtbl.replace pres p ()) s.homes;

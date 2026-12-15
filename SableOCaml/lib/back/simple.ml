@@ -215,10 +215,12 @@ let addrfold (f : function_) : bool =
   let changed = ref false in
   let fold base off set =
     match Hashtbl.find_opt sums base with
-    | Some (nb, c) when Int64.compare (Int64.abs c) 0x100_0000_0000L < 0 (* min_int: abs is negative *)
-                        && Int64.compare c Int64.min_int <> 0 ->
-      let o = off + Int64.to_int c in
-      if -2048 <= o && o < 2048 then (set nb o; changed := true)
+    | Some (nb, c) ->
+      (* Python's sum is unbounded: one that overflows 64 bits is far out of range *)
+      let o = Int64.add off c in
+      let overflow = Int64.compare off 0L >= 0 = (Int64.compare c 0L >= 0)
+                     && Int64.compare o 0L >= 0 <> (Int64.compare off 0L >= 0) in
+      if (not overflow) && Int64.compare (-2048L) o <= 0 && Int64.compare o 2048L < 0 then (set nb o; changed := true)
     | _ -> ()
   in
   List.iter

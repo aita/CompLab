@@ -54,6 +54,7 @@ let rem_text =
 
 let fits32 v = Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0
 let fits32i v = -2147483648 <= v && v < 2147483648
+let fits32l v = Int64.compare (-2147483648L) v <= 0 && Int64.compare v 2147483648L < 0
 let disp o = if o = 0 then "" else Printf.sprintf "%+d" o
 
 let li (s : C.sel) d v =
@@ -142,20 +143,20 @@ let quad (s : C.sel) q =
   | Copy { dst; src } -> C.to_ s dst src
   | Load { dst; base; off; width } ->
     let ins = if width = 1 then "movzx `d0.d, byte ptr" else "mov `d0, qword ptr" in
-    if fits32i off then C.op s (Printf.sprintf "%s [`s0%s]" ins (disp off)) [ dst ] [ base ]
+    if fits32l off then C.op s (Printf.sprintf "%s [`s0%s]" ins (disp (Int64.to_int off))) [ dst ] [ base ]
     else
-      let t = C.reg s (Imm (Int64.of_int off)) in
+      let t = C.reg s (Imm off) in
       C.op s (ins ^ " [`s0 + `s1]") [ dst ] [ base; t ]
   | Store { base; off; src; width } -> (
     let size = if width = 1 then "byte" else "qword" in
     let base, off =
-      if not (fits32i off) then begin
+      if not (fits32l off) then begin
         let t = C.tmp s in
-        li s t (Int64.of_int off);
+        li s t off;
         C.op s "add `d0, `s1" [ t ] [ t; base ];
         (t, 0)
       end
-      else (base, off)
+      else (base, Int64.to_int off)
     in
     match src with
     | Imm v when width = 1 || fits32 v ->
@@ -199,7 +200,7 @@ let rec target : Target.t =
       (fun f callee_saved _long tune ->
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
-                pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off; src = a; width = 8 }));
+                pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 }));
                 call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
     spill_load = (fun r slot -> oper ~slot "mov `d0, qword ptr [`s0{off}]" [ r ] [ rbp ]);

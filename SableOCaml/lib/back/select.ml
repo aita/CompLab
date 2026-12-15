@@ -21,6 +21,7 @@ let alu_imm = function
 
 let fits12 v = Int64.compare v (-2048L) >= 0 && Int64.compare v 2048L < 0
 let fits12i v = -2048 <= v && v < 2048
+let fits12l v = Int64.compare (-2048L) v <= 0 && Int64.compare v 2048L < 0
 let block_label (f : function_) b = Printf.sprintf ".L%s.B%d" f.name b
 let i64 = Int64.to_string
 
@@ -138,33 +139,33 @@ let rec quad s q =
   | Copy { dst; src } -> to_ s dst src
   | Load { dst; base; off; width } ->
     let ins = if width = 1 then "lbu" else "ld" in
-    if fits12i off then op s (Printf.sprintf "%s `d0, %d(`s0)" ins off) [ dst ] [ base ]
+    if fits12l off then op s (Printf.sprintf "%s `d0, %Ld(`s0)" ins off) [ dst ] [ base ]
     else if s.tune <> None then begin
       (* the offset may be a hoisted constant *)
-      let c = const s (Int64.of_int off) in
+      let c = const s off in
       let t = tmp s in
       op s "add `d0, `s0, `s1" [ t ] [ base; c ];
       op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
     end
     else begin
       let t = tmp s in
-      op s (Printf.sprintf "li `d0, %d" off) [ t ] [];
+      op s (Printf.sprintf "li `d0, %Ld" off) [ t ] [];
       op s "add `d0, `s0, `s1" [ t ] [ base; t ];
       op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
     end
   | Store { base; off; src; width } ->
     let ins = if width = 1 then "sb" else "sd" in
     let sr = reg s src in
-    if fits12i off then op s (Printf.sprintf "%s `s0, %d(`s1)" ins off) [] [ sr; base ]
+    if fits12l off then op s (Printf.sprintf "%s `s0, %Ld(`s1)" ins off) [] [ sr; base ]
     else if s.tune <> None then begin
-      let c = const s (Int64.of_int off) in
+      let c = const s off in
       let t = tmp s in
       op s "add `d0, `s0, `s1" [ t ] [ base; c ];
       op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
     end
     else begin
       let t = tmp s in
-      op s (Printf.sprintf "li `d0, %d" off) [ t ] [];
+      op s (Printf.sprintf "li `d0, %Ld" off) [ t ] [];
       op s "add `d0, `s0, `s1" [ t ] [ base; t ];
       op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
     end
@@ -176,7 +177,7 @@ let rec quad s q =
   | Addr { dst; sym } -> op s ("la `d0, " ^ sym) [ dst ] []
   | Call { dst; fn; args = xs; link } ->
     (* past the eighth: at sp, sp+8, ..., before a0..a7 are filled *)
-    List.iteri (fun i a -> if i >= 8 then quad s (Store { base = sp; off = 8 * (i - 8); src = a; width = 8 })) xs;
+    List.iteri (fun i a -> if i >= 8 then quad s (Store { base = sp; off = Int64.of_int (8 * (i - 8)); src = a; width = 8 })) xs;
     let used = ref [] in
     List.iteri
       (fun i a ->
@@ -262,7 +263,7 @@ let run s =
     s.callee_saved;
   List.iteri (fun i p -> if i < 8 then mv s p (List.nth args i)) f.params;
   (* the caller stored the ninth and later at its sp: our fp *)
-  List.iteri (fun i p -> if i >= 8 then quad s (Load { dst = p; base = fp; off = 8 * (i - 8); width = 8 })) f.params;
+  List.iteri (fun i p -> if i >= 8 then quad s (Load { dst = p; base = fp; off = Int64.of_int (8 * (i - 8)); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t2) f.link;
   let pres = Hashtbl.create 8 in
   Hashtbl.iter (fun _ p -> Hashtbl.replace pres p ()) s.homes;

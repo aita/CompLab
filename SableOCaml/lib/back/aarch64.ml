@@ -107,6 +107,11 @@ let address o w =
   else if -256 <= o && o < 256 then Some ("ldur", "stur")
   else None
 
+(* a quad's offset, which may be past 63 bits *)
+let address_l o w =
+  if Int64.compare (-256L) o <= 0 && Int64.compare o (Int64.of_int (4096 * w)) < 0 then address (Int64.to_int o) w
+  else None
+
 (** cmp a, b, with an immediate on the right when there is one. *)
 let cmp s r a b =
   let r, a, b = match a, b with Imm _, Temp _ -> (swap r, b, a) | _ -> (r, a, b) in
@@ -179,18 +184,18 @@ let quad (s : C.sel) q =
   | Copy { dst; src } -> C.to_ s dst src
   | Load { dst; base; off; width } -> (
     let ins, r = if width = 1 then ("ldrb", "`d0.w") else ("ldr", "`d0") in
-    match address off width with
-    | Some (l, _) -> C.op s (Printf.sprintf "%s %s, [`s0, #%d]" (Target.replace_all ins "ldr" l) r off) [ dst ] [ base ]
+    match address_l off width with
+    | Some (l, _) -> C.op s (Printf.sprintf "%s %s, [`s0, #%Ld]" (Target.replace_all ins "ldr" l) r off) [ dst ] [ base ]
     | None ->
-      let t = C.reg s (Imm (Int64.of_int off)) in
+      let t = C.reg s (Imm off) in
       C.op s (Printf.sprintf "%s %s, [`s0, `s1]" ins r) [ dst ] [ base; t ])
   | Store { base; off; src; width } -> (
     let ins, r = if width = 1 then ("strb", "`s0.w") else ("str", "`s0") in
     let sr = C.reg s src in
-    match address off width with
-    | Some (_, st) -> C.op s (Printf.sprintf "%s %s, [`s1, #%d]" (Target.replace_all ins "str" st) r off) [] [ sr; base ]
+    match address_l off width with
+    | Some (_, st) -> C.op s (Printf.sprintf "%s %s, [`s1, #%Ld]" (Target.replace_all ins "str" st) r off) [] [ sr; base ]
     | None ->
-      let t = C.reg s (Imm (Int64.of_int off)) in
+      let t = C.reg s (Imm off) in
       C.op s (Printf.sprintf "%s %s, [`s1, `s2]" ins r) [] [ sr; base; t ])
   | FrameAddr { dst; slot; base } -> (
     let base = match base with None -> fp | Some b -> b in
