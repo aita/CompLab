@@ -19,6 +19,7 @@
 open Sable_ir
 open Quad
 open Assem
+module IS = Set.Make (Int)
 
 let block_label (f : function_) b = Printf.sprintf ".L%s.B%d" f.name b
 
@@ -60,7 +61,7 @@ let const s v =
     match Hashtbl.find_opt s.homes s.cur with
     | Some pre when not (Hashtbl.mem s.consts (pre, v)) -> (
       match Hashtbl.find s.room pre with
-      | Some room when List.length (try Hashtbl.find s.pending pre with Not_found -> []) >= room -> None
+      | Some room when List.length (Tbl.list s.pending pre) >= room -> None
       | _ -> Some pre)
     | x -> x
   in
@@ -72,7 +73,7 @@ let const s v =
      | None ->
        let t = tmp s in
        Hashtbl.replace s.consts (pre, v) t;
-       Hashtbl.replace s.pending pre ((v, t) :: (try Hashtbl.find s.pending pre with Not_found -> []));
+       Tbl.push s.pending pre (v, t);
        t)
 
 let reg s = function
@@ -85,10 +86,12 @@ let to_ s d = function Imm v -> s.li s d v | Temp t -> mv s d t
 let call s d fn (args : operand list) lk =
   let t = s.t in
   List.iteri (fun i a -> if i >= 8 then s.store_arg s (8 * (i - 8)) a) args;
-  let used = ref [] in
-  List.iteri (fun i a -> if i < 8 then (let r = List.nth t.args i in to_ s r a; used := !used @ [ r ])) args;
-  (match lk with Some l -> to_ s t.link l; used := !used @ [ t.link ] | None -> ());
-  op s (s.call_asm fn) (Target.caller t) !used;
+  (* the first eight into their registers, in order, then the static link *)
+  let in_regs = List.filteri (fun i _ -> i < 8) args in
+  let regs = List.filteri (fun i _ -> i < List.length in_regs) t.args in
+  List.iter2 (to_ s) regs in_regs;
+  let used = regs @ (match lk with Some l -> to_ s t.link l; [ t.link ] | None -> []) in
+  op s (s.call_asm fn) (Target.caller t) used;
   Option.iter (fun d -> mv s d t.ret) d
 
 let term s tm nxt here =
@@ -147,8 +150,7 @@ let run s =
   (* the caller stored the ninth and later at its sp: our fp *)
   List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = Int64.of_int (8 * (i - 8)); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t.link) f.link;
-  let pres = Hashtbl.create 8 in
-  Hashtbl.iter (fun _ p -> Hashtbl.replace pres p ()) s.homes;
+  let pres = Hashtbl.fold (fun _ p acc -> IS.add p acc) s.homes IS.empty in
   let at = Hashtbl.create 8 in
   let rec go = function
     | [] -> ()
@@ -166,7 +168,7 @@ let run s =
       end;
       s.cur <- b;
       List.iter (s.quad s) blk.body;
-      if Hashtbl.mem pres b then Hashtbl.replace at s.count b;
+      if IS.mem b pres then Hashtbl.replace at s.count b;
       term s blk.term nxt b;
       go rest
   in
@@ -178,7 +180,7 @@ let run s =
     | Some p ->
       let saved = s.out and count = s.count in
       s.out <- [];
-      List.iter (fun (v, x) -> s.li s x v) (List.rev (try Hashtbl.find s.pending p with Not_found -> []));
+      List.iter (fun (v, x) -> s.li s x v) (List.rev (Tbl.list s.pending p));
       let l = List.rev s.out in
       s.out <- saved;
       s.count <- count;
@@ -187,32 +189,34 @@ let run s =
   in
   List.concat (List.mapi (fun k i -> ins k @ [ i ]) out) @ ins (List.length out)
 
-(** [emit_function]'s loop, common to AArch64 and x86-64: [prologue] after
-    the routine's label when framed, [epilogue] before ret, [frame_offset]
-    fills in a slot's offset. *)
-let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offset globl (f : function_)
-    (code : instr list) (colour : Target.colour) (offsets : (int, int) Hashtbl.t) =
+(** The loop of every target's [emit_function]: [header] first, [prologue
+    size] after the routine's label (or its frame label, when shrink-wrapped)
+    when the routine needs a frame, [epilogue size] before each ret inside
+    the frame; [frame_offset] fills in a slot's offset.  [calls] are the
+    prefixes of the instructions that call. *)
+let emit_code ~fp ~(format : Target.colour -> instr -> string) ~header ~calls ~prologue ~epilogue ~frame_offset
+    (f : function_) (code : instr list) (colour : Target.colour) (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
-  let framed = Target.needs_frame f code t.fp call in
+  let framed = Target.needs_frame f code fp calls in
   let wrap = Layout.frame_label f in
   let start = if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap else f.name in
-  let inside = ref false in
-  let out = ref [ "    .p2align " ^ string_of_int p2align; Target.globl_line f globl ] in
-  let add l = out := l :: !out in
   let col r = Option.value ~default:r (Hashtbl.find_opt colour r) in
-  List.iter
-    (fun i ->
-      match i with
-      | Label { label; _ } ->
-        add (label ^ ":");
-        if label = start then inside := true;
-        if label = start && framed then List.iter add (prologue size)
-      | Move { dst; src; _ } -> if col dst <> col src then add (Target.format_instr ~colour t i)
-      | Oper { asm = "ret"; _ } ->
-        if framed && !inside then List.iter add epilogue;
-        add "    ret"
-      | Oper { asm; dst; src; slot; _ } ->
-        let text = match slot with None -> asm | Some sl -> frame_offset asm (Hashtbl.find offsets sl) in
-        add (Target.format_instr ~colour t (oper text dst src)))
-    code;
-  List.rev !out
+  let line (inside, acc) i =
+    match i with
+    | Label { label; _ } ->
+      let acc = (label ^ ":") :: acc in
+      if label = start then (true, if framed then List.rev_append (prologue size) acc else acc) else (inside, acc)
+    | Move { dst; src; _ } -> (inside, if col dst <> col src then format colour i :: acc else acc)
+    | Oper { asm = "ret"; _ } ->
+      (inside, "    ret" :: (if framed && inside then List.rev_append (epilogue size) acc else acc))
+    | Oper { asm; dst; src; slot; _ } ->
+      let text = match slot with None -> asm | Some sl -> frame_offset asm (Hashtbl.find offsets sl) in
+      (inside, format colour (oper text dst src) :: acc)
+  in
+  List.rev (snd (List.fold_left line (false, List.rev header) code))
+
+(** [emit_function] for AArch64 and x86-64. *)
+let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offset globl f code colour offsets =
+  emit_code ~fp:t.fp ~format:(fun colour i -> Target.format_instr ~colour t i)
+    ~header:[ Target.globl_line f globl; "    .p2align " ^ string_of_int p2align ]
+    ~calls:[ call ] ~prologue ~epilogue:(fun _ -> epilogue) ~frame_offset f code colour offsets

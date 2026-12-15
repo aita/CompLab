@@ -37,37 +37,46 @@ let oper ?jumps ?slot asm dst src = Oper { asm; dst; src; jumps; slot }
 let defs = function Oper { dst; _ } -> dst | Move { dst; _ } -> [ dst ] | Label _ -> []
 let uses = function Oper { src; _ } -> src | Move { src; _ } -> [ src ] | Label _ -> []
 
+let asm_text = function Oper { asm; _ } | Move { asm; _ } | Label { asm; _ } -> asm
+
 let reg_name ?colour t =
   if t < 32 then names.(t)
   else
-    match colour with
-    | Some c when Hashtbl.mem c t -> names.(Hashtbl.find c t)
-    | _ -> "%" ^ string_of_int t
+    match Option.bind colour (fun c -> Hashtbl.find_opt c t) with
+    | Some r -> names.(r)
+    | None -> "%" ^ string_of_int t
 
-(** Replace `dN and `sN by register names. *)
-let substitute asm (d : int list) (s : int list) (name : int -> string) =
-  let b = Buffer.create (String.length asm + 16) in
+(** Replace `dN and `sN by [reg width t] for the Nth destination or source
+    [t]; with [~widths], a suffix .x names another width of the register
+    (the regex `([sd])(\d+)(?:\.([a-z]))?). *)
+let substitute ?(widths = false) (reg : char option -> int -> string) asm (d : int list) (s : int list) =
   let n = String.length asm in
-  let i = ref 0 in
-  while !i < n do
-    let c = asm.[!i] in
-    if c = '`' && !i + 2 < n + 1 && !i + 1 < n && (asm.[!i + 1] = 'd' || asm.[!i + 1] = 's')
-       && !i + 2 < n && asm.[!i + 2] >= '0' && asm.[!i + 2] <= '9' then begin
-      let j = ref (!i + 2) in
-      while !j < n && asm.[!j] >= '0' && asm.[!j] <= '9' do incr j done;
-      let k = int_of_string (String.sub asm (!i + 2) (!j - !i - 2)) in
-      let lst = if asm.[!i + 1] = 'd' then d else s in
-      Buffer.add_string b (name (List.nth lst k));
-      i := !j
-    end else begin
-      Buffer.add_char b c;
-      incr i
-    end
-  done;
+  let b = Buffer.create (n + 16) in
+  let digit c = '0' <= c && c <= '9' in
+  let rec digits j = if j < n && digit asm.[j] then digits (j + 1) else j in
+  let rec go i =
+    if i < n then
+      if asm.[i] = '`' && i + 2 < n && (asm.[i + 1] = 'd' || asm.[i + 1] = 's') && digit asm.[i + 2] then begin
+        let j = digits (i + 2) in
+        let t = List.nth (if asm.[i + 1] = 'd' then d else s) (int_of_string (String.sub asm (i + 2) (j - i - 2))) in
+        let width, j =
+          if widths && j + 1 < n && asm.[j] = '.' && 'a' <= asm.[j + 1] && asm.[j + 1] <= 'z' then (Some asm.[j + 1], j + 2)
+          else (None, j)
+        in
+        Buffer.add_string b (reg width t);
+        go j
+      end else begin
+        Buffer.add_char b asm.[i];
+        go (i + 1)
+      end
+  in
+  go 0;
   Buffer.contents b
 
-let format_instr ?colour i =
+(** An instruction as text, with [reg] naming the registers. *)
+let format_with ?widths reg i =
   match i with
   | Label { label; _ } -> label ^ ":"
-  | _ -> "    " ^ substitute (match i with Oper o -> o.asm | Move m -> m.asm | Label l -> l.asm) (defs i) (uses i)
-             (fun t -> reg_name ?colour t)
+  | _ -> "    " ^ substitute ?widths reg (asm_text i) (defs i) (uses i)
+
+let format_instr ?colour i = format_with (fun _ t -> reg_name ?colour t) i

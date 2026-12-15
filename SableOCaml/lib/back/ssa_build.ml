@@ -13,44 +13,44 @@ let block_liveness (f : function_) : (block_id, IS.t) Hashtbl.t =
   let use = Hashtbl.create 16 and dfn = Hashtbl.create 16 in
   List.iter
     (fun b ->
-      let u = ref IS.empty in
-      let d = ref (IS.of_list (List.map (fun p -> p.pdst) b.phis)) in
-      let step uses defs =
-        List.iter (fun t -> if not (IS.mem t !d) then u := IS.add t !u) uses;
-        d := IS.union !d (IS.of_list defs)
+      (* upward-exposed uses and definitions, instruction by instruction *)
+      let step (u, d) (uses, defs) =
+        (List.fold_left (fun u t -> if IS.mem t d then u else IS.add t u) u uses, IS.union d (IS.of_list defs))
       in
-      List.iter (fun q -> step (uses q) (defs q)) b.body;
-      step (term_uses b.term) [];
-      Hashtbl.replace use b.id !u;
-      Hashtbl.replace dfn b.id !d)
+      let u, d =
+        List.fold_left step
+          (IS.empty, IS.of_list (List.map (fun p -> p.pdst) b.phis))
+          (List.map (fun q -> (uses q, defs q)) b.body @ [ (term_uses b.term, []) ])
+      in
+      Hashtbl.replace use b.id u;
+      Hashtbl.replace dfn b.id d)
     (blocks f);
   let live_in = Hashtbl.create 16 in
   List.iter (fun b -> Hashtbl.replace live_in b IS.empty) (Ordered_table.keys f.blocks);
   let order = List.rev (Ordered_table.keys f.blocks) in
-  let changed = ref true in
-  while !changed do
-    changed := false;
-    List.iter
-      (fun b ->
-        let blk = block f b in
-        let out =
-          List.fold_left
-            (fun out s ->
-              let sb = block f s in
-              let phidst = IS.of_list (List.map (fun p -> p.pdst) sb.phis) in
-              let out = IS.union out (IS.diff (Hashtbl.find live_in s) phidst) in
-              List.fold_left
-                (fun out p -> match List.assoc_opt b p.pargs with Some (Temp a) -> IS.add a out | _ -> out)
-                out sb.phis)
-            IS.empty (successors blk.term)
-        in
-        let nw = IS.union (Hashtbl.find use b) (IS.diff out (Hashtbl.find dfn b)) in
-        if not (IS.equal nw (Hashtbl.find live_in b)) then begin
-          Hashtbl.replace live_in b nw;
-          changed := true
-        end)
-      order
-  done;
+  let rec fixpoint () =
+    let changed =
+      List.fold_left
+        (fun changed b ->
+          let blk = block f b in
+          let out =
+            List.fold_left
+              (fun out s ->
+                let sb = block f s in
+                let phidst = IS.of_list (List.map (fun p -> p.pdst) sb.phis) in
+                let out = IS.union out (IS.diff (Hashtbl.find live_in s) phidst) in
+                List.fold_left
+                  (fun out p -> match List.assoc_opt b p.pargs with Some (Temp a) -> IS.add a out | _ -> out)
+                  out sb.phis)
+              IS.empty (successors blk.term)
+          in
+          let nw = IS.union (Hashtbl.find use b) (IS.diff out (Hashtbl.find dfn b)) in
+          if IS.equal nw (Hashtbl.find live_in b) then changed else (Hashtbl.replace live_in b nw; true))
+        false order
+    in
+    if changed then fixpoint ()
+  in
+  fixpoint ();
   live_in
 
 let ensure_entry_has_no_preds (f : function_) =
@@ -73,37 +73,37 @@ let build (f : function_) : Dom.t =
   (* φ placement on the iterated dominance frontier. *)
   let defsites : (temp, Probe_set.t) Ordered_table.t = Ordered_table.create () in
   let site t b =
-    let s = match Ordered_table.find_opt defsites t with Some s -> s | None -> let s = Probe_set.create () in Ordered_table.replace defsites t s; s in
-    Probe_set.add s b
+    match Ordered_table.find_opt defsites t with
+    | Some s -> Probe_set.add s b
+    | None -> Ordered_table.replace defsites t (Probe_set.of_list [ b ])
   in
   List.iter (fun b -> List.iter (fun q -> List.iter (fun t -> site t b.id) (defs q)) b.body) (blocks f);
   Probe_set.iter (fun t -> site t f.entry) params;
-  (* the φ placed for each temp: by physical identity *)
-  let phi_var : (phi * temp) list ref = ref [] in
   Ordered_table.iter
     (fun v sites ->
       let has_phi = Hashtbl.create 8 in
-      let pending = ref (List.rev (Probe_set.elements sites)) in
-      while !pending <> [] do
-        match !pending with
+      (* a worklist: the sites, then the blocks given a φ that were not sites *)
+      let rec place = function
         | [] -> ()
         | x :: rest ->
-          pending := rest;
-          Probe_set.iter
-            (fun y ->
-              if (not (Hashtbl.mem has_phi y)) && IS.mem v (Hashtbl.find live y) then begin
-                Hashtbl.replace has_phi y ();
-                let yb = block f y in
-                let p = { pdst = v; pargs = [] } in
-                yb.phis <- yb.phis @ [ p ];
-                if not (Probe_set.mem sites y) then pending := y :: !pending
-              end)
-            (Hashtbl.find d.frontier x)
-      done)
+          let more =
+            Probe_set.fold
+              (fun y more ->
+                if (not (Hashtbl.mem has_phi y)) && IS.mem v (Hashtbl.find live y) then begin
+                  Hashtbl.replace has_phi y ();
+                  let yb = block f y in
+                  yb.phis <- yb.phis @ [ { pdst = v; pargs = [] } ];
+                  if Probe_set.mem sites y then more else y :: more
+                end else more)
+              (Hashtbl.find d.frontier x) rest
+          in
+          place more
+      in
+      place (List.rev (Probe_set.elements sites)))
     defsites;
-  List.iter (fun b -> List.iter (fun p -> phi_var := (p, p.pdst) :: !phi_var) b.phis) (blocks f);
-  (* Python keys this by id(φ): here the φ record itself, compared physically *)
-  let var_of p = List.assq p !phi_var in
+  (* the variable of each φ, by physical identity (Python keys this by id(φ)) *)
+  let phi_var = List.concat_map (fun b -> List.map (fun p -> (p, p.pdst)) b.phis) (blocks f) in
+  let var_of p = List.assq p phi_var in
   (* Renaming along the dominator tree. *)
   let stacks : (temp, temp list) Hashtbl.t = Hashtbl.create 64 in
   Probe_set.iter (fun t -> Hashtbl.replace stacks t [ t ]) params;
@@ -115,7 +115,7 @@ let build (f : function_) : Dom.t =
   let rename_use = function Temp t -> Temp (top t) | o -> o in
   let fresh t pushed =
     let n = new_temp f in
-    Hashtbl.replace stacks t (n :: (try Hashtbl.find stacks t with Not_found -> []));
+    Tbl.push stacks t n;
     pushed := t :: !pushed;
     n
   in

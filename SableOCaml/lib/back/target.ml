@@ -84,60 +84,26 @@ let k_error t =
 let format_instr ?colour t i = t.format colour i
 
 let reg_name t ?colour ?width r =
-  let r, virt =
-    if r >= 32 then
-      match colour with
-      | Some c when Hashtbl.mem c r -> (Hashtbl.find c r, false)
-      | _ -> (r, true)
-    else (r, false)
-  in
-  if virt then "%" ^ string_of_int r ^ (match width with Some w -> "." ^ String.make 1 w | None -> "")
-  else match width with Some w -> (List.assoc w t.wide).(r) | None -> t.regs.(r)
+  let colour = if r >= 32 then Option.bind colour (fun c -> Hashtbl.find_opt c r) else Some r in
+  match colour, width with
+  | None, Some w -> Printf.sprintf "%%%d.%c" r w
+  | None, None -> "%" ^ string_of_int r
+  | Some r, Some w -> (List.assoc w t.wide).(r)
+  | Some r, None -> t.regs.(r)
 
 (** An instruction as text: `d0 and `s1 become register names; a suffix .b,
     .w names the register at another width (the regex `([sd])(\d+)(?:\.([a-z]))?). *)
-let generic_format t colour i =
-  match i with
-  | Label { label; _ } -> label ^ ":"
-  | _ ->
-    let asm = match i with Oper o -> o.asm | Move m -> m.asm | Label l -> l.asm in
-    let d = defs i and s = uses i in
-    let b = Buffer.create (String.length asm + 16) in
-    let n = String.length asm in
-    let digit c = c >= '0' && c <= '9' in
-    let i = ref 0 in
-    while !i < n do
-      let c = asm.[!i] in
-      if c = '`' && !i + 2 < n && (asm.[!i + 1] = 'd' || asm.[!i + 1] = 's') && digit asm.[!i + 2] then begin
-        let j = ref (!i + 2) in
-        while !j < n && digit asm.[!j] do incr j done;
-        let k = int_of_string (String.sub asm (!i + 2) (!j - !i - 2)) in
-        let lst = if asm.[!i + 1] = 'd' then d else s in
-        let width =
-          if !j + 1 < n && asm.[!j] = '.' && asm.[!j + 1] >= 'a' && asm.[!j + 1] <= 'z' then begin
-            let w = asm.[!j + 1] in
-            j := !j + 2;
-            Some w
-          end else None
-        in
-        Buffer.add_string b (reg_name t ?colour ?width (List.nth lst k));
-        i := !j
-      end else begin
-        Buffer.add_char b c;
-        incr i
-      end
-    done;
-    "    " ^ Buffer.contents b
+let generic_format t colour i = format_with ~widths:true (fun width r -> reg_name t ?colour ?width r) i
 
 (** A frame is needed for slots, for a call (it overwrites the return
-    address), and wherever the frame pointer is used (target/common.py). *)
-let needs_frame (f : Quad.function_) (code : instr list) fp call =
+    address), and wherever the frame pointer is used (target/common.py).
+    [calls] are the prefixes of the instructions that call. *)
+let needs_frame (f : Quad.function_) (code : instr list) fp calls =
   Ordered_table.length f.slots > 0
   || List.exists
        (function
          | Oper { asm; dst; src; _ } ->
-           (String.length asm >= String.length call && String.sub asm 0 (String.length call) = call)
-           || List.mem fp src || List.mem fp dst
+           List.exists (fun prefix -> String.starts_with ~prefix asm) calls || List.mem fp src || List.mem fp dst
          | Move { dst; src; _ } -> dst = fp || src = fp
          | Label _ -> false)
        code
@@ -146,13 +112,14 @@ let globl_line (f : Quad.function_) globl = if globl || f.name = "sable_main" th
 
 (** Python's str.replace: every occurrence. *)
 let replace_all s sub by =
-  let b = Buffer.create (String.length s) in
   let n = String.length s and m = String.length sub in
-  let i = ref 0 in
-  while !i < n do
-    if !i + m <= n && String.sub s !i m = sub then (Buffer.add_string b by; i := !i + m)
-    else (Buffer.add_char b s.[!i]; incr i)
-  done;
+  let b = Buffer.create n in
+  let rec go i =
+    if i < n then
+      if i + m <= n && String.sub s i m = sub then (Buffer.add_string b by; go (i + m))
+      else (Buffer.add_char b s.[i]; go (i + 1))
+  in
+  go 0;
   Buffer.contents b
 
 (** Python's str.replace(old, new, 1). *)
@@ -160,7 +127,7 @@ let replace_first s sub by =
   let n = String.length s and m = String.length sub in
   let rec go i =
     if i + m > n then s
-    else if String.sub s i m = sub then String.sub s 0 i ^ by ^ String.sub s (i + m) (n - i - m)
+    else if String.sub s i m = sub then String.concat "" [ String.sub s 0 i; by; String.sub s (i + m) (n - i - m) ]
     else go (i + 1)
   in
   go 0

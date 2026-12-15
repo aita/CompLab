@@ -20,7 +20,7 @@ let sccp (f : function_) : bool =
   let exec_edges = Hashtbl.create 64 in
   let reached = Hashtbl.create 16 in
   let users : (temp, (block_id * item) list) Hashtbl.t = Hashtbl.create 64 in
-  let add_user t x = Hashtbl.replace users t (x :: (try Hashtbl.find users t with Not_found -> [])) in
+  let add_user t x = Tbl.push users t x in
   List.iter
     (fun b ->
       List.iter (fun p -> List.iter (fun t -> add_user t (b.id, IPhi p)) (uses (Phi p))) b.phis;
@@ -32,7 +32,7 @@ let sccp (f : function_) : bool =
   Option.iter (fun t -> Hashtbl.replace value t Bot) f.link;
   let edge_work = ref [ (-1, f.entry) ] in
   let ssa_work = ref [] in
-  let get = function Imm v -> Const v | Temp t -> (try Hashtbl.find value t with Not_found -> Top) in
+  let get = function Imm v -> Const v | Temp t -> Tbl.find_or value t ~default:Top in
   let set t v =
     let old = get (Temp t) in
     let nw = if old <> Top then meet old v else v in
@@ -74,34 +74,29 @@ let sccp (f : function_) : bool =
       | Jump { target } -> push (b, target)
       | Ret _ -> ())
   in
-  while !edge_work <> [] || !ssa_work <> [] do
-    while !edge_work <> [] do
-      match !edge_work with
-      | [] -> ()
-      | e :: rest ->
-        edge_work := rest;
-        if not (Hashtbl.mem exec_edges e) then begin
-          Hashtbl.replace exec_edges e ();
-          let b = snd e in
-          let blk = block f b in
-          List.iter (fun p -> visit b (IPhi p)) blk.phis;
-          if not (Hashtbl.mem reached b) then begin
-            Hashtbl.replace reached b ();
-            List.iter (fun q -> visit b (IQuad q)) blk.body;
-            visit b ITerm
-          end
-        end
-    done;
-    while !ssa_work <> [] do
-      match !ssa_work with
-      | [] -> ()
-      | t :: rest ->
-        ssa_work := rest;
-        List.iter
-          (fun (b, item) -> if Hashtbl.mem reached b then visit b item)
-          (try Hashtbl.find users t with Not_found -> [])
-    done
-  done;
+  let visit_edge ((_, b) as e) =
+    if not (Hashtbl.mem exec_edges e) then begin
+      Hashtbl.replace exec_edges e ();
+      let blk = block f b in
+      List.iter (fun p -> visit b (IPhi p)) blk.phis;
+      if not (Hashtbl.mem reached b) then begin
+        Hashtbl.replace reached b ();
+        List.iter (fun q -> visit b (IQuad q)) blk.body;
+        visit b ITerm
+      end
+    end
+  in
+  let visit_users t = List.iter (fun (b, item) -> if Hashtbl.mem reached b then visit b item) (Tbl.list users t) in
+  (* as Python: all the flow edges, then all the SSA edges, until neither has work *)
+  let rec drain work visit = match !work with [] -> () | x :: rest -> work := rest; visit x; drain work visit in
+  let rec run () =
+    if !edge_work <> [] || !ssa_work <> [] then begin
+      drain edge_work visit_edge;
+      drain ssa_work visit_users;
+      run ()
+    end
+  in
+  run ();
   (* rewrite *)
   let changed = ref false in
   let sub o = match o, get o with Temp _, Const v -> Imm v | _ -> o in

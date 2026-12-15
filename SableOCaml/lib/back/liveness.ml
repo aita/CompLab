@@ -22,9 +22,9 @@ let liveness (code : instr array) : IS.t array =
   let dfn = Array.map (fun i -> IS.of_list (defs i)) code in
   let n = Array.length code in
   let live_in = Array.make n IS.empty and live_out = Array.make n IS.empty in
-  let changed = ref true in
-  while !changed do
-    changed := false;
+  (* backwards over the code until nothing changes; the arrays are updated in place *)
+  let rec fixpoint () =
+    let changed = ref false in
     for k = n - 1 downto 0 do
       let out = List.fold_left (fun acc s -> IS.union acc live_in.(s)) IS.empty succ.(k) in
       let inn = IS.union use.(k) (IS.diff out dfn.(k)) in
@@ -33,6 +33,8 @@ let liveness (code : instr array) : IS.t array =
         live_in.(k) <- inn;
         changed := true
       end
-    done
-  done;
+    done;
+    if !changed then fixpoint ()
+  in
+  fixpoint ();
   live_out

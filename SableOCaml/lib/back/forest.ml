@@ -37,18 +37,15 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
                 l
             in
             lp.latches <- lp.latches @ [ b ];
-            let work = ref [ b ] in
-            while !work <> [] do
-              match !work with
+            let rec grow = function
               | [] -> ()
+              | x :: rest when Probe_set.mem lp.blocks x -> grow rest
               | x :: rest ->
-                work := rest;
-                if not (Probe_set.mem lp.blocks x) then begin
-                  Probe_set.add lp.blocks x;
-                  (* work.extend(preds): the last pred is popped first *)
-                  work := List.rev_append (Dom.preds d x) !work
-                end
-            done
+                Probe_set.add lp.blocks x;
+                (* work.extend(preds): the last pred is popped first *)
+                grow (List.rev_append (Dom.preds d x) rest)
+            in
+            grow [ b ]
           end)
         (successors (block f b).term))
     d.rpo;
@@ -109,13 +106,9 @@ let insert_preheader (f : function_) (l : loop) (d : Dom.t) : block_id =
   pre.id
 
 let loops_with_preheaders (f : function_) : loop list * Dom.t =
-  let d = ref (Dom.dominators f) in
-  let loops = find_loops f !d in
-  List.iter
-    (fun l ->
-      ignore (insert_preheader f l !d);
-      d := Dom.dominators f)
-    loops;
+  let loops = find_loops f (Dom.dominators f) in
+  (* each preheader changes the graph: the next one needs the dominators again *)
+  List.iter (fun l -> ignore (insert_preheader f l (Dom.dominators f))) loops;
   let d = Dom.dominators f in
   List.iter
     (fun l ->
