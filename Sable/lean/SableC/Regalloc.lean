@@ -111,7 +111,7 @@ def loopDepth (code : Array Instr) (recursion : Bool := false) : Array Nat := Id
       pred := pred.modify m (·.push n)
   let back := retreating succ
   let me : Option String := if recursion then
-      match code[0]? with | some (.label _ l) => some l | _ => none
+      match code[0]? with | some (Instr.label _ l) => some l | _ => none
     else none
   let mut depth : Array Nat := Array.mkArray code.size 0
   let mut avoid : HashMap Nat (Array Bool) := {}

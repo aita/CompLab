@@ -8,7 +8,11 @@ Python を使わずに `.pas` から RISC-V のアセンブリまでを作りま
 cd lean
 lake build sablec
 .lake/build/bin/sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json]
+                         [-O] [--dump quad,ssa,opt,dessa,asm,alloc] [--skip PASS,...]
 ```
+
+`-O` を付けると、Python の `-O` と同じ SSA と最適化の道筋を通ります。その出力も、全ての段の
+ダンプと `.s` が Python とバイト単位で同じです（§9）。
 
 段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
 **バイト単位で同じ**です。全例題（48 本）を K = 25 と K = 9 でコンパイルし、96 組すべてで `cmp` が一致します。
@@ -30,6 +34,7 @@ lake build sablec
 | `SableC/Liveness.lean` `Regalloc.lean` | 生存解析と反復レジスタ融合、証明書づくり | `liveness.py` `regalloc.py` |
 | `SableC/Emit.lean` `Runtime.lean` | フレーム・データ・ランタイムの出力 | `emit.py` `runtime/crt0.s` `rt.s` |
 | `SableC/Back.lean` | 後半の入口 `SableC.Back.compile` | `compiler.compile_module` |
+| `SableC/Opt/*.lean` | -O の道筋（SSA、スカラーとループの最適化、昇格、展開、後半の -O。§9） | `ssa/` `opt/` `loop/` `pipeline.py` `cfg.py` |
 
 依存は 11 章と同じく、Lean 4.15.0 に同梱のもの（`Lean.Data.Json`、`Std.Data.HashMap` など）だけです。
 `sorry` はありません。停止性の証明が面倒なところ（再帰下降の構文解析、AST を下る意味解析と下降の
@@ -536,7 +541,7 @@ Runtime error 201
 exit=201
 ```
 
-`sablec` 自身はリンクしません（§9）。上のように Sable のアセンブラとリンカ（[13 章](13-asm.md)）で
+`sablec` 自身はリンクしません（§10）。上のように Sable のアセンブラとリンカ（[13 章](13-asm.md)）で
 つなぎます。`-c` は 1 つのファイルだけ（ユニットでもプログラムでも）を、ランタイムなしの 1 つの
 `.s` にします。そのとき、使うユニットは `implementation` の手前までしか読みません。`-c` なしで
 ユニットを渡すと、使うユニットの implementation まで調べたうえで、そのユニットの `.s` だけを書きます。
@@ -633,7 +638,7 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 
 ### 8.3 写していないもの
 
-- **リンク**。`sablec` はアセンブリを書くだけで、`--run`・`--exe`・`--interp` はありません（§9）。
+- **リンク**。`sablec` はアセンブリを書くだけで、`--run`・`--exe`・`--interp` はありません（§10）。
   Python の `link_units`・`link_many` の代わりは、上の `python3 -m sable.asm` か GNU as/ld です。
 - **動的リンク**（`--dynamic`、付録 B §2、[15 章](15-dynlink.md)）。ユニット名 `Sablert` を断る
   （`unit Sablert would be libsablert.so, the run-time library: rename the unit`）のは Python の
@@ -642,12 +647,99 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 
 ---
 
-## 9. まだしないこと
+## 9. -O — SSA と最適化
 
-- **SSA と最適化**（4〜6 章）。`sablec` は `-O0` の道筋だけです。Lean 版の SSA 構築などは
-  ありません。
+`sablec -O` は、Python の `compiler.compile_module` の -O の道筋を、パスの順も含めてそのまま写したものです。
+
+```
+in-place 更新 ─ tidy ─ 末尾再帰と展開（入れ子の手続きも）─ 昇格の事実（モジュール全体）
+  ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー ─ addrfold ─ dce
+  ─（検査器：支配木、厳格な SSA）─ SSA から出る（検査器：並列コピーごと）─ tidy
+  ─ ラッチのコピーの融合 ─ shrink-wrapping（peel_entry）─ 命令選択（回転した配置、定数の持ち上げ、jal）
+  ─ IRC（呼ばれ側保存のコスト、検査器）─ emit（軽いフレーム）
+```
+
+スカラーは `sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce` を、何も変わらなく
+なるまで（10 回まで）繰り返します。ループは LICM、帰納変数による範囲検査の除去、強さの低減、
+帰納変数のポインタと LFTR です。
+
+| ファイル | 中身 | 対応する Python |
+|---|---|---|
+| `Opt/ProbeSet.lean` | CPython の `set` と同じ順に反復する集合（開番地法、探査、`perturb`、大きさの変え方まで） | （CPython の `setobject.c`） |
+| `Opt/Fn.lean` | -O の関数（`order` と表でブロックを持ち、dict の挿入順を写す。φ）、表示、tidy、危険辺の分割 | `quad.py` `cfg.py` |
+| `Opt/Dom.lean` | 支配木と支配辺境、証明書 | `ssa/dom.py` |
+| `Opt/Ssa.lean` | SSA の構築（Cytron）と、そこから出ること（並列コピーの逐次化と証明書） | `ssa/build.py` `ssa/destruct.py` |
+| `Opt/Scalar.lean` | SCCP、copyprop、DVNT、DCE、addrfold | `opt/sccp.py` `opt/simple.py` |
+| `Opt/Loads.lean` `Opt/Arith.lean` | 冗長な load（H）、定数での割り算（I）、0 除算の検査（J） | `opt/loads.py` `opt/arith.py` |
+| `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
+| `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、in-place の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
+| `Opt/Backend.lean` | ラッチのコピーの融合、peel_entry と shrink_wrap、定数の家、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
+| `Opt/Pipeline.lean` | 道筋、`--dump`・`--skip`、検査器の関門、選び直し | `compiler.py` `pipeline.py` |
+
+後半の -O の分は、既存のファイルに引数を足しました。`Select.select` は `Tuning`（ブロックの順、
+then へ飛ぶ分岐、定数を作る前置ブロックとその数、jal で呼ぶ手続き、フレームを作るブロック）を、
+`Regalloc.allocate` は `tuned`（呼ばれ側保存のレジスタの退避とスピルの比較、毎回自分を呼ぶ
+ループは深さを足さない）を、`Emit.emitModule` は `light`（2 KiB 未満のフレームを sp 相対で）を
+受け取ります。-O0 ではどれも渡さないので、-O0 の出力は変わりません。
+
+### 9.1 同じにするために写したもの
+
+- **集合の反復順**。Python の `set` を反復する所（支配辺境、φ を置く順、ループのブロック）は、
+  その順が出力に出ます。`ProbeSet` は CPython の `set` の表をそのまま再現し、同じ順を返します。
+  dict の挿入順は、ブロックの `order` と φ の引数の配列で持ちます。
+- **オブジェクトの同一性**。Python が `is` や `id()` で区別する quad は、位置（φ・本体・終端と添字）か
+  番号で区別します。反復中に本体へ挿入する所は、生きた本体を添字で回す形にしました。
+- **temp とブロックの番号**。新しい temp を作る順（`f.new_temp` を呼ぶ順）まで Python に合わせます。
+  展開では、名前の付け替えを状態のモナドに入れ、Python と同じ順に遅れて番号を取ります。
+- **選び直し**。shrink-wrap した手続きのフレームなしの部分がスピルでフレームを使うと、
+  shrink_wrap（と peel_entry）の前の形に戻して選び直します（`dessa` のダンプもその形に差し替える）。
+  temp の番号は戻した形の続きから、スピルのスロットの番号は続きから取ります。分岐が届かないときの
+  長い形での選び直しは -O0 と同じです。
+
+### 9.2 検査器の関門
+
+-O でも、出力の前に証明済みの検査器を通します。`opt` の段の後で、支配木（`Sable.checkDom`）と
+厳格な SSA（`Sable.checkSSAF`、11 章の速い版）を確かめ、SSA から出るときに作る並列コピーは 1 つずつ
+`Sable.checkPCopy` に通します。割付は -O0 と同じく `Sable.checkRegalloc` です。どれかが受理しなければ
+`sablec` はそこで止まります。
+
+### 9.3 段ごとに同じであることの確かめ方
+
+作るときは、段ごとに写して確かめました。`--skip` に挙げたパスは `sablec` で飛ばし、Python 側は
+`lean/tests/pyopt.py` が同じパスを何もしない関数に差し替えて飛ばします（`Sable/sable` は変えず、
+実行中に属性を置き換えるだけ）。こうすると、写し終えたパスまでの段のダンプ（`--dump`）を
+`cmp` で比べられます。
+
+| 試験 | 何を比べるか |
+|---|---|
+| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc` の出力と `.s` が `python3 -m sable -O` と同じ |
+| `pytest tests/test_sablec.py -k opt` | 同じものを pytest から（全例題 × K = 25, 9） |
+
+試験の外でも、次の全てで 6 段のダンプと `.s` が一致しました：全例題（52 本）を K = 25 と 9、
+hypothesis で作ったランダムなプログラム 150 本（K = 25 と 9）、`bench/programs` の 10 本、
+`lean/tests/front` の 5 本、12 章の大きな手続き（n = 800、2000）、`examples/units` の全ファイル
+（`-c` ありとなし、K = 25 と 9）。
+
+### 9.4 速さ
+
+12 章の大きな手続き（n = 2000、K = 25）を、コマンドとして測りました。
+
+| | Lean（`sablec`） | Python |
+|---|---|---|
+| -O0 | 1.0 s | 1.7 s |
+| -O | 4.5 s | 6.8 s |
+
+### 9.5 写していないもの
+
+- x86-64 の逆数による割り算（`magic`）。RISC-V だけの `sablec` には要りません。
+- `--trace`、`--viz`、`--cert`、統計（`st`）。
+
+---
+
+## 10. まだしないこと
+
 - **実行形式を作ること**（`--run`、`--exe`、`--interp`、`--toolchain`）と**動的リンク**（§8.3）。
-- **ナイーブな割付器**（`--regalloc naive`）、`--dump`、`--viz`、`--cert`。
+- **ナイーブな割付器**（`--regalloc naive`）、`--viz`、`--cert`（`--dump` は -O の段だけ。§9）。
 - **ほかの機械**（`--target`）。割り付けの後の長い分岐の選び直し（[18 章 §7](18-targets.md)）は、
   RISC-V の分だけ写しました（§3、§5）。
 - **スピルとフレームの証明**。§3 のとおり、定理が当てはまるのはスピル後の命令列の割付までです。

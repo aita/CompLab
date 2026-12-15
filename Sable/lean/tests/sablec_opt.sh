@@ -9,11 +9,11 @@ set -u
 cd "$(dirname "$0")/../.."
 BIN=lean/.lake/build/bin/sablec
 [ -x "$BIN" ] || { echo "build it first: (cd lean && lake build sablec)"; exit 2; }
-# まだ写していないパス（sablec -O はこれらを --skip で外したときだけ走る）
-SKIP=merge,wrap,rotate,hoist,near,light
-# 比べる段（写し終えた段まで）
-DUMPS=quad,ssa,opt,dessa
-CMP_ASM=0
+# 外すパス（空：全て写し終えた。段を絞って調べるときに pyopt.py と同じ名前を書く）
+SKIP=
+# 比べる段（全て）
+DUMPS=quad,ssa,opt,dessa,asm,alloc
+CMP_ASM=1
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0

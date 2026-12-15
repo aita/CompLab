@@ -347,7 +347,7 @@ private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
     let bt ← ty b
     let (base, off) ← place b
     let some (fo, _) := (← tys).field? bt n | bug "field"
-    return (base, off + fo)
+    return (base, wrap (off + fo))
   | .index _ _ b ix rc =>
     let bt ← ty b
     let (base, off) ← place b
@@ -356,7 +356,7 @@ private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
       if ts.isString bt then ((0 : Int), (ts.maxlen bt : Int), (1 : Int))
       else let (lo, hi) := ts.bounds (ts.arrayIndex bt); (lo, hi, ts.sizeOf (ts.arrayElem bt))
     if let some v ← constOf ix then
-      return (base, off + (v.ord - lo) * es)
+      return (base, wrap (off + (v.ord - lo) * es))
     let i ← value ix
     let (k, loOff) ← if rc then do
         let k ← if lo != 0 then Operand.temp <$> bin .sub i (imm lo) else pure i
@@ -364,7 +364,8 @@ private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
         pure (k, (0 : Int))
       else pure (i, lo * es)
     let scaled ← scale k es
-    return (← bin .add (.temp base) scaled, off - loOff)
+    -- 番地は 64 ビット：lo * es が 2^63 を越えれば回る（doc/03-quad.md）
+    return (← bin .add (.temp base) scaled, wrap (off - loOff))
   | .deref _ _ b rc =>
     let p ← asTemp (← value b)
     if rc then emit (.check 204 .ne (.temp p) (imm 0))

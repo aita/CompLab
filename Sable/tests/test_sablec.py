@@ -56,7 +56,7 @@ def test_sablec_reports_errors(tmp_path: Path) -> None:
 # ------------------------------------------------------------------- sablec -O
 
 # The stages whose dumps sablec -O already writes as Python does (lean/tests/sablec_opt.sh).
-OPT_DUMPS = "quad,ssa,opt,dessa"
+OPT_DUMPS = "quad,ssa,opt,dessa,asm,alloc"
 
 
 def _unported() -> str:
