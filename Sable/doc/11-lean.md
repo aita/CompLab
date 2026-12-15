@@ -20,7 +20,8 @@ Python で書いたコンパイラの中身を、Lean で証明することは�
 | `SableProof/PCopy.lean` | 並列コピーの逐次化の検査器と、Lean 自身の逐次化アルゴリズム |
 | `SableProof/LL1.lean` | 文法の LL(1) 表の衝突が 2 セルだけであること |
 | `SableProof/Cert.lean` | JSON から検査器の型への読み込み（証明しない） |
-| `Main.lean` | `sable-check` の本体 |
+| `SableProof/Check.lean` | 証明書の全ての関数に全ての検査をかけ、結果の行を作る（`sable-check` と `sablec --verify` が使う） |
+| `Main.lean` | `sable-check` の本体（ファイルを読んで `Sable.Check.run` を呼ぶ） |
 
 依存は Lean 4.15.0 に同梱のものだけです（`import Lean.Data.Json` を含む）。Mathlib も Batteries も
 使っていません。検査器の仕様（定理が述べる関数）では集合はすべて `List` で、必要な補題は自分で
@@ -42,6 +43,10 @@ lake build                          # 証明の検査と、sable-check のビル
 lake exe sable-check out.json       # 証明書を検査する
 sh tests/run.sh                     # 手書きの証明書で、受理と拒否を確かめる
 ```
+
+`python3 -m sable prog.pas --verify` は証明書を書いて `sable-check` にかけます。Lean だけのコンパイラ
+`sablec` は `--cert` で同じ証明書（バイト単位で同じ）を書き、`--verify` では同じ検査（`Sable.Check.run`）を
+その場で行います（[17 章](17-sablec.md) §10）。
 
 `sable-check` は関数ごと・検査ごとに 1 行を出します。
 

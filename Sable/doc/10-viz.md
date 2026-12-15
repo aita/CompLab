@@ -8,6 +8,9 @@ HTML のページを 1 枚書き出します。
 $ python3 -m sable examples/gcd.pas --viz gcd.html
 ```
 
+Lean だけのコンパイラ `sablec`（[17 章](17-sablec.md)）の `--viz` も、同じ `viewer.html` に同じ記録を
+埋めた、バイト単位で同じページを書きます（17 章 §10）。`--serve` は Python 版だけです。
+
 | ファイル | 中身 |
 |---|---|
 | `sable/trace.py` | 何を記録するか（支配木、割り付けの各回のグラフと出来事） |
