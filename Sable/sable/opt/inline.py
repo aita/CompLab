@@ -37,6 +37,7 @@ from .. import quad as Q
 from ..cfg import tidy
 
 SMALL = 32
+ONCE = 128          # a nested routine called from one place only
 BIG = 1000
 ROUNDS = 4
 
@@ -99,25 +100,116 @@ def tailrec(f: Q.Function) -> int:
     return len(sites)
 
 
+def call_sites(m: Q.Module) -> dict[str, int]:
+    n: dict[str, int] = {}
+    for f in m.functions:
+        for b in f.blocks.values():
+            for q in b.body:
+                if isinstance(q, Q.Call):
+                    n[q.fn] = n.get(q.fn, 0) + 1
+    return n
+
+
 def inlinable(m: Q.Module) -> dict[str, Q.Function]:
     out: dict[str, Q.Function] = {}
+    sites = call_sites(m)
     for g in m.functions:
-        if (g.name in m.exports or g.name == m.main or g.link is not None or g.slots
-                or size(g) > SMALL):
+        limit = ONCE if g.link is not None and sites.get(g.name, 0) == 1 else SMALL
+        if g.name in m.exports or g.name == m.main or g.slots or size(g) > limit:
             continue
-        if any(isinstance(q, (Q.Call, Q.FrameAddr)) for b in g.blocks.values() for q in b.body):
+        if any(isinstance(q, Q.Call) or (isinstance(q, Q.FrameAddr) and q.base is None)
+               for b in g.blocks.values() for q in b.body):
+            continue
+        if g.link is not None and not link_only_as_base(g):
+            continue
+        if g.link is None and any(isinstance(q, Q.FrameAddr) for b in g.blocks.values() for q in b.body):
             continue
         out[g.name] = g
     return out
 
 
-def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function) -> Q.Block:
-    """Replace the call ``blk.body[k]`` by a copy of ``g``; returns the block after it."""
+def link_only_as_base(g: Q.Function) -> bool:
+    """Whether ``g``'s static link is used only as the base of ``FrameAddr``s of slots."""
+    for b in g.blocks.values():
+        for q in [*b.body, b.term]:
+            if g.link in Q.uses(q) and not (isinstance(q, Q.FrameAddr) and q.slot is not None):
+                return False
+            if g.link in Q.defs(q):
+                return False
+    return g.link not in g.params
+
+
+def ndefs(g: Q.Function, t: int) -> int:
+    return sum(1 for b in g.blocks.values() for q in b.body if t in Q.defs(q))
+
+
+def own_frame(f: Q.Function, blk: Q.Block, k: int, link: Q.Operand | None) -> bool:
+    """Whether the static link ``link`` of the call ``blk.body[k]`` is ``f``'s own
+    frame pointer: a temp made by ``frameaddr fp`` earlier in the block, with no
+    other definition in ``f``."""
+    if not isinstance(link, int):
+        return False
+    d = next((q for q in reversed(blk.body[:k]) if link in Q.defs(q)), None)
+    if not (isinstance(d, Q.FrameAddr) and d.slot is None and d.base is None):
+        return False
+    return sum(1 for b in f.blocks.values() for q in b.body if link in Q.defs(q)) == 1
+
+
+def link_slot(m: Q.Module, f: Q.Function) -> int | None:
+    """The slot where ``f``'s entry stores its static link, if nothing else
+    stores to it and every other ``FrameAddr`` of it is only loaded through
+    with 8 bytes at offset 0: a load from it then gives ``f.link``."""
+    if f.link is None:
+        return None
+    entry = f.blocks[f.entry]
+    slot = None
+    for q in entry.body:
+        if isinstance(q, Q.Store) and q.src == f.link and q.off == 0 and q.width == 8:
+            d = next((x for x in entry.body if isinstance(x, Q.FrameAddr) and x.dst == q.base), None)
+            if d is not None and d.base is None and d.slot is not None:
+                slot = d.slot
+                break
+    if slot is None:
+        return None
+    stores = 0
+    for g in m.functions:
+        addrs = {q.dst for b in g.blocks.values() for q in b.body
+                 if isinstance(q, Q.FrameAddr) and q.slot == slot}
+        for b in g.blocks.values():
+            for q in [*b.body, b.term]:
+                if isinstance(q, Q.Store) and q.base in addrs:
+                    stores += 1
+                    if q.src != f.link or g is not f or q.off != 0 or q.width != 8:
+                        return None
+                elif isinstance(q, Q.Load) and q.base in addrs:
+                    if q.off != 0 or q.width != 8:
+                        return None
+                elif any(t in addrs for t in Q.uses(q)):
+                    return None
+    return slot if stores == 1 else None
+
+
+def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
+                lslot: int | None = None) -> Q.Block:
+    """Replace the call ``blk.body[k]`` by a copy of ``g``; returns the block after it.
+
+    A nested ``g`` is called here from its parent ``f`` with ``f``'s own frame
+    as its static link: a slot of that frame (``frameaddr link slot s``) is
+    then ``f``'s own (``frameaddr fp slot s``), and a load of ``f``'s link
+    slot ``lslot`` through it is ``f``'s static link."""
     call = blk.body[k]
     assert isinstance(call, Q.Call)
     after = f.new_block()
     after.body, after.term = blk.body[k + 1:], blk.term
     temps: dict[int, int] = {}
+    parent: set[int] = set()          # g's temps that hold the address of f's link slot
+    if g.link is not None:
+        for gb in g.blocks.values():
+            for q in gb.body:
+                if (isinstance(q, Q.FrameAddr) and q.base == g.link and q.slot == lslot
+                        and lslot is not None):
+                    parent.add(q.dst)
+        assert f.link is not None or not parent
 
     def temp(o: Q.Operand) -> Q.Operand:
         if isinstance(o, Q.Imm):
@@ -131,9 +223,25 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function) -> Q.Block:
     for b, gb in g.blocks.items():
         nb = f.blocks[blocks[b]]
         for q in gb.body:
+            if g.link is not None and isinstance(q, Q.FrameAddr) and q.base == g.link:
+                if q.dst in parent:
+                    continue
+                d = temp(q.dst)
+                assert isinstance(d, int)
+                nb.body.append(Q.FrameAddr(d, q.slot))
+                continue
+            if isinstance(q, Q.Load) and q.base in parent:
+                assert f.link is not None
+                if q.dst not in temps and ndefs(g, q.dst) == 1:
+                    temps[q.dst] = f.link       # the loaded value is f's static link itself
+                else:
+                    d = temp(q.dst)
+                    assert isinstance(d, int)
+                    nb.body.append(Q.Copy(d, f.link))
+                continue
             c = copy.copy(q)
             Q.map_operands(c, temp)
-            if isinstance(c, (Q.Bin, Q.Copy, Q.Load, Q.Addr)):
+            if isinstance(c, (Q.Bin, Q.Copy, Q.Load, Q.Addr, Q.FrameAddr)):
                 d = temp(c.dst)
                 assert isinstance(d, int)
                 c.dst = d
@@ -154,6 +262,39 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function) -> Q.Block:
     return after
 
 
+def drop_written_only(m: Q.Module, f: Q.Function) -> int:
+    """Remove the slots of ``f`` that are only ever stored to (a link slot no
+    inlined routine reads any more, say), with those stores; returns how many."""
+    named: dict[int, list[Q.FrameAddr]] = {}
+    for g in m.functions:
+        for b in g.blocks.values():
+            for q in b.body:
+                if isinstance(q, Q.FrameAddr) and q.slot is not None:
+                    named.setdefault(q.slot, []).append(q)
+    gone = 0
+    here = {id(q) for b in f.blocks.values() for q in b.body}
+    for sl in sorted(f.slots):
+        fas = named.get(sl, [])
+        if any(id(x) not in here or x.base is not None for x in fas):
+            continue
+        mine = {x.dst for x in fas}
+        ok = True
+        for b in f.blocks.values():
+            for q in [*b.body, b.term]:
+                if not any(t in mine for t in Q.uses(q)):
+                    continue
+                if not (isinstance(q, Q.Store) and q.base in mine and q.src not in mine):
+                    ok = False
+        if not ok or any(ndefs(f, t) != 1 for t in mine):
+            continue
+        for b in f.blocks.values():
+            b.body = [q for q in b.body if not (isinstance(q, Q.Store) and q.base in mine)
+                      and not (isinstance(q, Q.FrameAddr) and q.dst in mine)]
+        del f.slots[sl]
+        gone += 1
+    return gone
+
+
 def inline_module(m: Q.Module) -> dict[str, tuple[int, int]]:
     """Tail recursion, then inlining, in every routine of ``m`` (at -O, before
     promotion); returns (tail calls, calls inlined) for each routine."""
@@ -170,16 +311,32 @@ def inline_module(m: Q.Module) -> dict[str, tuple[int, int]]:
                 k = 0
                 while k < len(blk.body):
                     q = blk.body[k]
-                    if (isinstance(q, Q.Call) and q.fn in small and q.fn != f.name
-                            and q.link is None and size(f) < BIG):
-                        blk = inline_call(f, blk, k, small[q.fn])
+                    if (isinstance(q, Q.Call) and q.fn in small and q.fn != f.name and size(f) < BIG
+                            and (q.link is None) == (small[q.fn].link is None)
+                            and (q.link is None or own_frame(f, blk, k, q.link))):
+                        blk = inline_call(f, blk, k, small[q.fn], link_slot(m, f))
                         inlined[f.name] += 1
                         changed = True
                         k = 0
                     else:
                         k += 1
             if inlined[f.name]:
+                # the frame pointers passed as static links to the calls inlined
+                used = {t for b in f.blocks.values() for q in [*b.body, b.term] for t in Q.uses(q)}
+                for b in f.blocks.values():
+                    b.body = [q for q in b.body if not (isinstance(q, Q.FrameAddr) and q.slot is None
+                                                        and q.base is None and q.dst not in used)]
                 tidy(f)
         if not changed:
             break
+        # Nested routines no call names any more are gone; their parents may
+        # then have slots only stored to (the link slot).
+        sites = call_sites(m)
+        dead = [g for g in m.functions
+                if g.link is not None and g.name not in m.exports and not sites.get(g.name)]
+        if dead:
+            m.functions[:] = [g for g in m.functions if all(g is not x for x in dead)]
+            for f in m.functions:
+                if drop_written_only(m, f):
+                    tidy(f)
     return {f.name: (tails[f.name], inlined[f.name]) for f in m.functions}

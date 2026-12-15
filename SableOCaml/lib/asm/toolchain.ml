@@ -3,47 +3,27 @@
    The same steps as Sable/sable/compiler.py (link_own, link_units,
    shared_runtime, link_dynamic, run_exe). *)
 
-let runtime_source = function
-  | "crt0.s" -> Runtime_files.crt0
-  | "rt.s" -> Runtime_files.rt
-  | "ldsable.s" -> Runtime_files.ldsable
-  | n -> invalid_arg ("Toolchain.runtime_source: " ^ n)
-
-(* crt0.s and rt.s together: the one file GNU as is given *)
-let runtime_all () = Runtime_files.crt0 ^ Runtime_files.rt
-
-(* runtime/<name>, assembled once per process (the linker does not change objects) *)
-let runtime_objects : (string, Assembler.obj) Hashtbl.t = Hashtbl.create 3
-
-let runtime_object name =
-  match Hashtbl.find_opt runtime_objects name with
-  | Some o -> o
-  | None ->
-      let o = Assembler.assemble (runtime_source name) in
-      Hashtbl.replace runtime_objects name o; o
+(* runtime/*.s, assembled once per process (the linker does not change objects) *)
+let crt0 = lazy (Assembler.assemble Runtime_files.crt0)
+let rt = lazy (Assembler.assemble Runtime_files.rt)
+let ldsable = lazy (Assembler.assemble Runtime_files.ldsable)
 
 (* Our assembler and linker: the program, crt0.s and rt.s as three objects. *)
 let link_own program =
-  Dynamic.link [ Assembler.assemble program; runtime_object "crt0.s"; runtime_object "rt.s" ]
+  Dynamic.link [ Assembler.assemble program; Lazy.force crt0; Lazy.force rt ]
 
 (* Statically: each module (the program and its units) on its own, then crt0.s and rt.s. *)
 let link_units programs =
-  Dynamic.link (List.map Assembler.assemble programs @ [ runtime_object "crt0.s"; runtime_object "rt.s" ])
+  Dynamic.link (List.map Assembler.assemble programs @ [ Lazy.force crt0; Lazy.force rt ])
 
-let runtime_libs : (string, string) Hashtbl.t = Hashtbl.create 2
+(* libsablert.so (from rt.s) and ld-sable.so (from ldsable.s), linked once per process *)
+let libsablert = lazy (Dynamic.link ~dyn:(Dynamic.shared_library "libsablert.so") [ Lazy.force rt ])
+let ld_sable = lazy (Dynamic.link ~dyn:(Dynamic.shared_library ~runpath:[] "ld-sable.so") [ Lazy.force ldsable ])
 
-(* libsablert.so (from rt.s) or ld-sable.so (from ldsable.s), linked once per process. *)
-let shared_runtime name =
-  match Hashtbl.find_opt runtime_libs name with
-  | Some b -> b
-  | None ->
-      let b =
-        match name with
-        | "libsablert.so" -> Dynamic.link ~dyn:(Dynamic.shared_library name) [ runtime_object "rt.s" ]
-        | "ld-sable.so" -> Dynamic.link ~dyn:(Dynamic.shared_library ~runpath:[] name) [ runtime_object "ldsable.s" ]
-        | _ -> invalid_arg ("Toolchain.shared_runtime: " ^ name)
-      in
-      Hashtbl.replace runtime_libs name b; b
+let shared_runtime = function
+  | "libsablert.so" -> Lazy.force libsablert
+  | "ld-sable.so" -> Lazy.force ld_sable
+  | name -> invalid_arg ("Toolchain.shared_runtime: " ^ name)
 
 (* Python's repr of a str (the common cases: printable ASCII and UTF-8) *)
 let py_repr s =
@@ -178,7 +158,7 @@ let realpath p =
       match s with "" | "." -> acc | ".." -> (match acc with _ :: r -> r | [] -> []) | s -> s :: acc) [] parts in
   let p = "/" ^ String.concat "/" (List.rev stack) in
   let dir = Filename.dirname p and base = Filename.basename p in
-  let dir = try Unix.realpath dir with _ -> dir in
+  let dir = match Unix.realpath dir with d -> d | exception _ -> dir in
   Filename.concat dir base
 
 (* Dynamically (appendix B §2). [units] are (name, assembly, the units it uses),
@@ -194,17 +174,18 @@ let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
         raise (Linker.Link_error (Printf.sprintf "unit %s would be libsablert.so, the run-time library: rename the unit" name)))
     units;
   let out = Filename.dirname exe in
-  let written = ref [] in
-  let write path data = write_file ~exec:true path data; written := !written @ [ path ] in
+  let written = ref [] in       (* newest first *)
+  let write path data = write_file ~exec:true path data; written := path :: !written in
   let rt_bytes = shared_runtime "libsablert.so" in
   write (Filename.concat out "libsablert.so") rt_bytes;
   let rt = Dynamic.read_shared rt_bytes "libsablert.so" in
   let runpath = "$ORIGIN" :: rpath in
+  (* each unit's library, by its lower-case name; [units] come after the units they use *)
   let libs = Hashtbl.create 8 in
+  let needed used = List.map (fun u -> Hashtbl.find libs (String.lowercase_ascii u)) used @ [ rt ] in
   List.iter (fun (name, asm, used) ->
       let soname = "lib" ^ String.lowercase_ascii name ^ ".so" in
-      let dyn = Dynamic.shared_library ~runpath
-          ~needed:(List.map (fun u -> Hashtbl.find libs (String.lowercase_ascii u)) used @ [ rt ]) soname in
+      let dyn = Dynamic.shared_library ~runpath ~needed:(needed used) soname in
       let data = Dynamic.link ~dyn [ Assembler.assemble asm ] in
       write (Filename.concat out soname) data;
       Hashtbl.replace libs (String.lowercase_ascii name) (Dynamic.read_shared data soname)) units;
@@ -213,10 +194,9 @@ let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
    | Some i when realpath i <> realpath loader -> ()
    | _ -> write loader (shared_runtime "ld-sable.so"));
   let dyn = Dynamic.executable ~runpath
-      ~interp:(match interp with Some i when i <> "" -> i | _ -> realpath loader)
-      (List.map (fun u -> Hashtbl.find libs (String.lowercase_ascii u)) uses @ [ rt ]) in
-  write exe (Dynamic.link ~dyn [ Assembler.assemble program; runtime_object "crt0.s" ]);
-  !written
+      ~interp:(match interp with Some i when i <> "" -> i | _ -> realpath loader) (needed uses) in
+  write exe (Dynamic.link ~dyn [ Assembler.assemble program; Lazy.force crt0 ]);
+  List.rev !written
 
 (* --------------------------------------------------------------- running *)
 
@@ -307,19 +287,19 @@ let run_exe ?(stdin = "") exe : string * int = run_captured ~stdin [ qemu (); ex
 
 (* The runtime of [target], crt0.s and rt.s together (Target.runtime_source). *)
 let target_runtime = function
-  | "riscv64" -> runtime_all ()
+  | "riscv64" -> Runtime_files.crt0 ^ Runtime_files.rt
   | "aarch64" -> Runtime_files.aarch64_crt0 ^ Runtime_files.aarch64_rt
   | "x86_64" -> Runtime_files.x86_64_crt0 ^ Runtime_files.x86_64_rt
   | n -> invalid_arg ("Toolchain.target_runtime: " ^ n)
 
 let host_machine =
   lazy
-    (try
-       let ic = Unix.open_process_in "uname -m" in
-       let m = String.trim (In_channel.input_all ic) in
-       ignore (Unix.close_process_in ic);
-       m
-     with _ -> "")
+    (match Unix.open_process_in "uname -m" with
+     | ic ->
+         let m = String.trim (In_channel.input_all ic) in
+         ignore (Unix.close_process_in ic);
+         m
+     | exception _ -> "")
 
 (* Run directly on a [machine] host, under [qemu] elsewhere. *)
 let host_runs machine qemu = if Lazy.force host_machine = machine then [] else [ qemu ]

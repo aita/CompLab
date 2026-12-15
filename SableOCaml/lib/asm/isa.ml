@@ -31,7 +31,7 @@ let reg_of_name = Hashtbl.find_opt reg_table
 
 (* the major opcodes *)
 let op_load = 0x03 and op_imm = 0x13 and op_auipc = 0x17 and op_imm32 = 0x1B and op_store = 0x23
-and op_reg = 0x33 and op_lui = 0x37 and op_reg32 = 0x3B and op_branch = 0x63 and op_jalr = 0x67
+and op_reg = 0x33 and op_lui = 0x37 and op_branch = 0x63 and op_jalr = 0x67
 and op_jal = 0x6F
 
 let ecall = 0x00000073
