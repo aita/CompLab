@@ -129,12 +129,12 @@ let rec stmt_rc (s : stmt) =
     | Field (b, _, _) -> e_rc b
     | Call (f, args) -> (
         match e_rc f with
-        | Some r -> Some r
-        | None -> List.find_map (fun a -> match e_rc a.aexpr with Some r -> Some r | None -> Option.bind a.width e_rc) args)
+        | Some _ as r -> r
+        | None -> List.find_map (fun a -> match e_rc a.aexpr with Some _ as r -> r | None -> Option.bind a.width e_rc) args)
     | Unary (_, x) | AddrOf x -> e_rc x
-    | Binary (_, l, r) -> (match e_rc l with Some x -> Some x | None -> e_rc r)
+    | Binary (_, l, r) -> (match e_rc l with Some _ as x -> x | None -> e_rc r)
     | SetCons el ->
-        List.find_map (fun (a, b) -> match e_rc a with Some x -> Some x | None -> Option.bind b e_rc) el
+        List.find_map (fun (a, b) -> match e_rc a with Some _ as x -> x | None -> Option.bind b e_rc) el
     | InitList items -> List.find_map e_rc items
     | _ -> None
   in

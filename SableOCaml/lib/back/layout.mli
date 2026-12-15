@@ -24,6 +24,13 @@ val hoist_homes :
 (** The label where a shrink-wrapped routine sets up its frame. *)
 val frame_label : Quad.function_ -> string
 
+(** A copy of a routine's blocks and counters (cfg.py's snapshot), and the
+    routine put back as it was then (restore). *)
+type snapshot
+
+val snapshot : Quad.function_ -> snapshot
+val restore : Quad.function_ -> snapshot -> unit
+
 (** Prepare a routine for shrink-wrapping (cfg.py's shrink_wrap,
     doc/21-backopt.md §3): returns the block that sets up the frame. *)
 val shrink_wrap : Quad.function_ -> Quad.block_id option

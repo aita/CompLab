@@ -416,7 +416,7 @@ class FnLower:
                 i = self.value(ix)
                 if rc:
                     k = self.bin(Op.SUB, i, Imm(lo)) if lo else i
-                    self.emit(Q.Check(201, Op.LEU, k, Imm(hi - lo)))
+                    self.emit(Q.Check(201, Op.LEU, k, Imm(Q.signed(hi - lo))))
                     lo_off = 0
                 else:
                     k, lo_off = i, lo * es
@@ -470,7 +470,7 @@ class FnLower:
         if isinstance(t, T.SubrangeT) or isinstance(t, T.EnumT):
             lo, hi = T.bounds(t)
             k = self.bin(Op.SUB, v, Imm(lo)) if lo else v
-            self.emit(Q.Check(201, Op.LEU, k, Imm(hi - lo)))
+            self.emit(Q.Check(201, Op.LEU, k, Imm(Q.signed(hi - lo))))   # unsigned: 2^64 - 1 at most
 
     # ------------------------------------------------------------ statements
 
@@ -609,7 +609,7 @@ class FnLower:
                 else:
                     b = ordinal_value(self.info.consts[hi])
                     t = self.bin(Op.SUB, sel, Imm(a)) if a else sel
-                    self.cur.term = Q.Branch(Op.LEU, t, Imm(b - a), body.id, miss.id)
+                    self.cur.term = Q.Branch(Op.LEU, t, Imm(Q.signed(b - a)), body.id, miss.id)
                 self.start(miss)
             self.start(body)
             self.stmt(arm.body)
@@ -699,7 +699,7 @@ class FnLower:
                 else:
                     b = ordinal_value(self.info.consts[hi])
                     k = self.bin(Op.SUB, x, Imm(a)) if a else x
-                    self.cur.term = Q.Branch(Op.LEU, k, Imm(b - a), t, nxt.id) if b >= a else Q.Jump(nxt.id)
+                    self.cur.term = Q.Branch(Op.LEU, k, Imm(Q.signed(b - a)), t, nxt.id) if b >= a else Q.Jump(nxt.id)
                 self.start(nxt)
             self.end(Q.Jump(f))
             return

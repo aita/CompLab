@@ -47,28 +47,50 @@ let table =
 let options = Array.map (fun (_, names, takes_arg) -> { Pyargparse.names; takes_arg }) table
 let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then Some i else None) (Array.to_seqi table))
 
-let main () =
-  let srcs = ref [] and out = ref "a.out" and entry = ref "_start" in
-  let dynamic = ref false and shared = ref false and interp = ref Dynamic.default_interp in
-  let rpath = ref [] (* newest first *) and no_origin = ref false and soname = ref "" in
-  let take i v =
-    let v = Option.value v ~default:"" in
-    let opt, _, _ = table.(i) in
-    match opt with
-    | Help -> print_string help; exit 0
-    | Output -> out := v
-    | Entry -> entry := v
-    | Dynamic_ -> dynamic := true
-    | Shared -> shared := true
-    | Interp -> interp := v
-    | Rpath -> rpath := v :: !rpath
-    | No_origin -> no_origin := true
-    | Soname -> soname := v in
+(* The command line, as argparse leaves it. *)
+type args = {
+  srcs : string list;
+  out : string;
+  entry : string;
+  dynamic : bool;
+  shared : bool;
+  interp : string;
+  rpath : string list;
+  no_origin : bool;
+  soname : string;
+}
+
+let defaults =
+  { srcs = []; out = "a.out"; entry = "_start"; dynamic = false; shared = false; interp = Dynamic.default_interp;
+    rpath = []; no_origin = false; soname = "" }
+
+(* What one option on the command line does (-h exits there and then, as argparse). *)
+let setting i v : args -> args =
+  let v = Option.value v ~default:"" in
+  let opt, _, _ = table.(i) in
+  match opt with
+  | Help -> print_string help; exit 0
+  | Output -> fun a -> { a with out = v }
+  | Entry -> fun a -> { a with entry = v }
+  | Dynamic_ -> fun a -> { a with dynamic = true }
+  | Shared -> fun a -> { a with shared = true }
+  | Interp -> fun a -> { a with interp = v }
+  | Rpath -> fun a -> { a with rpath = a.rpath @ [ v ] }
+  | No_origin -> fun a -> { a with no_origin = true }
+  | Soname -> fun a -> { a with soname = v }
+
+(* The settings in order, folded over the defaults. *)
+let parse_args argv =
+  let settings = ref [] (* newest first *) and srcs = ref [] in
   (match Pyargparse.parse ~options ~groups:[ [ index Dynamic_; index Shared ] ] ~positional:(One_or_more, "sources")
-           ~take ~take_positional:(fun s -> srcs := s) (List.tl (Array.to_list Sys.argv)) with
+           ~take:(fun i v -> settings := setting i v :: !settings) ~take_positional:(fun s -> srcs := s) argv with
    | [] -> ()
    | extras -> error ("unrecognized arguments: " ^ String.concat " " extras)
    | exception Pyargparse.Arg_error msg -> error msg);
+  { (List.fold_left (fun a f -> f a) defaults (List.rev !settings)) with srcs = !srcs }
+
+let main () =
+  let a = parse_args (List.tl (Array.to_list Sys.argv)) in
   (* each source in order: a .so to link against, or assembly *)
   let read (objs, libs) s =
     let data = Toolchain.read_bytes s in
@@ -82,24 +104,26 @@ let main () =
     List.fold_left (fun acc s ->
         try read acc s with
         | Assembler.Asm_error (l, m) -> Printf.eprintf "%s: line %d: %s\n" s l m; exit 1
-        | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) ([], []) !srcs in
+        | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) ([], []) a.srcs in
   let objs = List.rev objs and libs = List.rev libs in
   let dyn =
-    if !dynamic || !shared then
-      Some { Dynamic.shared = !shared; needed = libs; interp = !interp;
-             runpath = (if !no_origin then [] else [ "$ORIGIN" ]) @ List.rev !rpath;
-             dsoname = Some (if !soname <> "" then !soname else Filename.basename !out) }
+    if a.dynamic || a.shared then
+      Some { Dynamic.shared = a.shared; needed = libs; interp = a.interp;
+             runpath = (if a.no_origin then [] else [ "$ORIGIN" ]) @ a.rpath;
+             dsoname = Some (if a.soname <> "" then a.soname else Filename.basename a.out) }
     else if libs <> [] then error "a .so can only be linked with --dynamic or --shared"
     else None in
-  match Dynamic.link ~entry:!entry ?dyn objs with
+  match Dynamic.link ~entry:a.entry ?dyn objs with
   | exe ->
-      Toolchain.write_file !out exe;
-      Toolchain.chmod !out 0o755
+      Toolchain.write_file a.out exe;
+      Toolchain.chmod a.out 0o755
   | exception Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1
 
-(* What Python does not catch ends in a traceback and exit code 1: its last line *)
+(* What Python does not catch ends in a traceback and exit code 1: its last
+   line where we know it, otherwise the exception *)
 let () =
   try main () with
   | Toolchain.Os_error (e, text) -> Printf.eprintf "%s: %s\n" (Toolchain.os_error_class e) text; exit 1
   | Sys_error m -> Printf.eprintf "OSError: %s\n" m; exit 1
   | Out_of_memory -> prerr_endline "MemoryError"; exit 1
+  | e -> prerr_endline (Printexc.to_string e); exit 1

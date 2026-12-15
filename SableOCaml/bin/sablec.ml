@@ -81,10 +81,8 @@ type machine = Riscv64 | Aarch64 | X86_64
 (* the --target spelling, which Targets and Toolchain take *)
 let machine_name = function Riscv64 -> "riscv64" | Aarch64 -> "aarch64" | X86_64 -> "x86_64"
 
-let machine_of_name = function
-  | "aarch64" -> Aarch64
-  | "x86_64" -> X86_64
-  | _ -> Riscv64
+let machines = [ Riscv64; Aarch64; X86_64 ]
+let machine_of_name n = List.find_opt (fun m -> machine_name m = n) machines
 
 type toolchain = Sable | Gnu
 
@@ -95,7 +93,7 @@ type args = {
   compile_only : bool;
   include_ : string list;
   optimize : bool;
-  regalloc : [ `Irc | `Naive ];
+  regalloc : Sable_back.Back.regalloc;
   k : int option;
   target : machine;
   dump : string;
@@ -111,7 +109,7 @@ type args = {
 }
 
 let defaults =
-  { source = None; output = None; compile_only = false; include_ = []; optimize = true; regalloc = `Irc; k = None;
+  { source = None; output = None; compile_only = false; include_ = []; optimize = true; regalloc = Irc; k = None;
     target = Riscv64; dump = ""; stats = false; run = false; exe = None; toolchain = None; dynamic = false;
     dynamic_linker = None; rpath = []; interp = false; emit_quad = None }
 
@@ -131,12 +129,13 @@ let setting i v : setting =
   | O -> Set (fun a -> { a with optimize = true })
   | O0 -> Set (fun a -> { a with optimize = false })
   | Regalloc ->
-      choice i (v' ()) [ "irc"; "naive" ];
-      let r = if v' () = "naive" then `Naive else `Irc in
+      let spellings = [ ("irc", Sable_back.Back.Irc); ("naive", Naive) ] in
+      choice i (v' ()) (List.map fst spellings);
+      let r = List.assoc (v' ()) spellings in
       Set (fun a -> { a with regalloc = r })
   | Target_ ->
-      choice i (v' ()) Sable_back.Targets.names;
-      let t = machine_of_name (v' ()) in
+      choice i (v' ()) (List.map machine_name machines);
+      let t = Option.get (machine_of_name (v' ())) in
       Set (fun a -> { a with target = t })
   | K ->
       let k = int_value i (v' ()) in
@@ -146,8 +145,9 @@ let setting i v : setting =
   | Run -> Set (fun a -> { a with run = true })
   | Exe -> Set (fun a -> { a with exe = v })
   | Toolchain_ ->
-      choice i (v' ()) [ "sable"; "gnu" ];
-      let t = if v' () = "gnu" then Gnu else Sable in
+      let spellings = [ ("sable", Sable); ("gnu", Gnu) ] in
+      choice i (v' ()) (List.map fst spellings);
+      let t = List.assoc (v' ()) spellings in
       Set (fun a -> { a with toolchain = Some t })
   | Dynamic -> Set (fun a -> { a with dynamic = true })
   | Dynamic_linker -> Set (fun a -> { a with dynamic_linker = v })
@@ -258,6 +258,7 @@ let main () =
     if suffix src = ".json" then
       match Quadjson.of_string text with
       | m -> ([], false, Lazy.from_val m)
+      | exception Json.Error msg -> Printf.eprintf "%s: %s\n" src msg; exit 1
       | exception e -> Printf.eprintf "%s: %s\n" src (Printexc.to_string e); exit 1
     else
       (* -c: the units used are read only up to "implementation" *)
@@ -285,7 +286,7 @@ let main () =
     print_string r.output; flush stdout;
     (match r.ending with
      | Exited _ -> ()
-     | Fault e -> Printf.eprintf "%s: --interp: %s\n" "sable" e
+     | Fault e -> Printf.eprintf "sable: --interp: %s\n" e
      | Out_of_fuel -> Printf.eprintf "sable: --interp: stopped after %d steps\n" fuel);
     exit (Quadinterp.exit_code r.ending)
   end;
@@ -303,17 +304,15 @@ let main () =
       List.map (fun p -> compile p.m) parts
     else [ compile (Lazy.force m) ] in
   let out = List.hd outs in
-  List.iter (fun s ->
-      let ds = List.filter_map (fun (o : Sable_back.Back.output) -> List.assoc_opt s o.dumps) outs in
-      if List.mem s dumps && ds <> [] then Printf.printf "==== %s ====\n%s\n\n" s (String.concat "\n\n" ds))
-    Sable_back.Back.stages;
+  print_string (Sable_back.Back.show_dumps outs dumps);
   if a.stats then List.iter (fun o -> prerr_string (Sable_back.Back.show_stats o)) outs;
   let asm_path = match a.output with Some o -> o | None -> with_suffix src ".s" in
   let full_asm = out.program ^ Toolchain.target_runtime target in
   write_file asm_path (if alone then out.program else full_asm);
-  List.iteri (fun i (p, (o : Sable_back.Back.output)) ->
-      if i > 0 then write_file (Filename.concat (Filename.dirname asm_path) (String.lowercase_ascii p.pname ^ ".s")) o.program)
-    (List.combine (if parts = [] then [] else parts) (if parts = [] then [] else outs));
+  if parts <> [] then
+    List.iteri (fun i (p, (o : Sable_back.Back.output)) ->
+        if i > 0 then write_file (Filename.concat (Filename.dirname asm_path) (String.lowercase_ascii p.pname ^ ".s")) o.program)
+      (List.combine parts outs);
   let exe_path =
     match a.exe with
     | Some e -> Some e
@@ -356,7 +355,9 @@ let main () =
   exit 0
 
 (* What Python does not catch ends in a traceback and exit code 1; we print
-   its last line only (the frames above it are Python's). *)
+   its last line only (the frames above it are Python's) where we know it,
+   and otherwise the exception (malformed Quad JSON, say: Python's KeyError
+   is our Not_found). *)
 let () =
   try main () with
   | Uncaught line -> flush stdout; prerr_endline line; exit 1
@@ -365,3 +366,4 @@ let () =
   | Sys_error m -> flush stdout; Printf.eprintf "OSError: %s\n" m; exit 1
   | Stack_overflow -> flush stdout; prerr_endline "RecursionError: maximum recursion depth exceeded"; exit 1
   | Out_of_memory -> flush stdout; prerr_endline "MemoryError"; exit 1
+  | e -> flush stdout; Printexc.print_backtrace stderr; prerr_endline (Printexc.to_string e); exit 1

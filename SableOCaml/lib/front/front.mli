@@ -32,10 +32,6 @@ val lowered : part -> Lower.lowered
 (** Each module's name and Quad IR, in [compile_program_ex]'s order. *)
 val compile_program : search:string list -> string -> ((string * Sable_ir.Quad.module_) list, string) result
 
-(** The labels a module makes .globl (a unit's interface and U$.init), in
-    Python's order; empty for the program. *)
-val exports : part -> string list
-
 (** One module from several, for the interpreter (Python's driver.merge):
     frame slots are renumbered past the previous modules'. The input modules
     are changed. *)

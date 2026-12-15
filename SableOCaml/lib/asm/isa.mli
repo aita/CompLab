@@ -15,7 +15,6 @@ val reg_of_name : string -> int option
 val op_load : int
 val op_imm : int
 val op_auipc : int
-val op_imm32 : int
 val op_store : int
 val op_reg : int
 val op_lui : int

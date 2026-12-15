@@ -202,6 +202,9 @@ def returns(f: Q.Function, b: Q.Block) -> Q.Ret | None:
     return t if isinstance(t, Q.Ret) else None
 
 
+PEEL_MAX = 8
+
+
 def peel_entry(f: Q.Function) -> bool:
     """Give the entry of a routine whose recursion became a loop (opt/inline.py)
     the test of the loop's head (doc/21-backopt.md §12), for shrink_wrap.
@@ -212,8 +215,10 @@ def peel_entry(f: Q.Function) -> bool:
     returns (a value computed there would want the result register while the
     loop's values want it too: Ack got slower). The entry then takes those
     blocks' quads and a copy of H's, and branches as H does, to a return of
-    its own, or to H's other successor. Only when some block needs the frame.
-    Returns whether it did."""
+    its own, or to H's other successor. Only when some block needs the frame,
+    and H has at most ``PEEL_MAX`` quads (the copy is code the routine
+    carries twice). Returns whether it did; the caller (compiler.py) undoes
+    it with ``restore`` when shrink-wrapping does not follow."""
     preds = Q.predecessors(f)
     if len(f.params) > 8 or preds[f.entry]:
         return False
@@ -228,7 +233,7 @@ def peel_entry(f: Q.Function) -> bool:
         return False
     h = f.blocks[t.target]
     ht = h.term
-    if not isinstance(ht, Q.Branch) or ht.then == ht.else_ or not frameless(h) \
+    if not isinstance(ht, Q.Branch) or ht.then == ht.else_ or len(h.body) > PEEL_MAX or not frameless(h) \
             or any(isinstance(q, (Q.Call, Q.FrameAddr)) for q in body) \
             or all(frameless(b) for b in f.blocks.values()):
         return False
@@ -245,6 +250,21 @@ def peel_entry(f: Q.Function) -> bool:
         remove_unreachable(f)
         return True
     return False
+
+
+type Snapshot = tuple[dict[Q.BlockId, Q.Block], Q.BlockId, int, int]
+
+
+def snapshot(f: Q.Function) -> Snapshot:
+    """A copy of the blocks of ``f`` (and its counters), for ``restore``."""
+    blocks = {i: Q.Block(i, [copy.copy(p) for p in b.phis], [copy.copy(q) for q in b.body], copy.copy(b.term))
+              for i, b in f.blocks.items()}
+    return blocks, f.entry, f.next_temp, f.next_block
+
+
+def restore(f: Q.Function, s: Snapshot) -> None:
+    """``f`` as it was at ``snapshot``."""
+    f.blocks, f.entry, f.next_temp, f.next_block = s
 
 
 def shrink_wrap(f: Q.Function) -> int | None:

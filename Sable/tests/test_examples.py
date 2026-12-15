@@ -169,3 +169,23 @@ def test_literals_past_4300_digits(lit: str, msg: str) -> None:
     # leading zeros do not count
     _, m = front("program P; begin WriteLn(" + "0" * 5000 + "7, #" + "0" * 5000 + "65) end.")
     assert run(m, b"").output == b"7A\n"
+
+
+def test_immediates_are_64_bit() -> None:
+    """Every immediate is a 64-bit Integer, as the ports' int64: lowering (a range check
+    or case label over more than 2^63 values), strength reduction (i shl 63 is i * -2^63)
+    and the Quad JSON reader (Python's int(), then wrapped) never make a wider one."""
+    from sable.quadjson import read_opnd
+    from tests.props.oracle import optimise
+    lo, hi = -(1 << 63), (1 << 63) - 1
+
+    def imms(m: Q.Module) -> list[int]:
+        return [o.value for f in m.functions for b in f.blocks.values()
+                for q in [*b.phis, *b.body, b.term] for o in Q.operands(q) if isinstance(o, Q.Imm)]
+    _, m = front((EX / "wideranges.pas").read_text())
+    assert all(lo <= v <= hi for v in imms(m))
+    assert -1 in imms(m)                        # the range check of Lo..Hi: <=u 2^64 - 1
+    optimise(m)
+    assert all(lo <= v <= hi for v in imms(m)) and lo in imms(m)
+    assert [read_opnd({"imm": v}) for v in (2**70, 2**63, -2**63 - 1, 1.5, -1.5, 1e30)] == \
+        [Q.Imm(0), Q.Imm(lo), Q.Imm(hi), Q.Imm(1), Q.Imm(-1), Q.Imm(Q.signed(int(1e30)))]

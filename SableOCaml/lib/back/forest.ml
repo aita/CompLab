@@ -36,7 +36,7 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
                 Ordered_table.replace by_header s l;
                 l
             in
-            lp.latches <- lp.latches @ [ b ];
+            lp.latches <- b :: lp.latches;  (* newest first until the end *)
             let rec grow = function
               | [] -> ()
               | x :: rest when Probe_set.mem lp.blocks x -> grow rest
@@ -56,11 +56,12 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
       (match List.find_opt (fun o -> Probe_set.mem o.blocks l.header && o != l) outers with
        | Some o ->
          l.parent <- Some o;
-         o.children <- o.children @ [ l ]
+         o.children <- l :: o.children  (* newest first until the end *)
        | None -> ());
       nest outers
   in
   nest loops;
+  List.iter (fun l -> l.latches <- List.rev l.latches; l.children <- List.rev l.children) loops;
   List.iter (fun b -> Hashtbl.replace f.loop_depth b 0) (Ordered_table.keys f.blocks);
   List.iter
     (fun l -> Probe_set.iter (fun b -> Hashtbl.replace f.loop_depth b (max (Hashtbl.find f.loop_depth b) (depth l))) l.blocks)

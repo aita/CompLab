@@ -130,15 +130,19 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             from .ssa.destruct import merge_latch_copies
             st["merged"] = merge_latch_copies(f)
             if opt.regalloc == "irc":
-                from .cfg import shrink_wrap
+                from .cfg import restore, shrink_wrap, snapshot
+                unwrapped = snapshot(f)
                 wrap = shrink_wrap(f)
+                if wrap is None:
+                    restore(f, unwrapped)       # what peel_entry did, if it led nowhere
             dumps["dessa"].append(Q.show_function(f))
         slots = dict(f.slots)
         # Short conditional branches unless the code, allocated, is too long for
         # them (RISC-V's reach ±4 KiB): then select again with long ones, and
         # allocate again, without the spill slots of the first try. A routine
         # shrink-wrapped (-O) whose frameless part, allocated, uses the frame
-        # after all (a spill) is selected and allocated again without it.
+        # after all (a spill) is selected and allocated again as it was before
+        # shrink_wrap (and peel_entry).
         long_branches = False
         while True:
             ftune = None if tune is None else replace(tune, wrap=wrap)
@@ -161,7 +165,9 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                     from .trace import regalloc_trace
                     ftrace["regalloc"] = regalloc_trace(instrs, res, tg)
             if wrap is not None and not wrap_ok(f, code[f.name], tg.fp):
-                wrap = None
+                wrap = None             # the routine as it was before shrink_wrap
+                restore(f, unwrapped)
+                dumps["dessa"][-1] = Q.show_function(f)
             elif long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
                 break
             else:

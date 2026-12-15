@@ -189,10 +189,6 @@ let lowered p = p.lowered
 let compile_program ~(search : string list) (path : string) : ((string * Q.module_) list, string) result =
   Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
 
-(* The labels a module makes .globl (a unit's interface and U$.init), in
-   Python's order; empty for the program. *)
-let exports (p : part) = (lowered p).exports
-
 (* One module from several, for the interpreter (Python's driver.merge).
    Labels are already distinct; frame slots are numbered per module, so each
    module's are moved past the previous ones'. The input modules are changed. *)

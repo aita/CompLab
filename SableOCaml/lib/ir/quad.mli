@@ -150,9 +150,11 @@ val map_operands : (operand -> operand) -> quad -> unit
 val map_term_operands : (operand -> operand) -> term -> unit
 
 (** A fresh instruction with the same fields, to be changed apart from the
-    original.  Calls and φs, which the passes that copy blocks never copy,
-    are returned as they are. *)
+    original (Python's [copy.copy]). *)
 val copy_quad : quad -> quad
+
+(** A fresh terminator with the same fields. *)
+val copy_term : term -> term
 
 (** No effect but defining its destination: may be removed if unused, moved if invariant. *)
 val is_pure : quad -> bool

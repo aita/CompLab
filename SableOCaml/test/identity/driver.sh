@@ -16,7 +16,8 @@
 # Covered: a unit as the source (without -c), -c, --emit-quad bytes, --interp
 # (output, exit code, faults, deep recursion), --toolchain gnu executables,
 # RISC-V --dump with --stats, running the programs (--run) on the three
-# targets (exit codes, a signal, input), bad command lines and files, and
+# targets (exit codes, a signal, input), bad command lines and files, Quad
+# JSON written by hand (cases/json), and
 # malformed assembly and command lines for sableas. IDENTITY_SLOW=1 adds the
 # --run timeout (a minute on each side).
 set -u
@@ -31,8 +32,9 @@ trap 'rm -rf "$tmp"' EXIT
 ok=0; bad=0; n=0
 all=quad,ssa,opt,dessa,asm,alloc
 
-# check MODE DIR STDIN WHO ARGS...: WHO is sable or asm; MODE full or last
-# (standard error: whole, or its last line); DIR is copied for each side.
+# check MODE DIR STDIN WHO ARGS...: WHO is sable or asm; MODE full, last or
+# code (standard error: whole, its last line, or not at all: a Python
+# exception whose name OCaml cannot give); DIR is copied for each side.
 check() {
   local mode=$1 dir=$2 input=$3 who=$4; shift 4
   n=$((n+1))
@@ -59,6 +61,8 @@ check() {
   cmp -s "$w/py.rc" "$w/ml.rc" || why="$why exit($(cat "$w/py.rc")/$(cat "$w/ml.rc"))"
   if [ "$mode" = full ]; then
     cmp -s "$w/py.err" "$w/ml.err" || why="$why stderr"
+  elif [ "$mode" = code ]; then
+    :
   else
     [ "$(tail -n 1 "$w/py.err")" = "$(tail -n 1 "$w/ml.err")" ] || why="$why stderr"
   fi
@@ -113,6 +117,21 @@ d=$(only quadback "$ex/gcd.pas")
 (cd "$d" && "$sablec" gcd.pas -c --emit-quad gcd.json -o /dev/null)
 check full "$d" /dev/null sable gcd.json --interp
 check full "$d" /dev/null sable gcd.json --dump $all --stats
+# Quad JSON written by hand (cases/json): calls with more or fewer arguments
+# than parameters (Python's zip), immediates beyond 64 bits or with a
+# fraction (Python's int, wrapped), a negative temp; then malformed files,
+# where Python ends in a traceback (KeyError, ValueError) and we print the
+# exception: the exit code only
+for j in zip_extra zip_none zip_tail imm_2e70 imm_2e63 imm_below imm_fraction imm_1e30 imm_neg_fraction imm_neg_float; do
+  check full "$cases/json" /dev/null sable "$j.json" --dump $all --stats
+done
+check full "$cases/json" /dev/null sable negative_temp.json -O0
+for j in no_block no_entry bad_op bad_version; do
+  check code "$cases/json" /dev/null sable "$j.json"
+done
+for j in no_main undefined; do
+  check code "$cases/json" /dev/null sable "$j.json" --interp
+done
 
 # --- RISC-V --dump with --stats
 for name in gcd queens quicksort sieve words list; do
