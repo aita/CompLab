@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from sable.compiler import checker
-from tests.certcheck import check_regalloc
+from tests.certcheck import asm_labels, check_regalloc
 
 LEAN = Path(__file__).resolve().parent.parent / "lean"
 
@@ -37,3 +37,33 @@ def test_python_mirror(name: str, ok: bool) -> None:
         except AssertionError:
             rejected = True
     assert rejected != ok
+
+
+def test_asm_labels_inside_names() -> None:
+    """A label whose routine name starts with L holds a second ".L" (`.LP.Lookup.B3`):
+    the whole label is read, and a ".L" after a name character is not a label."""
+    assert asm_labels("j .LP.Lookup.B3") == [".LP.Lookup.B3"]
+    assert asm_labels("beq `s0, `s1, .LP.A.Li.B1 # x.Ly .Lz") == [".LP.A.Li.B1", ".Lz"]
+    assert asm_labels("lea `d0, [rip + .LP.Loop1.frame]") == [".LP.Loop1.frame"]
+
+
+@pytest.mark.skipif(checker() is None, reason="sable-check is not built")
+@pytest.mark.parametrize("opt", [True, False])
+@pytest.mark.parametrize("target", ["riscv64", "aarch64", "x86_64"])
+def test_lnames_certificate(opt: bool, target: str, tmp_path: Path) -> None:
+    """Routines named Lookup, List, Loop1 and a nested Li: Python's mirror and the Lean
+    checker both accept the branch labels .LP.Lookup.B<n> (they used to be cut at the
+    inner .L)."""
+    from sable.compiler import Options, compile_source
+    src = (Path(__file__).resolve().parent.parent / "examples" / "lnames.pas").read_text()
+    res = compile_source(src, Options(optimize=opt, target=target))
+    names = [f["name"] for f in res.cert["functions"]]
+    assert "P.Lookup" in names
+    for f in res.cert["functions"]:
+        check_regalloc(f["regalloc"])
+    c = tmp_path / "cert.json"
+    c.write_text(json.dumps(res.cert))
+    chk = checker()
+    assert chk is not None
+    p = subprocess.run([str(chk), str(c)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    assert p.returncode == 0, p.stdout
