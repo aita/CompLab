@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,18 @@ def test_sablec(src: Path, k: int, tmp_path: Path) -> None:
     r = subprocess.run(["qemu-riscv64", str(exe)], input=stdin, capture_output=True, timeout=60)
     code = int(src.with_suffix(".code").read_text()) if src.with_suffix(".code").exists() else 0
     assert (r.stdout, r.returncode) == (src.with_suffix(".out").read_bytes(), code)
+
+
+@pytest.mark.parametrize("k", [25, 9])
+@pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
+def test_sablec_same_asm(src: Path, k: int, tmp_path: Path) -> None:
+    """sablec's .s is byte-identical to `python3 -m sable -O0` (the long-branch retry included)."""
+    lean, py = tmp_path / "lean.s", tmp_path / "py.s"
+    subprocess.run([str(SABLEC), str(src), "-o", str(lean), "--k", str(k)], check=True,
+                   stdin=subprocess.DEVNULL)
+    subprocess.run([sys.executable, "-m", "sable", str(src), "-O0", "--k", str(k), "-o", str(py)],
+                   check=True, cwd=ROOT, stdin=subprocess.DEVNULL)
+    assert lean.read_bytes() == py.read_bytes()
 
 
 def test_sablec_reports_errors(tmp_path: Path) -> None:
