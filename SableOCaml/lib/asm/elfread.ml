@@ -32,26 +32,62 @@ let cstring s o =
   | Some e -> String.sub s o (e - o)
   | None -> String.sub s o (String.length s - o)
 
-let parse (s : string) : t =
-  if String.length s < 64 || String.sub s 0 4 <> "\x7fELF" then raise (Bad_elf "not an ELF file");
-  if u8 s 4 <> 2 || u8 s 5 <> 1 then raise (Bad_elf "not ELF64 little-endian");
+let ( let* ) = Result.bind
+
+(* [List.init n f] for an [f] that can fail: the first error *)
+let init_result n f =
+  let rec go i acc =
+    if i < 0 then Ok acc
+    else
+      let* x = f i in
+      go (i - 1) (x :: acc)
+  in
+  go (n - 1) []
+
+(* [List.map f l] for an [f] that can fail: the first error *)
+let map_result f l =
+  let rec go acc = function
+    | [] -> Ok (List.rev acc)
+    | x :: rest ->
+        let* y = f x in
+        go (y :: acc) rest
+  in
+  go [] l
+
+(* the [n] entries of [size] bytes of a table at [off]: each must be in the file *)
+let table s ~off ~n ~size f =
+  init_result n (fun i ->
+      let o = off + size * i in
+      if o >= 0 && o <= String.length s - size then Ok (f o) else Error "a table is outside the file")
+
+let of_string s =
+  let len = String.length s in
+  let* () = if len < 64 || String.sub s 0 4 <> "\x7fELF" then Error "not an ELF file" else Ok () in
+  let* () = if u8 s 4 <> 2 || u8 s 5 <> 1 then Error "not ELF64 little-endian" else Ok () in
   let e_phoff = u64 s 32 and e_shoff = u64 s 40 in
   let e_phnum = u16 s 56 and e_shnum = u16 s 60 and e_shstrndx = u16 s 62 in
-  let phdrs = List.init e_phnum (fun i ->
-      let o = e_phoff + 56 * i in
-      { p_type = u32 s o; p_flags = u32 s (o + 4); p_offset = u64 s (o + 8); p_vaddr = u64 s (o + 16);
-        p_filesz = u64 s (o + 32); p_memsz = u64 s (o + 40); p_align = u64 s (o + 48) }) in
-  let raw = List.init e_shnum (fun i ->
-      let o = e_shoff + 64 * i in
-      (u32 s o, u32 s (o + 4), u64 s (o + 8), u64 s (o + 16), u64 s (o + 24), u64 s (o + 32),
-       u32 s (o + 40), u32 s (o + 44), u64 s (o + 48), u64 s (o + 56))) in
-  let shstr_off = if e_shnum > e_shstrndx then
-      (let (_, _, _, _, off, _, _, _, _, _) = List.nth raw e_shstrndx in off) else 0 in
-  let shdrs = List.map (fun (n, ty, fl, ad, off, sz, ln, inf, al, es) ->
-      { sh_name = (if e_shnum > 0 then cstring s (shstr_off + n) else ""); sh_type = ty; sh_flags = fl;
-        sh_addr = ad; sh_offset = off; sh_size = sz; sh_link = ln; sh_info = inf; sh_align = al;
-        sh_entsize = es }) raw in
-  { file = s; e_type = u16 s 16; e_machine = u16 s 18; e_entry = u64 s 24; phdrs; shdrs }
+  let* phdrs =
+    table s ~off:e_phoff ~n:e_phnum ~size:56 (fun o ->
+        { p_type = u32 s o; p_flags = u32 s (o + 4); p_offset = u64 s (o + 8); p_vaddr = u64 s (o + 16);
+          p_filesz = u64 s (o + 32); p_memsz = u64 s (o + 40); p_align = u64 s (o + 48) })
+  in
+  let* raw =
+    table s ~off:e_shoff ~n:e_shnum ~size:64 (fun o ->
+        { sh_name = ""; sh_type = u32 s (o + 4); sh_flags = u64 s (o + 8); sh_addr = u64 s (o + 16);
+          sh_offset = u64 s (o + 24); sh_size = u64 s (o + 32); sh_link = u32 s (o + 40);
+          sh_info = u32 s (o + 44); sh_align = u64 s (o + 48); sh_entsize = u64 s (o + 56) },
+        u32 s o)
+  in
+  let shstr_off = if e_shnum > e_shstrndx then (fst (List.nth raw e_shstrndx)).sh_offset else 0 in
+  let* shdrs =
+    map_result (fun (sh, name) ->
+        let o = shstr_off + name in
+        if o >= 0 && o <= len then Ok { sh with sh_name = cstring s o }
+        else Error "a section name is outside the file") raw
+  in
+  Ok { file = s; e_type = u16 s 16; e_machine = u16 s 18; e_entry = u64 s 24; phdrs; shdrs }
+
+let parse s = match of_string s with Ok t -> t | Error m -> raise (Bad_elf m)
 
 let section t name = List.find_opt (fun sh -> sh.sh_name = name) t.shdrs
 
@@ -64,8 +100,9 @@ let symbols_of t sh =
       { st_name = cstring t.file (strs.sh_offset + u32 t.file o); st_info = u8 t.file (o + 4);
         st_shndx = u16 t.file (o + 6); st_value = u64 t.file (o + 8); st_size = u64 t.file (o + 16) })
 
-let symtab t = match section t ".symtab" with Some sh -> symbols_of t sh | None -> []
-let dynsym t = match section t ".dynsym" with Some sh -> symbols_of t sh | None -> []
+let symbols t name = Option.fold ~none:[] ~some:(symbols_of t) (section t name)
+let symtab t = symbols t ".symtab"
+let dynsym t = symbols t ".dynsym"
 
 let relas_of t sh =
   List.init (sh.sh_size / 24) (fun i ->
@@ -74,22 +111,8 @@ let relas_of t sh =
       { r_offset = u64 t.file o; r_type = info land 0xFFFF_FFFF; r_sym = info lsr 32;
         r_addend = u64 t.file (o + 16) })
 
-let relas t name = match section t name with Some sh -> relas_of t sh | None -> []
+let relas t name = Option.fold ~none:[] ~some:(relas_of t) (section t name)
 
-(* the dynamic entries, read through PT_DYNAMIC *)
-let dynamic t =
-  match List.find_opt (fun p -> p.p_type = 2) t.phdrs with
-  | None -> []
-  | Some p ->
-      let rec go o acc =
-        if o + 16 > p.p_offset + p.p_filesz then List.rev acc
-        else
-          let tag = u64 t.file o and v = u64 t.file (o + 8) in
-          if tag = 0 then List.rev acc else go (o + 16) ((tag, v) :: acc)
-      in
-      go p.p_offset []
-
-(* the file offset of a virtual address, through the PT_LOAD segments *)
 let offset_of_addr t a =
   List.find_map (fun p ->
       if p.p_type = 1 && a >= p.p_vaddr && a < p.p_vaddr + p.p_filesz then Some (a - p.p_vaddr + p.p_offset)
