@@ -13,7 +13,8 @@
 # For AArch64 and x86-64 (--target) it compares, at -O and -O0, with IRC at
 # K max and K min (--k 9) and with the naive allocator: the assembly (the
 # program's with the runtime, and each unit's), every --dump with --stats,
-# and the executable that GNU as and ld make of it.
+# and the executable that Sable's own assembler and linker make of it; and
+# sableas --target alone on each example's Python .s (with the runtime) at -O.
 #
 #   IDENTITY_TARGETS="aarch64 x86_64" test/identity/compare.sh   (default: all three)
 #
@@ -93,6 +94,12 @@ for target in $targets; do
           rel=${f#"$tmp/$tag/py/"}
           same "$name --target $target $cfg $rel" "$f" "$tmp/$tag/ml/$rel"
         done
+        s="$tmp/$tag/py/$name.s"
+        if [ "$cfg" = "-O" ] && [ "$dir" = "$here/examples" ] && [ -e "$s" ]; then
+          (cd "$sable" && python3 -m sable.asm --target "$target" "$s" -o "$tmp/$tag/asm_py") &&
+            "$sableas" --target "$target" "$s" -o "$tmp/$tag/asm_ml" &&
+            same "sableas --target $target $name" "$tmp/$tag/asm_py" "$tmp/$tag/asm_ml"
+        fi
         rm -rf "${tmp:?}/$tag"
       done
     done

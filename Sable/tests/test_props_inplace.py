@@ -149,8 +149,8 @@ def test_in_place_keeps_the_meaning(src: str) -> None:
 @settings(max_examples=examples(15))
 @given(program())
 def test_in_place_machine_code(src: str) -> None:
-    """-O on RISC-V (Sable's linker), AArch64 and x86-64 (GNU as and ld), where
-    the tools are there, and at the smallest K: the interpreter's output."""
+    """-O on RISC-V, AArch64 and x86-64 (Sable's assembler and linker), where
+    the machine can run, and at the smallest K: the interpreter's output."""
     note(src)
     _, m = front(src)
     want = reference(m)

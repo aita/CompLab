@@ -1,0 +1,376 @@
+"""The assembler for AArch64 and x86-64: assembly text to a relocatable object.
+
+The RISC-V assembler (assembler.py) knows every instruction's size as soon as it
+reads it. Here that is true of AArch64 (four bytes, always) but not of x86-64,
+where a jump is two bytes if its target is within 127 bytes and five or six
+otherwise. So the passes are:
+
+1. **Read.** Each line becomes an *item* of its section: a label, data, an
+   alignment, or an instruction (its operands parsed, its form chosen; GNU-style
+   macros are expanded first). Numeric labels (``1:``, ``1f``, ``1b``) get
+   unique names, as on RISC-V.
+2. **Lay out.** Every item gets an offset, which needs every instruction's size.
+   A jump to a label of the same section starts *short*; the layout is computed,
+   every short jump whose label turns out to be out of reach is made long, and
+   the layout is computed again, until nothing changes. A jump only ever grows,
+   so this ends, and it ends where GNU as does: at the smallest layout in which
+   every short jump reaches. (An alignment can make a later jump's distance
+   shrink when an earlier one grows; the jump stays long, as in GNU as.)
+3. **Encode.** Each instruction is encoded in its final form. As on RISC-V,
+   every reference to a symbol, even a short jump to the next line, becomes a
+   relocation that the linker fills in (``PC8`` for a short jump): the assembler
+   only had to know the distance to choose the size.
+
+The machine-specific parts (operands, the encoding tables, code padding, data
+directive widths) are an ``ISA``: a64.py and x64.py.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Protocol
+
+from .assembler import ALIGNS, LABEL, MAX_BSS, MAX_P2ALIGN, MAX_ZERO, NUM, SECTIONS, AsmError, Object, Reloc, \
+    Symbol, number, parse_string
+
+
+@dataclass(frozen=True, slots=True)
+class Fixup:
+    """A reference to a symbol from inside an instruction: the linker fills it in."""
+    offset: int         # from the start of the instruction
+    kind: str
+    symbol: str
+    addend: int
+
+
+@dataclass(frozen=True, slots=True)
+class Code:
+    data: bytes
+    fixups: list[Fixup]
+
+
+class Insn(Protocol):
+    @property
+    def target(self) -> str | None:
+        """The label of a jump whose size depends on how far the label is."""
+        ...
+
+    def size(self, long: bool) -> int: ...
+
+    def encode(self, long: bool) -> Code: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ISA:
+    machine: str
+    comment: str                                    # what starts a comment
+    split: Callable[[str], list[str]]               # operands
+    parse: Callable[[str, list[str]], Insn]         # mnemonic, operands -> instruction
+    fill: Callable[[int], bytes]                    # n bytes of padding in code
+    widths: dict[str, int]                          # data directives -> bytes
+    align_is_p2: bool                               # .align n means 2**n (else n bytes)
+    ignored: frozenset[str] = frozenset()           # directives that change nothing here
+    line_comment: str = ""                          # starts a comment at the start of a line only
+    short: int = 127                                # a short jump reaches -128..short
+
+
+def isa(machine: str) -> ISA:
+    from . import a64, x64
+    if machine == "aarch64":
+        return ISA("aarch64", "//", a64.split, a64.parse, a64.fill,
+                   {".byte": 1, ".hword": 2, ".short": 2, ".half": 2, ".2byte": 2, ".word": 4, ".long": 4,
+                    ".4byte": 4, ".dword": 8, ".xword": 8, ".quad": 8, ".8byte": 8}, True, line_comment="#")
+    if machine == "x86_64":
+        return ISA("x86_64", "#", split_plain, x64.parse, x64.fill,
+                   {".byte": 1, ".word": 2, ".short": 2, ".value": 2, ".2byte": 2, ".long": 4, ".int": 4,
+                    ".4byte": 4, ".quad": 8, ".8byte": 8}, False, frozenset({".intel_syntax"}))
+    raise ValueError(f"no assembler for {machine}")
+
+
+def split_plain(s: str) -> list[str]:
+    """Operands, split at commas outside brackets and strings."""
+    out, cur, depth, q = [], "", 0, False
+    for i, c in enumerate(s):
+        if c == '"' and (i == 0 or s[i - 1] != "\\"):
+            q = not q
+        if not q:
+            depth += (c == "[") - (c == "]")
+        if c == "," and depth == 0 and not q:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += c
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def strip_comment(s: str, start: str) -> str:
+    q = False
+    for i, c in enumerate(s):
+        if c == '"' and (i == 0 or s[i - 1] != "\\"):
+            q = not q
+        if not q and s.startswith(start, i):
+            return s[:i]
+    return s
+
+
+# ---------------------------------------------------------------------- items
+
+@dataclass(slots=True)
+class Label:
+    name: str
+
+
+@dataclass(slots=True)
+class Data:
+    data: bytes
+    refs: list[tuple[int, int, str]] = field(default_factory=list)    # (offset, width, symbol)
+
+
+@dataclass(slots=True)
+class Space:
+    n: int
+
+
+@dataclass(slots=True)
+class Align:
+    n: int
+
+
+@dataclass(slots=True)
+class Line:
+    no: int
+    op: str
+    args: list[str]
+    insn: Insn | None = None
+
+
+Item = Label | Data | Space | Align | Line
+
+
+@dataclass(slots=True)
+class Macro:
+    params: list[str]
+    body: list[str]
+
+
+MAX_EXPANSIONS = 10000
+
+
+def assemble(text: str, machine: str) -> Object:
+    m = isa(machine)
+    obj = Object(machine=machine)
+    items: dict[str, list[Item]] = {s: [] for s in SECTIONS}
+    where: dict[str, str] = {}                              # label -> its section
+    sec = ".text"
+    numeric: dict[str, list[tuple[int, str]]] = {}          # "1" -> [(instruction index, unique name)]
+    counter = 0
+    lines: list[Line] = []
+    refs: list[tuple[int, int, str]] = []                   # (lines index, operand index, "1f")
+    macros: dict[str, Macro] = {}
+    recording: tuple[str, Macro] | None = None
+    work = [(no, raw) for no, raw in enumerate(text.splitlines(), 1)]
+    work.reverse()
+    expansions = 0
+
+    # ---- pass 1: labels, directives, macros; instructions parsed later, once 1f and 1b are known
+    while work:
+        no, raw = work.pop()
+        s = strip_comment(raw, m.comment).strip()
+        if m.line_comment and s.startswith(m.line_comment):
+            continue
+        if recording is not None:
+            if s.split(None, 1)[:1] == [".endm"]:
+                macros[recording[0]] = recording[1]
+                recording = None
+            else:
+                recording[1].body.append(s)
+            continue
+        while (lm := LABEL.match(s)) is not None:
+            name = lm.group(1)
+            if name.isdigit():
+                counter += 1
+                uniq = f".L{name}.{counter}"
+                numeric.setdefault(name, []).append((len(lines), uniq))
+                name = uniq
+            if name in where:
+                raise AsmError(no, f"label {name} defined twice")
+            where[name] = sec
+            items[sec].append(Label(name))
+            s = s[lm.end():].strip()
+        if not s:
+            continue
+        op, _, rest = s.partition(" ")
+        op = op.strip()
+        args = m.split(rest.strip()) if not op.startswith(".") else split_plain(rest.strip())
+        try:
+            if op in macros:
+                expansions += 1
+                if expansions > MAX_EXPANSIONS:
+                    raise ValueError("too many macro expansions")
+                mac = macros[op]
+                vals = dict(zip(mac.params, args))
+                if len(args) != len(mac.params):
+                    raise ValueError(f"macro {op} takes {len(mac.params)} arguments")
+                body = [re.sub(r"\\(\w+)", lambda g: vals.get(g.group(1), g.group(0)), b) for b in mac.body]
+                work.extend((no, b) for b in reversed(body))
+            elif op == ".macro":
+                name, *params = re.split(r"[\s,]+", rest.strip())
+                if not re.fullmatch(r"[A-Za-z_.][\w.]*", name):
+                    raise ValueError(f"bad macro name {name}")
+                recording = (name, Macro([p for p in params if p], []))
+            elif op in (".text", ".data", ".bss"):
+                sec = op
+            elif op == ".section":
+                name = args[0].split(",")[0].strip()
+                if name not in SECTIONS:
+                    raise AsmError(no, f"unknown section {name}")
+                sec = name
+            elif op in (".globl", ".global"):
+                obj.globals.update(args)
+            elif op in (".p2align", ".align", ".balign"):
+                a = number(args[0])
+                p2 = op == ".p2align" or op == ".align" and m.align_is_p2
+                if not (0 <= a <= MAX_P2ALIGN if p2 else a in ALIGNS):
+                    raise ValueError(f"bad alignment: {args[0]} (a power of two up to {1 << MAX_P2ALIGN})")
+                n = 1 << a if p2 else a
+                obj.align[sec] = max(obj.align[sec], n)
+                items[sec].append(Align(n))
+            elif op in (".zero", ".space"):
+                n = number(args[0])
+                if not 0 <= n <= (MAX_BSS if sec == ".bss" else MAX_ZERO):
+                    raise ValueError(f"bad size: {args[0]} (0 to {MAX_BSS} in .bss, to {MAX_ZERO} elsewhere)")
+                items[sec].append(Space(n))
+            elif op in m.widths:
+                if sec == ".bss":
+                    raise AsmError(no, "data in .bss")
+                width = m.widths[op]
+                d = Data(b"")
+                buf = bytearray()
+                for a in args:
+                    if NUM.match(a):
+                        buf += (number(a) & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
+                    elif width == 8:
+                        d.refs.append((len(buf), 8, a))
+                        buf += bytes(8)
+                    else:
+                        raise AsmError(no, f"a symbol needs 8 bytes: {a}")
+                d.data = bytes(buf)
+                items[sec].append(d)
+            elif op in (".ascii", ".asciz", ".string"):
+                if sec == ".bss":
+                    raise AsmError(no, "data in .bss")
+                for a in args:
+                    items[sec].append(Data(parse_string(a) + (b"\0" if op != ".ascii" else b"")))
+            elif op in m.ignored:
+                pass
+            elif op.startswith("."):
+                raise AsmError(no, f"unknown directive {op}")
+            else:
+                if sec != ".text":
+                    raise AsmError(no, "instruction outside .text")
+                for k, a in enumerate(args):
+                    if re.fullmatch(r"\d+[fb]", a):
+                        refs.append((len(lines), k, a))
+                ln = Line(no, op, args)
+                lines.append(ln)
+                items[sec].append(ln)
+        except (ValueError, IndexError) as e:
+            raise AsmError(no, str(e)) from None
+    if recording is not None:
+        raise AsmError(len(text.splitlines()), f".macro {recording[0]} without .endm")
+
+    # numeric labels: 1f is the next definition after the reference, 1b the last one before
+    for li, k, ref in refs:
+        name, d = ref[:-1], ref[-1]
+        defs = numeric.get(name, [])
+        cand = [u for at, u in defs if at > li] if d == "f" else [u for at, u in defs if at <= li]
+        if not cand:
+            raise AsmError(lines[li].no, f"no label {ref}")
+        lines[li].args[k] = cand[0] if d == "f" else cand[-1]
+    for ln in lines:
+        try:
+            ln.insn = m.parse(ln.op, ln.args)
+        except (ValueError, IndexError, KeyError) as e:
+            raise AsmError(ln.no, f"{ln.op} {', '.join(ln.args)}: {e}") from None
+
+    # ---- pass 2: lay out (relaxing jumps), then encode
+    for s in SECTIONS:
+        its = items[s]
+        long = relax(its, where, s, m.short)
+        pos, size, _ = layout(its, long)
+        out = bytearray()
+        for k, it in enumerate(its):
+            assert s == ".bss" or len(out) == pos[k]
+            match it:
+                case Label(name):
+                    obj.symbols[name] = Symbol(name, s, pos[k])
+                case Data(data, drefs):
+                    if s != ".bss":
+                        out += data
+                    for off, _, sym in drefs:
+                        obj.relocs.append(Reloc(s, pos[k] + off, "ABS64", sym))
+                case Space(n):
+                    if s != ".bss":
+                        out += bytes(n)
+                case Align(n):
+                    pad = -pos[k] % n
+                    if s != ".bss":
+                        out += m.fill(pad) if s == ".text" else bytes(pad)
+                case Line():
+                    assert it.insn is not None
+                    code = it.insn.encode(long[k])
+                    out += code.data
+                    for f in code.fixups:
+                        obj.relocs.append(Reloc(s, pos[k] + f.offset, f.kind, f.symbol, f.addend))
+        if s == ".bss":
+            obj.bss_size = size
+        else:
+            obj.sections[s] = out
+    return obj
+
+
+def layout(items: list[Item], long: list[bool]) -> tuple[list[int], int, dict[str, int]]:
+    """Every item's offset in its section, the section's size, and the labels' offsets."""
+    pos: list[int] = []
+    labels: dict[str, int] = {}
+    at = 0
+    for k, it in enumerate(items):
+        pos.append(at)
+        match it:
+            case Label(name):
+                labels[name] = at
+            case Data(data):
+                at += len(data)
+            case Space(n):
+                at += n
+            case Align(n):
+                at += -at % n
+            case Line():
+                assert it.insn is not None
+                at += it.insn.size(long[k])
+    return pos, at, labels
+
+
+def relax(items: list[Item], where: dict[str, str], sec: str, short: int) -> list[bool]:
+    """Which jumps are long: those to another section or another file from the start,
+    then those whose label is found out of reach, until none is."""
+    long = [True] * len(items)
+    near: list[tuple[int, str, int]] = []                   # (item, label, size of the short form)
+    for k, it in enumerate(items):
+        if isinstance(it, Line) and it.insn is not None and (t := it.insn.target) is not None \
+                and where.get(t) == sec:
+            long[k] = False
+            near.append((k, t, it.insn.size(False)))
+    while True:
+        pos, _, labels = layout(items, long)
+        grown = False
+        for k, t, size in near:
+            if not long[k] and not -(short + 1) <= labels[t] - (pos[k] + size) <= short:
+                long[k] = True
+                grown = True
+        if not grown:
+            return long

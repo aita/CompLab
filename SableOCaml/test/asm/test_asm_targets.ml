@@ -1,0 +1,263 @@
+(* The AArch64 and x86-64 assembler (Twopass, A64, X64) and the linker for
+   them, against GNU as and ld (skipped when those are not installed):
+
+   - the runtimes (runtime/<target>/crt0.s, rt.s) assemble to the same .text
+     as GNU as's, byte for byte but for the fields the linker fills in;
+   - random instructions of the forms the encoders have, with labels and
+     padding between them, assemble to the same .text as GNU's (GNU ld is
+     told to put .text where Sable's linker does, so adrp's pages agree);
+   - x86-64 jumps are short exactly when their label is in reach (-128..127);
+   - what the linker refuses: objects of two machines, dynamic linking of
+     AArch64 or x86-64 objects.
+
+   Byte identity with Python Sable is test/identity/compare.sh. *)
+
+open Sable_asm
+
+let count n = match Sys.getenv_opt "QCHECK_COUNT" with Some c -> int_of_string c | None -> n
+
+let prefix = function "aarch64" -> "aarch64-linux-gnu-" | _ -> ""
+
+let have_gnu t =
+  Sys.command (Printf.sprintf "command -v %sas >/dev/null 2>&1 && %sas --version 2>/dev/null | grep -q '%s'"
+                 (prefix t) (prefix t) (if t = "aarch64" then "aarch64" else "x86_64")) = 0
+
+let temp_dir () =
+  let f = Filename.temp_file "sable_asm" "" in
+  Sys.remove f; Sys.mkdir f 0o755; f
+
+let read_file f = In_channel.with_open_bin f In_channel.input_all
+let write_file f s = Out_channel.with_open_bin f (fun oc -> output_string oc s)
+
+let text_of_elf data =
+  let e = Elfread.parse data in
+  match Elfread.section e ".text" with Some sh -> (sh.sh_addr, Elfread.section_data e sh) | None -> (0, "")
+
+(* GNU's .text of one source, linked with .text at [addr] *)
+let gnu_text t src addr =
+  let d = temp_dir () in
+  let s = Filename.concat d "p.s" and o = Filename.concat d "p.o" and x = Filename.concat d "p" in
+  write_file s src;
+  let p = prefix t in
+  let ok = Sys.command (Printf.sprintf "%sas -o %s %s && %sld -Ttext=0x%x -o %s %s 2>/dev/null" p o s p addr x o) = 0 in
+  let r = if ok then snd (text_of_elf (read_file x)) else "<GNU failed>" in
+  ignore (Sys.command ("rm -rf " ^ Filename.quote d));
+  r
+
+let compare_text t src =
+  let addr, ours = text_of_elf (Dynamic.link [ Twopass.assemble src t ]) in
+  let gnu = gnu_text t src addr in
+  if ours = gnu then true
+  else begin
+    let n = min (String.length ours) (String.length gnu) in
+    let i = ref 0 in
+    while !i < n && ours.[!i] = gnu.[!i] do incr i done;
+    QCheck.Test.fail_reportf "differ at .text+0x%x (sizes %d, %d)" !i (String.length ours) (String.length gnu)
+  end
+
+(* ------------------------------------------------------------ runtimes *)
+
+(* GNU as's .text of [src] (an object: its references not filled in) *)
+let gnu_object_text t src =
+  let d = temp_dir () in
+  let s = Filename.concat d "p.s" and o = Filename.concat d "p.o" in
+  write_file s src;
+  let ok = Sys.command (Printf.sprintf "%sas -o %s %s" (prefix t) o s) = 0 in
+  let r = if ok then snd (text_of_elf (read_file o)) else "<GNU failed>" in
+  ignore (Sys.command ("rm -rf " ^ Filename.quote d));
+  r
+
+(* The runtime, as objects: the same .text as GNU as's but for the fields of
+   our relocations (GNU as fills in a branch within the file; Sable's
+   assembler leaves every reference to the linker). *)
+let runtime_same t =
+  let src = Toolchain.target_runtime t in
+  let o = Twopass.assemble src t in
+  let ours = Bytes.copy o.sections.(Assembler.text) and gnu = Bytes.of_string (gnu_object_text t src) in
+  if Bytes.length ours <> Bytes.length gnu then false
+  else begin
+    let mask at m =                       (* clear the bits of [m] in the word at [at], in both *)
+      List.iter (fun b -> Elfbuf.put_u32 b at (Elfbuf.get_u32 b at land lnot m)) [ ours; gnu ] in
+    Array.iter (fun (r : Assembler.reloc) ->
+        if r.rsec = Assembler.text then
+          match r.kind with
+          | Pc8 -> Bytes.set ours r.roff '\000'; Bytes.set gnu r.roff '\000'
+          | Pc32 -> Bytes.fill ours r.roff 4 '\000'; Bytes.fill gnu r.roff 4 '\000'
+          | Jump26 -> mask r.roff 0x03FFFFFF
+          | Condbr19 -> mask r.roff (0x7FFFF lsl 5)
+          | Adr_page -> mask r.roff ((3 lsl 29) lor (0x7FFFF lsl 5))
+          | Add_lo12 -> mask r.roff (0xFFF lsl 10)
+          | _ -> ())
+      o.relocs;
+    Bytes.equal ours gnu
+  end
+
+(* ------------------------------------------------------ random programs *)
+
+let labels = [ "L0"; "L1"; "L2"; "L3" ]
+
+let program t (lines : string list QCheck.Gen.t) pad : string QCheck.Gen.t =
+  let open QCheck.Gen in
+  lines >>= fun body ->
+  let n = List.length body in
+  list_repeat 4 (int_range 0 n) >>= fun at ->
+  list_repeat 2 (pair (int_range 0 n) pad) >|= fun zeros ->
+  let buf = Buffer.create 1024 in
+  if t = "x86_64" then Buffer.add_string buf "    .intel_syntax noprefix\n";
+  Buffer.add_string buf "    .text\n    .globl _start\n_start:\n";
+  let here i =
+    List.iteri (fun k a -> if a = i then Buffer.add_string buf (List.nth labels k ^ ":\n")) at;
+    List.iter (fun (a, z) -> if a = i then Printf.bprintf buf "    .zero %d\n" z) zeros in
+  List.iteri (fun i l -> here i; Buffer.add_string buf ("    " ^ l ^ "\n")) body;
+  here n;
+  Buffer.contents buf
+
+let x86_line : string QCheck.Gen.t =
+  let open QCheck.Gen in
+  let r64 = oneofa X64.reg64 and r32 = oneofa X64.reg32 and r8 = oneofa X64.reg8 in
+  let imm = oneof [ oneofl [ 0; 1; -1; 127; 128; -128; -129; 255; 256; 0x7fffffff; -0x80000000 ];
+                    int_range (-0x80000000) 0x7fffffff ] in
+  let disp = oneof [ oneofl [ 0; 1; -1; 127; 128; -128; -129; 4096 ]; int_range (-300) 300 ] in
+  let mem size =
+    r64 >>= fun base ->
+    opt (pair (oneofl (List.filter (( <> ) "rsp") (Array.to_list X64.reg64))) (oneofl [ 1; 2; 4; 8 ])) >>= fun idx ->
+    disp >>= fun d ->
+    int_range 0 5 >>= fun rip ->
+    oneofl labels >|= fun lab ->
+    let disp = if d > 0 then Printf.sprintf " + %d" d else if d < 0 then Printf.sprintf " - %d" (-d) else "" in
+    let inner =
+      if rip = 0 then "rip + " ^ lab ^ disp
+      else
+        base ^ (match idx with Some (i, 1) -> " + " ^ i | Some (i, s) -> Printf.sprintf " + %s*%d" i s | None -> "")
+        ^ disp in
+    if size = "" then "[" ^ inner ^ "]" else size ^ " ptr [" ^ inner ^ "]" in
+  let alu = oneofl [ "add"; "or"; "and"; "sub"; "xor"; "cmp" ] in
+  let cc = oneofl (List.map fst X64.cc) in
+  let sp = Printf.sprintf in
+  oneof [
+    map3 (fun o a b -> sp "%s %s, %s" o a b) alu r64 (oneof [ r64; mem "qword"; map string_of_int imm ]);
+    map3 (fun o m b -> sp "%s %s, %s" o m b) alu (mem "qword") (oneof [ r64; map string_of_int imm ]);
+    map3 (fun o a b -> sp "%s %s, %s" o a b) alu r32 (oneof [ r32; map string_of_int (int_range (-0x80000000) 0xffffffff) ]);
+    map2 (fun a b -> sp "mov %s, %s" a b) r64 (oneof [ r64; mem "qword"; map string_of_int imm ]);
+    map2 (fun m b -> sp "mov %s, %s" m b) (mem "qword") (oneof [ r64; map string_of_int imm ]);
+    map2 (fun m b -> sp "mov %s, %s" m b) (mem "byte") (oneof [ r8; map string_of_int (int_range (-128) 255) ]);
+    map2 (fun a b -> sp "movabs %s, %s" a b) r64 (map Int64.to_string ui64);
+    map2 (fun a b -> sp "movzx %s, %s" a b) r32 (oneof [ r8; mem "byte" ]);
+    map2 (fun a m -> sp "lea %s, %s" a m) r64 (mem "");
+    map2 (fun a b -> sp "test %s, %s" a b) r64 (oneof [ r64; map string_of_int imm ]);
+    map2 (fun o a -> sp "%s %s" o a) (oneofl [ "inc"; "dec"; "neg"; "not"; "idiv"; "div"; "imul" ]) (oneof [ r64; mem "qword" ]);
+    map3 (fun a b i -> sp "imul %s, %s%s" a b (match i with Some i -> sp ", %d" i | None -> "")) r64 (oneof [ r64; mem "qword" ]) (opt imm);
+    map3 (fun o a c -> sp "%s %s, %s" o a c) (oneofl [ "shl"; "shr"; "sar" ]) (oneof [ r64; r32 ])
+      (oneof [ return "cl"; return "1"; map string_of_int (int_range 0 31) ]);
+    map2 (fun o a -> sp "%s %s" o a) (oneofl [ "push"; "pop" ]) r64;
+    map2 (fun c a -> sp "set%s %s" c a) cc r8;
+    oneofl [ "cqo"; "ret"; "syscall"; "nop" ];
+    map2 (fun j l -> sp "%s %s" j l) (oneof [ return "jmp"; map (( ^ ) "j") cc ]) (oneofl labels);
+    map (fun l -> "call " ^ l) (oneofl labels);
+    map3 (fun o m r -> sp "%s %s, %s" o m r) alu (mem "byte") r8;
+  ]
+
+let a64_line : string QCheck.Gen.t =
+  let open QCheck.Gen in
+  let xr = map (Printf.sprintf "x%d") (int_range 0 30) in
+  let xz = oneof [ xr; return "xzr" ] in
+  let wr = oneof [ map (Printf.sprintf "w%d") (int_range 0 30); return "wzr" ] in
+  let cond = oneofl [ "eq"; "ne"; "hs"; "lo"; "mi"; "pl"; "vs"; "vc"; "hi"; "ls"; "ge"; "lt"; "gt"; "le" ] in
+  (* a bitmask immediate: a rotated run of ones in an element, repeated *)
+  let bitmask =
+    oneofl [ 2; 4; 8; 16; 32; 64 ] >>= fun size ->
+    int_range 1 (size - 1) >>= fun ones ->
+    int_range 0 (size - 1) >|= fun r ->
+    let mask = if size = 64 then -1L else Int64.pred (Int64.shift_left 1L size) in
+    let run = Int64.pred (Int64.shift_left 1L ones) in
+    let e = Int64.logand (Int64.logor (Int64.shift_right_logical run r) (Int64.shift_left run (size - r))) mask in
+    let v = ref 0L in
+    for k = 0 to (64 / size) - 1 do v := Int64.logor !v (Int64.shift_left e (k * size)) done;
+    Printf.sprintf "0x%Lx" !v in
+  let sp = Printf.sprintf in
+  oneof [
+    (oneofl [ "add"; "sub"; "adds"; "subs" ] >>= fun op ->
+     oneof [ int_range 0 4095; map (fun x -> x lsl 12) (int_range 1 4095); int_range (-4095) (-1) ] >>= fun v ->
+     bool >>= fun s -> bool >>= fun s2 -> xr >>= fun d -> xr >|= fun n ->
+     let s = s && (op = "add" || op = "sub") in
+     sp "%s %s, %s, #%d" op (if s && s2 then "sp" else d) (if s then "sp" else n) v);
+    map3 (fun (op, d) (n, m) sh -> sp "%s %s, %s, %s%s" op d n m (if sh > 0 then sp ", lsl #%d" sh else ""))
+      (pair (oneofl [ "add"; "sub"; "adds"; "subs" ]) xr) (pair xz xz) (int_range 0 63);
+    map3 (fun op d m -> sp "%s %s, sp, %s" op d m) (oneofl [ "add"; "sub" ]) (oneof [ xr; return "sp" ]) xr;
+    map3 (fun (op, d) n b -> sp "%s %s, %s, #%s" op d n b) (pair (oneofl [ "and"; "orr"; "eor"; "ands" ]) xr) xz bitmask;
+    map3 (fun op d (n, m) -> sp "%s %s, %s, %s" op d n m)
+      (oneofl [ "and"; "orr"; "eor"; "ands"; "bic"; "orn"; "eon"; "bics" ]) xr (pair xz xz);
+    map2 (fun d v -> sp "mov %s, #%s" d v) xr
+      (oneof [ map2 (fun x s -> Int64.to_string (Int64.shift_left (Int64.of_int x) s)) (int_range 0 0xFFFF) (oneofl [ 0; 16; 32; 48 ]);
+               map (fun x -> string_of_int (lnot (x lsl 16))) (int_range 0 0xFFFF);
+               map string_of_int (int_range (-65536) 65535) ]);
+    map3 (fun (op, d) v s -> sp "%s %s, #%d, lsl #%d" op d v s) (pair (oneofl [ "movz"; "movn"; "movk" ]) xr)
+      (int_range 0 0xFFFF) (oneofl [ 0; 16; 32; 48 ]);
+    map3 (fun (op, d) n m -> sp "%s %s, %s, %s" op d n m) (pair (oneofl [ "lsl"; "lsr"; "asr" ]) xr) xr
+      (oneof [ xz; map (sp "#%d") (int_range 0 63) ]);
+    map3 (fun (op, d) n m -> sp "%s %s, %s, %s" op d n m) (pair (oneofl [ "mul"; "sdiv"; "udiv" ]) xr) xz xz;
+    map3 (fun (op, d) (n, m) a -> sp "%s %s, %s, %s, %s" op d n m a) (pair (oneofl [ "madd"; "msub" ]) xr) (pair xr xz) xz;
+    map3 (fun (op, d) (n, m) c -> sp "%s %s, %s, %s, %s" op d n m c)
+      (pair (oneofl [ "csel"; "csinc"; "csinv"; "csneg" ]) xr) (pair xz xz) cond;
+    map2 (fun d c -> sp "cset %s, %s" d c) xr cond;
+    map3 (fun op n m -> sp "%s %s, %s" op n m) (oneofl [ "cmp"; "cmn" ]) (oneof [ xr; return "sp" ])
+      (oneof [ map (sp "#%d") (int_range 0 4095); map (sp "#-%d") (int_range 0 4095); xz ]);
+    (oneofl [ "ldr"; "str"; "ldrb"; "strb" ] >>= fun op ->
+     (if op = "ldr" || op = "str" then xz else wr) >>= fun t ->
+     oneof [ xr; return "sp" ] >>= fun base ->
+     int_range 0 4 >>= fun mode ->
+     int_range 0 4095 >>= fun u -> int_range (-256) 255 >>= fun i -> xz >|= fun m ->
+     match mode with
+     | 0 -> sp "%s %s, [%s, #%d]" op t base (u * if op = "ldr" || op = "str" then 8 else 1)
+     | 1 -> sp "%s %s, [%s, #%d]" op t base i
+     | 2 -> sp "%s %s, [%s, #%d]!" op t base i
+     | 3 -> sp "%s %s, [%s], #%d" op t base i
+     | _ -> sp "%s %s, [%s, %s]" op t base m);
+    map3 (fun op t (n, i) -> sp "%s %s, [%s, #%d]" op t n i) (oneofl [ "ldur"; "stur" ]) xz (pair xr (int_range (-256) 255));
+    (oneofl [ "ldp"; "stp" ] >>= fun op -> pair xz xz >>= fun (a, b) -> int_range (-64) 63 >>= fun o -> xr >>= fun n ->
+     let o = o * 8 in
+     oneofl [ sp "[sp, #%d]" o; sp "[sp, #%d]!" o; sp "[sp], #%d" o; sp "[%s, #%d]" n o ] >|= fun f ->
+     sp "%s %s, %s, %s" op a b f);
+    map2 (fun b l -> sp "%s %s" b l) (oneofl [ "b"; "bl"; "b.eq"; "b.ne"; "b.lt"; "b.ge"; "b.hi"; "b.ls" ]) (oneofl labels);
+    map3 (fun op d l -> sp "%s %s, %s" op d l) (oneofl [ "cbz"; "cbnz" ]) xr (oneofl labels);
+    map2 (fun d l -> sp "adrp %s, %s\n    add %s, %s, :lo12:%s" d l d d l) xr (oneofl labels);
+    (xr >>= fun d -> xz >>= fun m -> oneofl [ "ret"; "nop"; "svc #0"; sp "neg %s, %s" d m; sp "mov %s, %s" d m; "ret x3" ]);
+  ]
+
+let random_same t lines pad =
+  QCheck.Test.make ~name:(t ^ ": random instructions: .text identical to GNU as/ld") ~count:(count 100)
+    (QCheck.make ~print:Fun.id (program t QCheck.Gen.(list_size (int_range 1 40) lines) pad))
+    (compare_text t)
+
+(* --------------------------------------------------------- unit checks *)
+
+let size_of t src = String.length (snd (text_of_elf (Dynamic.link [ Twopass.assemble src t ])))
+
+let relaxation () =
+  let jmp z = Printf.sprintf "    .intel_syntax noprefix\n    .globl _start\n_start:\n    jmp 1f\n    .zero %d\n1:  ret\n" z in
+  let back z = Printf.sprintf "    .intel_syntax noprefix\n    .globl _start\n_start:\n1:  .zero %d\n    jmp 1b\n" z in
+  size_of "x86_64" (jmp 127) = 2 + 127 + 1 && size_of "x86_64" (jmp 128) = 5 + 128 + 1
+  && size_of "x86_64" (back 126) = 126 + 2 && size_of "x86_64" (back 127) = 127 + 5
+
+let refusals () =
+  let x = Twopass.assemble "    .intel_syntax noprefix\n    .globl _start\n_start:\n    ret\n" "x86_64" in
+  let a = Twopass.assemble "    .globl _start\n_start:\n    ret\n" "aarch64" in
+  let fails f = match f () with _ -> false | exception Linker.Link_error _ -> true in
+  fails (fun () -> Dynamic.link [ x; a ])
+  && fails (fun () -> Dynamic.link ~dyn:(Dynamic.executable []) [ x ])
+
+let () =
+  let ok = ref true in
+  let check name b = if not b then (Printf.printf "FAIL: %s\n" name; ok := false) in
+  check "x86-64 jumps relax at -128..127" (relaxation ());
+  check "the linker refuses mixed machines and non-RISC-V dynamic linking" (refusals ());
+  let tests =
+    List.concat_map (fun (t, line, pad) ->
+        if have_gnu t then begin
+          check (t ^ " runtime") (runtime_same t);
+          [ random_same t line pad ]
+        end else (Printf.printf "GNU binutils for %s not found: skipped\n" t; []))
+      [ "x86_64", x86_line, QCheck.Gen.int_range 1 200;
+        "aarch64", a64_line, QCheck.Gen.map (fun v -> 4 * v) (QCheck.Gen.int_range 1 50) ] in
+  let r = QCheck_base_runner.run_tests ~verbose:true tests in
+  exit (if !ok then r else 1)
