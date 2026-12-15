@@ -42,6 +42,20 @@ def predsOf (d : DomInfo) (b : BlockId) : Array BlockId := d.preds.getD b #[]
 /-- 到達できるか。 -/
 def reached (d : DomInfo) (b : BlockId) : Bool := d.pre.contains b
 
+/-- 支配木の前順（子は順に。Python の `DomInfo.preorder`）。 -/
+def preorder (d : DomInfo) : Array BlockId := Id.run do
+  let mut out := #[]
+  let mut stack := #[d.entry]
+  -- 各ブロックは一度だけ積まれる（木）：到達できるブロックの数で足りる
+  for _ in [0:d.rpo.size + 1] do
+    match stack.back? with
+    | none => break
+    | some b =>
+      stack := stack.pop
+      out := out.push b
+      stack := stack ++ (d.kids b).reverse
+  return out
+
 end DomInfo
 
 /-- 支配木（Python の `dominators`）。 -/
