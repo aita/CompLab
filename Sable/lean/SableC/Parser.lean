@@ -214,13 +214,12 @@ partial def factor : ParseM Expr := do
     skip
     let items ← sepBy1 (withH expr)
     let _ ← sym .rparen
+    -- 式が一つなら括弧の中の式の高さのまま（状態の高さはもうそれ）
     let [(e, _)] := items.toList
       | do
         let h := items.foldl (fun m x => max m x.2) 0
         setH (← grow (h + 1) p)
         return .initList (← fresh) p (items.toList.map (·.1))
-    -- 括弧の中の式の高さのまま
-    setH items[0]!.2
     return e
   | .kw .not =>
     skip

@@ -24,7 +24,7 @@ inductive Operand where
 inductive Op where
   | add | sub | mul | div | rem | and | or | xor | shl | shr | sar
   | eq | ne | lt | le | gt | ge | ltu | leu | gtu | geu
-  deriving Repr, BEq, Inhabited, DecidableEq
+  deriving Repr, Inhabited, DecidableEq
 
 namespace Op
 /-- JSON と表示での綴り（`quad.py` の `Op` の値と同じ）。 -/
@@ -37,6 +37,9 @@ def spelling : Op → String
 /-- 全ての演算。 -/
 def all : List Op :=
   [add, sub, mul, div, rem, and, or, xor, shl, shr, sar, eq, ne, lt, le, gt, ge, ltu, leu, gtu, geu]
+
+/-- `all` に全ての演算がある。 -/
+theorem mem_all (o : Op) : o ∈ all := by cases o <;> decide
 
 /-- 綴りから演算へ。 -/
 def ofSpelling? (s : String) : Option Op := all.find? (·.spelling == s)

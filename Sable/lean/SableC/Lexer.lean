@@ -13,7 +13,7 @@ inductive Kw where
   | function | if_ | implementation | in_ | interface | mod | nil | not | of | or | packed | procedure
   | program | record | repeat_ | set | shl | shr | string | then_ | to | type_ | unit | until | uses
   | var | while_ | with_ | xor
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 namespace Kw
 
@@ -36,6 +36,9 @@ def all : List Kw :=
    .procedure, .program, .record, .repeat_, .set, .shl, .shr, .string, .then_, .to, .type_, .unit,
    .until, .uses, .var, .while_, .with_, .xor]
 
+/-- `all` に全ての予約語がある（構成子を足して `all` を忘れると、ここで止まる）。 -/
+theorem mem_all (k : Kw) : k ∈ all := by cases k <;> decide
+
 /-- 小文字の綴りから予約語へ。 -/
 def ofString? (s : String) : Option Kw := all.find? (·.spelling == s)
 
@@ -45,7 +48,7 @@ end Kw
 inductive Punct where
   | assign | le | ge | ne | dotdot | plus | minus | star | slash | eq | lt | gt
   | lparen | rparen | lbrack | rbrack | comma | semi | colon | dot | caret | at
-  deriving Repr, BEq, DecidableEq, Inhabited
+  deriving Repr, DecidableEq, Inhabited
 
 namespace Punct
 
@@ -60,6 +63,9 @@ def spelling : Punct → String
 def all : List Punct :=
   [.assign, .le, .ge, .ne, .dotdot, .plus, .minus, .star, .slash, .eq, .lt, .gt,
    .lparen, .rparen, .lbrack, .rbrack, .comma, .semi, .colon, .dot, .caret, .at]
+
+/-- `all` に全ての記号がある。 -/
+theorem mem_all (p : Punct) : p ∈ all := by cases p <;> decide
 
 end Punct
 
@@ -86,17 +92,15 @@ def hexDigits (width n : Nat) : String :=
   let ds := (Nat.toDigits 16 n).asString
   "".pushn '0' (width - ds.length) ++ ds
 
-/-- Python の `str.isprintable`（メッセージに出る文字の範囲で十分なだけ）。 -/
+/-- Python の `str.isprintable`、U+00FF までの文字で（呼ばれるのはそこまで：`pyRepr` を見よ）。 -/
 def printable (c : Nat) : Bool :=
   if c < 0x20 || c == 0x7f then false
-  else if c < 0x7f then true
-  else if c ≤ 0xA0 || c == 0xAD then false
-  else if c == 0x1680 || (0x2000 ≤ c && c ≤ 0x200F) || (0x2028 ≤ c && c ≤ 0x202F)
-          || (0x205F ≤ c && c ≤ 0x206F) || c == 0x3000 || c == 0xFEFF
-          || (0xD800 ≤ c && c ≤ 0xDFFF) || (0xFFF9 ≤ c && c ≤ 0xFFFB) then false
-  else true
+  else c < 0x7f || (0xA0 < c && c != 0xAD)
 
-/-- Python の `repr(str)`（メッセージ用）：引用符の選び方、\\ と \t \n \r、印字できない文字の \xNN。 -/
+/-- Python の `repr(str)`（メッセージ用）：引用符の選び方、\\ と \t \n \r、印字できない文字の \xNN。
+    `s` の文字は U+00FF まで：呼ぶのは `showChar`（U+00FF まで）と `Token.describe` だけで、
+    describe される字句の綴りは ASCII（識別子、数、記号）か U+00FF までの文字列（それより上は字句解析が
+    断る）。指令の字句は構文解析が読み飛ばすので describe されない。 -/
 def pyRepr (s : String) : String :=
   let q := if s.contains '\'' && !s.contains '"' then '"' else '\''
   let body := s.foldl (fun acc c =>
@@ -106,9 +110,7 @@ def pyRepr (s : String) : String :=
     else if c == '\n' then acc ++ "\\n"
     else if c == '\r' then acc ++ "\\r"
     else if printable n then acc.push c
-    else if n < 0x100 then acc ++ "\\x" ++ hexDigits 2 n
-    else if n < 0x10000 then acc ++ "\\u" ++ hexDigits 4 n
-    else acc ++ "\\U" ++ hexDigits 8 n) ""
+    else acc ++ "\\x" ++ hexDigits 2 n) ""
   (String.singleton q ++ body).push q
 
 /-- メッセージでの一文字：U+00FF までは Python の repr、その上は U+XXXX。 -/

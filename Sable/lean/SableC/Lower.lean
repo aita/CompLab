@@ -31,12 +31,14 @@ inductive Loc where
 /-- 比較演算子の Quad の比較。 -/
 def A.BinOp.toRel? : A.BinOp → Option Op
   | .eq => some .eq | .ne => some .ne | .lt => some .lt | .le => some .le
-  | .gt => some .gt | .ge => some .ge | _ => none
+  | .gt => some .gt | .ge => some .ge
+  | .in_ | .add | .sub | .or | .xor | .mul | .div | .mod | .and | .shl | .shr => none
 
-/-- 算術・ビット演算子の Quad の演算（div と mod は 0 除算の検査と共に別に扱う）。 -/
-def A.BinOp.toArith : A.BinOp → Op
-  | .add => .add | .sub => .sub | .mul => .mul | .and => .and | .or => .or
-  | .xor => .xor | .shl => .shl | _ => .shr
+/-- 算術・ビット演算子の Quad の演算（div と mod の 0 除算の検査は呼ぶ側）。比較と in は none。 -/
+def A.BinOp.toArith? : A.BinOp → Option Op
+  | .add => some .add | .sub => some .sub | .mul => some .mul | .div => some .div | .mod => some .rem
+  | .and => some .and | .or => some .or | .xor => some .xor | .shl => some .shl | .shr => some .shr
+  | .eq | .ne | .lt | .le | .gt | .ge | .in_ => none
 
 /-- 静的データのラベル。型つき定数は手続きのもの（二つの手続きがそれぞれ `k` を持てる）。 -/
 def globalLabel (I : Info) (v : VarSym) : String :=
@@ -497,7 +499,7 @@ private partial def in_ (l r0 : A.Expr) (t f : BlockId) : LowerM Unit := do
 -- ------------------------------------------------------------------ 式
 
 /-- スカラーの値か、集成体のアドレス。 -/
-private partial def value (e : A.Expr) (wantResult : Bool := true) : LowerM Operand := do
+private partial def value (e : A.Expr) : LowerM Operand := do
   let I ← info
   let ts := I.tys
   if let (some v, some t) := (I.consts[e.nid]?, I.types[e.nid]?) then
@@ -510,14 +512,14 @@ private partial def value (e : A.Expr) (wantResult : Bool := true) : LowerM Oper
     return imm v.ord
   match e with
   | .name .. =>
-    if I.calls.contains e.nid then return ← callExpr e [] wantResult
+    if I.calls.contains e.nid then return ← callExpr e []
     match I.refs[e.nid]? with
     | some (.var v) => readVar v
     | some (.withField ..) => loadPlace e
     | some (.const _ _ (.set c)) => setCons c
     | _ => bug "unexpected name"
   | .field .. | .index .. | .deref .. => loadPlace e
-  | .call _ _ _ args => callExpr e args wantResult
+  | .call _ _ _ args => callExpr e args
   | .nilLit .. => return imm 0
   | .unary _ _ op x =>
     let xv ← value x
@@ -587,12 +589,12 @@ private partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LowerM O
     rtProc (if op == .add then "set_union" else if op == .mul then "set_inter" else "set_diff")
       [.temp dst, a, b]
     return .temp dst
+  let some o := op.toArith? | bug s!"operator '{op.spelling}'"
   let a ← value l
   let b ← value r
   if op == .div || op == .mod then
     emit (.check 200 .ne b (imm 0))
-    return .temp (← bin (if op == .div then .div else .rem) a b)
-  return .temp (← bin op.toArith a b)
+  return .temp (← bin o a b)
 
 private partial def setCons (e : A.Expr) : LowerM Operand := do
   let .setCons _ _ elems := e | bug "set constructor"
@@ -641,7 +643,7 @@ private partial def stringAddr (e : A.Expr) : LowerM Temp := do
 
 -- ------------------------------------------------------------------ 呼び出し
 
-private partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LowerM Operand := do
+private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand := do
   let I ← info
   match I.calls[e.nid]? with
   | some (.builtin b) => builtin e b args
@@ -803,7 +805,7 @@ mutual
 private partial def stmt (s : A.Stmt) : LowerM Unit := do
   match s with
   | .assign _ tgt val rc => assign tgt val rc
-  | .callStmt _ c => discard <| value c (wantResult := false)
+  | .callStmt _ c => discard <| value c
   | .compound _ ss => for x in ss do stmt x
   | .if_ _ c th el =>
     let bt ← newBlock
