@@ -122,6 +122,16 @@ check_error crlines $'program p;\rvar x: Integer;\r\nbegin\r  x := \'a\'\rend.'
 check_error crstring $'program p; begin WriteLn(\'a\rb\') end.'
 check_error reprbackslash "program p; begin WriteLn(1) 'a\\b' end."
 check_error reprctl $'program p; begin WriteLn(1) \'a\tb\xc2\xa0c\xc3\xa9\' end.'
+# ユニット（sablec にはない）：予約語の unit・interface・implementation、見つからない uses、修飾名 U.T
+check_error kwunit "program p; var unit: Integer; begin unit := 1; WriteLn(unit) end."
+check_error kwiface "program p; var interface: Integer; begin end."
+check_error kwimpl "program p; procedure implementation; begin end; begin end."
+check_error usesmissing "program p; uses a, b; var x: Integer; begin x := 1 end."
+check_error usesdup "program p; uses Nowhere, nowhere; begin end."
+check_error qualparam "program p; procedure q(a: Integer.Foo); begin end; begin end."
+check_error qualvar "program p; var x: Integer.Foo; begin end."
+check_error qualptr "program p; type P = ^Integer.Foo; begin end."
+check_error qualmore $'program p; type R = record a: x.y; b: array[1..2] of q.r end; var s: set of z.w;\nfunction f(a: x.t): y.u; forward; function f(a: x.t): y.u; begin end; begin end.'
 
 echo "front: $pass passed, $fail failed"
 [ "$fail" == 0 ]

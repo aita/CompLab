@@ -5,7 +5,7 @@
   Python 版の `-O0 --regalloc irc` と同じ段を持つ（SSA と最適化はない）。
 
   使い方: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]
-  -o を省くと prog.s（拡張子を .s に替えた名前）に書く。誤りは 行:桁: メッセージ で標準エラーへ、終了コード 1。
+  -o を省くと prog.s（Python と同じく最後の拡張子を .s に替えた名前、`defaultOut`）に書く。誤りは 行:桁: メッセージ で標準エラーへ、終了コード 1。
 -/
 import SableC.Front
 import SableC.Back
@@ -21,25 +21,47 @@ structure Args where
 /-- 使い方の 1 行。 -/
 def usage : String := "usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]"
 
-/-- コマンド行の引数を読む。 -/
+/-- argparse が値と見ずにオプションと見る引数か：`-` で始まり、`-` だけでも負の数でもない。 -/
+def optionLike (s : String) : Bool :=
+  let isNum (t : String) := !t.isEmpty && t.all Char.isDigit
+  s.startsWith "-" && s != "-" && !(isNum (s.drop 1)) &&
+    !(match (s.drop 1).splitOn "." with
+      | [i, f] => (i.isEmpty || isNum i) && isNum f
+      | _ => false)
+
+/-- コマンド行の引数を読む。値を取るオプションの値がなければ Python（argparse）と同じ文。 -/
 def parseArgs : List String → Args → Except String Args
   | [], a => .ok a
-  | "-o" :: f :: rest, a => parseArgs rest { a with out := some f }
-  | "--k" :: n :: rest, a => match n.toNat? with
-    | some k =>
-      if 9 ≤ k ∧ k ≤ 25 then parseArgs rest { a with k := k }
-      else .error "--k must be between 9 and 25: a0..a7 are needed for every call"
-    | none => .error s!"--k expects a number, got '{n}'"
-  | "--emit-quad" :: f :: rest, a => parseArgs rest { a with quad := some f }
-  | f :: rest, a =>
-    if f.startsWith "-" then .error s!"unknown option '{f}'"
+  | o :: rest, a =>
+    if o == "-o" || o == "--k" || o == "--emit-quad" then
+      match rest with
+      | v :: rest =>
+        if optionLike v then .error s!"argument {o}: expected one argument"
+        else match o with
+          | "-o" => parseArgs rest { a with out := some v }
+          | "--k" => match v.toNat? with
+            | some k =>
+              if 9 ≤ k ∧ k ≤ 25 then parseArgs rest { a with k := k }
+              else .error "--k must be between 9 and 25: a0..a7 are needed for every call"
+            | none => .error s!"argument --k: invalid int value: '{v}'"
+          | _ => parseArgs rest { a with quad := some v }
+      | [] => .error s!"argument {o}: expected one argument"
+    else if optionLike o then .error s!"unknown option '{o}'"
     else match a.src with
-      | none => parseArgs rest { a with src := some f }
+      | none => parseArgs rest { a with src := some o }
       | some _ => .error "only one source file"
 
-/-- `prog.pas` → `prog.s` -/
+/-- 既定の出力の名前：Python の `Path(src).with_suffix(".s")` と同じく、ファイル名の最後の拡張子
+    （先頭でも末尾でもない最後の `.` から）を `.s` に替える。拡張子がなければ足す。
+    `a.pas` → `a.s`、`E.PAS` → `E.s`、`a.txt` → `a.s`、`a.b.c` → `a.b.s`、`.pas` → `.pas.s`、`a.` → `a..s`。 -/
 def defaultOut (src : String) : String :=
-  if src.endsWith ".pas" then (src.dropRight 4) ++ ".s" else src ++ ".s"
+  let parts := src.splitOn "/"
+  let name := parts.getLast!
+  let dir := String.intercalate "/" parts.dropLast
+  let stem := match name.revPosOf '.' with
+    | some i => if 0 < i.byteIdx && i.byteIdx + 1 < name.utf8ByteSize then name.extract 0 i else name
+    | none => name
+  (if parts.length > 1 then dir ++ "/" else "") ++ stem ++ ".s"
 
 /-- `sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]` -/
 def main (argv : List String) : IO UInt32 := do
@@ -50,7 +72,7 @@ def main (argv : List String) : IO UInt32 := do
   let text ← match ← SableC.Front.readSource src with
     | .ok t => pure t
     | .error e => IO.eprintln s!"sablec: cannot read {src}: {e}"; return 1
-  match SableC.Front.compile text with
+  match ← SableC.Front.compileFile src text with
   | .error ds =>
     -- 前半の誤りは Python 版と同じ形：ファイル名:行:桁: メッセージ
     for d in ds do IO.eprintln s!"{src}:{d}"

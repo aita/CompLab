@@ -319,6 +319,7 @@ private def simpleType : ParseM TypeExpr := do
     return .tsubrange p lo (← simpleExpr)
   match lo with
   | .name _ _ nm => return .tname p nm.id
+  | .field _ _ (.name _ _ u) f => return .tname p f (some u.id)     -- U.T
   | _ => fail "type expected" (some p)
 
 mutual
@@ -363,7 +364,11 @@ partial def typeInner : ParseM TypeExpr := do
     return .tset p (← simpleType)
   | .sym .caret =>
     skip
-    return .tpointer p (← ident).id
+    let n ← ident
+    if ← atSym .dot then                     -- ^U.T
+      skip
+      return .tpointer p (← ident).id (some n.id)
+    return .tpointer p n.id
   | _ => simpleType
 
 /-- `array [d1, d2, ...] of T`：多次元は入れ子の配列。 -/
@@ -384,7 +389,11 @@ private def typeRef : ParseM TypeExpr := do
   if ← atKw [.string] then
     skip
     return .tstring p none
-  return .tname p (← ident).id
+  let n ← ident
+  if ← atSym .dot then                       -- U.T
+    skip
+    return .tname p (← ident).id (some n.id)
+  return .tname p n.id
 
 -- ------------------------------------------------------------------ 文
 
@@ -574,6 +583,9 @@ partial def routine : ParseM Decl := do
 end
 
 private def program : ParseM Program := do
+  -- ユニットは Python 版だけ（doc/17 §8）。黙って別物として読まず、はっきり断る
+  if ← atKw [.unit] then
+    fail "units are not supported by sablec: compile units with python3 -m sable"
   let p := (← kw .program).pos
   let name ← ident
   if ← atSym .lparen then
@@ -581,16 +593,17 @@ private def program : ParseM Program := do
     let _ ← identList
     let _ ← sym .rparen
   let _ ← sym .semi
+  let mut uses := []
   if ← atKw [.uses] then
     skip
-    let _ ← identList
+    uses ← identList
     let _ ← sym .semi
   let b ← block
   let _ ← sym .dot
   -- '.' の後には何も書けない
   let t ← tok
   if t.kind != .eof then fail s!"end of file expected but {t.describe} found"
-  return ⟨p, name.text, b⟩
+  return ⟨p, name.text, b, uses⟩
 
 end Parser
 

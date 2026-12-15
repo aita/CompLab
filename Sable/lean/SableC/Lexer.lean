@@ -10,9 +10,9 @@ namespace SableC
 /-- 予約語。Lean の予約語と重なるものは `_` を付ける。綴りは `Kw.spelling`。 -/
 inductive Kw where
   | and | array | begin | case | const | div | do_ | downto | else_ | end_ | for_ | forward
-  | function | if_ | in_ | mod | nil | not | of | or | packed | procedure | program | record
-  | repeat_ | set | shl | shr | string | then_ | to | type_ | until | uses | var | while_ | with_
-  | xor
+  | function | if_ | implementation | in_ | interface | mod | nil | not | of | or | packed | procedure
+  | program | record | repeat_ | set | shl | shr | string | then_ | to | type_ | unit | until | uses
+  | var | while_ | with_ | xor
   deriving Repr, BEq, DecidableEq, Inhabited
 
 namespace Kw
@@ -21,19 +21,20 @@ namespace Kw
 def spelling : Kw → String
   | .and => "and" | .array => "array" | .begin => "begin" | .case => "case" | .const => "const"
   | .div => "div" | .do_ => "do" | .downto => "downto" | .else_ => "else" | .end_ => "end"
-  | .for_ => "for" | .forward => "forward" | .function => "function" | .if_ => "if" | .in_ => "in"
+  | .for_ => "for" | .forward => "forward" | .function => "function" | .if_ => "if"
+  | .implementation => "implementation" | .in_ => "in" | .interface => "interface"
   | .mod => "mod" | .nil => "nil" | .not => "not" | .of => "of" | .or => "or" | .packed => "packed"
   | .procedure => "procedure" | .program => "program" | .record => "record" | .repeat_ => "repeat"
   | .set => "set" | .shl => "shl" | .shr => "shr" | .string => "string" | .then_ => "then"
-  | .to => "to" | .type_ => "type" | .until => "until" | .uses => "uses" | .var => "var"
+  | .to => "to" | .type_ => "type" | .unit => "unit" | .until => "until" | .uses => "uses" | .var => "var"
   | .while_ => "while" | .with_ => "with" | .xor => "xor"
 
 /-- 全ての予約語。 -/
 def all : List Kw :=
   [.and, .array, .begin, .case, .const, .div, .do_, .downto, .else_, .end_, .for_, .forward,
-   .function, .if_, .in_, .mod, .nil, .not, .of, .or, .packed, .procedure, .program, .record,
-   .repeat_, .set, .shl, .shr, .string, .then_, .to, .type_, .until, .uses, .var, .while_, .with_,
-   .xor]
+   .function, .if_, .implementation, .in_, .interface, .mod, .nil, .not, .of, .or, .packed,
+   .procedure, .program, .record, .repeat_, .set, .shl, .shr, .string, .then_, .to, .type_, .unit,
+   .until, .uses, .var, .while_, .with_, .xor]
 
 /-- 小文字の綴りから予約語へ。 -/
 def ofString? (s : String) : Option Kw := all.find? (·.spelling == s)
