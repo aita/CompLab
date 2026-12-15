@@ -8,7 +8,7 @@ Python を使わずに `.pas` から RISC-V のアセンブリまでを作りま
 cd lean
 lake build sablec
 .lake/build/bin/sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json]
-                         [-O | -O0] [--dump quad,ssa,opt,dessa,asm,alloc] [--skip PASS,...]
+                         [-O | -O0] [--dump quad,ssa,opt,dessa,asm,alloc,peep,sched] [--skip PASS,...]
                          [--stats] [--cert cert.json] [--verify] [--viz page.html]
 ```
 
@@ -693,6 +693,7 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 | `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
 | `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
 | `Opt/Backend.lean` | ラッチの写しの融合、peel_entry と shrink_wrap、定数の前出し、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
+| `Opt/Post.lean` | 割り付けの後の覗き穴の最適化と命令のスケジューリング（21 章 §17、§18。RISC-V の規則だけ） | `peephole.py` `sched.py` |
 | `Opt/Pipeline.lean` | 道筋、`--dump`・`--skip`、検査器の関門、選び直し | `compiler.py` `pipeline.py` |
 
 後半の -O の分は、既存のファイルに引数を足しました。`Select.select` は `Tuning`（ブロックの順、
@@ -766,7 +767,7 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
 
 | 試験 | 何を比べるか |
 |---|---|
-| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc` の出力と `.s` が `python3 -m sable -O` と同じ。あわせて `bench/big.py` の `gen(140)` を K = 9 で（割り付けた後で分岐が届かず、長い分岐で選び直す道） |
+| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc,peep,sched` の出力と `.s` が `python3 -m sable -O` と同じ。あわせて `bench/big.py` の `gen(140)` を K = 9 で（割り付けた後で分岐が届かず、長い分岐で選び直す道） |
 | `pytest tests/test_sablec.py -k opt` | 同じものを pytest から（全例題 × K = 25, 9 と `gen(140)`） |
 
 試験の外でも、次の全てで 6 段のダンプと `.s` が一致しました：全例題（当時 52 本）を K = 25 と 9、

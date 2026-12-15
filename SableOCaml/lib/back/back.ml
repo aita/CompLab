@@ -4,7 +4,7 @@
 
 open Sable_ir
 
-let stages = [ "quad"; "ssa"; "opt"; "dessa"; "asm"; "alloc" ]
+let stages = [ "quad"; "ssa"; "opt"; "dessa"; "asm"; "alloc"; "peep"; "sched" ]
 
 type stat = Int of int | Pair of int * int
 
@@ -166,10 +166,26 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
           | None -> []
         in
         dump "asm" (String.concat "\n" (List.map (fun i -> Target.format_instr target i) instrs));
+        dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
+        (* -O: the peephole optimiser, then scheduling, over the allocated code
+           (doc/21-backopt.md §17, §18) *)
+        let final, post_stats =
+          if optimize && regalloc = Irc then begin
+            let show code = String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) code) in
+            let spills =
+              List.filter_map (fun (s, _) -> if List.mem_assoc s saved then None else Some s) (Ordered_table.bindings f.slots)
+            in
+            let code, peeps = Peephole.peephole final colour target spills in
+            dump "peep" (show code);
+            let code, moved = Sched.schedule code target colour in
+            dump "sched" (show code);
+            (code, [ ("peephole", Int peeps); ("scheduled", Int moved) ])
+          end
+          else (final, [])
+        in
         Hashtbl.replace code f.name final;
         Hashtbl.replace colours f.name colour;
-        dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
-        (f.name, st @ alloc_stats))
+        (f.name, st @ alloc_stats @ post_stats))
       m.functions
   in
   let program = Emit.emit_module ~light:optimize ~target m code colours in

@@ -3,9 +3,9 @@
 
     in-place ─ tidy ─ 末尾再帰と展開 ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー
       ─（検査器：支配木・厳格 SSA）─ SSA から出る（検査器：並列コピー）─ tidy ─ ラッチの写しの融合
-      ─ shrink-wrapping ─ 命令選択 ─ IRC（検査器）─ emit
+      ─ shrink-wrapping ─ 命令選択 ─ IRC ─ 覗き穴の最適化 ─ 命令のスケジューリング（検査器）─ emit
 
-  段ごとのダンプ（`--dump quad,ssa,opt,dessa,asm,alloc`）は Python と同じ文字列になる。
+  段ごとのダンプ（`--dump quad,ssa,opt,dessa,asm,alloc,peep,sched`）は Python と同じ文字列になる。
   `skip` に挙げたパスは飛ばす（Python 側は `lean/tests/pyopt.py --skip` が同じものを飛ばす）。
 -/
 import SableC.Back
@@ -18,6 +18,7 @@ import SableC.Opt.Loads
 import SableC.Opt.Arith
 import SableC.Opt.Backend
 import SableC.Opt.Report
+import SableC.Opt.Post
 
 namespace SableC.Opt
 
@@ -26,10 +27,10 @@ open Std
 /-- -O のパスの名前（`--skip` に書くもの）。 -/
 def passNames : List String :=
   ["inplace", "inline", "promote", "sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "addrfold", "loops", "licm",
-   "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light"]
+   "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light", "peephole", "sched"]
 
 /-- ダンプの段（Python の `STAGES`）。 -/
-def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
+def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc", "peep", "sched"]
 
 /-- -O の設定。 -/
 structure Config where
@@ -206,18 +207,38 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
     else
       long := true
       f := { f with nextTemp := r.nextTemp }
-  let some (f', instrs, result, r) := last | throw s!"{f.name}: no selection"
-  let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, x) => m.insert t x) {}
+  let some (f', instrs, _, r0) := last | throw s!"{f.name}: no selection"
+  let cm : HashMap Temp Temp := r0.colour.foldl (fun m (t, x) => m.insert t x) {}
+  let shown (code : Array Assem.Instr) := "\n".intercalate (code.toList.map (Assem.formatInstr · (cm[·]?)))
   dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
-  dump c "alloc" ("\n".intercalate (r.code.toList.map (Assem.formatInstr · (cm[·]?))))
+  dump c "alloc" (shown r0.code)
+  -- 覗き穴の最適化、そして命令のスケジューリング（21 章 §17、§18）。割付けの証明書は、変形した後の命令から
+  -- 作り直して検査する（作り直した temp のコピーは、命令に定義が残るものだけを載せる）
+  let copies : HashSet Temp := r0.remat.foldl (fun s (_, _, cs) => cs.foldl (·.insert ·) s) {}
+  let spills : HashSet SlotId := r0.newSlots.foldl (fun s x => s.insert x.id) {}
+  let (code1, peeps) := if c.skip.contains "peephole" then (r0.code, 0) else Post.peephole r0.code cm copies spills
+  dump c "peep" (shown code1)
+  let (code2, moved) := if c.skip.contains "sched" then (code1, 0) else Post.schedule code1 cm
+  dump c "sched" (shown code2)
+  let defined : HashSet Temp := code2.foldl (fun s i => i.defs.foldl (·.insert ·) s) {}
+  let remat := r0.remat.filterMap fun (t, o, cs) =>
+    let left := cs.filter defined.contains
+    if left.isEmpty then none else some (t, o, left)
+  let r := { r0 with code := code2, remat }
+  let result := Regalloc.applyColour r.code r.colour
+  let cert := Regalloc.certificate r.code r.colour colours result r.remat
+  if !c.verify && !Sable.checkRegalloc cert then
+    throw (toString (BackError.rejected f'.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
   let report : FnReport := {
     name := f'.name
-    stats := stats ++ #[("merged", toString merged)] ++ allocStats r
+    stats := stats ++ #[("merged", toString merged)] ++ allocStats r ++
+      #[("peephole", toString peeps), ("scheduled", toString moved)]
     cert := if c.cert then some (.obj #[("name", .str f'.name), ("dom", Report.dom dc), ("ssa", Report.ssa sc),
       ("pcopies", .arr (pcs.map Report.pcopy)), ("regalloc", Report.regallocOf r colours)]) else none
     trace := if c.trace then some (.obj #[("name", .str f'.name), ("quad", .str quadShown),
       ("dom", domTrace), ("ssa", .str ssaShown), ("opt", .str optShown),
-      ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i))), ("regalloc", Report.regallocTrace r)])
+      ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i))), ("regalloc", Report.regallocTrace r0),
+      ("sched", .arr (result.map fun i => .str (Assem.formatInstr i)))])
       else none }
   return (f', result, r.nextSlot, report)
 
