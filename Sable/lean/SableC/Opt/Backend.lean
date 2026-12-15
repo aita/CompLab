@@ -6,7 +6,7 @@
   - mergeLatchCopies：ループのラッチの末尾のコピー `d := v` を、二つが干渉しなければ v を d と呼んで消す。
   - shrinkWrap（peelEntry を含む）：入口と、入口だけから入って返るブロックをフレームなしで走らせ、
     残りへの辺にフレームを作るブロックを置く。
-  - hoistHomes：ループの中の定数を作る前置ブロックと、そこで作ってよい数。
+  - hoistHomes：ループの中の定数を作る前ヘッダと、そこで作ってよい数。
   - rotatedLayout：ループを回転したブロックの順と、then へ飛ぶ分岐。
 -/
 import SableC.Opt.Ssa
@@ -26,7 +26,7 @@ def liveness (f : Fn) : HashMap BlockId (HashSet Temp) × HashMap BlockId (HashS
 
 /-- 名前の付け替え（オペランドと定義先）。 -/
 private def renameQuad (ren : Temp → Temp) (q : Quad) : Quad :=
-  let q := mapOperands (fun o => match o with | .temp t => .temp (ren t) | o => o) q
+  let q := mapOperands (·.mapTemp ren) q
   match def? q with
   | some d => setDst q (ren d)
   | none => q
@@ -80,7 +80,7 @@ def mergeLatchCopies (f0 : Fn) : Fn × Nat := Id.run do
         let body := (x.body.map (renameQuad ren)).filter fun q => match q with
           | .copy a (.temp s) => a != s
           | _ => true
-        { x with body, term := mapTerm (fun o => match o with | .temp t => .temp (ren t) | o => o) x.term }
+        { x with body, term := mapTerm (·.mapTemp ren) x.term }
     merged := merged + 1
   return (f, merged)
 
@@ -102,7 +102,7 @@ def returns (f : Fn) (x : OBlock) : Option (Option Operand) :=
 /-- 写すブロックの quad の上限。 -/
 def PEEL_MAX : Nat := 8
 
-/-- 再帰がループになった手続きの入口に、ループの頭の判定を写す（Python の `peel_entry`）。 -/
+/-- 再帰がループになった手続きの入口に、ループのヘッダの判定を写す（Python の `peel_entry`）。 -/
 def peelEntry (f : Fn) : Option Fn := Id.run do
   let preds := f.preds
   if f.params.length > 8 || !(preds.getD f.entry #[]).isEmpty then return none
@@ -110,7 +110,9 @@ def peelEntry (f : Fn) : Option Fn := Id.run do
   let mut body := entry.body
   let mut cur := f.entry
   let mut t := entry.term
-  for _ in [0:f.order.size + 1] do
+  let fuelBound := f.order.size + 1
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Backend.peelEntry"
     match t with
     | .jump tg =>
       if preds.getD tg #[] == #[cur] && tg != f.entry then
@@ -152,15 +154,7 @@ def shrinkWrap (f0 : Fn) : Option (Fn × BlockId) := Id.run do
   for (x, y) in [(th, el), (el, th)] do
     let xb := f.blk x
     if preds.getD x #[] != #[f.entry] || !frameless xb then continue
-    let ret ← match xb.term with
-      | .ret v => pure (some v)
-      | .jump t =>
-        let r := f.blk t
-        match r.term with
-        | .ret v => pure (if r.body.isEmpty then some v else none)
-        | _ => pure none
-      | _ => pure none
-    let some ret := ret | continue
+    let some ret := returns f xb | continue
     let rest0 := f.reachable.filter fun b => b != f.entry && b != x
     if rest0.all fun b => frameless (f.blk b) then return none
     let mut g := (f.modify x fun y => { y with term := .ret ret }).removeUnreachable.1
@@ -179,11 +173,11 @@ def shrinkWrap (f0 : Fn) : Option (Fn × BlockId) := Id.run do
     for bid in rest do
       g := g.modify bid fun z =>
         { z with body := z.body.map (renameQuad ren),
-                 term := mapTerm (fun o => match o with | .temp t => .temp (ren t) | o => o) z.term }
+                 term := mapTerm (·.mapTemp ren) z.term }
     return some (g, fb)
   return none
 
-/-- ループの中の定数を作る前置ブロックと、前置ブロックごとの作ってよい数（Python の `hoist_homes`）。 -/
+/-- ループの中の定数を作る前ヘッダと、前ヘッダごとの作ってよい数（Python の `hoist_homes`）。 -/
 def hoistHomes (f : Fn) (saved : Nat) : HashMap BlockId BlockId × HashMap BlockId (Option Nat) := Id.run do
   let preds := f.preds
   let mut homes : HashMap BlockId BlockId := {}
@@ -225,14 +219,24 @@ def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
   for lp in loops do
     for b in lp.blocks.toArray do
       if !inner.contains b then inner := inner.insert b lp.header
+  -- 各ブロックを含むループ（添字の昇順）。weight は 2 つのブロックを共に含むループの数で決まる
+  let within : HashMap BlockId (Array Nat) := Id.run do
+    let mut m : HashMap BlockId (Array Nat) := {}
+    for i in [0:loops.size] do
+      for b in loops[i]!.blocks.toArray do m := m.insert b ((m.getD b #[]).push i)
+    return m
   let weight (a b : BlockId) : Nat :=
-    10 ^ min 9 (loops.foldl (fun n lp => if lp.blocks.contains a && lp.blocks.contains b then n + 1 else n) 0)
+    let la := within.getD a #[]
+    let lb := within.getD b #[]
+    10 ^ min 9 (la.foldl (fun n i => if lb.contains i then n + 1 else n) 0)
   let term (b : BlockId) := (f.blk b).term
   let mut order : Array BlockId := #[]
   let mut placed : HashSet BlockId := {}
   for start in f.reachable do
     let mut b := start
-    for _ in [0:f.order.size + 1] do
+    let fuelBound := f.order.size + 1
+    for fuelStep in [0:fuelBound + 1] do
+      if fuelStep == fuelBound then return fuelOut "Backend.rotatedLayout"
       if placed.contains b then break
       order := order.push b
       placed := placed.insert b
@@ -261,6 +265,7 @@ def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
     let pos := pos.val
     if pos == 0 || lp.blocks.contains order[pos - 1]! then continue
     let mut stop := pos
+    -- 止まる：数が 1 周ごとに減る（増える）
     while h : stop < order.size do
       if lp.blocks.contains order[stop] then stop := stop + 1 else break
     let run := order.extract pos stop
@@ -294,14 +299,11 @@ def nearRoutines (fns : Array Fn) (exports : List String) : List String :=
     n + 64 * ((termOperands x.term).length + 1)
   if size ≥ 2 ^ 20 then [] else (fns.filter (!exports.contains ·.name)).toList.map (·.name)
 
-/-- shrink-wrap した手続きのフレームのラベル。 -/
-def frameLabel (name : String) : String := s!".L{name}.frame"
-
 /-- フレームのラベルより前で何もフレームを使わないか（Python の `wrap_ok`）。 -/
 def wrapOk (name : String) (code : Array Assem.Instr) : Bool := Id.run do
   for i in code do
     match i with
-    | .label _ l => if l == frameLabel name then return true
+    | .label _ l => if l == Assem.frameLabel name then return true
     | .move _ d s => if d == Assem.FP || s == Assem.FP then return false
     | .oper _ d s _ sl => if sl.isSome || s.contains Assem.FP || d.contains Assem.FP then return false
   return true

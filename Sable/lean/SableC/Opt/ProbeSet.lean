@@ -7,6 +7,8 @@
   要素を消す操作は持たない（消すと表に dummy が残り、順序の規則が変わる。最適化パスで順序が
   効く集合は、要素を足すだけである）。OCaml 版の `Probe_set` と同じもの。
 -/
+import SableC.Opt.Fuel
+
 namespace SableC.Opt
 
 /-- CPython の `set`（負でない整数だけ）。`table` の `-1` は空き。 -/
@@ -26,7 +28,9 @@ private def linearProbes : Nat := 9
 private def probe (table : Array Int) (mask : Nat) (k : Nat) : Nat := Id.run do
   let mut i := k &&& mask
   let mut perturb := k
-  for _ in [0:table.size + 64] do
+  let fuelBound := table.size + 64
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "ProbeSet.probe"
     let probes := if i + linearProbes ≤ mask then linearProbes else 0
     for e in [i:i + probes + 1] do
       let x := table[e]!
@@ -50,6 +54,7 @@ private def insertClean (table : Array Int) (mask : Nat) (k : Nat) : Array Int :
 /-- `set_table_resize`：`minused` より大きい最小の 2 のべき（8 以上）の表に、古い表の順に入れ直す。 -/
 private def resize (s : ProbeSet) (minused : Nat) : ProbeSet := Id.run do
   let mut n := 8
+  -- 止まる：数が 1 周ごとに減る（増える）
   while n ≤ minused do n := n * 2
   let mask := n - 1
   let mut table := Array.mkArray n (-1)

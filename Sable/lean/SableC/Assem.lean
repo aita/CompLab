@@ -107,6 +107,9 @@ def subst (asm : String) (d s : List Temp) (colour : Temp → Option Temp := fun
       i := i + 1
   return out
 
+/-- shrink-wrap した手続き（-O）のフレームを作る所のラベル（Select が置き、emit と `wrapOk` が探す）。 -/
+def frameLabel (name : String) : String := s!".L{name}.frame"
+
 /-- 命令 1 行の表示（ラベルは `l:`、ほかは字下げして書式を埋める）。 -/
 def formatInstr (i : Instr) (colour : Temp → Option Temp := fun _ => none) : String :=
   match i with

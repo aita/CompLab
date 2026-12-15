@@ -207,7 +207,9 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
   let mut kept : HashSet Temp := {}
   -- 1 周ごとに写しか φ が消える（または kept が増える）：命令の数の分で足りる
   let n := f.order.foldl (fun n b => n + (f.blk b).body.size + (f.blk b).phis.size) 0
-  for _ in [0:2 * n + 2] do
+  let fuelBound := 2 * n + 2
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Scalar.copyprop"
     let mut alias : HashMap Temp Operand := {}
     for x in f.blockList do
       for p in x.phis do
@@ -222,7 +224,9 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
     let al := alias
     let find (o : Operand) : Operand := Id.run do
       let mut o := o
-      for _ in [0:al.size + 1] do
+      let fuelBound := al.size + 1
+      for fuelStep in [0:fuelBound + 1] do
+        if fuelStep == fuelBound then return fuelOut "Scalar.copyprop.find"
         match o with
         | .temp t => match al[t]? with
           | some n => o := n
@@ -231,7 +235,9 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
       return o
     let findBase (t : Temp) : Temp := Id.run do
       let mut t := t
-      for _ in [0:al.size + 1] do
+      let fuelBound := al.size + 1
+      for fuelStep in [0:fuelBound + 1] do
+        if fuelStep == fuelBound then return fuelOut "Scalar.copyprop.findBase"
         match al[t]? with
         | some (.temp n) => t := n
         | _ => return t
@@ -302,6 +308,7 @@ def dvnt (f0 : Fn) : Fn × Bool := Id.run do
   let mut table : HashMap VKey Temp := {}
   let mut checks : HashSet VKey := {}
   let mut stack : Array (BlockId × Bool × Array VKey × Array VKey) := #[(f.entry, false, #[], #[])]
+  -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
   while h : stack.size > 0 do
     let (b, leaving, added0, addedChecks0) := stack[stack.size - 1]
     stack := stack.pop
@@ -361,6 +368,7 @@ def dce (f0 : Fn) : Fn × Bool := Id.run do
           if !live.contains t then live := live.insert t; work := work.push t
     for t in termUses x.term do
       if !live.contains t then live := live.insert t; work := work.push t
+  -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
   while h : work.size > 0 do
     let t := work[work.size - 1]
     work := work.pop

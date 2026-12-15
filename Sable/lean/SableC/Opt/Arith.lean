@@ -140,7 +140,9 @@ def make (f : Fn) : Ranges := Id.run do
 def conditions (r : Ranges) (block : BlockId) : Array (Op × Operand × Operand) := Id.run do
   let mut out := #[]
   let mut b := block
-  for _ in [0:r.d.rpo.size + 1] do
+  let fuelBound := r.d.rpo.size + 1
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Arith.conditions"
     let ps := r.d.predsOf b
     if ps.size == 1 then
       if let .branch rel a c th el := (r.f.blk ps[0]!).term then
