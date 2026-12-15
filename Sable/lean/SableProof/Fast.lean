@@ -207,6 +207,7 @@ theorem domChecksF_eq (d : DomCert) : domChecksF d = domChecks d := by
   simp only [this, chainWith_eq]
   rfl
 
+/-- `checkDom` の速い実装。`@[csimp]` でこちらが実行される。 -/
 def checkDomF (d : DomCert) : Bool := (domChecksF d).all (·.2)
 
 @[csimp] theorem domChecks_eq_fast : @domChecks = @domChecksF := by
