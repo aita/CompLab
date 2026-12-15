@@ -35,54 +35,63 @@ let error msg =
   Printf.eprintf "sableas: error: %s\n" msg;
   exit 2
 
-let options : Pyargparse.option_spec array =
-  Array.map (fun (names, takes_arg) -> { Pyargparse.names; takes_arg })
-    [| [ "-h"; "--help" ], false; [ "-o" ], true; [ "-e" ], true; [ "--dynamic" ], false; [ "--shared" ], false;
-       [ "--dynamic-linker" ], true; [ "-rpath" ], true; [ "--no-origin" ], false; [ "--soname" ], true |]
+type opt = Help | Output | Entry | Dynamic_ | Shared | Interp | Rpath | No_origin | Soname
+
+(* in argparse's order *)
+let table =
+  [| Help, [ "-h"; "--help" ], false; Output, [ "-o" ], true; Entry, [ "-e" ], true;
+     Dynamic_, [ "--dynamic" ], false; Shared, [ "--shared" ], false;
+     Interp, [ "--dynamic-linker" ], true; Rpath, [ "-rpath" ], true;
+     No_origin, [ "--no-origin" ], false; Soname, [ "--soname" ], true |]
+
+let options = Array.map (fun (_, names, takes_arg) -> { Pyargparse.names; takes_arg }) table
+let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then Some i else None) (Array.to_seqi table))
 
 let main () =
   let srcs = ref [] and out = ref "a.out" and entry = ref "_start" in
   let dynamic = ref false and shared = ref false and interp = ref Dynamic.default_interp in
-  let rpath = ref [] and no_origin = ref false and soname = ref "" in
+  let rpath = ref [] (* newest first *) and no_origin = ref false and soname = ref "" in
   let take i v =
     let v = Option.value v ~default:"" in
-    match i with
-    | 0 -> print_string help; exit 0
-    | 1 -> out := v
-    | 2 -> entry := v
-    | 3 -> dynamic := true
-    | 4 -> shared := true
-    | 5 -> interp := v
-    | 6 -> rpath := !rpath @ [ v ]
-    | 7 -> no_origin := true
-    | _ -> soname := v in
-  (match Pyargparse.parse ~options ~groups:[ [ 3; 4 ] ] ~positional:(One_or_more, "sources") ~take
-           ~take_positional:(fun s -> srcs := s) (List.tl (Array.to_list Sys.argv)) with
+    let opt, _, _ = table.(i) in
+    match opt with
+    | Help -> print_string help; exit 0
+    | Output -> out := v
+    | Entry -> entry := v
+    | Dynamic_ -> dynamic := true
+    | Shared -> shared := true
+    | Interp -> interp := v
+    | Rpath -> rpath := v :: !rpath
+    | No_origin -> no_origin := true
+    | Soname -> soname := v in
+  (match Pyargparse.parse ~options ~groups:[ [ index Dynamic_; index Shared ] ] ~positional:(One_or_more, "sources")
+           ~take ~take_positional:(fun s -> srcs := s) (List.tl (Array.to_list Sys.argv)) with
    | [] -> ()
    | extras -> error ("unrecognized arguments: " ^ String.concat " " extras)
    | exception Pyargparse.Arg_error msg -> error msg);
-  let read = Toolchain.read_bytes in
-  let objs = ref [] and libs = ref [] in
-  List.iter (fun s ->
-      try
-        if Filename.check_suffix s ".so" then libs := !libs @ [ Dynamic.read_shared (read s) s ]
-        else begin
-          let t = read s in
-          (* Path.read_text: UTF-8, or an uncaught UnicodeDecodeError *)
-          (match Toolchain.utf8_error t with Some m -> prerr_endline m; exit 1 | None -> ());
-          objs := !objs @ [ Assembler.assemble t ]
-        end
-      with
-      | Assembler.Asm_error (l, m) -> Printf.eprintf "%s: line %d: %s\n" s l m; exit 1
-      | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) !srcs;
+  (* each source in order: a .so to link against, or assembly *)
+  let read (objs, libs) s =
+    let data = Toolchain.read_bytes s in
+    if Filename.check_suffix s ".so" then (objs, Dynamic.read_shared data s :: libs)
+    else begin
+      (* Path.read_text: UTF-8, or an uncaught UnicodeDecodeError *)
+      Option.iter (fun m -> prerr_endline m; exit 1) (Toolchain.utf8_error data);
+      (Assembler.assemble data :: objs, libs)
+    end in
+  let objs, libs =
+    List.fold_left (fun acc s ->
+        try read acc s with
+        | Assembler.Asm_error (l, m) -> Printf.eprintf "%s: line %d: %s\n" s l m; exit 1
+        | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) ([], []) !srcs in
+  let objs = List.rev objs and libs = List.rev libs in
   let dyn =
     if !dynamic || !shared then
-      Some { Dynamic.shared = !shared; needed = !libs; interp = !interp;
-             runpath = (if !no_origin then [] else [ "$ORIGIN" ]) @ !rpath;
+      Some { Dynamic.shared = !shared; needed = libs; interp = !interp;
+             runpath = (if !no_origin then [] else [ "$ORIGIN" ]) @ List.rev !rpath;
              dsoname = Some (if !soname <> "" then !soname else Filename.basename !out) }
-    else if !libs <> [] then error "a .so can only be linked with --dynamic or --shared"
+    else if libs <> [] then error "a .so can only be linked with --dynamic or --shared"
     else None in
-  match Dynamic.link ~entry:!entry ?dyn !objs with
+  match Dynamic.link ~entry:!entry ?dyn objs with
   | exe ->
       Toolchain.write_file !out exe;
       Toolchain.chmod !out 0o755
