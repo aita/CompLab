@@ -779,7 +779,10 @@ end
 /-- Python の `type_expr`。前方参照のポインタは `pending` に入れる。 -/
 private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
   match te with
-  | .tname p n =>
+  -- 修飾名 U.T：sablec にユニットはないので（`uses` は Front が断る）、U が UnitSym であることはなく、
+  -- Python の `lookup_in` はいつも None
+  | .tname p n (some u) => err p s!"'{u}.{n}' is not a type"
+  | .tname p n none =>
     match ← lookup n with
     | some (.type_ _ t) => return t
     | _ => err p s!"'{n}' is not a type"
@@ -844,7 +847,8 @@ private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
     let (lo, hi) := ts.bounds bt
     if lo < 0 || hi > 255 then return ← err p "set elements must have ordinal values in 0..255"
     newTy (.set bt name)
-  | .tpointer p tn =>
+  | .tpointer p tn (some u) => err p s!"type '{u}.{tn}' in '^{u}.{tn}' is not declared"
+  | .tpointer p tn none =>
     match ← lookup tn with
     | some (.type_ _ t) => newTy (.pointer (some t) name)
     | _ =>
@@ -1064,7 +1068,8 @@ private def constDecl (d : Decl) (r : RId) : CheckM Unit := do
 /-- 見出しの型の書き方（Python の `same_heading` の `ref`）：型の名前か string。ほかは一つ一つ別物。 -/
 private def tyKey : Option TypeExpr → String
   | none => "-"
-  | some (.tname _ n) => "n:" ++ n
+  | some (.tname _ n none) => "n:" ++ n
+  | some (.tname _ n (some u)) => "n:" ++ u ++ "." ++ n
   | some (.tstring _ none) => "s"
   | some t => s!"?{t.pos}"
 

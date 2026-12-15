@@ -132,20 +132,21 @@ instance : Inhabited Stmt := ⟨.empty default⟩
 
 /-- 型の式（宣言に書いたとおり）。 -/
 inductive TypeExpr where
-  | tname (pos : Pos) (name : String)
+  /-- `unit` は修飾名 `U.T` の `U`（Python の `TName.unit`）。 -/
+  | tname (pos : Pos) (name : String) (unit : Option String := none)
   | tstring (pos : Pos) (length : Option Expr)
   | tenum (pos : Pos) (names : List Name)
   | tsubrange (pos : Pos) (lo hi : Expr)
   | tarray (pos : Pos) (index elem : TypeExpr)   -- 多次元は入れ子
   | trecord (pos : Pos) (fields : List (List Name × TypeExpr))
   | tset (pos : Pos) (base : TypeExpr)
-  | tpointer (pos : Pos) (target : String)
+  | tpointer (pos : Pos) (target : String) (unit : Option String := none)
   deriving Inhabited
 
 /-- 型の式の位置。 -/
 def TypeExpr.pos : TypeExpr → Pos
-  | tname p _ | tstring p _ | tenum p _ | tsubrange p _ _ | tarray p _ _ | trecord p _
-  | tset p _ | tpointer p _ => p
+  | tname p .. | tstring p _ | tenum p _ | tsubrange p _ _ | tarray p _ _ | trecord p _
+  | tset p _ | tpointer p .. => p
 
 -- ------------------------------------------------------------------ 宣言
 
@@ -177,5 +178,7 @@ structure Program where
   pos : Pos
   name : String
   block : Block
+  /-- `uses` 節のユニット名（書いた順）。 -/
+  uses : List Name := []
 
 end SableC.A
