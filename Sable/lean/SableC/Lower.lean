@@ -19,6 +19,7 @@ namespace SableC
 
 open Std (HashMap)
 
+/-- 変数の置き場所。 -/
 inductive Loc where
   | reg (t : Temp)
   | frame (slot : SlotId) (level : Nat)
@@ -52,6 +53,7 @@ def imm (v : Int) : Operand := .imm (wrap v)
 /-- 文字列を Latin-1 のバイト列に。 -/
 def latin1 (s : String) : List UInt8 := s.toList.map fun c => c.toNat.toUInt8
 
+/-- 64 ビットのリトルエンディアンのバイト列。 -/
 def le64 (n : Int) : List UInt8 :=
   let u := toU64 n
   (List.range 8).map fun k => ((u >>> (8 * k)) % 256).toUInt8
@@ -72,6 +74,7 @@ def encodeInit (I : Info) (init : A.Expr) (t : Ty) : List UInt8 :=
       let n := v.ord
       if ts.sizeOf t == 1 then [(toU64 n % 256).toUInt8] else le64 n
 
+/-- 下降の状態：モジュール全体の表と、いま下ろしている関数の表。 -/
 structure LState where
   info : Info
   -- モジュール全体
@@ -97,16 +100,16 @@ structure LState where
   resultPtr : Option Temp := none
 
 /-- 下降のモナド。誤り（内部の誤りだけ）は位置つきの診断一つ。 -/
-abbrev LM := StateT LState (Except Diag)
+abbrev LowerM := StateT LState (Except Diag)
 
 namespace Lower
 
-def info : LM Info := return (← get).info
-def tys : LM TyTab := return (← get).info.tys
+private def info : LowerM Info := return (← get).info
+private def tys : LowerM TyTab := return (← get).info.tys
 /-- 内部の誤り（意味解析を通ったプログラムでは起きない）。 -/
-def bug {α} (msg : String) : LM α := throw ⟨⟨0, 0⟩, s!"internal error in lowering: {msg}"⟩
+private def bug {α} (msg : String) : LowerM α := throw ⟨⟨0, 0⟩, s!"internal error in lowering: {msg}"⟩
 
-def newSlot (owner : RId) (size align : Nat) (name : String := "") : LM SlotId := do
+private def newSlot (owner : RId) (size align : Nat) (name : String := "") : LowerM SlotId := do
   let st ← get
   let s := st.nextSlot
   set { st with nextSlot := s + 1, slots := st.slots.insert s ⟨s, size, align, name⟩,
@@ -114,7 +117,7 @@ def newSlot (owner : RId) (size align : Nat) (name : String := "") : LM SlotId :
   return s
 
 /-- 文字列定数のラベル（同じ文字列は一つにまとめる）。 -/
-def string (s : String) : LM String := do
+private def string (s : String) : LowerM String := do
   let st ← get
   if let some l := st.strings[s]? then return l
   let label := s!"S.{st.strings.size}"
@@ -126,42 +129,42 @@ def string (s : String) : LM String := do
 
 -- ------------------------------------------------------------------ 出力
 
-def newBlock : LM BlockId := modifyGet fun st =>
+private def newBlock : LowerM BlockId := modifyGet fun st =>
   (st.blocks.size, { st with blocks := st.blocks.push (#[], .ret none) })
 
-def emit (q : Quad) : LM Unit := modify fun st =>
+private def emit (q : Quad) : LowerM Unit := modify fun st =>
   { st with blocks := st.blocks.modify st.cur fun (b, t) => (b.push q, t) }
 
-def tmp : LM Temp := modifyGet fun st => (st.nextTemp, { st with nextTemp := st.nextTemp + 1 })
+private def tmp : LowerM Temp := modifyGet fun st => (st.nextTemp, { st with nextTemp := st.nextTemp + 1 })
 
-def setTerm (b : BlockId) (t : Term) : LM Unit := modify fun st =>
+private def setTerm (b : BlockId) (t : Term) : LowerM Unit := modify fun st =>
   { st with blocks := st.blocks.modify b fun (q, _) => (q, t) }
 
-def curTerm (t : Term) : LM Unit := do setTerm (← get).cur t
+private def curTerm (t : Term) : LowerM Unit := do setTerm (← get).cur t
 
 /-- 今のブロックを閉じる。後のコードは新しい（到達しない）ブロックに入る。 -/
-def endT (t : Term) : LM Unit := do
+private def endT (t : Term) : LowerM Unit := do
   curTerm t
   let b ← newBlock
   modify fun st => { st with cur := b }
 
-def start (b : BlockId) : LM Unit := modify fun st => { st with cur := b }
+private def start (b : BlockId) : LowerM Unit := modify fun st => { st with cur := b }
 
-def jumpTo (b : BlockId) : LM Unit := do
+private def jumpTo (b : BlockId) : LowerM Unit := do
   curTerm (.jump b)
   start b
 
-def endTo (b : BlockId) : LM Unit := do
+private def endTo (b : BlockId) : LowerM Unit := do
   curTerm (.jump b)
   let n ← newBlock
   start n
 
-def bin (op : Op) (a b : Operand) : LM Temp := do
+private def bin (op : Op) (a b : Operand) : LowerM Temp := do
   let d ← tmp
   emit (.bin d op a b)
   return d
 
-def asTemp (o : Operand) : LM Temp := do
+private def asTemp (o : Operand) : LowerM Temp := do
   match o with
   | .temp t => return t
   | _ =>
@@ -169,35 +172,35 @@ def asTemp (o : Operand) : LM Temp := do
     emit (.copy d o)
     return d
 
-def call (fn : String) (args : List Operand) (result : Bool := true) (link : Option Operand := none) :
-    LM (Option Temp) := do
+private def call (fn : String) (args : List Operand) (result : Bool := true) (link : Option Operand := none) :
+    LowerM (Option Temp) := do
   let d ← if result then some <$> tmp else pure none
   emit (.call d fn args link)
   return d
 
-def rt (fn : String) (args : List Operand) : LM Temp := do
+private def rt (fn : String) (args : List Operand) : LowerM Temp := do
   let some d ← call ("__rt_" ++ fn) args | bug "rt"
   return d
 
-def rtProc (fn : String) (args : List Operand) : LM Unit :=
+private def rtProc (fn : String) (args : List Operand) : LowerM Unit :=
   discard <| call ("__rt_" ++ fn) args (result := false)
 
-def slotAddr (slot : SlotId) (base : Option Temp := none) : LM Temp := do
+private def slotAddr (slot : SlotId) (base : Option Temp := none) : LowerM Temp := do
   let d ← tmp
   emit (.frameAddr d (some slot) base)
   return d
 
-def tempSlot (size : Nat) (align : Nat := 8) (name : String := "tmp") : LM Temp := do
+private def tempSlot (size : Nat) (align : Nat := 8) (name : String := "tmp") : LowerM Temp := do
   let s ← newSlot (← get).r size align name
   modify fun st => { st with fslots := st.fslots.push ⟨s, size, align, name⟩ }
   slotAddr s
 
 /-- 読み書きの幅：1 バイトか 8 バイト。 -/
-def width (ts : TyTab) (t : Ty) : Nat := if ts.sizeOf t == 1 then 1 else 8
+private def width (ts : TyTab) (t : Ty) : Nat := if ts.sizeOf t == 1 then 1 else 8
 
 -- ------------------------------------------------------------------ 変数
 
-def varLoc (v : VId) : LM Loc := do
+private def varLoc (v : VId) : LowerM Loc := do
   let st ← get
   if let some l := st.loc[v]? then return l
   let I := st.info
@@ -212,7 +215,7 @@ def varLoc (v : VId) : LM Loc := do
   bug s!"no location for {s.name}"
 
 /-- 水準 `level` の外側の手続きのフレームポインタ（none なら自分のフレーム）。 -/
-def frameOf (level : Nat) : LM (Option Temp) := do
+private def frameOf (level : Nat) : LowerM (Option Temp) := do
   let st ← get
   let I := st.info
   if level == (I.rt st.r).level then return none
@@ -230,16 +233,16 @@ def frameOf (level : Nat) : LM (Option Temp) := do
     r := (I.rt rr).parent
   return some fp
 
-def frameLocAddr (slot : SlotId) (level : Nat) : LM Temp := do
+private def frameLocAddr (slot : SlotId) (level : Nat) : LowerM Temp := do
   let fp ← frameOf level
   slotAddr slot fp
 
-def globalAddr (label : String) : LM Temp := do
+private def globalAddr (label : String) : LowerM Temp := do
   let d ← tmp
   emit (.addr d label)
   return d
 
-def varPlace (v : VId) : LM (Temp × Int) := do
+private def varPlace (v : VId) : LowerM (Temp × Int) := do
   match ← varLoc v with
   | .refReg t => return (t, 0)
   | .refFrame s l =>
@@ -251,7 +254,7 @@ def varPlace (v : VId) : LM (Temp × Int) := do
   | .global l => return (← globalAddr l, 0)
   | .frame s l => return (← frameLocAddr s l, 0)
 
-def readVar (v : VId) : LM Operand := do
+private def readVar (v : VId) : LowerM Operand := do
   if let .reg t ← varLoc v then return .temp t
   let (b, o) ← varPlace v
   let ts ← tys
@@ -263,26 +266,26 @@ def readVar (v : VId) : LM Operand := do
 
 -- ------------------------------------------------------------------ 場所
 
-def ty (e : A.Expr) : LM Ty := do
+private def ty (e : A.Expr) : LowerM Ty := do
   match (← info).types[e.nid]? with
   | some t => return t
   | none => bug s!"no type for expression at {e.pos}"
 
-def constOf (e : A.Expr) : LM (Option CVal) := return (← info).consts[e.nid]?
+private def constOf (e : A.Expr) : LowerM (Option CVal) := return (← info).consts[e.nid]?
 
-def scale (k : Operand) (es : Int) : LM Operand := do
+private def scale (k : Operand) (es : Int) : LowerM Operand := do
   if es == 1 then return k
   let n := es.toNat
   if n &&& (n - 1) == 0 then return .temp (← bin .shl k (imm (Nat.log2 n)))
   return .temp (← bin .mul k (imm es))
 
-def isReg (e : A.Expr) : LM (Option Temp) := do
+private def isReg (e : A.Expr) : LowerM (Option Temp) := do
   if let .name .. := e then
     if let some (.var v) := (← info).refs[e.nid]? then
       if let .reg t ← varLoc v then return some t
   return none
 
-def rangeCheck (v : Operand) (t : Ty) : LM Unit := do
+private def rangeCheck (v : Operand) (t : Ty) : LowerM Unit := do
   let ts ← tys
   if ts.isSubrange t || ts.isEnum t then
     let (lo, hi) := ts.bounds t
@@ -292,8 +295,8 @@ def rangeCheck (v : Operand) (t : Ty) : LM Unit := do
 /-- 0..63 に切った a..b のビット（Python の `small_range`）：
       a2 := a; if a2 < 0 then a2 := 0;  b2 := b; if b2 > 63 then b2 := 63;
       m := 0; if a2 <= b2 then m := (-1 shl a2) and (-1 shr (63 - b2)) -/
-def smallRange (a b : Operand) : LM Temp := do
-  let clamp (x : Operand) (rel : Op) (edge : Int) : LM Temp := do
+private def smallRange (a b : Operand) : LowerM Temp := do
+  let clamp (x : Operand) (rel : Op) (edge : Int) : LowerM Temp := do
     let d ← tmp
     emit (.copy d x)
     let fix ← newBlock
@@ -321,7 +324,7 @@ def smallRange (a b : Operand) : LM Temp := do
 mutual
 
 /-- メモリにある指示子：そのアドレスを「基底 + 定数オフセット」で。 -/
-partial def place (e : A.Expr) : LM (Temp × Int) := do
+private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
   match e with
   | .name .. =>
     match (← info).refs[e.nid]? with
@@ -360,13 +363,13 @@ partial def place (e : A.Expr) : LM (Temp × Int) := do
     -- 変数でない集成体の値（文字列関数の結果、文字列定数）
     return (← asTemp (← value e), 0)
 
-partial def address (e : A.Expr) : LM Temp := do
+private partial def address (e : A.Expr) : LowerM Temp := do
   let (b, o) ← place e
   if o == 0 then return b
   bin .add (.temp b) (imm o)
 
 /-- スカラーの値を指示子に代入する。 -/
-partial def store (target : A.Expr) (v : Operand) (t : Ty) : LM Unit := do
+private partial def store (target : A.Expr) (v : Operand) (t : Ty) : LowerM Unit := do
   if let some r ← isReg target then
     -- レジスタに置いた 1 バイトの変数は、メモリのバイトと同じく 256 で回る
     match v with
@@ -378,7 +381,7 @@ partial def store (target : A.Expr) (v : Operand) (t : Ty) : LM Unit := do
 
 -- ------------------------------------------------------------------ 条件
 
-partial def cond (e : A.Expr) (t f : BlockId) : LM Unit := do
+private partial def cond (e : A.Expr) (t f : BlockId) : LowerM Unit := do
   if let some v ← constOf e then
     endT (.jump (if v.ord != 0 then t else f))
     return
@@ -419,7 +422,7 @@ partial def cond (e : A.Expr) (t f : BlockId) : LM Unit := do
   endT (.branch .ne x (imm 0) t f)
 
 /-- 集合を st の表現にする：レジスタのビットか、32 バイトのアドレスか。 -/
-partial def setValue (e : A.Expr) (st : Ty) : LM Operand := do
+private partial def setValue (e : A.Expr) (st : Ty) : LowerM Operand := do
   let v ← value e
   let et ← ty e
   let ts ← tys
@@ -435,7 +438,7 @@ partial def setValue (e : A.Expr) (st : Ty) : LM Operand := do
   emit (.store m 0 v 8)
   return .temp m
 
-partial def setCompare (op : A.BinOp) (l r : A.Expr) (t f : BlockId) : LM Unit := do
+private partial def setCompare (op : A.BinOp) (l r : A.Expr) (t f : BlockId) : LowerM Unit := do
   let (op, l, r) := if op == .ge then (A.BinOp.le, r, l) else (op, l, r)
   let lt ← ty l
   let rt' ← ty r
@@ -453,7 +456,7 @@ partial def setCompare (op : A.BinOp) (l r : A.Expr) (t f : BlockId) : LM Unit :
   let k ← rt (if op == .le then "set_le" else "set_eq") [a, b]
   endT (.branch (if op == .ne then .eq else .ne) (.temp k) (imm 0) t f)
 
-partial def in_ (l r0 : A.Expr) (t f : BlockId) : LM Unit := do
+private partial def in_ (l r0 : A.Expr) (t f : BlockId) : LowerM Unit := do
   let st ← ty r0
   let I ← info
   let r := match r0 with
@@ -494,7 +497,7 @@ partial def in_ (l r0 : A.Expr) (t f : BlockId) : LM Unit := do
 -- ------------------------------------------------------------------ 式
 
 /-- スカラーの値か、集成体のアドレス。 -/
-partial def value (e : A.Expr) (wantResult : Bool := true) : LM Operand := do
+private partial def value (e : A.Expr) (wantResult : Bool := true) : LowerM Operand := do
   let I ← info
   let ts := I.tys
   if let (some v, some t) := (I.consts[e.nid]?, I.types[e.nid]?) then
@@ -529,7 +532,7 @@ partial def value (e : A.Expr) (wantResult : Bool := true) : LM Operand := do
   | .addrOf _ _ x => return .temp (← address x)
   | _ => bug "cannot lower expression"
 
-partial def loadPlace (e : A.Expr) : LM Operand := do
+private partial def loadPlace (e : A.Expr) : LowerM Operand := do
   let t ← ty e
   let (b, o) ← place e
   let ts ← tys
@@ -539,7 +542,7 @@ partial def loadPlace (e : A.Expr) : LM Operand := do
   emit (.load d b o (width ts t))
   return .temp d
 
-partial def asBool (e : A.Expr) : LM Operand := do
+private partial def asBool (e : A.Expr) : LowerM Operand := do
   let d ← tmp
   let bt ← newBlock
   let bf ← newBlock
@@ -553,7 +556,7 @@ partial def asBool (e : A.Expr) : LM Operand := do
   jumpTo join
   return .temp d
 
-partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LM Operand := do
+private partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LowerM Operand := do
   let lt ← ty l
   let rt' ← ty r
   let rest ← ty e
@@ -591,7 +594,7 @@ partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LM Operand := do
     return .temp (← bin (if op == .div then .div else .rem) a b)
   return .temp (← bin op.toArith a b)
 
-partial def setCons (e : A.Expr) : LM Operand := do
+private partial def setCons (e : A.Expr) : LowerM Operand := do
   let .setCons _ _ elems := e | bug "set constructor"
   let some st := (← info).setCtx[e.nid]? | bug "set context"
   if (← tys).isSmallSet st then
@@ -626,7 +629,7 @@ partial def setCons (e : A.Expr) : LM Operand := do
     | some hi => rtProc "set_range" [.temp dst, a, ← value hi]
   return .temp dst
 
-partial def stringAddr (e : A.Expr) : LM Temp := do
+private partial def stringAddr (e : A.Expr) : LowerM Temp := do
   let t ← ty e
   if (← tys).isString t then return ← asTemp (← value e)
   -- 文字列が要るところの Char：フレームに 1 文字の文字列を作る
@@ -638,7 +641,7 @@ partial def stringAddr (e : A.Expr) : LM Temp := do
 
 -- ------------------------------------------------------------------ 呼び出し
 
-partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM Operand := do
+private partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LowerM Operand := do
   let I ← info
   match I.calls[e.nid]? with
   | some (.builtin b) => builtin e b args
@@ -690,7 +693,7 @@ partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM 
   | none => bug "call target"
 
 /-- Chr、Byte(...)、Char(...)：広い値は畳み込みと同じくバイトに回す。 -/
-partial def cast (e x : A.Expr) : LM Operand := do
+private partial def cast (e x : A.Expr) : LowerM Operand := do
   let ts ← tys
   if ts.sizeOf (← ty e) == 1 && ts.sizeOf (← ty x) != 1 then
     match ← value x with
@@ -698,7 +701,7 @@ partial def cast (e x : A.Expr) : LM Operand := do
     | v => return .temp (← bin .and v (imm 255))
   else value x
 
-partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : LM Operand := do
+private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : LowerM Operand := do
   let ts ← tys
   let x := args.head?.map (·.expr)
   let argE (k : Nat) : A.Expr := (args[k]!).expr
@@ -797,7 +800,7 @@ end
 
 mutual
 
-partial def stmt (s : A.Stmt) : LM Unit := do
+private partial def stmt (s : A.Stmt) : LowerM Unit := do
   match s with
   | .assign _ tgt val rc => assign tgt val rc
   | .callStmt _ c => discard <| value c (wantResult := false)
@@ -851,7 +854,7 @@ partial def stmt (s : A.Stmt) : LM Unit := do
     stmt b
   | .empty _ => pure ()
 
-partial def assign (tgt val : A.Expr) (rc : Bool) : LM Unit := do
+private partial def assign (tgt val : A.Expr) (rc : Bool) : LowerM Unit := do
   let tt ← ty tgt
   let ts ← tys
   if ts.isString tt then
@@ -867,7 +870,7 @@ partial def assign (tgt val : A.Expr) (rc : Bool) : LM Unit := do
     let a ← address tgt
     rtProc "memcpy" [.temp a, .temp src, imm (ts.sizeOf tt)]
 
-partial def for_ (n : Nat) (var lo hi : A.Expr) (down : Bool) (body : A.Stmt) : LM Unit := do
+private partial def for_ (n : Nat) (var lo hi : A.Expr) (down : Bool) (body : A.Stmt) : LowerM Unit := do
   let some v := (← info).forVars[n]? | bug "for variable"
   let vty := ((← info).var v).type
   let hiTy ← ty hi
@@ -903,7 +906,7 @@ partial def for_ (n : Nat) (var lo hi : A.Expr) (down : Bool) (body : A.Stmt) : 
   curTerm (.jump bBody)
   start done
 
-partial def case_ (e : A.Expr) (arms : List A.CaseArm) (el : Option (List A.Stmt)) : LM Unit := do
+private partial def case_ (e : A.Expr) (arms : List A.CaseArm) (el : Option (List A.Stmt)) : LowerM Unit := do
   let sel ← asTemp (← value e)
   let done ← newBlock
   let I ← info
@@ -934,7 +937,7 @@ end
 -- ------------------------------------------------------------------ 手続き
 
 /-- 一つの手続きを Function に下ろす。 -/
-def run (r : RId) : LM Function := do
+private def run (r : RId) : LowerM Function := do
   let I ← info
   let R := I.rt r
   let ts := I.tys
@@ -959,7 +962,7 @@ def run (r : RId) : LM Function := do
   if I.returnsString r then
     let rp ← tmp
     modify fun st => { st with resultPtr := some rp, params := st.params.push rp }
-  let setLoc (v : VId) (l : Loc) : LM Unit := modify fun st => { st with loc := st.loc.insert v l }
+  let setLoc (v : VId) (l : Loc) : LowerM Unit := modify fun st => { st with loc := st.loc.insert v l }
   for p in R.params do
     let pt ← tmp
     modify fun st => { st with params := st.params.push pt }
@@ -1028,7 +1031,7 @@ def run (r : RId) : LM Function := do
 
 /-- モジュール全体。逃避する変数の置き場所は、どの手続きを下ろすより先に決める
     （入れ子の手続きは親のスロットを知っていなければならない）。 -/
-def module : LM Module := do
+def module : LowerM Module := do
   let I ← info
   let ts := I.tys
   for r in I.routines do

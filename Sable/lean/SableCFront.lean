@@ -4,6 +4,7 @@
 -/
 import SableC.Front
 
+/-- `sablec-front prog.pas out.json` -/
 def main (args : List String) : IO UInt32 := do
   match args with
   | [src, out] =>

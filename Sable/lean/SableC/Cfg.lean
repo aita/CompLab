@@ -10,11 +10,13 @@ namespace SableC.Cfg
 
 open Std
 
+/-- 終端命令の後継（同じ行き先は一つ）。 -/
 def successors : Term → List BlockId
   | .branch _ _ _ a b => if a != b then [a, b] else [a]
   | .jump a => [a]
   | .ret _ => []
 
+/-- ブロック ID からブロックへ。 -/
 def blockMap (f : Function) : HashMap BlockId Block :=
   f.blocks.foldl (fun m b => m.insert b.id b) {}
 
@@ -39,6 +41,7 @@ def reachable (f : Function) : Except BackError (Array BlockId) := do
       post := post.push b
   return post.reverse
 
+/-- 入口から到達できないブロックを除く（残りの順序はそのまま）。 -/
 def removeUnreachable (f : Function) : Except BackError Function := do
   let keep : HashSet BlockId := (← reachable f).foldl (·.insert ·) {}
   return { f with blocks := f.blocks.filter (keep.contains ·.id) }
@@ -73,6 +76,7 @@ def threadJumps (f : Function) : Except BackError Function := do
     | .ret _ => pure ()
   return { f with blocks := f.blocks.map fun b => bm[b.id]! }
 
+/-- -O0 の整形：ジャンプの短絡、到達不能ブロックの除去。 -/
 def tidy (f : Function) : Except BackError Function := do
   removeUnreachable (← threadJumps f)
 

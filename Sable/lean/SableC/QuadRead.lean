@@ -11,56 +11,56 @@ open Lean
 
 abbrev R := Except String
 
-def field (j : Json) (k : String) : R Json :=
+private def field (j : Json) (k : String) : R Json :=
   match j.getObjVal? k with
   | .ok v => .ok v
   | .error _ => .error s!"missing field '{k}'"
 
-def int (j : Json) : R Int :=
+private def int (j : Json) : R Int :=
   match j.getInt? with
   | .ok v => .ok v
   | .error _ => .error s!"expected an integer, got {j.compress}"
 
-def nat (j : Json) : R Nat := do
+private def nat (j : Json) : R Nat := do
   let v ← int j
   if v < 0 then throw s!"expected a non-negative integer, got {v}"
   return v.toNat
 
-def str (j : Json) : R String :=
+private def str (j : Json) : R String :=
   match j.getStr? with
   | .ok v => .ok v
   | .error _ => .error s!"expected a string, got {j.compress}"
 
-def arr (j : Json) : R (Array Json) :=
+private def arr (j : Json) : R (Array Json) :=
   match j.getArr? with
   | .ok v => .ok v
   | .error _ => .error s!"expected an array, got {j.compress}"
 
-def opt (j : Json) (f : Json → R α) : R (Option α) :=
+private def opt (j : Json) (f : Json → R α) : R (Option α) :=
   if j.isNull then .ok none else some <$> f j
 
-def fInt (j : Json) (k : String) : R Int := field j k >>= int
-def fNat (j : Json) (k : String) : R Nat := field j k >>= nat
-def fStr (j : Json) (k : String) : R String := field j k >>= str
+private def fInt (j : Json) (k : String) : R Int := field j k >>= int
+private def fNat (j : Json) (k : String) : R Nat := field j k >>= nat
+private def fStr (j : Json) (k : String) : R String := field j k >>= str
 
-def operand (j : Json) : R Operand :=
+private def operand (j : Json) : R Operand :=
   match j.getObjVal? "imm" with
   | .ok v => .imm <$> int v
   | .error _ => .temp <$> nat j
 
-def fOpnd (j : Json) (k : String) : R Operand := field j k >>= operand
+private def fOpnd (j : Json) (k : String) : R Operand := field j k >>= operand
 
-def op (s : String) : R Op :=
+private def op (s : String) : R Op :=
   match Op.ofSpelling? s with
   | some o => .ok o
   | none => .error s!"unknown operator '{s}'"
 
-def width (j : Json) : R Nat := do
+private def width (j : Json) : R Nat := do
   let w ← fNat j "width"
   if w != 1 && w != 8 then throw s!"width {w}"
   return w
 
-def quad (j : Json) : R Quad := do
+private def quad (j : Json) : R Quad := do
   match ← fStr j "k" with
   | "bin" => return .bin (← fNat j "dst") (← op (← fStr j "op")) (← fOpnd j "a") (← fOpnd j "b")
   | "copy" => return .copy (← fNat j "dst") (← fOpnd j "src")
@@ -75,25 +75,25 @@ def quad (j : Json) : R Quad := do
   | "phi" => throw "phi in Quad JSON: the back end expects code before SSA"
   | k => throw s!"unknown quad kind {k}"
 
-def term (j : Json) : R Term := do
+private def term (j : Json) : R Term := do
   match ← fStr j "k" with
   | "branch" => return .branch (← op (← fStr j "rel")) (← fOpnd j "a") (← fOpnd j "b") (← fNat j "then") (← fNat j "else")
   | "jump" => return .jump (← fNat j "target")
   | "ret" => return .ret (← opt (← field j "value") operand)
   | k => throw s!"unknown terminator kind {k}"
 
-def block (j : Json) : R Block := do
+private def block (j : Json) : R Block := do
   if let .ok ps := j.getObjVal? "phis" then
     if !(← arr ps).isEmpty then throw "phi in Quad JSON: the back end expects code before SSA"
   let body ← (← arr (← field j "body")).mapM quad
   return { id := ← fNat j "id", body, term := ← term (← field j "term") }
 
-def slot (j : Json) : R Slot := do
+private def slot (j : Json) : R Slot := do
   let a ← arr j
   if a.size != 4 then throw "slot must be [id, size, align, name]"
   return { id := ← nat a[0]!, size := ← nat a[1]!, align := ← nat a[2]!, name := ← str a[3]! }
 
-def function (j : Json) : R Function := do
+private def function (j : Json) : R Function := do
   let name ← fStr j "name"
   try
     return {
@@ -107,7 +107,7 @@ def function (j : Json) : R Function := do
       nextBlock := ← fNat j "next_block" }
   catch e => throw s!"{name}: {e}"
 
-def data (j : Json) : R Data := do
+private def data (j : Json) : R Data := do
   let init ← opt (← field j "init") fun a => do
     let bs ← (← arr a).mapM nat
     if bs.any (· > 255) then throw "byte out of range"
@@ -119,7 +119,7 @@ def data (j : Json) : R Data := do
     | .error _ => pure false
   return { label := ← fStr j "label", size := ← fNat j "size", align := ← fNat j "align", init, readonly := ro }
 
-def module (j : Json) : R Module := do
+private def module (j : Json) : R Module := do
   match j.getObjVal? "version" >>= (·.getNat?) with
   | .ok 1 => pure ()
   | _ => throw "Quad JSON version must be 1"

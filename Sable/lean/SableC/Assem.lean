@@ -10,12 +10,14 @@ import SableProof.Mach
 
 namespace SableC.Assem
 
+/-- レジスタ x0..x31 の ABI 名。 -/
 def NAMES : Array String :=
   #["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
     "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7",
     "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
     "t3", "t4", "t5", "t6"]
 
+/-- 固定の役目を持つレジスタ（zero、ra、sp、fp = s0、静的リンクの t2、予約の t6）。 -/
 def ZERO : Temp := 0
 def RA : Temp := 1
 def SP : Temp := 2
@@ -41,6 +43,7 @@ def colours (k : Nat) : Except BackError (List Temp) :=
     let rest := (TEMPS ++ CALLEE).take (k - 8)
     .ok (ALLOCATABLE.filter fun r => ARGS.contains r || rest.contains r)
 
+/-- temp の上の機械命令。 -/
 inductive Instr where
   /-- `jumps = none` なら次へ落ちる。条件分岐は両方の行き先を持つ。`slot` は `{off}` を置き換えるスロット。 -/
   | oper (asm : String) (dst src : List Temp) (jumps : Option (List String)) (slot : Option SlotId)
@@ -50,16 +53,19 @@ inductive Instr where
 
 namespace Instr
 
+/-- 命令が書く temp。 -/
 def defs : Instr → List Temp
   | oper _ d _ _ _ => d
   | move _ d _ => [d]
   | label .. => []
 
+/-- 命令が読む temp。 -/
 def uses : Instr → List Temp
   | oper _ _ s _ _ => s
   | move _ _ s => [s]
   | label .. => []
 
+/-- レジスタ間の move か（合併の候補）。 -/
 def isMove : Instr → Bool
   | move .. => true
   | _ => false
@@ -72,6 +78,7 @@ def toMach : Instr → Sable.Instr
 
 end Instr
 
+/-- temp の表示：物理レジスタはその名前、仮想は色があれば色の名前、なければ `%n`。 -/
 def regName (t : Temp) (colour : Temp → Option Temp := fun _ => none) : String :=
   if t < 32 then NAMES[t]!
   else match colour t with
@@ -100,6 +107,7 @@ def subst (asm : String) (d s : List Temp) (colour : Temp → Option Temp := fun
       i := i + 1
   return out
 
+/-- 命令 1 行の表示（ラベルは `l:`、ほかは字下げして書式を埋める）。 -/
 def formatInstr (i : Instr) (colour : Temp → Option Temp := fun _ => none) : String :=
   match i with
   | .label _ l => s!"{l}:"

@@ -11,12 +11,14 @@ import SableC.Front
 import SableC.Back
 import SableC.QuadJson
 
+/-- コマンド行の引数。 -/
 structure Args where
   src : Option String := none
   out : Option String := none
   k : Nat := 25
   quad : Option String := none
 
+/-- 使い方の 1 行。 -/
 def usage : String := "usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]"
 
 /-- コマンド行の引数を読む。 -/
@@ -39,6 +41,7 @@ def parseArgs : List String → Args → Except String Args
 def defaultOut (src : String) : String :=
   if src.endsWith ".pas" then (src.dropRight 4) ++ ".s" else src ++ ".s"
 
+/-- `sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]` -/
 def main (argv : List String) : IO UInt32 := do
   let a ← match parseArgs argv {} with
     | .ok a => pure a
