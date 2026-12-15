@@ -119,10 +119,11 @@ check full "$d" /dev/null sable gcd.json --interp
 check full "$d" /dev/null sable gcd.json --dump $all --stats
 # Quad JSON written by hand (cases/json): calls with more or fewer arguments
 # than parameters (Python's zip), immediates beyond 64 bits or with a
-# fraction (Python's int, wrapped), a negative temp; then malformed files,
+# fraction (Python's int, wrapped), an address minus -2^63 folded into an
+# offset, a negative temp; then malformed files,
 # where Python ends in a traceback (KeyError, ValueError) and we print the
 # exception: the exit code only
-for j in zip_extra zip_none zip_tail imm_2e70 imm_2e63 imm_below imm_fraction imm_1e30 imm_neg_fraction imm_neg_float; do
+for j in zip_extra zip_none zip_tail imm_2e70 imm_2e63 imm_below imm_fraction imm_1e30 imm_neg_fraction imm_neg_float addrfold_min; do
   check full "$cases/json" /dev/null sable "$j.json" --dump $all --stats
 done
 check full "$cases/json" /dev/null sable negative_temp.json -O0
