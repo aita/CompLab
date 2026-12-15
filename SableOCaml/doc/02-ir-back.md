@@ -7,6 +7,7 @@
 |---|---|---|
 | Quad IR | [03-quad](../../Sable/doc/03-quad.md) | `lib/ir/quad.ml`, `quadjson.ml`, `quadinterp.ml` |
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
+| ラッチの写しの融合 | [21-backopt §10](../../Sable/doc/21-backopt.md) | `ssa_destruct.ml` `merge_latch_copies` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
 | 文字列と集合のその場の更新 | [21-backopt §9](../../Sable/doc/21-backopt.md) | `inplace.ml` |
@@ -114,6 +115,8 @@ Python のタプルの比較と同じ順です。
   要素の出し入れ）を先に、1 つの呼び出しの書き換え（`set_range` の 1 要素、`set_in`、`memzero`）を後に
   試し、1 つ書き換えるたびに同じブロックを最初から見直します。ブロックの体は書き換えの間だけ配列にし、
   新しい temp は書き換えを決めた後に Python と同じ順で作ります（失敗した試みは番号を使いません）。
+- ラッチの写しの融合（`Ssa_destruct.merge_latch_copies`）は、Python と同じく `f.blocks` の順にブロックを、
+  末尾のコピーを後ろから見て最初に融合できるものを 1 つ選び、生存解析（`Layout.liveness`）からやり直します。
 - 末尾再帰とインライン展開（`inline.ml`）は、`back.ml` が全ての手続きを `Cfg.tidy` した後、昇格の
   `analyse` より先にモジュールに 1 度だけ呼びます。新しいブロックと temp の番号は出力に出るので、
   Python と同じ順（呼び出しの後半のブロック、次に `G` のブロックを `G` の順に。temp は命令の順、

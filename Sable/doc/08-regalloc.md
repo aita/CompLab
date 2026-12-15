@@ -575,19 +575,19 @@ K = 25 の「スピル」はほとんどが §6 の callee-saved の保存です
 `--stats` の行は次のようなものです（`gcd.pas`、K = 25）。
 
 ```
-sable_main inplace=0 tail=0 inlined=5 loops=5 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(91, 32) rounds=1 spilled=0 coalesced=31
-P.Gcd inplace=0 tail=0 inlined=0 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(10, 4) rounds=1 spilled=0 coalesced=27
-P.Sq inplace=0 tail=0 inlined=0 loops=0 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(3, 1) rounds=1 spilled=0 coalesced=24
-P.SumSq inplace=0 tail=0 inlined=1 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(19, 6) rounds=1 spilled=0 coalesced=26
+sable_main inplace=0 tail=0 inlined=5 loops=5 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(91, 32) merged=4 rounds=1 spilled=0 coalesced=27
+P.Gcd inplace=0 tail=0 inlined=0 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(10, 4) merged=0 rounds=1 spilled=0 coalesced=27
+P.Sq inplace=0 tail=0 inlined=0 loops=0 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(3, 1) merged=0 rounds=1 spilled=0 coalesced=24
+P.SumSq inplace=0 tail=0 inlined=1 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(19, 6) merged=2 rounds=1 spilled=0 coalesced=24
 ```
 
 同じものを `--k 9` で。
 
 ```
-sable_main inplace=0 tail=0 inlined=5 loops=5 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(91, 32) rounds=1 spilled=0 coalesced=9
-P.Gcd inplace=0 tail=0 inlined=0 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(10, 4) rounds=1 spilled=0 coalesced=5
-P.Sq inplace=0 tail=0 inlined=0 loops=0 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(3, 1) rounds=1 spilled=0 coalesced=2
-P.SumSq inplace=0 tail=0 inlined=1 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(19, 6) rounds=1 spilled=0 coalesced=4
+sable_main inplace=0 tail=0 inlined=5 loops=5 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(91, 32) merged=4 rounds=1 spilled=0 coalesced=5
+P.Gcd inplace=0 tail=0 inlined=0 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(10, 4) merged=0 rounds=1 spilled=0 coalesced=5
+P.Sq inplace=0 tail=0 inlined=0 loops=0 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(3, 1) merged=0 rounds=1 spilled=0 coalesced=2
+P.SumSq inplace=0 tail=0 inlined=1 loops=1 licm=0 checks=0 strength=0 pointers=0 lftr=0 quads=(19, 6) merged=2 rounds=1 spilled=0 coalesced=2
 ```
 
 `coalesced` が減るのは、融合の相手だった保存用の temp と `s` レジスタの move が、K = 9 ではもともと
