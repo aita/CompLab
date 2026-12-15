@@ -170,6 +170,18 @@ def run_everywhere(src: str, opts: dict[str, object]) -> list[tuple[str, tuple[b
     return got
 
 
+@pytest.mark.parametrize("target", ["riscv64", *TARGETS])
+def test_tail_loops_return_early_without_a_frame(target: str) -> None:
+    """A routine whose tail recursion became a loop gets the loop's test in its
+    entry (cfg.peel_entry, doc/21-backopt.md §12): the early return comes before
+    the frame is set up."""
+    [(_, o)] = compile_program(EX / "peel.pas", Options(target=target), full=False)
+    for name in ("Depth", "Count", "Steps"):
+        code = o.program[o.program.index(f"P.{name}:"):]
+        code = code[:code.index(f".LP.{name}.frame:")]
+        assert "ret" in code, name
+
+
 def test_write_width_far_below_the_length() -> None:
     """A field width so negative that width - length overflows: no padding (the runtime's
     __rt_pad compares instead of subtracting first; it used to pad for ever)."""

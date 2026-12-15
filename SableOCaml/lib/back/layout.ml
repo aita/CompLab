@@ -279,9 +279,8 @@ let peel_entry (f : function_) : bool =
           | x :: more -> (
             let xb = block f x in
             match returns xb with
-            | Some value when Hashtbl.find preds x = [ h.id ] && frameless xb ->
+            | Some value when Hashtbl.find preds x = [ h.id ] && xb.body = [] ->
               let xc = new_block f in
-              xc.body <- List.map copy xb.body;
               xc.term <- Ret { value };
               entry.body <- !body @ List.map copy h.body;
               entry.term <-

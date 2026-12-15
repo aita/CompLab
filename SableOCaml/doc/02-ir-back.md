@@ -14,7 +14,7 @@
 | 末尾再帰とインライン展開（入れ子の手続きは §11） | [21-backopt §5, §11](../../Sable/doc/21-backopt.md) | `inline.ml` |
 | ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
-| ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
+| ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3, §12](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
 | レジスタ割り付け | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 
@@ -124,7 +124,7 @@ Python のタプルの比較と同じ順です。
   `map_operands` で temp を付け替えます。
   入れ子の手続きの展開（`link_slot`、`drop_written_only`）も同じ順で、呼び出しの無くなった入れ子の
   手続きは `m.functions` から消します（そのため `Quad.module_` の `functions` は `mutable` です）。
-- ループの回転・定数の行き先・shrink-wrap（`layout.ml`）は Python の `cfg.py` の対応する関数の写しです。
+- ループの回転・定数の行き先・shrink-wrap（`layout.ml`、ループで始まる手続きの入口への写し `peel_entry` を含む）は Python の `cfg.py` の対応する関数の写しです。
   自然ループの体は `Probe_set.t` ですが、結果に順序が出る所では番号順に並べるか、順序によらない値
   （個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
 - 番地の帰納変数（`Loopopts.ivpointers`）の、どの和をポインタにするかは、ループの体を番号順に、

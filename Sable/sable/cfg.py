@@ -208,10 +208,12 @@ def peel_entry(f: Q.Function) -> bool:
 
     The entry, and the blocks after it that only it enters, jump to a head H
     entered from elsewhere too (the loop), which makes no call and ends in a
-    branch one of whose successors, X, is entered only from H, makes no call
-    and returns. The entry then takes those blocks' quads and a copy of H's,
-    and branches as H does, to a copy of X that returns, or to H's other
-    successor. Only when some block needs the frame. Returns whether it did."""
+    branch one of whose successors, X, is entered only from H and only
+    returns (a value computed there would want the result register while the
+    loop's values want it too: Ack got slower). The entry then takes those
+    blocks' quads and a copy of H's, and branches as H does, to a return of
+    its own, or to H's other successor. Only when some block needs the frame.
+    Returns whether it did."""
     preds = Q.predecessors(f)
     if len(f.params) > 8 or preds[f.entry]:
         return False
@@ -233,10 +235,9 @@ def peel_entry(f: Q.Function) -> bool:
     for x in (ht.then, ht.else_):
         xb = f.blocks[x]
         ret = returns(f, xb)
-        if preds[x] != [h.id] or not frameless(xb) or ret is None:
+        if preds[x] != [h.id] or xb.body or ret is None:
             continue
         xc = f.new_block()
-        xc.body = [copy.copy(q) for q in xb.body]
         xc.term = Q.Ret(ret.value)
         entry.body = body + [copy.copy(q) for q in h.body]
         entry.term = Q.Branch(ht.rel, ht.a, ht.b, xc.id if ht.then == x else ht.then,
