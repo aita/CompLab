@@ -106,16 +106,18 @@ def placeholdersOk (nd ns : Nat) (asm : String) : Bool :=
 /-- 名前（ラベル）の一部になる文字。 -/
 def isNameChar (ch : Char) : Bool := ch.isAlphanum || ch == '_' || ch == '.' || ch == '$'
 
-/-- `asmLabels` の本体：`.L` で切った断片の並びから、名前の途中でない `.L…` のラベルを拾う。 -/
-def asmLabelsGo : List String → List String
-  | p :: rest =>
-    (match rest with
-     | q :: _ => if p.isEmpty || !isNameChar p.back then [".L" ++ q.takeWhile isNameChar] else []
-     | [] => []) ++ asmLabelsGo rest
-  | [] => []
+/-- `asmLabels` の本体：直前の文字 `prev` を覚えて文字列を一度だけ走査し、名前の途中でない `.L` から
+  名前の文字が続く限りをラベルとして拾う。ラベルは元の文字列から取るので、`.LP.Lookup.B3` のように
+  ラベルの中にもう一度 `.L` が現れても切れない（中の `.L` は名前の文字の後ろなので拾わない）。 -/
+def asmLabelsGo : Char → List Char → List String
+  | prev, '.' :: 'L' :: rest =>
+    (if isNameChar prev then [] else [".L" ++ String.mk (rest.takeWhile isNameChar)]) ++
+      asmLabelsGo 'L' rest
+  | _, c :: rest => asmLabelsGo c rest
+  | _, [] => []
 
 /-- asm に現れる `.L` で始まるラベル（名前の途中の `.L` は除く）。 -/
-def asmLabels (asm : String) : List String := asmLabelsGo (asm.splitOn ".L")
+def asmLabels (asm : String) : List String := asmLabelsGo ' ' asm.toList
 
 /-- メタデータの検査（名前つき）。 -/
 def metaChecks (c : RegallocCert) : List (String × Bool) :=
