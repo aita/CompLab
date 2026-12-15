@@ -22,7 +22,7 @@ def main (args : List String) : IO UInt32 := do
         | none => IO.eprintln usage; return 2
       | _ => IO.eprintln usage; return 2
     let text ← IO.FS.readFile inp
-    match SableC.QuadRead.parse text >>= (SableC.Back.compile · k) with
+    match (SableC.QuadRead.parse text).mapError .quadJson >>= (SableC.Back.compile · k) with
     | .error e =>
       IO.eprintln s!"sablec-back: {e}"
       return 1

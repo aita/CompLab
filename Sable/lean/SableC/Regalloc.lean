@@ -74,13 +74,10 @@ def loopDepth (code : Array Instr) : Array Nat := Id.run do
         depth := depth.modify n (· + 1)
   return depth
 
-/-- move の状態（Python の 5 つの集合のどれにいるか）。 -/
-def MNone : UInt8 := 0
-def MWork : UInt8 := 1
-def MActive : UInt8 := 2
-def MCoalesced : UInt8 := 3
-def MConstrained : UInt8 := 4
-def MFrozen : UInt8 := 5
+/-- move の状態（Python の 5 つの集合のどれにいるか。`idle` はどれにもいない）。 -/
+inductive MoveState where
+  | idle | work | active | coalesced | constrained | frozen
+  deriving BEq, DecidableEq, Inhabited, Repr
 
 abbrev Tree := RBTree Nat compare
 
@@ -99,7 +96,7 @@ structure G (σ : Type) where
   colored : ST.Ref σ (Array Bool)
   stack : ST.Ref σ (Array Nat)
   onStack : ST.Ref σ (Array Bool)
-  moveState : ST.Ref σ (Array UInt8)
+  moveState : ST.Ref σ (Array MoveState)
   worklistMoves : ST.Ref σ Tree
   nCoalescedMoves : ST.Ref σ Nat
   adjSet : ST.Ref σ (HashSet (Nat × Nat))
@@ -184,11 +181,11 @@ def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := d
       let ok := [src, dst].all fun t => t ≥ 32 || g.colours.contains t
       let m := (← g.moves.get).size
       g.moves.modify (·.push (dst, src))
-      g.moveState.modify (·.push MNone)
+      g.moveState.modify (·.push .idle)
       if ok && src != dst then
         g.moveList.modify (·.modify src (·.push m))
         g.moveList.modify (·.modify dst (·.push m))
-        setAt g.moveState m MWork
+        setAt g.moveState m .work
         g.worklistMoves.modify (·.insert m)
       pure (liveOut.filter (· != src))
     | _ => pure liveOut
@@ -214,7 +211,7 @@ def adjacent (n : Nat) : ST σ (Array Nat) := do
 def nodeMoves (n : Nat) : ST σ (Array Nat) := do
   let ml ← at! g.moveList n
   let st ← g.moveState.get
-  return ml.filter fun m => st[m]! == MActive || st[m]! == MWork
+  return ml.filter fun m => st[m]! == .active || st[m]! == .work
 
 def moveRelated (n : Nat) : ST σ Bool := do
   return !(← nodeMoves g n).isEmpty
@@ -232,8 +229,8 @@ def makeWorklist : ST σ Unit := do
 def enableMoves (nodes : Array Nat) : ST σ Unit := do
   for n in nodes do
     for m in ← nodeMoves g n do
-      if (← at! g.moveState m) == MActive then
-        setAt g.moveState m MWork
+      if (← at! g.moveState m) == .active then
+        setAt g.moveState m .work
         g.worklistMoves.modify (·.insert m)
 
 def decrementDegree (m : Nat) : ST σ Unit := do
@@ -305,11 +302,11 @@ def coalesce : ST σ Unit := do
   let y ← getAlias g src
   let (u, v) := if y < 32 then (y, x) else (x, y)
   if u == v then
-    setAt g.moveState m MCoalesced
+    setAt g.moveState m .coalesced
     g.nCoalescedMoves.modify (· + 1)
     addWorklist g u
   else if v < 32 || (← g.adjSet.get).contains (u, v) then
-    setAt g.moveState m MConstrained
+    setAt g.moveState m .constrained
     addWorklist g u
     addWorklist g v
   else
@@ -325,12 +322,12 @@ def coalesce : ST σ Unit := do
         let inU : HashSet Nat := au.foldl (·.insert ·) {}
         conservative g (au ++ av.filter (!inU.contains ·))
     if canMerge then
-      setAt g.moveState m MCoalesced
+      setAt g.moveState m .coalesced
       g.nCoalescedMoves.modify (· + 1)
       combine g u v
       addWorklist g u
     else
-      setAt g.moveState m MActive
+      setAt g.moveState m .active
 
 /-! ### Freeze, spill -/
 
@@ -340,8 +337,8 @@ def freezeMoves (u : Nat) : ST σ Unit := do
     let (x, y) := (← g.moves.get)[m]!
     let v ← if (← getAlias g y) == au then getAlias g x else getAlias g y
     -- active から frozen へ（ここでは worklist は空）
-    if (← at! g.moveState m) == MWork then g.worklistMoves.modify (·.erase m)
-    setAt g.moveState m MFrozen
+    if (← at! g.moveState m) == .work then g.worklistMoves.modify (·.erase m)
+    setAt g.moveState m .frozen
     if v ≥ 32 && (← nodeMoves g v).isEmpty && (← at! g.degree v) < g.K then
       g.freezeWL.modify (·.erase v)
       g.simplifyWL.modify (·.insert v)
@@ -486,7 +483,7 @@ def maxTemp (code : Array Instr) : Nat :=
   code.foldl (fun m i => (i.defs ++ i.uses).foldl max m) 0
 
 def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) :
-    Except String Result := do
+    Except BackError Result := do
   let colours ← Assem.colours k
   let mut code := code0
   let mut fresh : Array Nat := #[]
@@ -506,11 +503,11 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
         if t ≥ 32 then (r.color[t]!).map (t, ·) else none
       return { code, colour := colour.toArray, rounds, spilled := spilledAll, coalesced := r.coalesced,
                nextTemp := nt, nextSlot := ns, newSlots := slots }
-    if rounds > 20 then throw s!"{fname}: register allocation does not converge"
+    if rounds > 20 then throw (.noConvergence fname)
     spilledAll := spilledAll ++ r.spilled
     let (c, nt', ns', sl, fr) := rewrite code r.spilled nt ns fresh
     code := c; nt := nt'; ns := ns'; slots := slots ++ sl; fresh := fr
-  throw s!"{fname}: unreachable"
+  throw (.unreachable fname)
 
 /-! ## 証明書：割付の結果を検査器（SableProof）の形にする -/
 

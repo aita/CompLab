@@ -102,6 +102,40 @@ structure Module where
   data : Array Data
   main : String := "sable_main"
 
+/-- 後半（tidy・命令選択・割付け・emit）の誤り。`toString` が表示する文（Python 版と同じ）。 -/
+inductive BackError where
+  /-- 色の数が少なすぎる。 -/
+  | kTooSmall
+  /-- 関数 `fn` の中で、ブロック `b` を指しているのに無い。 -/
+  | missingBlock (fn : String) (b : BlockId)
+  /-- 証明済みの検査器が割付けを拒否した。`why` は失敗した検査の名前。 -/
+  | rejected (fn : String) (why : List String)
+  /-- IRC が規定の回数で終わらない。 -/
+  | noConvergence (fn : String)
+  /-- 割付けのループを抜けた（起きない）。 -/
+  | unreachable (fn : String)
+  /-- 12 ビットに収まらないオフセットを置けない命令。 -/
+  | largeOffset (text : String)
+  /-- 関数 `fn` の命令が知らないスロットを指す。 -/
+  | unknownSlot (fn : String) (slot : SlotId)
+  /-- 読み出し専用のデータに初期値がない。 -/
+  | noInit (label : String)
+  /-- Quad JSON の読み込みの誤り（`sablec-back` だけ）。 -/
+  | quadJson (msg : String)
+  deriving Repr, BEq, Inhabited
+
+instance : ToString BackError where
+  toString
+    | .kTooSmall => "K must be at least 9: a0..a7 are needed for every call"
+    | .missingBlock fn b => s!"{fn}: missing block {b}"
+    | .rejected fn why => s!"{fn}: register allocation rejected by the checker: {", ".intercalate why}"
+    | .noConvergence fn => s!"{fn}: register allocation does not converge"
+    | .unreachable fn => s!"{fn}: unreachable"
+    | .largeOffset text => s!"cannot place a large frame offset in: {text}"
+    | .unknownSlot fn slot => s!"{fn}: unknown slot {slot}"
+    | .noInit label => s!"read-only data {label} has no initial value"
+    | .quadJson msg => msg
+
 /-- 64 ビットの 2 の補数に戻す。 -/
 def wrap (v : Int) : Int :=
   let m : Int := 2 ^ 64
