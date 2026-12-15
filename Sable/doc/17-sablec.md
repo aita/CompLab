@@ -375,7 +375,7 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
 | `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 108 passed |
 | `bash lean/tests/units.sh` | ユニット（§8）。以下の全てを `-O0` と `-O` で：`examples/units` の 6 本を K = 25 と 9 で、書いた `.s` の名前と中身が全て Python と同じ、静的にリンクして qemu で `.out` と `.code` のとおり、`--emit-quad` も同じ。各ファイルの `-c`。`lean/tests/units/` の 36 の場合の各ファイルを、`-c` ありとなしで：終了コード、誤りの文とその順序とファイル名、`.s` が全て同じ | 492 passed |
 | `bash lean/tests/sablec_opt.sh` | `-O` の段ごとのダンプと `.s` を Python の `-O` と（§9.3） | 109 passed |
-| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットと `-O` の段も）を pytest から。誤りの報告の形と、コマンド行の読み方も | 478 passed |
+| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットと `-O` の段も）を pytest から。誤りの報告の形と、コマンド行の読み方も | 479 passed |
 
 `back.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`（なければ 0）と
 比べます。`sablec.sh` と `test_sablec.py` はそれに加えて、K = 25 と 9 の `.s` を Python の `-O0` の
@@ -540,7 +540,7 @@ IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
 [14 章](14-units.md)のユニットも、Python と同じにコンパイルします。ユニットを使うプログラムは、
 使う全てのユニット（間接に使うものも）と一緒にコンパイルし、ユニットごとの `.s`（ユニット名の
 小文字 + `.s`、ランタイムなし）をプログラムの `.s` の隣に書きます。プログラムの `.s` だけが
-ランタイムを持ちます。どの `.s` も Python の `-O0` の `.s` とバイト単位で同じです。
+ランタイムを持ちます。どの `.s` も、`-O0` でも `-O` でも Python の `.s` とバイト単位で同じです。
 
 ```
 $ sablec examples/units/adt.pas -o out/adt.s
