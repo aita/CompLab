@@ -47,7 +47,10 @@ PROGS = BENCH / "programs"
 OCAML = ROOT.parent / "SableOCaml" / "_build" / "default" / "bin" / "sablec.exe"
 LEAN = ROOT / "lean" / ".lake" / "build" / "bin" / "sablec"
 
-NAMES = ["sieve", "matmul", "sort", "fib", "queens", "nbody", "words", "sets", "nested", "calls"]
+NAMES = ["sieve", "matmul", "sort", "fib", "queens", "nbody", "words", "sets", "nested", "calls", "aobench"]
+# Programs with reals (doc/22-real.md), and the compilers that do not compile them yet
+REALS = {"aobench"}
+NO_REALS: set[str] = {"ocaml", "lean"}
 SABLE = {"O": [], "O0": ["-O0"], "k9": ["--k", "9"], "naive": ["--regalloc", "naive"]}
 GCC = {"gcc-O0": ["-O0"], "gcc-O1": ["-O1"], "gcc-O2": ["-O2"]}
 QEMU = {"riscv64": "qemu-riscv64", "aarch64": "qemu-aarch64"}
@@ -87,8 +90,11 @@ def build_sable(src: Path, cfg: str, target: str, out: Path) -> Path:
 def build_gcc(src: Path, cfg: str, target: str, out: Path) -> Path:
     exe = out / f"{src.stem}.{cfg}.{target}"
     cc = CROSS_GCC[target]
-    check(sh([cc, *GCC[cfg], "-static", "-w", "-o", str(exe), str(src)]), f"{cc} {cfg} {src.name}")
-    check(sh([cc, *GCC[cfg], "-w", "-S", "-o", str(exe) + ".s", str(src)]), f"{cc} -S {cfg} {src.name}")
+    # no fused multiply-add (GNU C contracts a*b+c by default where the machine has one):
+    # every real operation rounded once, as Sable's, so that both print the same (doc/22-real.md)
+    fp = ["-ffp-contract=off"]
+    check(sh([cc, *GCC[cfg], *fp, "-static", "-w", "-o", str(exe), str(src), "-lm"]), f"{cc} {cfg} {src.name}")
+    check(sh([cc, *GCC[cfg], *fp, "-w", "-S", "-o", str(exe) + ".s", str(src)]), f"{cc} -S {cfg} {src.name}")
     return exe
 
 
@@ -188,10 +194,10 @@ def compile_times(sources: list[Path], work: Path, runs: int) -> dict[str, dict[
             row[name] = best
         s = str(work / "ct.s")
         row["py -O (cli)"] = time_cmd([sys.executable, "-m", "sable", str(src), "-o", s], runs)
-        if OCAML.exists():
+        if OCAML.exists() and not (src.stem in REALS and "ocaml" in NO_REALS):
             row["ocaml -O"] = time_cmd([str(OCAML), str(src), "-o", s], runs)
             row["ocaml -O0"] = time_cmd([str(OCAML), str(src), "-O0", "-o", s], runs)
-        if LEAN.exists():
+        if LEAN.exists() and not (src.stem in REALS and "lean" in NO_REALS):
             row["lean -O"] = time_cmd([str(LEAN), str(src), "-o", s], runs, timeout=300)
             row["lean -O0"] = time_cmd([str(LEAN), str(src), "-O0", "-o", s], runs, timeout=300)
         res[src.stem] = row
@@ -208,7 +214,7 @@ def check_other_compilers(work: Path) -> dict[str, str]:
             notes[tag] = "not built"
             continue
         bad = []
-        for name in NAMES:
+        for name in [n for n in NAMES if not (n in REALS and tag in NO_REALS)]:
             s = work / f"{name}.{tag}.s"
             check(sh([str(exe), str(PROGS / f"{name}.pas"), *(["-O"] if tag == "ocaml" else []), "-o", str(s)]),
                   f"{tag} {name}")

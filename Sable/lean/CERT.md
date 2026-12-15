@@ -119,22 +119,30 @@ Python 側は信用しない。Lean の検査器は、この JSON が言うこ�
 - 後継：`jumps` が `null` なら次の命令。リストならそのラベルの命令（条件分岐は [飛び先, 落下先] の両方を持つ。`[]` は後継なし）。
   ラベルは `kind: "label"` の命令で定義される。後継は検査器が自分で作る。
 - `move` は `defs` と `uses` がちょうど 1 つずつ。
-- 0..31 の temp の色は自分自身。32 以上の temp の色は `allocatable` の要素。
+- 物理レジスタ（`physical` 未満、既定は 32）の temp の色は自分自身。それ以上の temp の色は `allocatable` の要素。
+- 実数を使う関数（doc/22-real.md §5）では、さらに 2 つの欄がある（どちらも省略可）：
+  `"physical": 64`（32..63 は浮動小数点のレジスタ：riscv64 の f0..f31、aarch64 の d0..d31、x86_64 の xmm0..xmm15）と、
+  `"classes": [[整数の色...], [浮動小数点の色...]]`（並べると `allocatable`）。干渉の検査 (2) はクラスを区別しない
+  （2 つのクラスの色は交わらないので、クラスをまたぐ 2 つの temp はいつも色が違う）。
 - 検査：(1) `live_out` が後不動点：`live_in(i) = uses(i) ∪ (live_out(i) − defs(i))` とおいて、全ての後継 `j` について
   `live_in(j) ⊆ live_out(i)`。(2) 干渉：全ての `i`、`d ∈ defs(i)`、`x ∈ live_out(i)`、`x ≠ d`、かつ「`i` が move で `x` がその src」でないとき、
   `color(d) ≠ color(x)`。(3) 全ての temp に色がある。(4) `result` は、`instrs` の各 temp を色で置き換え、src と dst の色が同じ move を除いたものと等しい。
 - メタデータの検査（`target` の表は `SableProof/Coloring.lean` の `archOf`。Python の `sable/target/*.py` と同じ番号）：
-  (5) `move` の asm は対象の機械のレジスタ間 move そのもの（riscv64 は ``mv `d0, `s0``、aarch64 と x86_64 は ``mov `d0, `s0``）。
+  (5) `move` の asm は対象の機械のレジスタ間 move そのもの（riscv64 は ``mv `d0, `s0``、aarch64 と x86_64 は ``mov `d0, `s0``）
+  で両端の色が 0..31、または浮動小数点のレジスタの move（riscv64 は ``fmv.d `d0, `s0``、aarch64 は ``fmov `d0, `s0``、
+  x86_64 は ``movapd `d0, `s0``）で両端の色が 32..63。
   (6) asm のどこかの行が呼出し（riscv64 は `call `・`jal `・`jalr `、aarch64 は `bl `・`blr `、x86_64 は `call `）で始まる
   `oper` は（戻らない実行時エラーの手続き `__rt_error…` を呼ぶ行は除く）、caller-saved かつ `allocatable` のレジスタを全て `defs` に持つ（riscv64：t0..t5, a0..a7。aarch64：x0..x15, x18。
-  x86_64：rax, rcx, rdx, rsi, rdi, r8..r11）。
+  x86_64：rax, rcx, rdx, rsi, rdi, r8..r11。浮動小数点：riscv64 は ft0..ft11, fa0..fa7、aarch64 は d0..d7, d16..d31、
+  x86_64 は xmm0..xmm15）。
   (7) asm の `` `dK `` は `K < defs` の長さ、`` `sK `` は `K < uses` の長さ（それ以外の `` ` `` は不可）。
   (8) どの命令も temp 0（riscv64 の x0）を定義しない。
   (9) asm に現れる `.L` で始まるラベル（名前の途中の `.L` は除く）は全て、その命令の `jumps` にある（`jumps` が `null` なら不可）。
-  (10) 入口の `live_in(0)` は物理レジスタ（0..31）だけ。
+  (10) 入口の `live_in(0)` は物理レジスタ（`physical` 未満）だけ。
+  (10') `physical` は 32 か 64。`classes` は空か、`[整数の色, 浮動小数点の色]` で、前者は 0..31、後者は 32 以上、並べると `allocatable`。
 - 定理：受理されれば、割付後のプログラムは元のプログラムを模倣する（move 以外の命令の列と、その使用値の列が一致する）。
   入口では `live_in(0)` の temp について、元の環境と割付後の環境が色を通して一致していることを仮定する。
-  (10) によりこれは「割付の前後で 0..31 のレジスタの中身が同じ」と言い換えられる（`regalloc_sound_regs`）。
+  (10) によりこれは「割付の前後で物理レジスタの中身が同じ」と言い換えられる（`regalloc_sound_regs`）。
 - 信用すること：asm の文字列が実際に何をするか（宣言した `defs` 以外を壊さないこと、`jumps` 以外へ飛ばないこと）は
   検査しない。(5)〜(9) は、Python の命令選択が作る形と食い違う証明書（呼出しの `defs` を削る、条件分岐の飛び先を
   `jumps` から消す、普通の命令を `move` と偽る、など）を拒否するためのもので、呼出しの認識は行頭の命令名、ラベルの
@@ -158,10 +166,13 @@ Python 側は信用しない。Lean の検査器は、この JSON が言うこ�
 temp の番号の順。検査（`SableProof/Remat.lean`、`rematChecks`）：
 (11) `def` は `jumps` が `null` の `oper` で、`defs` は 1 つ、`uses` は `[]` か `[fp]`（riscv64 は 8、aarch64 は 30、
 x86_64 は 6）、asm（スロットつき）は `rematArchOf` の形のどれか（`[]` なら定数・記号の番地、`[fp]` なら
-フレームの番地。Python の写しは `tests/certcheck.py` の `REMAT`）。
+フレームの番地。実数の定数は、riscv64 では ``li t6, 数`` と ``fmv.d.x `d0, t6``（t6 は割り付けない）、
+aarch64 と x86_64 では読み出し専用のリテラルプール `__sable_real_…` からの読み出しと ``xorpd `d0, `d0``。
+Python の写しは `tests/certcheck.py` の `REMAT`）。
 (12) コピーの temp を定義する `instrs` の命令は全て、`def` と `defs` だけが違う（`[コピー]`）`oper`。
 (13) コピーの temp を使う命令はちょうど 1 つで、全ての定義より後ろ。最初の定義の次からその命令までにラベルがない。
 `temp` は `instrs` のどこにも現れない。
 (14) `def` の `uses` の temp を定義する命令が `instrs` にない。
 定理（`remat_sound`、`remat_sound_result`）：受理されれば、`instrs`（と `result`）を実行したとき、一般命令が
-コピーから読む値は、元の命令を入口の環境で実行した値。(11) の形の命令の値がメモリによらないこと（`RematPure`）を仮定する。
+コピーから読む値は、元の命令を入口の環境で実行した値。(11) の形の命令の値がメモリによらないこと（`RematPure`）を仮定する
+（リテラルプールからの読み出しは、プールが `.rodata` にあってどの命令も書かないことでこれを満たす）。

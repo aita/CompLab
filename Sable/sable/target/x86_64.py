@@ -31,6 +31,15 @@ first); ``idiv`` divides rdx:rax and defines both (``mov rax, a ; cqo ;
 idiv b``). ``idiv`` traps on a zero divisor and on INT_MIN / -1, where RV64
 gives -1 (or the dividend) and INT_MIN (or 0), so a divisor that is not a
 known constant is tested first.
+
+Reals (doc/22-real.md) are in xmm0..xmm15, temps 32..47, with SSE2's scalar
+double instructions: arguments and the result in xmm0..xmm7 as in System V,
+and all sixteen caller-saved (System V has no callee-saved xmm register).
+They are two-address too (``movapd t, a ; addsd t, b``). A compare is
+``cmpeqsd``/``cmpltsd``/``cmplesd``, which give all ones or all zeros and
+false for unordered operands, moved across and masked to 0 or 1: no flags,
+so no parity test for a NaN. A real constant is read from the literal pool;
+so are the masks of ``xorpd`` (negation) and ``andpd`` (absolute value).
 """
 
 from __future__ import annotations
@@ -39,7 +48,7 @@ from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
 from . import Target, Tuning, host_runs
-from .common import BaseSelector, globl_line, needs_frame
+from .common import BaseSelector, globl_line, literal, needs_frame
 
 HW = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{n}" for n in range(8, 16)]
 REGS = ["-"] + HW + [f"-{n}" for n in range(17, 32)]
@@ -55,6 +64,10 @@ CC = {Op.EQ: "e", Op.NE: "ne", Op.LT: "l", Op.GE: "ge", Op.LE: "le", Op.GT: "g",
 ALU = {Op.ADD: "add", Op.SUB: "sub", Op.MUL: "imul", Op.AND: "and", Op.OR: "or", Op.XOR: "xor",
        Op.SHL: "shl", Op.SHR: "shr", Op.SAR: "sar"}
 SHIFTS = (Op.SHL, Op.SHR, Op.SAR)
+XMM = [f"xmm{n}" for n in range(16)] + [f"-x{n}" for n in range(16, 32)]
+FALU = {Op.FADD: "addsd", Op.FSUB: "subsd", Op.FMUL: "mulsd", Op.FDIV: "divsd"}
+FCMP = {Op.FEQ: "cmpeqsd", Op.FLT: "cmpltsd", Op.FLE: "cmplesd"}
+SIGN = 0x8000000000000000
 
 # A divisor in a register, after mov rax, a ; cqo. Every path reads `s2 before
 # it writes rax or rdx, so `s2 may share a register with neither.
@@ -108,7 +121,62 @@ class Selector(BaseSelector):
     def jump_asm(self, label: str) -> str:
         return f"jmp {label}"
 
+    def fconst_asm(self, v: int) -> tuple[str, list[int]]:
+        if v == 0:
+            return "xorpd `d0, `d0", []
+        return f"movsd `d0, qword ptr [rip + {literal(v)}]", []
+
+    def cross(self, to_real: bool) -> str:
+        return "movq `d0, `s0"
+
+    def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        match op:
+            case Op.FADD | Op.FSUB | Op.FMUL | Op.FDIV:
+                def alu(r: int) -> None:
+                    rb = self.freg(b)
+                    t = self.ftmp() if rb == r else r     # movapd t, a must not overwrite b
+                    self.move_to(t, a)
+                    self.op(f"{FALU[op]} `d0, `s1", [t], [t, rb])
+                    self.mv(r, t)
+                self.into(d, True, alu)
+            case Op.FEQ | Op.FLT | Op.FLE:
+                rb = self.freg(b)
+                t = self.ftmp()
+                self.move_to(t, a)
+                self.op(f"{FCMP[op]} `d0, `s1", [t], [t, rb])
+                self.into(d, False, lambda r: self.op("movq `d0, `s0\n    and `d0, 1", [r], [t]))
+            case Op.FNEG | Op.FABS:
+                mask = literal(SIGN if op == Op.FNEG else SIGN - 1)
+                ins = "xorpd" if op == Op.FNEG else "andpd"
+
+                def sign(r: int) -> None:
+                    self.move_to(r, a)
+                    self.op(f"{ins} `d0, xmmword ptr [rip + {mask}]", [r], [r])
+                self.into(d, True, sign)
+            case Op.FSQRT:
+                self.into(d, True, lambda r: self.op("sqrtsd `d0, `s0", [r], [self.freg(a)]))
+            case Op.I2F:
+                self.into(d, True, lambda r: self.op("cvtsi2sd `d0, `s0", [r], [self.reg(a)]))
+            case Op.F2I:
+                self.into(d, False, lambda r: self.op("cvttsd2si `d0, `s0", [r], [self.freg(a)]))
+
+    def fload(self, d: int, b: int, o: int) -> None:
+        if fits32(o):
+            self.op(f"movsd `d0, qword ptr [`s0{disp(o)}]", [d], [b])
+        else:
+            self.op("movsd `d0, qword ptr [`s0 + `s1]", [d], [b, self.reg(Imm(o))])
+
+    def fstore(self, s: int, b: int, o: int) -> None:
+        if not fits32(o):
+            t = self.tmp()
+            self.li(t, o)
+            self.op("add `d0, `s1", [t], [t, b])
+            b, o = t, 0
+        self.op(f"movsd qword ptr [`s1{disp(o)}], `s0", [], [s, b])
+
     def quad(self, q: Q.Quad) -> None:
+        if self.real_quad(q):
+            return
         match q:
             case Q.Bin(dst=d, op=op, a=a, b=b):
                 self.binop(d, op, a, b)
@@ -282,18 +350,35 @@ class X86_64(Target):
     # setcc) is in the same Oper as its cmp or test (test_targets.py
     # test_x86_flags_consumers_carry_their_compare). A selection that splits them
     # must drop "xor" here (or rebuild a zero as mov r, 0).
-    remat_ops = frozenset({"mov", "xor", "movabs", "lea"})
+    remat_ops = frozenset({"mov", "xor", "movabs", "lea", "xorpd"})
     frame_ops = frozenset({"lea"})
     prelude = ["    .intel_syntax noprefix", "    .text"]
+    fnames = XMM
+    fargs = [32 + i for i in range(8)]
+    ftemps = [32 + i for i in range(8, 16)]
+    fcallee: list[int] = []
+    fmove_asm = "movapd `d0, `s0"
+    fnaive_scratch = [32 + 13, 32 + 14, 32 + 15]
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
-               tune: Tuning | None = None) -> list[Instr]:
-        return Selector(self, f, callee_saved, tune).run()
+               tune: Tuning | None = None, fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
+        return Selector(self, f, callee_saved, tune, fsig).run()
 
-    def spill_load(self, r: int, slot: int) -> Oper:
+    def remat(self, i: Instr, phys: int = 32) -> bool:
+        """As every target's, and a real constant read from the literal pool."""
+        if isinstance(i, Oper) and not i.src and i.jumps is None and len(i.dst) == 1 and i.dst[0] >= phys \
+                and i.asm.startswith("movsd `d0, qword ptr [rip + __sable_real_"):
+            return True
+        return super().remat(i, phys)
+
+    def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
+        if real:
+            return Oper("movsd `d0, qword ptr [`s0{off}]", [r], [RBP], slot=slot)
         return Oper("mov `d0, qword ptr [`s0{off}]", [r], [RBP], slot=slot)
 
-    def spill_store(self, r: int, slot: int) -> Oper:
+    def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
+        if real:
+            return Oper("movsd qword ptr [`s1{off}], `s0", [], [r, RBP], slot=slot)
         return Oper("mov qword ptr [`s1{off}], `s0", [], [r, RBP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
@@ -322,7 +407,7 @@ class X86_64(Target):
             if isinstance(i, MoveI):
                 if colour.get(i.dst, i.dst) == colour.get(i.src, i.src):
                     continue
-                out.append(self.format_instr(i, colour))
+                out.append(self.format_instr(i, colour, f.phys))
                 continue
             if i.asm == "ret":
                 if framed and inside:
@@ -332,7 +417,7 @@ class X86_64(Target):
             text = i.asm
             if i.slot is not None:
                 text = text.replace("{off}", disp(offsets[i.slot]))
-            out.append(self.format_instr(Oper(text, i.dst, i.src), colour))
+            out.append(self.format_instr(Oper(text, i.dst, i.src), colour, f.phys))
         return out
 
     def tools(self) -> tuple[str, str, list[str]]:

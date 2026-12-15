@@ -34,6 +34,12 @@ class CharT:
 
 
 @tdef
+class RealT:
+    """IEEE 754 binary64: 8 bytes, a register of the floating-point class."""
+    name: str = "Real"
+
+
+@tdef
 class EnumT:
     name: str
     members: list[str]
@@ -88,12 +94,13 @@ class ErrorT:
     """The type of an expression that already had an error: compatible with anything."""
 
 
-type PType = IntT | BoolT | CharT | EnumT | SubrangeT | ArrayT | RecordT | SetT | PointerT | StringT | NilT | ErrorT
+type PType = IntT | BoolT | CharT | RealT | EnumT | SubrangeT | ArrayT | RecordT | SetT | PointerT | StringT | NilT | ErrorT
 type Ordinal = IntT | BoolT | CharT | EnumT | SubrangeT
 
 INTEGER = IntT()
 BOOLEAN = BoolT()
 CHAR = CharT()
+REAL = RealT()
 STRING = StringT(255)
 NIL = NilT()
 ERROR = ErrorT()
@@ -140,12 +147,21 @@ def is_scalar(t: PType) -> bool:
     """A value that fits one register and is copied as one."""
     if isinstance(t, SetT):
         return is_small_set(t)
-    return is_ordinal(t) or isinstance(t, (PointerT, NilT, ErrorT))
+    return is_ordinal(t) or isinstance(t, (RealT, PointerT, NilT, ErrorT))
+
+
+def is_real(t: PType) -> bool:
+    return isinstance(t, RealT)
+
+
+def is_numeric(t: PType) -> bool:
+    """An integer (or a subrange of one) or a real: an operand of + - * /."""
+    return isinstance(base_of(t), (IntT, RealT))
 
 
 def size_of(t: PType) -> int:
     match t:
-        case IntT() | PointerT() | NilT() | ErrorT():
+        case IntT() | RealT() | PointerT() | NilT() | ErrorT():
             return 8
         case BoolT() | CharT():
             return 1
@@ -180,7 +196,7 @@ def align_of(t: PType) -> int:
 
 def show(t: PType) -> str:
     match t:
-        case IntT() | BoolT() | CharT():
+        case IntT() | BoolT() | CharT() | RealT():
             return t.name
         case EnumT(name=n) | SubrangeT(name=n) | ArrayT(name=n) | RecordT(name=n) | SetT(name=n) | PointerT(name=n) if n:
             return n
@@ -215,6 +231,9 @@ def assignable(dst: PType, src: PType) -> bool:
         return True
     if is_ordinal(dst) and is_ordinal(src):
         return same_ordinal_family(dst, src)
+    if isinstance(dst, RealT):
+        # an integer becomes a real where a real is wanted; never the other way round
+        return isinstance(base_of(src), (RealT, IntT))
     if isinstance(dst, StringT):
         return isinstance(src, (StringT, CharT)) or (
             isinstance(src, SubrangeT) and isinstance(base_of(src), CharT))

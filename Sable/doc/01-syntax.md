@@ -12,13 +12,14 @@
 
 ## 1. 字句
 
-`lexer.py` の `Lexer.next` が字句を 1 つずつ切り出します。字句の種類は `K` の 7 つです。
+`lexer.py` の `Lexer.next` が字句を 1 つずつ切り出します。字句の種類は `K` の 8 つです。
 
 | 種類 | 例 | 値 |
 |---|---|---|
 | `IDENT` | `Count` | 小文字にした名前（`count`）。元の綴りは `text` に残る |
 | `KEYWORD` | `BEGIN` | 小文字にした予約語（`begin`） |
 | `INT` | `42`、`$FF` | 整数の値（`$` は 16 進） |
+| `REAL` | `1.5`、`2e10` | 最も近い double（Python の `float`。[22 章](22-real.md)） |
 | `STRING` | `'it''s'#13` | 復号した文字列 |
 | `DIRECTIVE` | `{$R+}` | `$` の後ろ（`R+`） |
 | `SYM` | `:=`、`..` | 記号そのもの |
@@ -225,13 +226,13 @@ caseArm     = caseLabel { "," caseLabel } ":" stmt .
 caseLabel   = expr [ ".." expr ] .
 expr        = simpleExpr [ ( "=" | "<>" | "<" | "<=" | ">" | ">=" | "in" ) simpleExpr ] .
 simpleExpr  = [ "+" | "-" ] term { ( "+" | "-" | "or" | "xor" ) term } .
-term        = factor { ( "*" | "div" | "mod" | "and" | "shl" | "shr" ) factor } .
+term        = factor { ( "*" | "/" | "div" | "mod" | "and" | "shl" | "shr" ) factor } .
 factor      = number | string | "nil" | designator | "not" factor | "@" designator
             | "(" expr { "," expr } ")"
             | "[" [ elem { "," elem } ] "]" .
 elem        = expr [ ".." expr ] .
 designator  = ident { "." ident | "[" expr { "," expr } "]" | "^" | "(" arg { "," arg } ")" } .
-arg         = expr [ ":" expr ] .
+arg         = expr [ ":" expr [ ":" expr ] ] .
 identList   = ident { "," ident } .
 ```
 
@@ -275,15 +276,16 @@ Lean 版と OCaml 版の構文解析器も同じ数え方をするので、同�
 
   `7 mod (-2)` と括弧を付けます。
 
-**`/` はありません。**実数の割り算だからです。`factor` の先頭に `/` が来たときだけ、それを言う
-メッセージを出します（`Parser.factor`）。
+**`/` は実数の割り算です**（[22 章](22-real.md)）。構文の上では `*` と同じ乗算の仲間で、`7 / 2` は
+整数どうしでも 3.5 です。その結果を整数の変数に入れようとすると、意味解析が誤りにします。
 
 ```
-m4.pas:4:8: '/' is real division, and Sable has no Real; use 'div'
+m4.pas:4:3: cannot assign Real to Integer: use Trunc or Round
 ```
 
-ただし `1 / 2` のように項の後ろに来た `/` は、`term` が演算子と認めないので、ふつうの構文の誤りに
-なります（`m3.pas:4:10: 'end' expected but '/' found`）。
+実数のリテラルは、数字の後に `.` と数字か、`e`/`E` と（符号と）数字が続くものです。`1..2` の `..` は
+数字が続かないので部分範囲のままで、`1.` も実数になりません。`Write` の引数の `x:8:3` は、`arg` の
+2 つ目の `:` です。
 
 ---
 

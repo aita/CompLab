@@ -6,7 +6,7 @@
 (a') constant folding agrees with run-time evaluation: the same program with
     its literals moved into variables behaves the same;
 (b) the machine code under qemu agrees with the interpreter at -O/K=25,
-    -O0/naive and -O/K=9 (slow);
+    -O0/naive and -O/K=9 (slow); with reals, on all three machines (slow);
 (c) every certificate is accepted by the Python checks and by the Lean checker;
 (2) printing the parsed program and parsing it again gives the same tree.
 """
@@ -24,6 +24,7 @@ from sable.asm import LinkError
 from sable.compiler import Options, compile_module, link_own, run_exe
 from sable.driver import front
 from sable.parser import parse
+from sable.target import get
 from tests.props import examples
 from tests.props.astprint import same, show
 from tests.props.certs import check_lean, check_python
@@ -84,6 +85,38 @@ def test_machine_code_agrees_with_interpreter(p: Program) -> None:
                 raise
             exe.chmod(0o755)
             assert run_exe(exe, b"") == want, name
+
+
+@pytest.mark.slow
+@settings(max_examples=examples(20))
+@given(programs(reals=True))
+def test_reals_agree_on_every_machine(p: Program) -> None:
+    """Programs with reals: the interpreter, and -O, -O0/naive and -O at the
+    smallest K on RISC-V (Sable's linker), AArch64 and x86-64 (GNU as and ld)
+    where the tools are there, print the same bytes (doc/22-real.md §1)."""
+    src = p.pascal()
+    _, m = front(src)
+    want = reference(m)
+    live = [t for t in ["riscv64", "aarch64", "x86_64"] if get(t).available()]
+    if not live:
+        pytest.skip("no toolchain")
+    with tempfile.TemporaryDirectory() as tmp:
+        for target in live:
+            tg = get(target)
+            for name, opt in {"O": Options(target=target), "O0-naive": Options(target=target, optimize=False,
+                                                                              regalloc="naive"),
+                              "O-Kmin": Options(target=target, k=tg.kmin)}.items():
+                _, m = front(src)
+                o = compile_module(m, opt)
+                exe = Path(tmp) / f"{target}-{name}"
+                if target == "riscv64":
+                    exe.write_bytes(link_own(o.program))
+                    exe.chmod(0o755)
+                    got = run_exe(exe, b"")
+                else:
+                    tg.link_exe([o.asm], exe)
+                    got = tg.run(exe, b"")
+                assert got == want, f"{target} {name}"
 
 
 @settings(max_examples=examples(25))

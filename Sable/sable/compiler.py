@@ -78,6 +78,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     tg = get_target(opt.target)
     from .target import Tuning
     callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
+    fcallee = [r for r in tg.fcallee if r in tg.fcolours(opt.k)] if opt.regalloc == "irc" else []
     calls: dict[str, tuple[int, int]] = {}
     places: dict[str, int] = {}
     if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
@@ -99,9 +100,9 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         ftrace: dict[str, Any] = {"name": f.name}
         tidy(f)
         if "quad" in dumps:
-            dumps["quad"].append(Q.show_function(f))
+            dumps["quad"].append(Q.show_function(f, m.fsig))
         if trace is not None:
-            ftrace["quad"] = Q.show_function(f)
+            ftrace["quad"] = Q.show_function(f, m.fsig)
         if opt.optimize:
             from .pipeline import optimize
             from .ssa.build import build, ssa_cert
@@ -112,16 +113,16 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             if trace is not None:
                 from .trace import dom_trace
                 ftrace["dom"] = dom_trace(f, d)
-                ftrace["ssa"] = Q.show_function(f)
-            dumps["ssa"].append(Q.show_function(f))
+                ftrace["ssa"] = Q.show_function(f, m.fsig)
+            dumps["ssa"].append(Q.show_function(f, m.fsig))
             before = sum(len(b.body) + len(b.phis) for b in f.blocks.values())
             st["inplace"] = places[f.name]
             st["tail"], st["inlined"] = calls[f.name]
             st.update(optimize(f))
             st["quads"] = (before, sum(len(b.body) + len(b.phis) for b in f.blocks.values()))
-            dumps["opt"].append(Q.show_function(f))
+            dumps["opt"].append(Q.show_function(f, m.fsig))
             if trace is not None:
-                ftrace["opt"] = Q.show_function(f)
+                ftrace["opt"] = Q.show_function(f, m.fsig)
             d = dominators(f)
             cert["dom"] = dom_cert(f, d)
             cert["ssa"] = ssa_cert(f, d)
@@ -135,7 +136,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                 wrap = shrink_wrap(f)
                 if wrap is None:
                     restore(f, unwrapped)       # what peel_entry did, if it led nowhere
-            dumps["dessa"].append(Q.show_function(f))
+            dumps["dessa"].append(Q.show_function(f, m.fsig))
         slots = dict(f.slots)
         # Short conditional branches unless the code, allocated, is too long for
         # them (RISC-V's reach ±4 KiB): then select again with long ones, and
@@ -146,36 +147,39 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
         long_branches = False
         while True:
             ftune = None if tune is None else replace(tune, wrap=wrap)
-            instrs = tg.select(f, callee, long_branches, ftune)
+            instrs = tg.select(f, callee + fcallee if f.fregs else callee, long_branches, ftune, m.fsig)
             if opt.regalloc == "naive":
                 from . import naive
                 code[f.name] = naive.allocate(f, instrs, tg)
                 colours[f.name] = {}
                 from .regalloc import certificate
-                cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax), tg.name)
+                real = f.fregs and any(32 <= t < 64 or t in f.freal for i in code[f.name]
+                                       for t in (*R.defs(i), *R.uses(i)))
+                cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax), tg.name, None,
+                                               [tg.colours(tg.kmax), tg.fallocatable] if real else None, f.phys)
             else:
                 from .regalloc import allocate
                 if trace is not None:
-                    ftrace["select"] = [tg.format_instr(i) for i in instrs]
+                    ftrace["select"] = [tg.format_instr(i, None, f.phys) for i in instrs]
                 res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg, tuned=opt.optimize)
                 code[f.name], colours[f.name] = res.code, res.colour
                 cert["regalloc"] = res.cert
                 st.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
                 if trace is not None:
                     from .trace import regalloc_trace
-                    ftrace["regalloc"] = regalloc_trace(instrs, res, tg)
+                    ftrace["regalloc"] = regalloc_trace(instrs, res, tg, f.phys)
             if wrap is not None and not wrap_ok(f, code[f.name], tg.fp):
                 wrap = None             # the routine as it was before shrink_wrap
                 restore(f, unwrapped)
-                dumps["dessa"][-1] = Q.show_function(f)
+                dumps["dessa"][-1] = Q.show_function(f, m.fsig)
             elif long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
                 break
             else:
                 long_branches = True
             f.slots.clear()
             f.slots.update(slots)
-        dumps["asm"].append("\n".join(tg.format_instr(i) for i in instrs))
-        dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name]) for i in code[f.name]))
+        dumps["asm"].append("\n".join(tg.format_instr(i, None, f.phys) for i in instrs))
+        dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
         stats[f.name] = st
         certs.append(cert)
         if trace is not None:

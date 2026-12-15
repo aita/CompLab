@@ -8,7 +8,8 @@
   元の命令（`def`）と、`instrs` に残っているコピーの temp の並び。検査：
 
   (a) 元の命令は `jumps` のない `oper` で、定義は 1 つ、使用は空か fp だけ、asm は対象の機械の
-      「作り直せる形」の表（`rematArchOf`、データ）のどれかに合う（メモリを読まない）。
+      「作り直せる形」の表（`rematArchOf`、データ）のどれかに合う（書き換わるメモリを読まない。
+      実数の定数をリテラルプール（`.rodata`、どの命令も書かない）から読む形だけはメモリを読む）。
   (b) コピーの temp を定義する命令は全て、元の命令と定義先だけが違う `oper`。
   (c) コピーの temp を使う命令はちょうど 1 つで、全ての定義より後ろにあり、最初の定義の次から
       その使用までにラベルがない（よそから飛び込めない）。作り直した temp そのものは `instrs` に
@@ -56,11 +57,14 @@ def slotAsm (asm : String) : Option Nat → String
 
 def slotLit (s : String) : Piece := .lit (s ++ " @slot ")
 
-/-- Python の `sable/target/*.py` の `remat_ops`・`frame_ops` と、命令選択が作る asm の形。 -/
+/-- Python の `sable/target/*.py` の `remat_ops`・`frame_ops` と、命令選択が作る asm の形。
+    実数の定数（doc/22-real.md §5）は、RISC-V では予約した t6 を通して作り、AArch64 と x86-64 では
+    読み出し専用のリテラルプールから読む（x16 も割り付けない）。 -/
 def rematArchOf : String → Option RematArch
   | "riscv64" => some
       { fp := 8,
-        plain := [{ first := [.lit "li `d0, ", .int] }, { first := [.lit "la `d0, ", .sym] }],
+        plain := [{ first := [.lit "li `d0, ", .int] }, { first := [.lit "la `d0, ", .sym] },
+                  { first := [.lit "li t6, ", .int, .lit "\n    fmv.d.x `d0, t6"] }],
         frame := [{ first := [.lit "addi `d0, `s0, ", .int] },
                   { first := [slotLit "addi `d0, `s0, {off}", .int] }] }
   | "aarch64" => some
@@ -70,14 +74,17 @@ def rematArchOf : String → Option RematArch
                     more := [.lit "\n    movk `d0, #", .int, .optInt ", lsl #"] },
                   { first := [.lit "movn `d0, #", .int, .optInt ", lsl #"],
                     more := [.lit "\n    movk `d0, #", .int, .optInt ", lsl #"] },
-                  { first := [.lit "adrp `d0, ", .sym, .lit "\n    add `d0, `d0, :lo12:", .sym] }],
+                  { first := [.lit "adrp `d0, ", .sym, .lit "\n    add `d0, `d0, :lo12:", .sym] },
+                  { first := [.lit "adrp x16, ", .sym, .lit "\n    ldr `d0, [x16, :lo12:", .sym, .lit "]"] }],
         frame := [{ first := [.lit "add `d0, `s0, #", .int] },
                   { first := [slotLit "add `d0, `s0, {off}", .int] }] }
   | "x86_64" => some
       { fp := 6,
         plain := [{ first := [.lit "xor `d0.d, `d0.d"] }, { first := [.lit "mov `d0, ", .int] },
                   { first := [.lit "mov `d0.d, ", .int] }, { first := [.lit "movabs `d0, ", .int] },
-                  { first := [.lit "lea `d0, [rip + ", .sym, .lit "]"] }],
+                  { first := [.lit "lea `d0, [rip + ", .sym, .lit "]"] },
+                  { first := [.lit "xorpd `d0, `d0"] },
+                  { first := [.lit "movsd `d0, qword ptr [rip + ", .sym, .lit "]"] }],
         frame := [{ first := [.lit "lea `d0, [`s0]"] },
                   { first := [slotLit "lea `d0, [`s0{off}]", .int] }] }
   | _ => none
@@ -320,7 +327,8 @@ theorem assign_not_mem {V : Type} [Inhabited V] (e : Temp → V) (x : Temp) :
 
 /-! ## コピーの値 -/
 
-/-- (a) の形の命令の値はメモリによらない（`sem` についての仮定。表が正しいことを信用する）。 -/
+/-- (a) の形の命令の値はメモリによらない（`sem` についての仮定。表が正しいことを信用する）。
+    リテラルプールから読む形では、`M` を書き換わりうるメモリと読んで成り立つ（プールは `.rodata`）。 -/
 def RematPure {V M : Type} (sem : Sem V M) (ra : RematArch) : Prop :=
   ∀ a us, rematOk ra a us = true → ∀ (m1 m2 : M) vs, (sem a m1 vs).2.1 = (sem a m2 vs).2.1
 

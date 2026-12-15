@@ -32,7 +32,11 @@ of ``Ranges``, a one-pass interval analysis over SSA:
   sign of x.
 
 These are exact for every 64-bit x, -2^63 included, so the pass needs no
-check of overflow. Other constants keep ``div`` and ``rem`` in the Quad IR;
+check of overflow. A real division by a power of two, ``x / c`` with
+c = ±2^k, becomes ``x * (1/c)`` when 1/c is a double too: both are the
+same real number, rounded once, so the result is the same bits for every x
+(NaN, infinities and -0 included). Any other divisor stays a division
+(doc/22-real.md §6). Other constants keep ``div`` and ``rem`` in the Quad IR;
 the x86-64 selector divides by them with a multiplication by a reciprocal
 (``magic``), where ``idiv`` costs 40 cycles and more. On RISC-V and AArch64
 the measure is executed instructions, and there the 5 instructions of the
@@ -46,6 +50,8 @@ dvnt's (simple.py).
 """
 
 from __future__ import annotations
+
+import math
 
 from .. import quad as Q
 from ..quad import Imm, Op, Operand
@@ -258,10 +264,26 @@ class Ranges:
 
 # ------------------------------------------------------------------ the passes
 
+def real_reciprocal(v: int) -> int | None:
+    """The bits of 1/c when c (bits v) is ±2^k and 1/c is a double: else None."""
+    c = Q.to_real(v)
+    if not math.isfinite(c) or c == 0 or abs(math.frexp(c)[0]) != 0.5:
+        return None
+    r = 1.0 / c
+    return Q.real_bits(r) if math.isfinite(r) and r * c == 1.0 else None
+
+
 def divconst(f: Q.Function) -> bool:
     """I: multiplication, division and remainder by a power of two."""
     rg: Ranges | None = None
     changed = False
+    for blk in f.blocks.values():
+        for k, q in enumerate(blk.body):
+            if isinstance(q, Q.Bin) and q.op == Op.FDIV and isinstance(q.b, Imm):
+                r = real_reciprocal(q.b.value)
+                if r is not None:
+                    blk.body[k] = Q.Bin(q.dst, Op.FMUL, q.a, Imm(r))
+                    changed = True
     tested = _tested_against_zero(f)
     for b in list(f.blocks):
         blk = f.blocks[b]

@@ -4,10 +4,14 @@ The model is written from the RISC-V manual's tables, on unsigned 64-bit
 words, not from ``evaluate``: division truncates (floor division corrected
 towards zero), division by zero gives all ones and the remainder the
 dividend, the one overflowing division gives the dividend and remainder 0,
-and a shift uses only the low 6 bits of its amount.
+and a shift uses only the low 6 bits of its amount. The operators on reals
+follow the D extension (``rv64d``).
 """
 
 from __future__ import annotations
+
+import math
+import struct
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -25,7 +29,57 @@ def s64(u: int) -> int:
     return u - M if u >= 1 << 63 else u
 
 
+def dbl(u: int) -> float:
+    return float(struct.unpack("<d", (u % M).to_bytes(8, "little"))[0])
+
+
+def bits(x: float) -> int:
+    """RV64D's result: every NaN that an operation makes is the canonical one."""
+    return CANONICAL if math.isnan(x) else s64(int.from_bytes(struct.pack("<d", x), "little"))
+
+
+CANONICAL = 0x7FF8000000000000
+
+
+def rv64d(op: Q.Op, a: int, b: int) -> int:
+    """The D extension, from the manual: IEEE 754 in round-to-nearest-even. Where the
+    hardware keeps a NaN's sign (fneg.d, fabs.d), Quad IR takes the canonical NaN,
+    and fcvt.l.d of a value out of range is checked before (doc/22-real.md §3)."""
+    x, y = dbl(a), dbl(b)
+    match op:
+        case Q.Op.FADD:
+            return bits(x + y)
+        case Q.Op.FSUB:
+            return bits(x - y)
+        case Q.Op.FMUL:
+            return bits(x * y)
+        case Q.Op.FDIV:
+            if y == 0:
+                return CANONICAL if x == 0 or math.isnan(x) else bits(math.copysign(math.inf, x) * math.copysign(1, y))
+            return bits(x / y)
+        case Q.Op.FEQ:
+            return int(x == y)
+        case Q.Op.FLT:
+            return int(x < y)
+        case Q.Op.FLE:
+            return int(x <= y)
+        case Q.Op.FNEG:
+            return bits(-x)
+        case Q.Op.FABS:
+            return bits(abs(x))
+        case Q.Op.FSQRT:
+            return CANONICAL if x < 0 or math.isnan(x) else bits(math.sqrt(x))
+        case Q.Op.I2F:
+            return bits(float(s64(a)))
+        case Q.Op.F2I:
+            return int(x) if -2.0 ** 63 <= x < 2.0 ** 63 else MIN
+        case _:                     # fbits, bitsf: the same 64 bits
+            return s64(a)
+
+
 def rv64(op: Q.Op, a: int, b: int) -> int:
+    if op in Q.REAL_RESULT or op in Q.REAL_OPERANDS:
+        return rv64d(op, a, b)
     ua, ub = a % M, b % M
     sa, sb = s64(a), s64(b)
     match op:
