@@ -277,6 +277,8 @@ class X86_64(Target):
     # it would need one.
     naive_scratch = [RBX, NUM["r12"], NUM["r13"]]
     move_asm = "mov `d0, `s0"
+    remat_ops = frozenset({"mov", "xor", "movabs", "lea"})
+    frame_ops = frozenset({"lea"})
     prelude = ["    .intel_syntax noprefix", "    .text"]
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,

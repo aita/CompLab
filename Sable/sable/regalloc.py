@@ -203,10 +203,14 @@ class IRC:
     def __init__(self, code: list[Instr], colours: list[int], no_spill: set[int],
                  events: list[Event], snapshots: bool = True,
                  saves: dict[int, int] | None = None, opened: set[int] | None = None,
-                 tuned: bool = False) -> None:
+                 tuned: bool = False, remat: dict[int, int] | None = None) -> None:
         # tuned, saves and opened are -O's (doc/08-regalloc.md §6, §9); without them
         # the allocation is the book's, as Lean's sablec does it at -O0
         self.tuned = tuned
+        # -O: temps that can be computed again at each use -> the instructions that takes
+        # (doc/08-regalloc.md §12); ``cheap`` are those for which that costs no more than a slot
+        self.remat = remat or {}
+        self.cheap: set[int] = set()
         self.snapshots = snapshots
         self.saves = saves or {}        # callee-saved register -> the temp that keeps it
         self.keeps = {t: r for r, t in self.saves.items()}
@@ -281,11 +285,39 @@ class IRC:
 
     def build(self, live_out: list[set[int]]) -> None:
         depth = loop_depth(self.code, recursion=self.tuned)
+        used: dict[int, float] = {}
+        count: dict[int, int] = {}
+        made: dict[int, tuple[Instr, float]] = {}
         for k, i in enumerate(self.code):
+            w = 10.0 ** min(depth[k], 300)
             for n in (*R.defs(i), *R.uses(i)):
                 self.node(n)
                 if n >= 32:
-                    self.cost[n] += 10.0 ** min(depth[k], 300)
+                    self.cost[n] += w
+            for n in R.uses(i):
+                count[n] = count.get(n, 0) + 1
+                if n in self.remat:
+                    used[n] = used.get(n, 0.0) + w
+            for n in R.defs(i):
+                if n in self.remat:
+                    made[n] = (i, w)
+
+        def saved(n: int) -> float:
+            """What goes with n's definition: the instruction, and for a move from a
+            temp used nowhere else, what goes with that temp's (dead_defs)."""
+            i, w = made[n]
+            if isinstance(i, MoveI):
+                return w + (saved(i.src) if count[i.src] == 1 else 0.0)
+            return w * self.remat[n]
+
+        # Spilled, a temp in remat costs its instruction before each use, no store, and
+        # its definition goes: when that is no more than a store and the loads, that is
+        # its cost (§12)
+        for n, size in self.remat.items():
+            again = max(used.get(n, 0.0) * size - saved(n), 0.0)
+            if again <= self.cost[n]:
+                self.cost[n] = again
+                self.cheap.add(n)
         # The inner loop runs once per (definition, live temp): add_edge is inlined here.
         adj_set, adj_list, degree, pre = self.adj_set, self.adj_list, self.degree, self.precolored
         for k, i in enumerate(self.code):
@@ -558,14 +590,76 @@ class IRC:
         self.assign_colors()
 
 
-def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int],
-            target: Target | None = None) -> list[Instr]:
-    t_ = target or default_target()
-    slot = {t: new_spill_slot(f) for t in spilled}
-    out: list[Instr] = []
+def remat_values(code: list[Instr], target: Target) -> dict[int, Oper]:
+    """The virtual temps whose value an instruction can compute again anywhere
+    (-O, doc/08-regalloc.md §12): a temp with one definition that is
+    ``target.remat`` (a constant, a symbol's address, a frame address), or a
+    move from such a temp, which holds the same value. Each maps to that
+    instruction."""
+    count: dict[int, int] = {}
+    where: dict[int, Instr] = {}
     for i in code:
+        for t in R.defs(i):
+            count[t] = count.get(t, 0) + 1
+            where[t] = i
+    val: dict[int, Oper] = {}
+    for t, i in where.items():
+        if count[t] == 1 and isinstance(i, Oper) and target.remat(i):
+            val[t] = i
+    changed = True
+    while changed:
+        changed = False
+        for i in code:
+            if isinstance(i, MoveI) and i.dst >= 32 and count[i.dst] == 1 and i.dst not in val \
+                    and i.src in val:
+                val[i.dst] = val[i.src]
+                changed = True
+    return val
+
+
+def dead_defs(code: list[Instr], spilled: list[int], remat: dict[int, Oper]) -> set[int]:
+    """The positions of the definitions that a rematerialised spill removes: the
+    one definition of each spilled temp in ``remat``, and then, for a move, the
+    definition of its source if nothing else uses that (a chain of moves from a
+    constant, as SSA destruction and hoisting leave it)."""
+    uses: dict[int, int] = {}
+    where: dict[int, int] = {}
+    for k, i in enumerate(code):
+        for t in R.uses(i):
+            uses[t] = uses.get(t, 0) + 1
+        for t in R.defs(i):
+            where[t] = k
+    gone: set[int] = set()
+    todo = [t for t in spilled if t in remat]
+    while todo:
+        t = todo.pop()
+        k = where[t]
+        if k in gone:
+            continue
+        gone.add(k)
+        i = code[k]
+        if isinstance(i, MoveI) and i.src in remat:
+            uses[i.src] -= 1
+            if uses[i.src] == 0:
+                todo.append(i.src)
+    return gone
+
+
+def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int],
+            target: Target | None = None, remat: dict[int, Oper] | None = None) -> list[Instr]:
+    """Spill code: a load before each use and a store after each definition, in
+    fresh temps. A spilled temp in ``remat`` (-O) has no slot: its definition
+    goes, and the instruction that computes it is done again before each use."""
+    t_ = target or default_target()
+    gone = dead_defs(code, spilled, remat) if remat else set()
+    remat = {t: remat[t] for t in spilled if t in remat} if remat else {}
+    slot = {t: new_spill_slot(f) for t in spilled if t not in remat}
+    out: list[Instr] = []
+    for k, i in enumerate(code):
         if isinstance(i, LabelI):
             out.append(i)
+            continue
+        if k in gone:
             continue
         ren: dict[int, int] = {}
 
@@ -575,10 +669,13 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
                 fresh.add(ren[t])
             return ren[t]
 
-        src = [new(t) if t in slot else t for t in R.uses(i)]
+        src = [new(t) if t in slot or t in remat else t for t in R.uses(i)]
         for t in R.uses(i):
             if t in slot:
                 out.append(t_.spill_load(ren[t], slot[t]))
+            elif t in remat:
+                c = remat[t]
+                out.append(Oper(c.asm, [ren[t]], list(c.src), None, c.slot))
         dst = [new(t) if t in slot else t for t in R.defs(i)]
         if isinstance(i, MoveI):
             out.append(MoveI(i.asm, dst[0], src[0]))
@@ -610,7 +707,9 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         saves = {i.src: i.dst for i in code if tuned and isinstance(i, MoveI)
                  and i.src in target.callee and i.dst >= 32 and i.dst not in fresh}
         opened = {i.src for i in code if tuned and isinstance(i, MoveI) and i.src in target.callee and i.dst in fresh}
-        irc = IRC(code, colours, set(fresh), events, snapshots, saves, opened, tuned)
+        remat = remat_values(code, target) if tuned else {}
+        sizes = {t: target.remat_size(i) for t, i in remat.items()}
+        irc = IRC(code, colours, set(fresh), events, snapshots, saves, opened, tuned, sizes)
         irc.run()
         if snapshots:
             graphs.append(irc.snap)
@@ -619,7 +718,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         if rounds > 20:
             raise RuntimeError(f"{f.name}: register allocation does not converge")
         spilled_all += irc.spilled
-        code = rewrite(f, code, irc.spilled, fresh, target)
+        code = rewrite(f, code, irc.spilled, fresh, target, {t: i for t, i in remat.items() if t in irc.cheap})
     colour = {t: c for t, c in irc.color.items() if t >= 32}
     res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
     res.cert = certificate(code, colour, colours, target.name)
