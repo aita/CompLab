@@ -9,6 +9,7 @@
   -O0 の後半は `SableC.Function` を受け取るので、SSA を出た後で `toFunction` で戻す。
 -/
 import SableC.Quad
+import SableC.Opt.Fuel
 import SableC.Cfg
 import Std.Data.HashMap
 import Std.Data.HashSet
@@ -114,6 +115,14 @@ def termOperands : Term → List Operand
   | .jump _ => []
   | .ret v => match v with | some v => [v] | none => []
 
+/-- temp なら `g` で付け替える（名前の付け替えに）。 -/
+def _root_.SableC.Operand.mapTemp (g : Temp → Temp) : Operand → Operand
+  | .temp t => .temp (g t)
+  | o => o
+
+/-- 2 つの集合が等しいか。 -/
+def hsEq {α : Type} [BEq α] [Hashable α] (a b : HashSet α) : Bool := a.size == b.size && a.toList.all b.contains
+
 private def temps (os : List Operand) : List Temp :=
   os.filterMap fun o => match o with | .temp t => some t | .imm _ => none
 
@@ -123,6 +132,11 @@ def uses (q : Quad) : List Temp := temps (operands q)
 def termUses (t : Term) : List Temp := temps (termOperands t)
 /-- φ の使う temp。 -/
 def phiUses (p : Phi) : List Temp := temps (p.args.toList.map (·.2))
+
+/-- 関数の本体と終端が使う全ての temp（φ は除く）。 -/
+def usedTemps (f : Fn) : HashSet Temp :=
+  f.blockList.foldl (init := {}) fun s x =>
+    (termUses x.term).foldl (·.insert ·) (x.body.foldl (fun s q => (uses q).foldl (·.insert ·) s) s)
 
 /-- 定義する temp。 -/
 def defs : Quad → List Temp
@@ -263,6 +277,7 @@ def reachable (f : Fn) : Array BlockId := Id.run do
   let mut seen : HashSet BlockId := HashSet.empty.insert f.entry
   let mut post : Array BlockId := #[]
   let mut stack : Array (BlockId × Nat) := #[(f.entry, 0)]
+  -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
   while h : stack.size > 0 do
     let (b, k) := stack[stack.size - 1]
     stack := stack.pop
@@ -292,7 +307,9 @@ def threadJumps (f : Fn) : Fn := Id.run do
   let final (f : Fn) (b0 : BlockId) : BlockId := Id.run do
     let mut seen : HashSet BlockId := {}
     let mut b := b0
-    for _ in [0:f.order.size + 1] do
+    let fuelBound := f.order.size + 1
+    for fuelStep in [0:fuelBound + 1] do
+      if fuelStep == fuelBound then return fuelOut "Fn.threadJumps"
       let x := f.blk b
       match x.term with
       | .jump nxt =>

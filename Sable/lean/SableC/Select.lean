@@ -39,7 +39,7 @@ structure Tuning where
   /-- ブロックの順（`cfg.rotated_layout`）と、then へ飛ぶ分岐。 -/
   order : Array BlockId
   flip : Std.HashSet BlockId := {}
-  /-- ループのブロック → 定数を作る前置ブロック、前置ブロック → 作ってよい数（`cfg.hoist_homes`）。 -/
+  /-- ループのブロック → 定数を作る前ヘッダ、前ヘッダ → 作ってよい数（`cfg.hoist_homes`）。 -/
   homes : Std.HashMap BlockId BlockId := {}
   room : Std.HashMap BlockId (Option Nat) := {}
   /-- jal で呼ぶ手続き。 -/
@@ -60,7 +60,7 @@ structure St where
   framed : Bool := true
   /-- 選択中のブロック。 -/
   cur : BlockId := 0
-  /-- （前置ブロック, 値）→ temp と、前置ブロックで作る定数（作った順）。 -/
+  /-- （前ヘッダ, 値）→ temp と、前ヘッダで作る定数（作った順）。 -/
   consts : Std.HashMap (BlockId × Int) Temp := {}
   pending : Std.HashMap BlockId (Array (Int × Temp)) := {}
 
@@ -78,7 +78,7 @@ private def op (asm : String) (dst src : List Temp) (jumps : Option (List String
 private def mv (d s : Temp) : SelectM Unit := do
   if d != s then emit (.move "mv `d0, `s0" d s)
 
-/-- `v` を持つレジスタ：-O のループの中なら前置ブロックで作るもの（`run` が最後に入れる）、
+/-- `v` を持つレジスタ：-O のループの中なら前ヘッダで作るもの（`run` が最後に入れる）、
     さもなくば新しい temp へ li。 -/
 private def const (v : Int) : SelectM Temp := do
   let s ← get
@@ -184,7 +184,7 @@ private def load (d b : Temp) (o : Int) (w : Nat) : SelectM Unit := do
   let ins := if w == 1 then "lbu" else "ld"
   if fits12 o then
     op s!"{ins} `d0, {o}(`s0)" [d] [b]
-  else if (← get).tune.isSome then                  -- オフセットは前置ブロックで作った定数かもしれない
+  else if (← get).tune.isSome then                  -- オフセットは前ヘッダで作った定数かもしれない
     let c ← const o
     let t ← tmp
     op "add `d0, `s0, `s1" [t] [b, c]
@@ -310,7 +310,7 @@ private def run (f : Function) (order0 : Array BlockId) : SelectM Unit := do
     let lab := blockLabel f.name b
     emit (.label s!"{lab}:" lab)
     if some b == wrap then                         -- フレームはここで作る（emit）
-      let fl := s!".L{f.name}.frame"
+      let fl := Assem.frameLabel f.name
       emit (.label s!"{fl}:" fl)
       modify fun st => { st with framed := true }
       for (s, x) in (← get).saves do mv x s
@@ -318,7 +318,7 @@ private def run (f : Function) (order0 : Array BlockId) : SelectM Unit := do
     for q in blk.body do quad q
     if pres.contains b then atPos := atPos.push (b, (← get).out.size)
     term blk.term nxt b
-  -- 定数を、各前置ブロックの最後のジャンプの前に（後ろの位置から）
+  -- 定数を、各前ヘッダの最後のジャンプの前に（後ろの位置から）
   let pending := (← get).pending
   for (p, pos) in atPos.qsort (fun x y => x.2 > y.2) do
     let lis : Array Instr := (pending.getD p #[]).map fun (v, t) => .oper s!"li `d0, {v}" [t] [] none none

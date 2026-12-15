@@ -99,6 +99,7 @@ def make (fns : Array Fn) : Promotion := Id.run do
   let mut mayR : HashMap String (HashSet SlotId) := directR.fold (fun m n r => m.insert n (inter r promotable)) {}
   let mut mayW : HashMap String (HashSet SlotId) := directW.fold (fun m n w => m.insert n (inter w promotable)) {}
   let mut changed := true
+  -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
   while changed do
     changed := false
     for f in fns do
@@ -171,6 +172,7 @@ def decideSaves (items : HashMap BlockId (Array PItem)) (order : Array BlockId)
   let mut outD : HashMap BlockId (HashSet SlotId) := order.foldl (fun m b => m.insert b {}) {}
   let mut inD : HashMap BlockId (HashSet SlotId) := {}
   let mut changed := true
+  -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
   while changed do
     changed := false
     for b in order do
@@ -178,7 +180,7 @@ def decideSaves (items : HashMap BlockId (Array PItem)) (order : Array BlockId)
       inD := inD.insert b sd
       let new := (dirty (items.getD b #[]) sd).1
       let old := outD.getD b {}
-      if new.size != old.size || new.toList.any (!old.contains ·) then
+      if !hsEq new old then
         outD := outD.insert b new
         changed := true
   let mut items := items
@@ -190,6 +192,7 @@ def decideSaves (items : HashMap BlockId (Array PItem)) (order : Array BlockId)
 private def loopOf (preds : HashMap BlockId (Array BlockId)) (h b : BlockId) : HashSet BlockId := Id.run do
   let mut loop : HashSet BlockId := HashSet.empty.insert h |>.insert b
   let mut stack := if b != h then #[b] else #[]
+  -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
   while hs : stack.size > 0 do
     let x := stack[stack.size - 1]
     stack := stack.pop
@@ -202,7 +205,6 @@ private def loopOf (preds : HashMap BlockId (Array BlockId)) (h b : BlockId) : H
 private def predsIn (f : Fn) : HashMap BlockId (Array BlockId) :=
   f.preds.fold (fun m b ps => m.insert b (ps.filter f.has)) {}
 
-private def hsEq (a b : HashSet SlotId) : Bool := a.size == b.size && a.toList.all b.contains
 
 namespace Promotion
 
@@ -238,6 +240,7 @@ def rewriteOwn (p : Promotion) (f0 : Fn) : Fn × Nat := Id.run do
   let mut outA : HashMap BlockId (HashSet SlotId) := order.foldl (fun m b => m.insert b full) {}
   let mut inA : HashMap BlockId (HashSet SlotId) := {}
   let mut changed := true
+  -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
   while changed do
     changed := false
     for b in order do
@@ -348,6 +351,7 @@ def rewriteOuter (p : Promotion) (f0 : Fn) : Fn × Nat := Id.run do
   let mut key : HashMap Temp (Array SlotId) := HashMap.empty.insert link #[]
   let mut keyOrder : Array Temp := #[link]
   let mut changed := true
+  -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
   while changed do
     changed := false
     for x in f0.blockList do
@@ -482,6 +486,7 @@ def rewriteOuter (p : Promotion) (f0 : Fn) : Fn × Nat := Id.run do
   let mut outV : HashMap BlockId (HashSet SlotId) := order.foldl (fun m b => m.insert b full) {}
   let mut inV : HashMap BlockId (HashSet SlotId) := {}
   changed := true
+  -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
   while changed do
     changed := false
     for b in order do

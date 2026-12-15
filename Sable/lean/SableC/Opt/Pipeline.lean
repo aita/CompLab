@@ -92,7 +92,14 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   let f := f0.tidy
   dump c "quad" (showFn f)
   let f := if c.skip.contains "promote" then f else promo.rewrite f
-  let (f, _) := build f
+  let (f, dBuild, renamed) := buildPre f
+  -- 検査器：φ を置くのに使った支配木と、できたばかりの SSA（最適化が誤りを隠す前に）。そして
+  -- 各使用が、付け替える前の関数でそこに届く定義を表すか（φ の不足、付け替えの誤り）
+  if !Sable.checkDom (domCert f dBuild) then throw s!"{f.name}: dominator tree of SSA construction rejected by the checker"
+  let sc0 := ssaCert f dBuild
+  if !Sable.checkSSAF sc0 then
+    throw s!"{f.name}: SSA (as built) rejected by the checker: {", ".intercalate ((Sable.ssaChecksF sc0).filter (!·.2) |>.map (·.1))}"
+  if let some e := reachingCheck renamed f then throw s!"{f.name}: SSA construction: {e}"
   dump c "ssa" (showFn f)
   let f := optimize c f
   dump c "opt" (showFn f)
@@ -125,7 +132,10 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   let mut long := false
   let mut nextSlot := nextSlot0
   let mut last : Option (Function × Array Assem.Instr × Array Assem.Instr × Regalloc.Result) := none
-  for _ in [0:4] do
+  -- 選び直しは高々 2 度（shrink-wrap をやめる、長い条件分岐にする）なので 3 周で止まる
+  let fuelBound := 4
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then throw s!"internal error: {f.name}: selection did not settle in {fuelBound} tries"
     let (order, flip) := if c.skip.contains "rotate" then
         (match Cfg.layout f.toFunction with | .ok o => o | .error _ => f.reachable, {})
       else rotatedLayout f

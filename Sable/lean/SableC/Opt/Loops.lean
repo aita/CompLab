@@ -1,7 +1,7 @@
 /-
-  Loops：自然ループ、ループの入れ子の森、前置ブロック、そして SSA の上のループ最適化。
+  Loops：自然ループ、ループの入れ子の森、前ヘッダ、そして SSA の上のループ最適化。
   Python の `loop/forest.py` と `loop/opts.py`：
-    不変式の移動（LICM）、基本誘導変数と範囲検査の除去、強さの低減、誘導変数としての番地（ポインタ）と
+    不変式の移動（LICM）、基本帰納変数と範囲検査の除去、強さの低減、帰納変数としての番地（ポインタ）と
     出口の検査の付け替え（LFTR）。
   ループの本体のブロックの集合は、CPython の `set` と同じ順に反復する（`ProbeSet`）。
   Python が命令の同一性（`is`）で指すところは、命令の位置（`Loc`）で指す。
@@ -37,6 +37,7 @@ def findLoops (f : Fn) (d : DomInfo) : Array Loop := Id.run do
         let mut lp := byHeader[i]!
         lp := { lp with latches := lp.latches.push b }
         let mut work := #[b]
+        -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
         while h : work.size > 0 do
           let x := work[work.size - 1]
           work := work.pop
@@ -54,7 +55,7 @@ def findLoops (f : Fn) (d : DomInfo) : Array Loop := Id.run do
         break
   return loops
 
-/-- ループの外から頭に入る全ての辺に、前置ブロックを置く。頭の φ はそれに合わせて分ける。 -/
+/-- ループの外からヘッダに入る全ての辺に、前ヘッダを置く。ヘッダの φ はそれに合わせて分ける。 -/
 def insertPreheader (f0 : Fn) (loops : Array Loop) (li : Nat) (d : DomInfo) : Fn × Array Loop := Id.run do
   let l := loops[li]!
   let mut f := f0
@@ -86,14 +87,16 @@ def insertPreheader (f0 : Fn) (loops : Array Loop) (li : Nat) (d : DomInfo) : Fn
   f := f.modify l.header fun x => { x with phis }
   let mut loops := loops
   let mut p := l.parent
-  for _ in [0:loops.size] do
+  let fuelBound := loops.size
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Loops.insertPreheader"
     let some pi := p | break
     loops := loops.set! pi { loops[pi]! with blocks := loops[pi]!.blocks.insert pre }
     p := loops[pi]!.parent
   loops := loops.set! li { loops[li]! with preheader := some pre }
   return (f, loops)
 
-/-- ループを見つけ、それぞれに前置ブロックを置く（Python の `loops_with_preheaders`）。 -/
+/-- ループを見つけ、それぞれに前ヘッダを置く（Python の `loops_with_preheaders`）。 -/
 def loopsWithPreheaders (f0 : Fn) : Fn × Array Loop × DomInfo := Id.run do
   let mut f := f0
   let mut d := dominators f
@@ -124,7 +127,7 @@ private def insideDefs (f : Fn) (l : Loop) : HashSet Temp := Id.run do
 
 /-! LICM -/
 
-/-- ループ不変な純粋命令を前置ブロックの末尾へ。動かした数。 -/
+/-- ループ不変な純粋命令を前ヘッダの末尾へ。動かした数。 -/
 def licm (f0 : Fn) (loops : Array Loop) : Fn × Nat := Id.run do
   let mut f := f0
   let mut moved := 0
@@ -133,6 +136,7 @@ def licm (f0 : Fn) (loops : Array Loop) : Fn × Nat := Id.run do
     let mut inside := insideDefs f l
     let sorted := l.blocks.toArray.qsort (· < ·)
     let mut changed := true
+    -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
     while changed do
       changed := false
       for b in sorted do
@@ -150,9 +154,9 @@ def licm (f0 : Fn) (loops : Array Loop) : Fn × Nat := Id.run do
         f := f.modify b fun y => { y with body := keep }
   return (f, moved)
 
-/-! 誘導変数 -/
+/-! 帰納変数 -/
 
-/-- 基本誘導変数（Python の `BasicIV`）。φ は頭の `phiIdx` 番目。 -/
+/-- 基本帰納変数（Python の `BasicIV`）。φ はヘッダの `phiIdx` 番目。 -/
 structure BasicIV where
   phiIdx : Nat
   dst : Temp
@@ -164,7 +168,7 @@ structure BasicIV where
   after : Option (Int × Int) := none
   testOk : Option BlockId := none
 
-/-- 1 ずつ動く誘導変数を抑える出口の検査を探す（Python の `bound_iv`）。 -/
+/-- 1 ずつ動く帰納変数を抑える出口の検査を探す（Python の `bound_iv`）。 -/
 def boundIv (f : Fn) (l : Loop) (iv : BasicIV) (d : DomInfo) : BasicIV := Id.run do
   let .imm c0 := iv.init | return iv
   if iv.step != 1 && iv.step != -1 then return iv
@@ -184,7 +188,7 @@ def boundIv (f : Fn) (l : Loop) (iv : BasicIV) (d : DomInfo) : BasicIV := Id.run
         return { iv with whole := some w, after := some a, testOk := some stay }
   return iv
 
-/-- ループの基本誘導変数（Python の `basic_ivs`）。 -/
+/-- ループの基本帰納変数（Python の `basic_ivs`）。 -/
 def basicIvs (f : Fn) (l : Loop) (d : DomInfo) : Array BasicIV := Id.run do
   if l.latches.size != 1 then return #[]
   let some pre := l.preheader | return #[]
@@ -213,7 +217,7 @@ def basicIvs (f : Fn) (l : Loop) (d : DomInfo) : Array BasicIV := Id.run do
 
 /-! 範囲検査の除去 -/
 
-/-- 誘導変数の範囲から、外れることのない `check 0 ≤u i - lo ≤u hi - lo` を消す。消した数。 -/
+/-- 帰納変数の範囲から、外れることのない `check 0 ≤u i - lo ≤u hi - lo` を消す。消した数。 -/
 def checkelim (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat := Id.run do
   let mut f := f0
   let mut removed := 0
@@ -224,8 +228,9 @@ def checkelim (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat := Id.run
     if ivs.isEmpty then continue
     let wh := defsite f
     let rec rng (fuel : Nat) (o : Operand) (b : BlockId) : Option (Int × Int) :=
+      -- 燃料は定義の数：厳格な SSA では足し算の連鎖は同じ定義を 2 度通らない（φ はたどらない）
       match fuel with
-      | 0 => none
+      | 0 => fuelOut "Loops.checkelim.rng"
       | fuel + 1 =>
         match o with
         | .imm v => some (v, v)
@@ -265,7 +270,7 @@ def checkelim (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat := Id.run
 /-- 命令列の中で `t` を定義する最初の位置。 -/
 private def defIdx (body : Array Quad) (t : Temp) : Nat := (body.findIdx? fun q => (defs q).contains t).getD body.size
 
-/-- `j = i × c`（`i shl k`）を新しい誘導変数 `p = φ(c₀ × c, p + c·s)` に。置き換えた数。 -/
+/-- `j = i × c`（`i shl k`）を新しい帰納変数 `p = φ(c₀ × c, p + c·s)` に。置き換えた数。 -/
 def strengthReduce (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat := Id.run do
   let mut f := f0
   let mut count := 0
@@ -278,6 +283,7 @@ def strengthReduce (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat := I
     for b in l.blocks.toArray.qsort (· < ·) do
       -- Python の `for k, q in enumerate(blk.body)`：書き換わっていく本体を添字でたどる
       let mut k := 0
+      -- 止まる：添字は 1 周ごとに 1 つ進む（書き換えで本体が伸びても、伸びるのは書き換えた分だけ）
       while k < (f.blk b).body.size do
         let q := (f.blk b).body[k]!
         k := k + 1
@@ -303,7 +309,7 @@ def strengthReduce (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat := I
         count := count + 1
   return (f, count)
 
-/-! 誘導変数としての番地と、出口の検査の付け替え -/
+/-! 帰納変数としての番地と、出口の検査の付け替え -/
 
 /-- 命令の位置（Python の同一性の代わり）。 -/
 inductive Loc where
@@ -327,7 +333,7 @@ private def quadAt (f : Fn) : Loc → Option Quad
   | .body b i => (f.blk b).body[i]?
   | _ => none
 
-/-- 誘導変数と不変量の和の番地を、それ自身の誘導変数に。ループの出口の検査をその 1 つに移す。
+/-- 帰納変数と不変量の和の番地を、それ自身の帰納変数に。ループの出口の検査をその 1 つに移す。
     （作ったポインタの数、付け替えた検査の数）。 -/
 def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat := Id.run do
   let mut f := f0
@@ -340,7 +346,9 @@ def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat :
   let cp := copies
   let root (t : Temp) : Temp := Id.run do
     let mut t := t
-    for _ in [0:cp.size + 1] do
+    let fuelBound := cp.size + 1
+    for fuelStep in [0:fuelBound + 1] do
+      if fuelStep == fuelBound then return fuelOut "Loops.root"
       match cp[t]? with
       | some s => t := s
       | none => return t
@@ -358,6 +366,7 @@ def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat :
     for b in l.blocks.toArray.qsort (· < ·) do
       if !d.dominates b latch then continue
       let mut k := 0
+      -- 止まる：添字は 1 周ごとに 1 つ進む（書き換えで本体が伸びても、伸びるのは書き換えた分だけ）
       while k < (f.blk b).body.size do
         let q := (f.blk b).body[k]!
         k := k + 1

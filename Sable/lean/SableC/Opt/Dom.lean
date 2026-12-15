@@ -47,7 +47,9 @@ def preorder (d : DomInfo) : Array BlockId := Id.run do
   let mut out := #[]
   let mut stack := #[d.entry]
   -- 各ブロックは一度だけ積まれる（木）：到達できるブロックの数で足りる
-  for _ in [0:d.rpo.size + 1] do
+  let fuelBound := d.rpo.size + 1
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Dom.preorder"
     match stack.back? with
     | none => break
     | some b =>
@@ -70,14 +72,21 @@ def dominators (f : Fn) : DomInfo := Id.run do
     let mut a := a0
     let mut b := b0
     -- 指はどちらも根へ上る：木の高さ（ブロック数）の分で足りる
-    for _ in [0:2 * rpo.size + 2] do
+    let fuelBound := 2 * rpo.size + 2
+    for fuelStep in [0:fuelBound + 1] do
+      if fuelStep == fuelBound then return fuelOut "Dom.intersect"
       if a == b then return a
-      for _ in [0:rpo.size + 1] do
+      let fuelBound := rpo.size + 1
+      for fuelStep in [0:fuelBound + 1] do
+        if fuelStep == fuelBound then return fuelOut "Dom.intersect"
         if num.getD a 0 > num.getD b 0 then a := idom.getD a a else break
-      for _ in [0:rpo.size + 1] do
+      let fuelBound := rpo.size + 1
+      for fuelStep in [0:fuelBound + 1] do
+        if fuelStep == fuelBound then return fuelOut "Dom.intersect"
         if num.getD b 0 > num.getD a 0 then b := idom.getD b b else break
     return a
   let mut changed := true
+  -- 止まる：集合は増えるだけで、有限（ブロック・temp・スロット）なので不動点に着く（Python と同じ while）
   while changed do
     changed := false
     for b in rpo[1:] do
@@ -98,7 +107,9 @@ def dominators (f : Fn) : DomInfo := Id.run do
     if b == f.entry then
       for p in ps do
         let mut r := p
-        for _ in [0:rpo.size + 1] do
+        let fuelBound := rpo.size + 1
+        for fuelStep in [0:fuelBound + 1] do
+          if fuelStep == fuelBound then return fuelOut "Dom.frontier"
           frontier := add frontier r b
           if r == b then break
           r := idom.getD r r
@@ -106,7 +117,9 @@ def dominators (f : Fn) : DomInfo := Id.run do
       let stop := idom.getD b b
       for p in ps do
         let mut r := p
-        for _ in [0:rpo.size + 1] do
+        let fuelBound := rpo.size + 1
+        for fuelStep in [0:fuelBound + 1] do
+          if fuelStep == fuelBound then return fuelOut "Dom.frontier"
           if r == stop then break
           frontier := add frontier r b
           r := idom.getD r r
@@ -114,6 +127,7 @@ def dominators (f : Fn) : DomInfo := Id.run do
   let mut pre : HashMap BlockId Nat := {}
   let mut size : HashMap BlockId Nat := {}
   let mut stack : Array (BlockId × Bool) := #[(f.entry, false)]
+  -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
   while h : stack.size > 0 do
     let (n, done) := stack[stack.size - 1]
     stack := stack.pop

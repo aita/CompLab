@@ -103,7 +103,7 @@ def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId I
     (light : Bool := false) : Except BackError (Array String) := do
   let (_, size) := frameLayout f
   let framed := needsFrame f code
-  let wrap := s!".L{f.name}.frame"
+  let wrap := Assem.frameLabel f.name
   let start := if code.any (fun i => match i with | .label _ l => l == wrap | _ => false) then wrap else f.name
   let light := light && size < 2048
   let mut inside := false

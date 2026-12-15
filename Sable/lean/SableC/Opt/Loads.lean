@@ -126,6 +126,7 @@ end Table
 def region (preds : HashMap BlockId (Array BlockId)) (x y : BlockId) : Option (HashSet BlockId) := Id.run do
   let mut seen : HashSet BlockId := {}
   let mut work := (preds.getD y #[]).filter (· != x)
+  -- 止まる：作業リスト。各要素は印を付けてから積むので、積むのは要素の数（の 2 倍）まで
   while h : work.size > 0 do
     let b := work[work.size - 1]
     work := work.pop
@@ -149,7 +150,9 @@ def loadvn (f0 : Fn) : Fn × Bool := Id.run do
   let loc (base0 : Temp) (off0 : Int) (width : Nat) : MemLoc := Id.run do
     let mut base := base0
     let mut off := off0
-    for _ in [0:fuel] do
+    let fuelBound := fuel
+    for fuelStep in [0:fuelBound + 1] do
+      if fuelStep == fuelBound then return fuelOut "Loads.loc"
       match defsOf[base]? with
       | some (.copy _ (.temp s)) => base := s
       | some (.bin _ op (.temp a) (.imm v)) =>

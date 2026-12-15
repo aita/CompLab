@@ -55,6 +55,7 @@ private def sitesBefore (body : Array Quad) (t : Temp) (j : Nat) : PM (Array Nat
   let mut left : Int := (← nuses t) - countIn (uses body[j]!) t
   let mut out := #[]
   let mut i := j
+  -- 止まる：数が 1 周ごとに減る（増える）
   while i > 0 && left > 0 do
     i := i - 1
     let n := countIn (uses body[i]!) t
@@ -65,6 +66,7 @@ private def sitesBefore (body : Array Quad) (t : Temp) (j : Nat) : PM (Array Nat
 
 private def defBefore (body : Array Quad) (t : Temp) (i : Nat) : Option (Nat × Quad) := Id.run do
   let mut k := i
+  -- 止まる：数が 1 周ごとに減る（増える）
   while k > 0 do
     k := k - 1
     if (defs body[k]!).contains t then return some (k, body[k]!)
@@ -365,7 +367,9 @@ private def block (bid : BlockId) : PM (Option BlockId) := do
   let mut j := 0
   let n0 := ((← get).f.blk bid).body.size
   -- 書き換えるたびに呼出しが 1 つ減るので止まる（燃料は命令の数の倍で足りる）
-  for _ in [0:(n0 + 4) * (n0 + 4)] do
+  let fuelBound := (n0 + 4) * (n0 + 4)
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Inplace.block"
     let body := ((← get).f.blk bid).body
     if j ≥ body.size then break
     let .call _ fn args _ := body[j]! | j := j + 1; continue
@@ -386,7 +390,9 @@ private def block (bid : BlockId) : PM (Option BlockId) := do
     | none => j := j + 1
   j := 0
   let n1 := ((← get).f.blk bid).body.size
-  for _ in [0:16 * n1 + 16] do
+  let fuelBound := 16 * n1 + 16
+  for fuelStep in [0:fuelBound + 1] do
+    if fuelStep == fuelBound then return fuelOut "Inplace.block"
     let body := ((← get).f.blk bid).body
     if j ≥ body.size then break
     match ← local_ body j with
@@ -405,8 +411,9 @@ def rewrite (refs : HashMap SlotId Nat) (aligned : HashSet String) (f : Fn) : Fn
       addCounts x.body
       countT x.term 1
     let mut work := f.order.toList
-    -- 分けるたびに後ろのブロックを先頭に戻す。分けるのは文字の追加の数だけ
-    for _ in [0:100000] do
+    -- 分けるたびに後ろのブロックを先頭に戻す（Python の `while work:`）。止まるのは、ブロックを 1 つ
+    -- 済ませるたびに work が 1 つ減り、戻すのは分けたときだけで、分けるたびに文字の追加が 1 つ減るから
+    repeat
       match work with
       | [] => break
       | b :: rest =>
@@ -435,8 +442,7 @@ def inplaceModule (fns0 : Array Fn) (data : Array Data) : Array Fn := Id.run do
   for i in [0:fns.size] do
     if counts[i]! == 0 then continue
     let f := fns[i]!
-    let live : HashSet Temp := f.blockList.foldl (init := {}) fun s x =>
-      (termUses x.term).foldl (·.insert ·) (x.body.foldl (fun s q => (uses q).foldl (·.insert ·) s) s)
+    let live := usedTemps f
     fns := fns.set! i (f.order.foldl (init := f) fun f b => f.modify b fun y => { y with body := y.body.filter fun q =>
       match q with
       | .frameAddr d .. => live.contains d

@@ -293,8 +293,9 @@ def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) : Ar
       for b in fns[i]!.order do
         let mut blk := b
         let mut k := 0
-        -- 展開するたびに後のブロックの頭から見直す。展開は呼出しを 1 つ消し、大きさの上限で止まる
-        for _ in [0:100000] do
+        -- 展開するたびに後のブロックの頭から見直す（Python の `while k < len(blk.body)`）。止まるのは、
+        -- 展開しなければ k が進み、展開すれば関数が大きくなって `BIG` で展開をやめるから
+        repeat
           let f := fns[i]!
           let x := f.blk blk
           if k ≥ x.body.size then break
@@ -315,8 +316,7 @@ def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) : Ar
           if !done then k := k + 1
       if inlined.getD fns[i]!.name 0 > 0 then
         let f := fns[i]!
-        let used : HashSet Temp := f.blockList.foldl (init := {}) fun s x =>
-          (termUses x.term).foldl (·.insert ·) (x.body.foldl (fun s q => (uses q).foldl (·.insert ·) s) s)
+        let used := usedTemps f
         let f := f.order.foldl (init := f) fun f b => f.modify b fun y => { y with body := y.body.filter fun q =>
           match q with
           | .frameAddr d none none => used.contains d
