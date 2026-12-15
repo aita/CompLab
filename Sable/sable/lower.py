@@ -401,7 +401,7 @@ class FnLower:
                 bt = self.ty(b)
                 assert isinstance(bt, T.RecordT)
                 base, off = self.place(b)
-                return (base, off + bt.fields[n][0])
+                return (base, Q.signed(off + bt.fields[n][0]))
             case A.Index(base=b, index=ix, rcheck=rc):
                 bt = self.ty(b)
                 base, off = self.place(b)
@@ -412,7 +412,7 @@ class FnLower:
                     (lo, hi), es = T.bounds(bt.index), T.size_of(bt.elem)
                 v = self.info.consts.get(ix)
                 if v is not None:
-                    return (base, off + (ordinal_value(v) - lo) * es)
+                    return (base, Q.signed(off + (ordinal_value(v) - lo) * es))
                 i = self.value(ix)
                 if rc:
                     k = self.bin(Op.SUB, i, Imm(lo)) if lo else i
@@ -421,7 +421,8 @@ class FnLower:
                 else:
                     k, lo_off = i, lo * es
                 scaled = self.scale(k, es)
-                return (self.bin(Op.ADD, base, scaled), off - lo_off)
+                # an address is 64 bits: lo * es past 2^63 wraps (doc/03-quad.md)
+                return (self.bin(Op.ADD, base, scaled), Q.signed(off - lo_off))
             case A.Deref(base=b, rcheck=rc):
                 p = self.as_temp(self.value(b))
                 if rc:

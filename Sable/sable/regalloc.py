@@ -62,7 +62,7 @@ class Result:
     graphs: list[dict[str, Any]] = field(default_factory=list)     # one per round
 
 
-def loop_depth(code: list[Instr]) -> list[int]:
+def loop_depth(code: list[Instr], recursion: bool = False) -> list[int]:
     """The loop nesting depth of every instruction, from the natural loops of the
     instruction graph.
 
@@ -76,6 +76,13 @@ def loop_depth(code: list[Instr]) -> list[int]:
     layout put after its join, adds no depth. The loop's body is every
     instruction that reaches ``k`` without passing ``h``, plus ``h`` itself
     (Appel §18.1).
+
+    With ``recursion`` (-O), a loop whose every iteration calls the routine
+    itself adds no depth (the call is on every path from the header to the
+    back edge). Each iteration then starts an invocation, so over the whole
+    run the loop goes round at most once per invocation, not ten times: the
+    loop that tail recursion leaves (doc/21-backopt.md §5) in hanoi's ``Move``
+    (doc/08-regalloc.md §9).
     """
     succ = successors(code)
     pred: list[list[int]] = [[] for _ in code]
@@ -111,6 +118,7 @@ def loop_depth(code: list[Instr]) -> list[int]:
             else:
                 state[n] = 2
 
+    me = code[0].label if recursion and code and isinstance(code[0], LabelI) else None
     depth = [0] * len(code)
     avoid: dict[int, set[int]] = {}
     for k, ss in enumerate(succ):
@@ -127,9 +135,33 @@ def loop_depth(code: list[Instr]) -> list[int]:
                 if n not in body:
                     body.add(n)
                     todo.extend(pred[n])
+            if any(calls_itself(code[c], me) and not _reaches(succ, h, k, body, c) for c in body):
+                continue                     # at most once per invocation (doc/08-regalloc.md §9)
             for n in body:
                 depth[n] += 1
     return depth
+
+
+def _reaches(succ: list[list[int]], h: int, k: int, body: set[int], avoid: int) -> bool:
+    """Whether k is reached from h inside ``body`` without passing ``avoid``."""
+    seen, todo = set(), [h]
+    while todo:
+        n = todo.pop()
+        if n in seen or n == avoid or n not in body:
+            continue
+        if n == k:
+            return True
+        seen.add(n)
+        todo.extend(succ[n])
+    return False
+
+
+def calls_itself(i: Instr, me: str | None) -> bool:
+    """Whether i is a call of the routine ``me`` (jal, call or bl, as the selectors write it)."""
+    if me is None or not isinstance(i, Oper) or i.jumps is not None:
+        return False
+    w = i.asm.split()
+    return len(w) == 2 and w[0] in ("jal", "call", "bl") and w[1] == me
 
 
 class MinSet:
@@ -169,8 +201,19 @@ class MinSet:
 
 class IRC:
     def __init__(self, code: list[Instr], colours: list[int], no_spill: set[int],
-                 events: list[Event], snapshots: bool = True) -> None:
+                 events: list[Event], snapshots: bool = True,
+                 saves: dict[int, int] | None = None, opened: set[int] | None = None,
+                 tuned: bool = False) -> None:
+        # tuned, saves and opened are -O's (doc/08-regalloc.md §6, §9); without them
+        # the allocation is the book's, as Lean's sablec does it at -O0
+        self.tuned = tuned
         self.snapshots = snapshots
+        self.saves = saves or {}        # callee-saved register -> the temp that keeps it
+        self.keeps = {t: r for r, t in self.saves.items()}
+        # callee-saved registers saved by an earlier round cost no more: the first of them
+        opened = opened or set()
+        self.order = [c for c in colours if c not in self.saves and c not in opened] + \
+            [c for c in colours if c in opened] + [c for c in colours if c in self.saves and c not in opened]
         self.code = code
         self.colours = colours
         self.K = len(colours)
@@ -237,7 +280,7 @@ class IRC:
             self.degree[v] += 1
 
     def build(self, live_out: list[set[int]]) -> None:
-        depth = loop_depth(self.code)
+        depth = loop_depth(self.code, recursion=self.tuned)
         for k, i in enumerate(self.code):
             for n in (*R.defs(i), *R.uses(i)):
                 self.node(n)
@@ -441,7 +484,7 @@ class IRC:
         while self.stack:
             n = self.stack.pop()
             self.on_stack.discard(n)
-            ok = list(self.colours)
+            ok = list(self.order)
             for w in self.adj_list[n]:
                 a = self.get_alias(w)
                 if a in self.colored or a in self.precolored:
@@ -452,13 +495,42 @@ class IRC:
                 self.spilled.append(n)
                 self.ev.append(Event("actual-spill", n))
             else:
+                # a temp that keeps a callee-saved register takes that register when it is free
+                c = self.keeps.get(n, ok[0])
+                c = c if c in ok else ok[0]
                 self.colored.add(n)
-                self.color[n] = ok[0]
-                self.ev.append(Event("select", n, ok[0]))
+                self.color[n] = c
+                self.ev.append(Event("select", n, c))
         for n in self.coalesced:
             a = self.get_alias(n)
             if a in self.color:
                 self.color[n] = self.color[a]
+        self.weigh_callee_saved()
+
+    def weigh_callee_saved(self) -> None:
+        """Spill the temps of a callee-saved colour instead of saving the register
+        when that costs no more (doc/08-regalloc.md §6).
+
+        A callee-saved register costs its save and restore once per invocation:
+        the spill of the temp that keeps its value (``saves``), whose cost the
+        loop depth of the entry and the exits weighs as for any temp. Once that
+        temp is spilled in this round, the register is free for others; if the
+        temps coloured with it would cost no more to spill than the save and
+        restore together, they are spilled instead and the keeping temp is not,
+        so that it coalesces with its register in the next round. Temps made by
+        an earlier spill cannot be spilled again, so a register they use stays.
+        """
+        for r, keep in self.saves.items():
+            if keep not in self.spilled or keep in self.no_spill:
+                continue
+            users = sorted(n for n in self.colored if self.color[n] == r and n not in self.coalesced)
+            if not users or any(n in self.no_spill for n in users):
+                continue
+            if sum(self.cost[n] for n in users) <= self.cost[keep]:
+                self.spilled = [n for n in self.spilled if n != keep] + users
+                for n in users:
+                    self.colored.discard(n)
+                self.ev.append(Event("callee-saved", r, note=f"spill {len(users)} rather than save"))
 
     def snapshot(self) -> dict[str, Any]:
         """The graph as Build made it, for the visualiser."""
@@ -519,9 +591,12 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
 
 
 def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = True,
-             target: Target | None = None) -> Result:
+             target: Target | None = None, tuned: bool = False) -> Result:
     """Colour ``code`` with ``k`` registers of ``target`` (RISC-V by default);
-    ``snapshots`` keeps each round's graph for the visualiser."""
+    ``snapshots`` keeps each round's graph for the visualiser. ``tuned`` (-O)
+    weighs the save of a callee-saved register against spilling the temps that
+    would use it, and counts a loop that recurses on every iteration as no loop
+    (doc/08-regalloc.md §6, §9)."""
     target = target or default_target()
     colours = target.colours(k)
     fresh: set[int] = set()
@@ -532,7 +607,10 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
     while True:
         rounds += 1
         events.append(Event("round", note=str(rounds)))
-        irc = IRC(code, colours, set(fresh), events, snapshots)
+        saves = {i.src: i.dst for i in code if tuned and isinstance(i, MoveI)
+                 and i.src in target.callee and i.dst >= 32 and i.dst not in fresh}
+        opened = {i.src for i in code if tuned and isinstance(i, MoveI) and i.src in target.callee and i.dst in fresh}
+        irc = IRC(code, colours, set(fresh), events, snapshots, saves, opened, tuned)
         irc.run()
         if snapshots:
             graphs.append(irc.snap)

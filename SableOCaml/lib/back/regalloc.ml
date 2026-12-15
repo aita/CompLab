@@ -27,9 +27,22 @@ let inf = 1 lsl 60
     rotated loop, doc/21-backopt.md §1, goes back by falling through into its
     header); its body is every instruction that reaches [k] without passing
     [h], plus [h]. *)
-let loop_depth (code : instr array) : int array =
+(* Python's str.split(): the words between runs of white space *)
+let words s =
+  String.split_on_char ' ' (String.map (function '\n' | '\t' | '\r' -> ' ' | c -> c) s)
+  |> List.filter (fun w -> w <> "")
+
+(** Whether [i] is a call of the routine [me] (jal, call or bl, as the selectors write it). *)
+let calls_itself (i : instr) (me : string option) =
+  match (i, me) with
+  | Oper { asm; jumps = None; _ }, Some me -> (
+    match words asm with [ c; f ] -> (c = "jal" || c = "call" || c = "bl") && f = me | _ -> false)
+  | _ -> false
+
+let loop_depth ?(recursion = false) (code : instr array) : int array =
   let succ = Liveness.successors code in
   let n = Array.length code in
+  let me = if recursion && n > 0 then (match code.(0) with Label { label; _ } -> Some label | _ -> None) else None in
   let pred = Array.make n [] in
   Array.iteri (fun k ss -> List.iter (fun m -> pred.(m) <- k :: pred.(m)) ss) succ;
   let pred = Array.map List.rev pred in
@@ -88,7 +101,23 @@ let loop_depth (code : instr array) : int array =
               | Some a -> a
               | None -> let a = reachable_without h in Hashtbl.replace avoid h a; a
             in
-            if not (Hashtbl.mem av k) then IS.iter (fun x -> depth.(x) <- depth.(x) + 1) (body (IS.singleton h) [ k ])
+            if not (Hashtbl.mem av k) then begin
+              let b = body (IS.singleton h) [ k ] in
+              (* whether [k] is reached from [h] inside the loop without passing [avoid] *)
+              let reaches avoid =
+                let seen = Hashtbl.create 16 in
+                let rec go = function
+                  | [] -> false
+                  | x :: rest when Hashtbl.mem seen x || x = avoid || not (IS.mem x b) -> go rest
+                  | x :: _ when x = k -> true
+                  | x :: rest -> Hashtbl.replace seen x (); go (List.rev_append succ.(x) rest)
+                in
+                go [ h ]
+              in
+              (* a loop whose every iteration calls the routine itself: about once per invocation *)
+              if not (IS.exists (fun c -> calls_itself code.(c) me && not (reaches c)) b) then
+                IS.iter (fun x -> depth.(x) <- depth.(x) + 1) b
+            end
           end)
         ss)
     succ;
@@ -96,7 +125,6 @@ let loop_depth (code : instr array) : int array =
 
 type irc = {
   code : instr array;
-  colours : int list;
   k : int;
   no_spill : (int, unit) Hashtbl.t;
   mergeable : int list;
@@ -124,10 +152,21 @@ type irc = {
   alias : (int, int) Hashtbl.t;
   color : (int, int) Hashtbl.t;
   cost : (int, float) Hashtbl.t;
+  tuned : bool;  (* -O: loops that recurse on every iteration add no depth *)
+  saves : (int * int) list;  (* callee-saved register -> the temp that keeps it, in the code's order *)
+  order : int list;  (* the colours in the order AssignColors tries them *)
 }
 
-let create code colours no_spill =
-  { code; colours; k = List.length colours; no_spill; mergeable = colours; precolored = Hashtbl.create 32;
+let create ?(tuned = false) ?(saves = []) ?(opened = []) code colours no_spill =
+  (* callee-saved registers saved by an earlier round cost no more: the first of them *)
+  let saved r = List.mem_assoc r saves in
+  let order =
+    List.filter (fun c -> (not (saved c)) && not (List.mem c opened)) colours
+    @ List.filter (fun c -> List.mem c opened) colours
+    @ List.filter (fun c -> saved c && not (List.mem c opened)) colours
+  in
+  { tuned; saves; order;
+    code; k = List.length colours; no_spill; mergeable = colours; precolored = Hashtbl.create 32;
     initial = IS.empty; simplify_wl = IS.empty; freeze_wl = IS.empty; spill_wl = IS.empty; spill_heap = PQ.empty;
     spilled = []; coalesced = IS.empty; colored = IS.empty; stack = []; on_stack = IS.empty;
     coalesced_moves = IS.empty; constrained_moves = IS.empty; frozen_moves = IS.empty; worklist_moves = IS.empty;
@@ -170,7 +209,7 @@ let add_edge g u v =
   end
 
 let build g (live_out : IS.t array) =
-  let depth = loop_depth g.code in
+  let depth = loop_depth ~recursion:g.tuned g.code in
   Array.iteri
     (fun k i ->
       List.iter
@@ -352,16 +391,42 @@ let rec assign_colors g =
         List.filter (fun x -> x <> c) ok
       else ok
     in
-    (match IS.fold taken (adj_list g n) g.colours with
+    (match IS.fold taken (adj_list g n) g.order with
      | [] -> g.spilled <- n :: g.spilled
-     | c :: _ ->
+     | c0 :: _ as ok ->
+       (* a temp that keeps a callee-saved register takes that register when it is free *)
+       let c = match List.find_opt (fun (_, t) -> t = n) g.saves with
+         | Some (r, _) when List.mem r ok -> r
+         | _ -> c0
+       in
        g.colored <- IS.add n g.colored;
        Hashtbl.replace g.color n c);
     assign_colors g
   | [] ->
     IS.iter
       (fun n -> Option.iter (Hashtbl.replace g.color n) (Hashtbl.find_opt g.color (get_alias g n)))
-      g.coalesced
+      g.coalesced;
+    weigh_callee_saved g
+
+(* Spill the temps of a callee-saved colour instead of saving the register when
+   that costs no more (regalloc.py IRC.weigh_callee_saved, doc/08-regalloc.md §6). *)
+and weigh_callee_saved g =
+  List.iter
+    (fun (r, keep) ->
+      if List.mem keep g.spilled && not (Hashtbl.mem g.no_spill keep) then begin
+        let users =
+          IS.elements (IS.filter (fun n -> Hashtbl.find g.color n = r && not (IS.mem n g.coalesced)) g.colored)
+        in
+        if users <> [] && not (List.exists (fun n -> Hashtbl.mem g.no_spill n) users) then begin
+          let total = List.fold_left (fun acc n -> acc +. Hashtbl.find g.cost n) 0.0 users in
+          if total <= Hashtbl.find g.cost keep then begin
+            (* Python's order: the spills but keep, then the users *)
+            g.spilled <- List.rev (List.filter (fun n -> n <> keep) (List.rev g.spilled) @ users);
+            List.iter (fun n -> g.colored <- IS.remove n g.colored) users
+          end
+        end
+      end)
+    g.saves
 
 let run g =
   build g (Liveness.liveness g.code);
@@ -420,11 +485,29 @@ type result = {
 }
 
 (** Colour [code] with [k] registers of [target] (RISC-V by default). *)
-let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list) (k : int) : result =
+let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (code : instr list) (k : int) : result =
   let colours = Target.colours target k in
   let fresh = Hashtbl.create 16 in
   let rec go code rounds spilled_all =
-    let g = create (Array.of_list code) colours (Hashtbl.copy fresh) in
+    let callee_move = function
+      | Move { src; dst; _ } when tuned && List.mem src target.Target.callee -> Some (src, dst)
+      | _ -> None
+    in
+    (* the temps that keep the callee-saved registers, and the registers saved by an earlier round *)
+    let saves =
+      List.fold_left
+        (fun acc i ->
+          match callee_move i with
+          | Some (r, t) when t >= 32 && not (Hashtbl.mem fresh t) ->
+            if List.mem_assoc r acc then List.map (fun (r', t') -> if r' = r then (r, t) else (r', t')) acc
+            else acc @ [ (r, t) ]
+          | _ -> acc)
+        [] code
+    in
+    let opened =
+      List.filter_map (fun i -> match callee_move i with Some (r, t) when Hashtbl.mem fresh t -> Some r | _ -> None) code
+    in
+    let g = create ~tuned ~saves ~opened (Array.of_list code) colours (Hashtbl.copy fresh) in
     run g;
     if g.spilled = [] then begin
       let colour = Hashtbl.create 256 in

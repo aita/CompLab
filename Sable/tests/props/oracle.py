@@ -18,13 +18,14 @@ from sable.cfg import tidy
 from sable.opt.inline import inline_module
 from sable.opt.inplace import inplace_module
 from sable.opt.promote import Promotion
-from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, optimize, sccp
+from sable.pipeline import addrfold, copyprop, dce, divchecks, divconst, dvnt, loadvn, loops, optimize, sccp
 from sable.quadinterp import OutOfFuel, run
 from sable.ssa.build import build, check_ssa
 from sable.ssa.destruct import destruct, merge_latch_copies
 
 PASSES: list[Callable[[Q.Function], object]] = [
-    sccp, copyprop, dvnt, copyprop, dce, loops, sccp, copyprop, dvnt, copyprop, dce, addrfold, dce]
+    sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, loops,
+    sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, addrfold, dce]
 
 # Interpreter steps a generated program may take. Programs that need more are
 # rejected (Hypothesis draws another): they are slow, not wrong.

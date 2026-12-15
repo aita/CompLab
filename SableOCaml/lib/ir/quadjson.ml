@@ -96,8 +96,8 @@ let read_item (j : Json.t) : item =
   match Json.to_string_v (m "k") with
   | "bin" -> Q (Bin { dst = i "dst"; op = get_op (m "op"); a = o "a"; b = o "b" })
   | "copy" -> Q (Copy { dst = i "dst"; src = o "src" })
-  | "load" -> Q (Load { dst = i "dst"; base = i "base"; off = Json.to_int64 (m "off"); width = width (m "width") })
-  | "store" -> Q (Store { base = i "base"; off = Json.to_int64 (m "off"); src = o "src"; width = width (m "width") })
+  | "load" -> Q (Load { dst = i "dst"; base = i "base"; off = Json.to_wrapped_int64 (m "off"); width = width (m "width") })
+  | "store" -> Q (Store { base = i "base"; off = Json.to_wrapped_int64 (m "off"); src = o "src"; width = width (m "width") })
   | "frameaddr" -> Q (FrameAddr { dst = i "dst"; slot = oi "slot"; base = oi "base" })
   | "addr" -> Q (Addr { dst = i "dst"; sym = Json.to_string_v (m "sym") })
   | "call" ->

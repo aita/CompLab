@@ -144,7 +144,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
             match regalloc with
             | Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
             | Irc ->
-              let r = Regalloc.allocate ~target f instrs k in
+              let r = Regalloc.allocate ~target ~tuned:optimize f instrs k in
               (r.code, r.colour, Some r)
           in
           match wrap with

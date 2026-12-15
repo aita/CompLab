@@ -106,6 +106,16 @@ done
 for name in deeprec stkovf readeof; do
   check full "$cases" /dev/null sable "$name.pas" --interp
 done
+# offsets past 64 bits (lo × size of an array beyond 2^64): wrapped alike, at -O0 and -O, by the
+# interpreter and the executable, and on the other machines
+for cfg in -O0 -O; do
+  check full "$cases" /dev/null sable hugeoffset.pas $cfg --interp
+  check full "$cases" /dev/null sable hugeoffset.pas $cfg --dump quad,opt,alloc --stats -o h.s
+  check full "$cases" /dev/null sable hugeoffset.pas $cfg --run
+  for t in aarch64 x86_64; do
+    check full "$cases" /dev/null sable hugeoffset.pas $cfg --target "$t" -o h.s
+  done
+done
 # out of fuel: the output so far, then the message, exit 124
 check full "$cases" /dev/null sable forever.pas --interp
 # out of time under --run (60 s each side): IDENTITY_SLOW=1

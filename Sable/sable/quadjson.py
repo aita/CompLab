@@ -90,9 +90,9 @@ def read_quad(j: dict[str, Any]) -> Q.Quad | Q.Term:
     if k == "copy":
         return Q.Copy(j["dst"], o(j["src"]))
     if k == "load":
-        return Q.Load(j["dst"], j["base"], j["off"], width(j["width"]))
+        return Q.Load(j["dst"], j["base"], Q.signed(int(j["off"])), width(j["width"]))
     if k == "store":
-        return Q.Store(j["base"], j["off"], o(j["src"]), width(j["width"]))
+        return Q.Store(j["base"], Q.signed(int(j["off"])), o(j["src"]), width(j["width"]))
     if k == "frameaddr":
         return Q.FrameAddr(j["dst"], j["slot"], j["base"])
     if k == "addr":
