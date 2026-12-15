@@ -192,7 +192,8 @@ def compile_times(sources: list[Path], work: Path, runs: int) -> dict[str, dict[
             row["ocaml -O"] = time_cmd([str(OCAML), str(src), "-o", s], runs)
             row["ocaml -O0"] = time_cmd([str(OCAML), str(src), "-O0", "-o", s], runs)
         if LEAN.exists():
-            row["lean -O0"] = time_cmd([str(LEAN), str(src), "-o", s], runs, timeout=300)
+            row["lean -O"] = time_cmd([str(LEAN), str(src), "-o", s], runs, timeout=300)
+            row["lean -O0"] = time_cmd([str(LEAN), str(src), "-O0", "-o", s], runs, timeout=300)
         res[src.stem] = row
         print(f"  compile {src.stem:10s} " + "  ".join(
             f"{k} {v * 1000:7.1f}ms" if v is not None else f"{k} timeout" for k, v in row.items()), flush=True)

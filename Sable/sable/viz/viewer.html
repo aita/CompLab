@@ -379,6 +379,10 @@ function replay(round, upto) {
     else if (kind === "potential-spill") st.potential.add(n);
     else if (kind === "select") { st.stack.pop(); st.status.set(n, "colored"); st.colour.set(n, o); }
     else if (kind === "actual-spill") { st.stack.pop(); st.status.set(n, "spilled"); }
+    else if (kind === "callee-saved") {
+      // the temps that took callee-saved register n are spilled instead of saving n
+      for (const [t, c] of st.colour) if (c === n && st.status.get(t) === "colored") st.status.set(t, "spilled");
+    }
   }
   return st;
 }
@@ -412,6 +416,7 @@ function explain(ev, st) {
     case "freeze": return `<b>Freeze</b>：単純化できるノードも融合できる mv もない。次数の低い ${T(n)} の mv をあきらめ、普通のノードとして単純化を許す。`;
     case "potential-spill": return `<b>Spill（候補）</b>：次数 K 未満のノードがない。費用 ÷ 次数（${esc(note)}）が最小の ${T(n)} を楽観的にスタックに積む。色が残れば実際にはスピルしない。`;
     case "select": return `<b>Select</b>：スタックから ${T(n)} を取り出し、隣接（融合したものを含む）が使っていない色 <b>${NAME(o)}</b> を割り当てる。`;
+    case "callee-saved": return `<b>callee-saved の費用</b>：${NAME(n)} を使う temp をメモリに置く方が、${NAME(n)} を入口で保存し出口で戻すより安い（${esc(note)}）。それらの temp はスピルに回し、${NAME(n)} は保存しない。`;
     case "actual-spill": return `<b>実スピル</b>：${T(n)} の隣接が ${K} 色を使い切っている。${T(n)} はメモリに置き、使う直前に読み、定義の直後に書く命令を入れて、割付をやり直す。`;
   }
   return kind;

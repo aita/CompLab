@@ -3,7 +3,7 @@ program Rotate;
 var a: array[1..20] of Integer;
 
 function Count(n: Integer): Integer;
-{ while：判定がループの頭にある形。回すと判定が底に来る }
+{ while：判定がループのヘッダにある形。回すと判定が底に来る }
 var i, c: Integer;
 begin
   i := 1; c := 0;
