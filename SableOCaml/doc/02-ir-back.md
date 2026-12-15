@@ -11,7 +11,7 @@
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
 | 文字列と集合のその場の更新 | [21-backopt §9](../../Sable/doc/21-backopt.md) | `inplace.ml` |
-| 末尾再帰とインライン展開 | [21-backopt §5](../../Sable/doc/21-backopt.md) | `inline.ml` |
+| 末尾再帰とインライン展開（入れ子の手続きは §11） | [21-backopt §5, §11](../../Sable/doc/21-backopt.md) | `inline.ml` |
 | ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
 | ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
@@ -122,6 +122,8 @@ Python のタプルの比較と同じ順です。
   Python と同じ順（呼び出しの後半のブロック、次に `G` のブロックを `G` の順に。temp は命令の順、
   被演算子の順、最後に仮引数）で作ります。OCaml のレコードの更新 `{ r with ... }` で命令を写し、
   `map_operands` で temp を付け替えます。
+  入れ子の手続きの展開（`link_slot`、`drop_written_only`）も同じ順で、呼び出しの無くなった入れ子の
+  手続きは `m.functions` から消します（そのため `Quad.module_` の `functions` は `mutable` です）。
 - ループの回転・定数の行き先・shrink-wrap（`layout.ml`）は Python の `cfg.py` の対応する関数の写しです。
   自然ループの体は `Probe_set.t` ですが、結果に順序が出る所では番号順に並べるか、順序によらない値
   （個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
