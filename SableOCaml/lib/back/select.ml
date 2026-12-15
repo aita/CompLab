@@ -33,7 +33,7 @@ type selector = {
   mutable saves : (int * int) list;
   long : bool;
   tune : Target.tuning option;
-  mutable flip : (block_id, unit) Hashtbl.t;
+  mutable flip : Layout.IS.t;
   mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
   mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
   mutable cur : block_id;  (** the block being selected *)
@@ -210,7 +210,7 @@ let term s t nxt here =
   | Branch { rel; a; b; then_; else_ } ->
     let rel, th, el =
       (* fall into then, or (-O) jump to the colder then: branch on the negation *)
-      if Some then_ = nxt || (Some else_ <> nxt && Hashtbl.mem s.flip here) then (negate rel, else_, then_)
+      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then (negate rel, else_, then_)
       else (rel, then_, else_)
     in
     let ra = reg s a in
@@ -299,7 +299,7 @@ let run s =
   List.concat (List.mapi (fun k i -> ins k @ [ i ]) out) @ ins (List.length out)
 
 let select (f : function_) (callee_saved : int list) tune : instr list =
-  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Hashtbl.create 1;
+  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Layout.IS.empty;
                   homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                   pending = Hashtbl.create 8 } in
   let out = run (mk false) in
@@ -307,6 +307,6 @@ let select (f : function_) (callee_saved : int list) tune : instr list =
 
 (** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
 let select_long (f : function_) (callee_saved : int list) tune : instr list =
-  run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Hashtbl.create 1;
+  run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Layout.IS.empty;
         homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
         pending = Hashtbl.create 8 }
