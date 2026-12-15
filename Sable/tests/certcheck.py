@@ -57,14 +57,22 @@ def asm_labels(asm: str) -> list[str]:
     """The `.L` labels in an asm string that do not sit in the middle of a name."""
     def name_char(ch: str) -> bool:
         return ch.isalnum() or ch in "_.$"
-    parts = asm.split(".L")
     out = []
-    for prev, cur in zip(parts, parts[1:]):
-        if prev == "" or not name_char(prev[-1]):
-            n = 0
-            while n < len(cur) and name_char(cur[n]):
+    prev = " "
+    k = 0
+    # One scan over the original string (not split on ".L"): a label such as
+    # .LP.Lookup.B3 holds a second ".L" after a name character, which must not cut it.
+    while k < len(asm):
+        if asm.startswith(".L", k) and not name_char(prev):
+            n = k + 2
+            while n < len(asm) and name_char(asm[n]):
                 n += 1
-            out.append(".L" + cur[:n])
+            out.append(asm[k:n])
+            prev = "L"
+            k += 2
+            continue
+        prev = asm[k]
+        k += 1
     return out
 
 
