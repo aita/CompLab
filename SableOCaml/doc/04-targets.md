@@ -18,7 +18,7 @@ $ ./_build/default/bin/sablec.exe examples/queens.pas --target x86_64 --k 9 --du
 | `target/riscv64.py` | `lib/back/riscv64.ml` | `Select`・`Emit`・`Assem` を指すだけ。`max_size` と `out_of_reach` |
 | `target/common.py` | `lib/back/common.ml` | AArch64 と x86-64 の選択器の骨組み、両者の `emit_function` の繰り返し |
 | `target/aarch64.py` | `lib/back/aarch64.ml` | レジスタ、即値（`mov_imm`、`logical_imm`）、命令選択、フレーム |
-| `target/x86_64.py` | `lib/back/x86_64.ml` | レジスタ、2 番地の命令選択、`idiv` の前の検査、フレーム |
+| `target/x86_64.py` | `lib/back/x86_64.ml` | レジスタ、2 番地の命令選択、`idiv` の前の検査、定数での除算の逆数の乗算（`-O`、`Arith.magic`、[21-backopt §11](../../Sable/doc/21-backopt.md)）、フレーム |
 | `target.get` | `lib/back/targets.ml` | 名前から `Target.t` を引く |
 | `runtime/aarch64/`, `runtime/x86_64/` | `runtime/aarch64/`, `runtime/x86_64/` | Sable からそのまま写した `crt0.s` と `rt.s` |
 

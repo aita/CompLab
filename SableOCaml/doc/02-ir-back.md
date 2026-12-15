@@ -9,13 +9,15 @@
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
 | ラッチの写しの融合 | [21-backopt §7](../../Sable/doc/21-backopt.md) | `ssa_destruct.ml` `merge_latch_copies` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
+| 読み出しの値番号付け | [21-backopt §10](../../Sable/doc/21-backopt.md) | `loads.ml` |
+| 定数の乗除算・0 除算検査の除去・区間 | [21-backopt §11, §12](../../Sable/doc/21-backopt.md) | `arith.ml`（x86-64 の逆数は `x86_64.ml`） |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
 | 文字列と集合のその場の更新 | [21-backopt §6](../../Sable/doc/21-backopt.md) | `inplace.ml` |
 | 末尾再帰とインライン展開（入れ子の手続きは §8） | [21-backopt §5, §8](../../Sable/doc/21-backopt.md) | `inline.ml` |
 | ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
 | ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3, §9](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
-| レジスタ割り付け | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
+| レジスタ割り付け（callee-saved の費用は [21-backopt §13](../../Sable/doc/21-backopt.md)） | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 
 目標は「Python 版と**バイト単位で同じ**アセンブリを出す」ことです。
@@ -30,10 +32,11 @@
 `load`/`store` のオフセット（`off`）も `Int64` です。Python では多倍長整数で、配列の下限 × 要素の大きさが
 OCaml の 63 ビットを越えることがあるからです（`examples/bigoffset.pas`：`array[-2^59..]` の番地は
 `off = 2^62` を足して作ります。以前の `int` では `-2^62` に回り、実行ファイルは SIGSEGV で落ちていました）。
-64 ビットに収まるオフセットでは Python と同じ出力です。64 ビットも越えるもの（下限が `2^62` 近い 8 バイトの
-要素の配列など）は同じになりません。OCaml は 2^64 を法とした値を使い（それが 12 ビットに入れば `addi` に
-なります）、Python は多倍長の値を `--dump`・`--emit-quad` に出し、`li` で作り（アセンブラが 2^64 を法とします）、
-`--interp` では不正な番地で止まります。実行ファイルはどちらも正しく動きます。
+64 ビットも越えるオフセット（下限が `2^62` 近い 8 バイトの要素の配列など）は、Python も下降（`lower.py`）と
+Quad JSON の読み込みで `Q.signed` で 2^64 を法とした値に収めるようにしたので、今は両者が同じ出力です
+（[03-quad §10](../../Sable/doc/03-quad.md)）。以前の Python は多倍長の値を `--dump`・`--emit-quad` に出し、
+`li` で作り、`--interp` では不正な番地で止まっていました。`test/identity/cases/hugeoffset.pas` が、
+`-O0` と `-O`、`--interp`、ダンプ、実行、AArch64 と x86-64 で同じことを確かめます。
 temp・ブロック番号・スロット番号は `int` です。
 
 `Quad.evaluate` は Python の `evaluate` と同じ意味を持ちます。
@@ -146,6 +149,17 @@ Python のタプルの比較と同じ順です。
   各ブロックの命令を前から見て決めます（Python の `sorted(l.blocks)`）。命令を挿入しながら走査するので、
   Python と同じく添字で進めます。
 - レジスタ割り付けのループの深さは、深さ優先探索の後退辺と支配で数えます（ブロックの並びによりません）。
+- 読み出しの値番号付け（`loads.ml`）は、支配木の前順にブロックを回り、場所の表を `Hashtbl` で持ちます。
+  表は引くだけで、回る順序が出力に出ることはありません（消すときも全ての項目を見ます）。場所は
+  （オブジェクト, オフセット, 幅）の組で、オブジェクトは `OAddr of string | OFrame of slot_id * temp | OTemp of temp`
+  です。Python のタプルの比較と同じ所で別名とみなします。
+- 区間（`Arith.Ranges`）の角の計算は、Python の多倍長整数の代わりに `Int64` で桁あふれを調べてから行います
+  （`add`・`sub`・`mul` が桁あふれするなら、Python と同じく区間を諦めます）。`magic` は `Int64` の符号なしの
+  割り算（`Int64.unsigned_div`・`unsigned_rem`）で Hacker's Delight の手順を Python と同じ順に計算します。
+  新しい temp の番号は Python と同じ順（bias、sign、t、u）で作ります。
+- レジスタ割り付けの `-O` の変更（`weigh_callee_saved`、色の順番、保存用の temp の好み、自分を呼ぶループ）は
+  `Regalloc.allocate ~tuned` で、`-O0` では使いません。スピルした temp の並びと費用の和の順は Python と同じ
+  にしています（費用は浮動小数点なので、足す順で値が変わりえます）。
 
 `naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは
 出力に現れず、`f.slots` に入る順序だけが現れるので、OCaml でも一つのカウンタにしています。
@@ -158,6 +172,7 @@ Python のタプルの比較と同じ順です。
 64 ビットに収めます（`Json.to_wrapped_int64`。Python も `Q.signed` で収めるようにしました）。2^63 以上の
 浮動小数点数は仮数 53 ビット × 2 の冪なので、その剰余も正確に求まります。即値以外の数（temp、`off`、
 大きさなど）は 64 ビットの整数でなければ `number out of range` で止まります（Python は受け付けます）。
+`off` は 64 ビットの整数なら Python と同じく 2^64 を法として読みます（`Json.to_wrapped_int64`）。
 読めない JSON（`unknown op **`、版が 1 でない、など）はファイル名と理由だけを出して終了コード 1 です。
 Python はトレースバックの最後の行（`KeyError: '**'`）を出すので文面は違います。存在しないブロックや
 関数を指す JSON も、Python の `KeyError` に当たる OCaml の例外（`Not_found`）を出して終了コード 1 に
@@ -239,7 +254,7 @@ OCaml のビルドは Python に依存しません。
 | strict SSA | SSA 構築の後、各 temp の定義は一つで、すべての使用を支配し、φ の引数が先行ブロックと一致する |
 | sequentialize | 乱数の並列コピーを順に並べた結果が並列の意味と同じで、コピーの数が「自明でないコピーの数 + 循環の数」に等しい（最小） |
 | IRC | 乱数のコードで、全仮想 temp が K 色のどれかを持ち、定義とその後に生きている temp が同じレジスタを持たない |
-| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
+| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・loadvn・divconst・divchecks・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
 | JSON | 書いて読んで書くと同じ文字列になり、`show_function` も変わらない |
 | 昇格 | `Quadgen.nested_gen` の、入れ子の手続きがスロットを共有するモジュールで、`Promote.promote` の後も、その後の SSA・`optimize`・SSA 脱出の後も解釈の結果が変わらない。番地を手続きに渡したスロットは昇格しない。半数以上のモジュールで何かが昇格すること（生成器がパスを試していること）も確かめる。`P.F.G0` は静的リンクを自分のスロット 5 に置き、その中に入れ子の `P.F.G0.H` があって、`H` はスロット 5 を読む鎖で `P.F` のスロットをループの中で読み書きし、自分自身か `P.F.G1` を呼ぶ。4 分の 1 以上のモジュールで `H` が外側のスロットを昇格すること、中間部の後で `H` がスロット 5 を入口のブロックでしか名指さないこと（鎖を 1 回だけ辿る）も確かめる |
 
@@ -257,7 +272,7 @@ OCaml のビルドは Python に依存しません。
 - Quad JSON で呼び出しの引数の数が仮引数と違うとき（手で書いた JSON だけ）、Python の `zip` と同じく
   短い方に合わせます。負の temp のレジスタ名は Python のリストと同じく後ろから数えます。
 
-残る違いは、オフセット（§2.1）と、即値以外の JSON の数が 64 ビットを越えるとき、それに JSON の誤りの文面です（§2.2）。
+残る違いは、即値と `off` 以外の JSON の数が 64 ビットを越えるとき、それに JSON の誤りの文面です（§2.2）。
 
 ---
 

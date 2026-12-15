@@ -23,8 +23,11 @@ structure Args where
   out : Option String := none
   k : Nat := 25
   quad : Option String := none
+  /-- -O（SSA と最適化）。既定は -O0。 -/
   opt : Bool := false
+  /-- `--dump` の段（-O のとき）。 -/
   dumps : List String := []
+  /-- `--skip` で外すパス（-O の段ごとの比較のため）。 -/
   skip : List String := []
   /-- `-c`：このファイルだけをコンパイルする。 -/
   compileOnly : Bool := false
@@ -63,8 +66,16 @@ def parseArgs : List String → Args → Except String Args
               if 9 ≤ k ∧ k ≤ 25 then parseArgs rest { a with k := k }
               else .error "--k must be between 9 and 25: a0..a7 are needed for every call"
             | none => .error s!"argument --k: invalid int value: '{v}'"
-          | "--dump" => parseArgs rest { a with dumps := (v.splitOn ",").filter (· != "") }
-          | "--skip" => parseArgs rest { a with skip := (v.splitOn ",").filter (· != "") }
+          | "--dump" =>
+            let ds := (v.splitOn ",").filter (· != "")
+            match ds.filter (!SableC.Opt.stages.contains ·) with
+            | [] => parseArgs rest { a with dumps := ds }
+            | bad => .error s!"unknown stage(s) {", ".intercalate bad}"
+          | "--skip" =>
+            let ps := (v.splitOn ",").filter (· != "")
+            match ps.filter (!SableC.Opt.passNames.contains ·) with
+            | [] => parseArgs rest { a with skip := ps }
+            | bad => .error s!"unknown pass(es) {", ".intercalate bad}"
           | _ => parseArgs rest { a with quad := some v }
       | [] => .error s!"argument {o}: expected one argument"
     else if optionLike o then .error s!"unknown option '{o}'"
