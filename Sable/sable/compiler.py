@@ -80,7 +80,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
     callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
     calls: dict[str, tuple[int, int]] = {}
     places: dict[str, int] = {}
-    if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §9)
+    if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
         from .opt.inline import inline_module
         from .opt.inplace import inplace_module
         places = inplace_module(m)

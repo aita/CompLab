@@ -1,5 +1,5 @@
 program Latch;
-{ -O がループのラッチの写しを消す形（21 章 §10 G）：和の新しい値を φ の temp に直接書く。
+{ -O がループのラッチの写しを消す形（21 章 §7 G）：和の新しい値を φ の temp に直接書く。
   入れ替え（a, b := b, a + b）や、ループの後で古い値と新しい値の両方を読むものは消さない }
 var i, j, s, t, a, b, c, last, prev: Integer;
     v: array[1..10] of Integer;
