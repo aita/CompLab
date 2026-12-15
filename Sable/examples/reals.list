@@ -1,0 +1,11 @@
+# Real 型を使う例題。OCaml 版と Lean の sablec はまだ Real を移植していないので、
+# それらとの一致を見るテスト（lean/tests/*.sh、tests/test_sablec.py、
+# SableOCaml/test/back/oracle.py）はここに挙げたものを飛ばす（doc/22-real.md §9）。
+aobench
+realargs
+realarith
+realerror
+realln
+realmath
+realspill
+realsqrt

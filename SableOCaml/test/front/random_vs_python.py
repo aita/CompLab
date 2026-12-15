@@ -50,7 +50,7 @@ def check(src: str) -> None:
 
 @settings(max_examples=n, derandomize=False, database=None, deadline=None,
           suppress_health_check=list(HealthCheck))
-@given(programs(), st.booleans())
+@given(programs(reals=False), st.booleans())
 def prop(p, hoist) -> None:
     check(p.pascal(hoist=hoist))
 

@@ -175,12 +175,13 @@ def front_file(path: Path, include: Sequence[Path] = (), full: bool = True) -> l
     parts += [units.implementation(u) for u in rest]
     for p in parts:
         p.module = lower(p.info)
-    # a module that uses Real uses SysReal, which comes last (it uses no unit)
+    # a module that uses Real uses SysReal; it uses no unit, so it comes first
+    # after the root (units come after the units they use: link_dynamic)
     if full and any(p.info.reals for p in parts) and not any(p.name == REAL_UNIT for p in parts):
-        parts.append(real_unit(units))
-        for p in parts[:-1]:
+        for p in parts:
             if p.info.reals:
                 p.uses.append(REAL_UNIT)
+        parts.insert(1, real_unit(units))
     return parts
 
 

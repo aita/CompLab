@@ -98,8 +98,8 @@ NaN のビットだけは機械で違います（x86-64 の 0/0 は符号ビッ�
 `0.35:0:1` は `0.3` です（0.35 の 2 進の値は 0.35 より少し小さい）。Turbo Pascal の 6 バイトの `Real` とは
 値そのものが違うので、末尾の桁まで Turbo Pascal と同じにはなりません。
 
-解釈実行器は `SysReal` も Quad IR として実行するので、別の実装は持っていません。OCaml と Lean の版は
-同じ `sysreal.pas` をコンパイルします。
+解釈実行器は `SysReal` も Quad IR として実行するので、別の実装は持っていません。OCaml と Lean の版も
+移植したときには同じ `sysreal.pas` をコンパイルすればよく、数学関数を書き直す必要はありません。
 
 ---
 
@@ -300,6 +300,13 @@ fdlibm が保証する誤差（1 ulp 未満）のとおりです。fdlibm は正
   （リテラルを変数に移したプログラム）、機械語と解釈実行器が、どれも同じビットを出すことを確かめます。
 - `tests/test_props_arith.py`：RISC-V の命令を 1 つずつ実行するモデル（`tests/props/rv64.py`）に D 拡張の
   命令を足し、選択した命令が Quad IR の演算と同じ値を出すことを確かめます。
+
+OCaml 版と Lean の `sablec` は、まだ Real を移植していません（どちらも Real を使わないプログラムでは
+今までどおり Python とバイト単位で同じです。実行時ライブラリの `__rt_error207` だけは入れてあります）。
+それらと Python を比べる試験（`lean/tests/*.sh`、`tests/test_sablec.py`、
+`SableOCaml/test/back/oracle.py`、`SableOCaml/test/front/front_vs_python.sh`）は、
+`examples/reals.list` に挙げた例題と、`/` を使う誤りのプログラムを飛ばし、でたらめなプログラムは
+`programs(reals=False)` で作ります。移植したらこれらを外します。
 
 見つけたバグ：Payne–Hanek の部分積が 64 ビットで折り返して、大きな引数の `Sin`・`Cos` が libm と
 大きく違っていました（§2。§7 の掃引で見つけたもの）。
