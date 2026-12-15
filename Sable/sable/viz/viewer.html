@@ -313,7 +313,7 @@ function showLive(f) {
   if (!r) { $("live").innerHTML = ""; return; }
   $("live").innerHTML = "<tr><th>#</th><th>命令</th><th>live-out</th></tr>" + r.code.map((c, i) =>
     `<tr data-i="${i}"><td class="l">${i}</td><td class="c">${tempSpans(c.trim())}</td><td class="l">${
-      r.live_out[i].map((t) => t < 32 ? D.functions[0].regalloc.names[t] : `<span class="tmp" data-t="${t}">%${t}</span>`).join(" ")}</td></tr>`).join("");
+      r.live_out[i].map((t) => t < PHYS() ? D.functions[0].regalloc.names[t] : `<span class="tmp" data-t="${t}">%${t}</span>`).join(" ")}</td></tr>`).join("");
   $("live").onclick = (e) => {
     const t = e.target.closest(".tmp");
     if (!t) return;
@@ -390,18 +390,20 @@ function find(st, n) { while (st.alias.has(n)) n = st.alias.get(n); return n; }
 function degreeOf(st, n) {
   const g = RA.g, nb = new Set(), pre = new Set();
   const members = g.nodes.filter((m) => find(st, m) === n);
-  if (n < 32) return Infinity;
+  if (n < PHYS()) return Infinity;
   for (const m of members) for (const r of g.precolored[m] || []) pre.add(r);
   for (const [a, b] of g.edges) {
     for (const [x, y] of [[a, b], [b, a]]) if (members.includes(x)) {
       const r = find(st, y);
-      if (r !== n && (r < 32 || st.status.get(r) === "graph")) (r < 32 ? pre : nb).add(r);
+      if (r !== n && (r < PHYS() || st.status.get(r) === "graph")) (r < PHYS() ? pre : nb).add(r);
     }
   }
   return nb.size + pre.size;
 }
+// temps below PHYS are registers: 64 when the module has reals (doc/22-real.md §5)
+function PHYS() { return (D.functions[0].regalloc && D.functions[0].regalloc.physical) || 32; }
 const NAME = (r) => D.functions[0].regalloc ? D.functions[0].regalloc.names[r] : "x" + r;
-const T = (n) => n < 32 ? NAME(n) : "%" + n;
+const T = (n) => n < PHYS() ? NAME(n) : "%" + n;
 
 function explain(ev, st) {
   if (!ev) return "Build：生存解析から干渉グラフを作った。辺は「同時に生きている」こと、破線は mv。ここから Simplify・Coalesce・Freeze・Spill を、できるものから順に繰り返す。";
@@ -439,7 +441,7 @@ function drawRA() {
   const drawn = new Set();
   for (const [a, b] of g.edges) {
     const x = find(st, a), y = find(st, b);
-    if (x === y || x < 32 || y < 32) continue;
+    if (x === y || x < PHYS() || y < PHYS()) continue;
     const key = x < y ? x + "," + y : y + "," + x;
     if (drawn.has(key)) continue;
     drawn.add(key);
@@ -449,7 +451,7 @@ function drawRA() {
   }
   for (const [a, b] of g.moves) {
     const x = find(st, a), y = find(st, b);
-    if (x === y || x < 32 || y < 32 || !P.has(x) || !P.has(y)) continue;
+    if (x === y || x < PHYS() || y < PHYS() || !P.has(x) || !P.has(y)) continue;
     const [x1, y1] = P.get(x), [x2, y2] = P.get(y);
     el("line", {x1, y1, x2, y2, class: "g-move"}, svg);
   }
@@ -457,7 +459,7 @@ function drawRA() {
     const [x, y] = P.get(n), s = st.status.get(n);
     const members = g.nodes.filter((m) => find(st, m) === n);
     const rep = find(st, n);
-    const c = st.colour.get(n) ?? (rep < 32 ? rep : undefined);
+    const c = st.colour.get(n) ?? (rep < PHYS() ? rep : undefined);
     const cls = ["node", s === "stack" ? "stack" : "", s === "coalesced" ? "gone" : "", s === "spilled" ? "spill" : "",
                  n === cur ? "cur" : "", nbs.has(n) ? "nb" : ""].join(" ");
     const gg = el("g", {class: cls, transform: `translate(${x},${y})`, style: "cursor:pointer"}, svg);
@@ -470,7 +472,7 @@ function drawRA() {
     gg.onclick = () => { RA.pick = n; drawInfo(st); };
   }
   // nodes coalesced into a machine register are drawn as a ring in that colour
-  for (const [v, u] of st.alias) if (u < 32 && P.has(v)) {
+  for (const [v, u] of st.alias) if (u < PHYS() && P.has(v)) {
     const [x, y] = P.get(v);
     const gg = el("g", {class: "node", transform: `translate(${x},${y})`}, svg);
     el("circle", {r: 13, fill: regColour(u), opacity: 0.85}, gg);
@@ -491,16 +493,16 @@ function drawRA() {
 }
 function drawInfo(st) {
   const n = RA.pick ?? (RA.step > 0 ? RA.f.regalloc.rounds[RA.round].events[RA.step - 1][1] : null);
-  if (n === null || n === undefined || n < 32) { $("info").innerHTML = '<span class="empty">ノードを選ぶと詳細を表示</span>'; return; }
+  if (n === null || n === undefined || n < PHYS()) { $("info").innerHTML = '<span class="empty">ノードを選ぶと詳細を表示</span>'; return; }
   const g = RA.g, rep = find(st, n);
   const merged = g.nodes.filter((m) => m !== rep && find(st, m) === rep);
   const deg = degreeOf(st, rep);
   const rows = [["temp", "%" + n], ["状態", {graph: "グラフ内", stack: "スタック", coalesced: "融合済み → " + T(rep), colored: "彩色済み", spilled: "実スピル"}[st.status.get(n)]],
-    ["現在の次数", rep < 32 ? "∞（レジスタ）" : deg + (deg >= g.K ? "（≥ K）" : "（< K）")],
+    ["現在の次数", rep < PHYS() ? "∞（レジスタ）" : deg + (deg >= g.K ? "（≥ K）" : "（< K）")],
     ["費用", (g.cost[n] ?? 0).toFixed(1)],
     ["干渉するレジスタ", (g.precolored[n] || []).map(NAME).join(" ") || "なし"]];
   if (merged.length) rows.push(["融合したもの", merged.map((m) => "%" + m).join(" ")]);
-  const c = st.colour.get(rep) ?? (rep < 32 ? rep : undefined);
+  const c = st.colour.get(rep) ?? (rep < PHYS() ? rep : undefined);
   if (c !== undefined) rows.push(["色", NAME(c)]);
   $("info").innerHTML = rows.map(([k, v]) => `<b>${k}</b><span>${esc(v)}</span>`).join("");
 }

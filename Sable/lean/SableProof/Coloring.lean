@@ -13,9 +13,10 @@ def lookupD : List (Temp × Temp) → Temp → Option Temp
   | [], _ => none
   | (k, v) :: rest, t => if k = t then some v else lookupD rest t
 
-/-- 色。0..31 は自分自身、それ以外は表から（表になければ自分自身。検査 (3) が表にあることを保証する）。 -/
-def colorOf (cm : List (Temp × Temp)) (t : Temp) : Temp :=
-  if t < 32 then t else (lookupD cm t).getD t
+/-- 色。物理レジスタ（`n` 未満。普通は 0..31、浮動小数点のレジスタもあれば 0..63）は自分自身、
+    それ以外は表から（表になければ自分自身。検査 (3) が表にあることを保証する）。 -/
+def colorOf (n : Nat) (cm : List (Temp × Temp)) (t : Temp) : Temp :=
+  if t < n then t else (lookupD cm t).getD t
 
 /-- 1 命令に色を塗る。src と dst の色が同じ move は消える（`none`）。 -/
 def colorInstr (c : Temp → Temp) : Instr → Option Instr
@@ -57,6 +58,11 @@ structure RegallocCert where
   target : String := "riscv64"
   /-- 作り直した temp（-O の再実体化）：元の命令とコピー。検査は `Remat.lean`。 -/
   remat : List RematEntry := []
+  /-- 物理レジスタの数：これより小さい temp はレジスタ。実数を使う関数では 64
+      （32..63 が浮動小数点のレジスタ。doc/22-real.md §5）。 -/
+  physical : Nat := 32
+  /-- レジスタのクラスごとの色（整数のレジスタ、浮動小数点のレジスタ）。1 クラスなら空。 -/
+  classes : List (List Temp) := []
   deriving Repr
 
 /-! ## 命令のメタデータの検査
@@ -69,21 +75,45 @@ structure RegallocCert where
 
 /-- 対象の機械ごとの表：move の asm、呼出しの命令名、呼出しで壊れる（caller-saved の）レジスタ。
     番号は Python の `sable/target/*.py` の temp の番号（riscv64 は x0..x31、aarch64 は xn が n+1、
-    x86_64 は rax=1, rcx=2, rdx=3, rbx=4, rsp=5, rbp=6, rsi=7, rdi=8, r8..r15=9..16）。 -/
+    x86_64 は rax=1, rcx=2, rdx=3, rbx=4, rsp=5, rbp=6, rsi=7, rdi=8, r8..r15=9..16）。
+    浮動小数点のレジスタ（f0..f31、d0..d31、xmm0..xmm15）は 32 + n で、その move と caller-saved。 -/
 structure Arch where
   moveAsm : String
   callPrefixes : List String
   callerSaved : List Temp
+  fmoveAsm : String
+  fcallerSaved : List Temp
 
 /-- 対象の機械の名前から、その機械の命令のメタデータ。 -/
 def archOf : String → Option Arch
   | "riscv64" => some ⟨"mv `d0, `s0", ["call ", "jal ", "jalr "],
-      [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17]⟩      -- t0..t5, a0..a7
+      [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17],      -- t0..t5, a0..a7
+      "fmv.d `d0, `s0",
+      [32, 33, 34, 35, 36, 37, 38, 39, 60, 61, 62, 63, 42, 43, 44, 45, 46, 47, 48, 49]⟩
+                                                                  -- ft0..ft11, fa0..fa7
   | "aarch64" => some ⟨"mov `d0, `s0", ["bl ", "blr "],
-      [9, 10, 11, 12, 13, 14, 15, 16, 19, 1, 2, 3, 4, 5, 6, 7, 8]⟩  -- x8..x15, x18, x0..x7
+      [9, 10, 11, 12, 13, 14, 15, 16, 19, 1, 2, 3, 4, 5, 6, 7, 8],  -- x8..x15, x18, x0..x7
+      "fmov `d0, `s0",
+      [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+       32, 33, 34, 35, 36, 37, 38, 39]⟩                           -- d16..d31, d0..d7
   | "x86_64" => some ⟨"mov `d0, `s0", ["call "],
-      [1, 8, 7, 3, 2, 9, 10, 11, 12]⟩                            -- rax と 8 つの引数レジスタ
+      [1, 8, 7, 3, 2, 9, 10, 11, 12],                             -- rax と 8 つの引数レジスタ
+      "movapd `d0, `s0",
+      [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47]⟩  -- xmm0..xmm15
   | _ => none
+
+/-- move の asm と、その両端の色が同じクラスか：整数の move は 0..31 の間、浮動小数点の move は 32..63 の間。 -/
+def moveOk (a : Arch) (asm : String) (cd cs : Temp) : Bool :=
+  (asm == a.moveAsm && decide (cd < 32) && decide (cs < 32)) ||
+    (asm == a.fmoveAsm && decide (32 ≤ cd ∧ cd < 64) && decide (32 ≤ cs ∧ cs < 64))
+
+/-- 証明書の `classes`：空（1 クラス）か、整数のレジスタ（0..31）と浮動小数点のレジスタ（32..）の 2 つで、
+    並べると `allocatable`。 -/
+def classesOk (cl : List (List Temp)) (alloc : List Temp) : Bool :=
+  match cl with
+  | [] => true
+  | [ki, kf] => ki ++ kf == alloc && ki.all (fun r => decide (r < 32)) && kf.all (fun r => decide (32 ≤ r))
+  | _ => false
 
 /-- 戻らない実行時エラーの手続き（`__rt_error1` など）。呼んだ後のレジスタは問題にならない。 -/
 def noReturnPrefix : String := "__rt_error"
@@ -127,15 +157,18 @@ def metaChecks (c : RegallocCert) : List (String × Bool) :=
   match archOf c.target with
   | none => [("unknown target", false)]
   | some a =>
-    [ ("move whose asm is not the target's register move",
+    [ ("move whose asm is not the target's register move of its class",
         c.instrs.all fun ins => match ins with
-          | .move asm _ _ => asm == a.moveAsm
+          | .move asm d s => moveOk a asm (colorOf c.physical c.color d) (colorOf c.physical c.color s)
           | _ => true),
       ("call that does not define every caller-saved allocatable register",
         c.instrs.all fun ins => match ins with
           | .oper asm ds _ _ => !isCall a asm ||
-              (a.callerSaved.filter fun r => decide (r ∈ c.allocatable)).all fun r => decide (r ∈ ds)
+              ((a.callerSaved ++ a.fcallerSaved).filter fun r => decide (r ∈ c.allocatable)).all
+                fun r => decide (r ∈ ds)
           | _ => true),
+      ("physical is neither 32 nor 64", decide (c.physical = 32 ∨ c.physical = 64)),
+      ("classes are not the integer and the floating-point registers", classesOk c.classes c.allocatable),
       ("asm placeholder out of range",
         c.instrs.all fun ins => match ins with
           | .oper asm ds us _ => placeholdersOk ds.length us.length asm
@@ -147,21 +180,22 @@ def metaChecks (c : RegallocCert) : List (String × Bool) :=
           | .oper asm _ _ js => (asmLabels asm).all fun l => decide (l ∈ js.getD [])
           | _ => true),
       ("entry live-in contains a virtual temp",
-        (liveIn c.instrs c.liveOut 0).all fun x => decide (x < 32)) ]
+        (liveIn c.instrs c.liveOut 0).all fun x => decide (x < c.physical)) ]
 
 /-- 検査の一覧（名前つき）。`checkRegalloc` はこれらの論理積。 -/
 def regallocChecks (c : RegallocCert) : List (String × Bool) :=
   [ ("live_out length differs from instrs", c.liveOut.length == c.instrs.length),
     ("undefined jump label", checkLabels c.instrs),
     ("live_out is not a post-fixpoint", checkLive c.instrs c.liveOut),
-    ("interference violated", checkInterf (colorOf c.color) c.instrs c.liveOut),
+    ("interference violated", checkInterf (colorOf c.physical c.color) c.instrs c.liveOut),
     ("some virtual temp has no color",
-      (allTemps c.instrs).all fun t => decide (t < 32) || (lookupD c.color t).isSome),
+      (allTemps c.instrs).all fun t => decide (t < c.physical) || (lookupD c.color t).isSome),
     ("color not in allocatable",
-      c.color.all fun (t, r) => if t < 32 then decide (r = t) else decide (r ∈ c.allocatable)),
+      c.color.all fun (t, r) => if t < c.physical then decide (r = t) else decide (r ∈ c.allocatable)),
     ("allocatable contains zero or a non-physical register",
-      c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
-    ("result differs from colored program", decide (c.result = allocate (colorOf c.color) c.instrs)) ]
+      c.allocatable.all fun r => decide (0 < r ∧ r < c.physical)),
+    ("result differs from colored program",
+      decide (c.result = allocate (colorOf c.physical c.color) c.instrs)) ]
     ++ metaChecks c ++ rematChecks c.target c.instrs c.remat
 
 /-- 割付けの検査器：`regallocChecks` が全て通るか。定理 `regalloc_sound` の前提。 -/
@@ -425,16 +459,16 @@ end Sim
     燃料（実行する一般命令の数）は任意。 -/
 theorem regalloc_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
     (hc : checkRegalloc cert = true) (sem : Sem V M) (fuel : Nat) (e e' : Temp → V) (m : M)
-    (hentry : ∀ x ∈ liveIn cert.instrs cert.liveOut 0, e' (colorOf cert.color x) = e x) :
+    (hentry : ∀ x ∈ liveIn cert.instrs cert.liveOut 0, e' (colorOf cert.physical cert.color x) = e x) :
     run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m := by
   have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
     unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
   have hl : checkLive cert.instrs cert.liveOut = true :=
     hall ("live_out is not a post-fixpoint", checkLive cert.instrs cert.liveOut) (by simp [regallocChecks])
-  have hi : checkInterf (colorOf cert.color) cert.instrs cert.liveOut = true :=
-    hall ("interference violated", checkInterf (colorOf cert.color) cert.instrs cert.liveOut) (by simp [regallocChecks])
-  have hr : cert.result = allocate (colorOf cert.color) cert.instrs := by
-    have := hall ("result differs from colored program", decide (cert.result = allocate (colorOf cert.color) cert.instrs))
+  have hi : checkInterf (colorOf cert.physical cert.color) cert.instrs cert.liveOut = true :=
+    hall ("interference violated", checkInterf (colorOf cert.physical cert.color) cert.instrs cert.liveOut) (by simp [regallocChecks])
+  have hr : cert.result = allocate (colorOf cert.physical cert.color) cert.instrs := by
+    have := hall ("result differs from colored program", decide (cert.result = allocate (colorOf cert.physical cert.color) cert.instrs))
       (by simp [regallocChecks])
     simpa using this
   rw [hr]
@@ -472,17 +506,17 @@ theorem colorInstr_temps {c : Temp → Temp} {ins y : Instr} (h : colorInstr c i
       · exact ⟨d, Or.inl rfl, rfl⟩
       · exact ⟨s, Or.inr rfl, rfl⟩
 
-/-- 検査器が受理すれば、`result` に現れる temp は全て物理レジスタ（0..31）で、
+/-- 検査器が受理すれば、`result` に現れる temp は全て物理レジスタ（`physical` 未満）で、
     仮想 temp に由来するものは `allocatable` の要素（x0 ではない）。 -/
 theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true) :
     ∀ y ∈ cert.result, ∀ t ∈ y.defs ++ y.uses,
-      ∃ u ∈ allTemps cert.instrs, t = colorOf cert.color u ∧ t < 32 ∧
-        (32 ≤ u → t ∈ cert.allocatable ∧ 0 < t) := by
+      ∃ u ∈ allTemps cert.instrs, t = colorOf cert.physical cert.color u ∧ t < cert.physical ∧
+        (cert.physical ≤ u → t ∈ cert.allocatable ∧ 0 < t) := by
   have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
     unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
-  have hr : cert.result = allocate (colorOf cert.color) cert.instrs := by
+  have hr : cert.result = allocate (colorOf cert.physical cert.color) cert.instrs := by
     have := hall ("result differs from colored program",
-      decide (cert.result = allocate (colorOf cert.color) cert.instrs)) (by simp [regallocChecks])
+      decide (cert.result = allocate (colorOf cert.physical cert.color) cert.instrs)) (by simp [regallocChecks])
     simpa using this
   have hcol := hall ("some virtual temp has no color", _) (by simp [regallocChecks]; first | rfl | exact Or.inl rfl)
   have hal := hall ("color not in allocatable", _) (by simp [regallocChecks]; first | rfl | exact Or.inl rfl)
@@ -495,8 +529,8 @@ theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true)
   obtain ⟨u, hu, rfl⟩ := colorInstr_temps hy t ht
   have hu' : u ∈ allTemps cert.instrs := List.mem_flatMap.2 ⟨ins, hins, hu⟩
   refine ⟨u, hu', rfl, ?_⟩
-  by_cases h32 : u < 32
-  · have : colorOf cert.color u = u := by simp [colorOf, h32]
+  by_cases h32 : u < cert.physical
+  · have : colorOf cert.physical cert.color u = u := by simp [colorOf, h32]
     rw [this]; exact ⟨h32, fun h => (Nat.lt_irrefl _ (Nat.lt_of_lt_of_le h32 h)).elim⟩
   · rcases hcol u hu' with h | h
     · exact absurd h h32
@@ -515,7 +549,7 @@ theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true)
 
 theorem regalloc_sound_regs {V M : Type} [Inhabited V] (cert : RegallocCert)
     (hc : checkRegalloc cert = true) (sem : Sem V M) (fuel : Nat) (e e' : Temp → V) (m : M)
-    (hentry : ∀ x, x < 32 → e' x = e x) :
+    (hentry : ∀ x, x < cert.physical → e' x = e x) :
     run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m := by
   have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
     unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
@@ -527,7 +561,7 @@ theorem regalloc_sound_regs {V M : Type} [Inhabited V] (cert : RegallocCert)
     cases this
   | some a =>
     have h := hall ("entry live-in contains a virtual temp",
-      (liveIn cert.instrs cert.liveOut 0).all fun x => decide (x < 32))
+      (liveIn cert.instrs cert.liveOut 0).all fun x => decide (x < cert.physical))
       (by simp [regallocChecks, metaChecks, ha])
     simp only [List.all_eq_true, decide_eq_true_eq] at h
     have h32 := h x hx
@@ -568,7 +602,7 @@ theorem remat_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
 theorem remat_sound_result {V M : Type} [Inhabited V] (cert : RegallocCert)
     (hc : checkRegalloc cert = true) (sem : Sem V M)
     (hpure : ∀ ra, rematArchOf cert.target = some ra → RematPure sem ra)
-    (fuel : Nat) (e e' : Temp → V) (m0 : M) (hentry : ∀ x, x < 32 → e' x = e x)
+    (fuel : Nat) (e e' : Temp → V) (m0 : M) (hentry : ∀ x, x < cert.physical → e' x = e x)
     {a : String} {args : List V} (hev : Event.op a args ∈ run sem cert.result fuel 0 e' m0) :
     ∃ (ds us : List Temp) (js : Option (List String)), (∃ q : Nat, cert.instrs[q]? = some (Instr.oper a ds us js)) ∧ args.length = us.length ∧
       ∀ r ∈ cert.remat, ∀ c ∈ r.copies, ∀ k : Nat, us[k]? = some c →
@@ -614,8 +648,8 @@ def checkInterfF (c : Temp → Temp) (pa : Array Instr) (la : Array (List Temp))
     | none => true
 
 /-- `colorOf` と同じ。表は HashMap で引く。 -/
-def colorFast (cm : Std.HashMap Nat Temp) (t : Temp) : Temp :=
-  if t < 32 then t else (cm[t]?).getD t
+def colorFast (n : Nat) (cm : Std.HashMap Nat Temp) (t : Temp) : Temp :=
+  if t < n then t else (cm[t]?).getD t
 
 /-- `regallocChecks` の速い実装（配列と HashMap）。`regallocChecksF_eq` で等しい。 -/
 def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
@@ -629,14 +663,15 @@ def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
         | .oper _ _ _ (some ls) => ls.all fun l => (lm[l]?).isSome
         | _ => true),
     ("live_out is not a post-fixpoint", checkLiveF pa la lm),
-    ("interference violated", checkInterfF (colorFast cm) pa la),
+    ("interference violated", checkInterfF (colorFast c.physical cm) pa la),
     ("some virtual temp has no color",
-      (allTemps c.instrs).all fun t => decide (t < 32) || (cm[t]?).isSome),
+      (allTemps c.instrs).all fun t => decide (t < c.physical) || (cm[t]?).isSome),
     ("color not in allocatable",
-      c.color.all fun (t, r) => if t < 32 then decide (r = t) else decide (r ∈ c.allocatable)),
+      c.color.all fun (t, r) => if t < c.physical then decide (r = t) else decide (r ∈ c.allocatable)),
     ("allocatable contains zero or a non-physical register",
-      c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
-    ("result differs from colored program", decide (c.result = allocate (colorFast cm) c.instrs)) ]
+      c.allocatable.all fun r => decide (0 < r ∧ r < c.physical)),
+    ("result differs from colored program",
+      decide (c.result = allocate (colorFast c.physical cm) c.instrs)) ]
     ++ metaChecks c ++ rematChecks c.target c.instrs c.remat
 
 /-- `checkRegalloc` の速い実装。`@[csimp]` でこちらが実行される。 -/
@@ -646,7 +681,7 @@ theorem lookupD_eq_findVal : ∀ (cm : List (Temp × Temp)) (t : Temp), lookupD 
   | [], _ => rfl
   | (k, v) :: rest, t => by simp only [lookupD, findVal, lookupD_eq_findVal rest t]
 
-theorem colorFast_eq (cm : List (Temp × Temp)) : colorFast (firstMap cm) = colorOf cm := by
+theorem colorFast_eq (n : Nat) (cm : List (Temp × Temp)) : colorFast n (firstMap cm) = colorOf n cm := by
   funext t; simp [colorFast, colorOf, firstMap_get, lookupD_eq_findVal]
 
 theorem succsF_eq (p : Prog) (i : Nat) : succsF p.toArray (labelMap p) i = succs p i := by

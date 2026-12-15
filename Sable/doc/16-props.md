@@ -63,6 +63,7 @@ qemu で実行ファイルを動かす性質には `@pytest.mark.slow` を付け
 | `test_every_pass_keeps_the_meaning` | 60 | 16 s | 下降直後の Quad を解釈した出力と終了コード |
 | `test_folding_agrees_with_run_time` | 60 | 2.5 s | 定数を変数に置き換えた同じプログラム |
 | `test_machine_code_agrees_with_interpreter`（slow） | 40 | 4.5 s | 解釈実行器 |
+| `test_reals_agree_on_every_machine`（slow） | 20 | | 解釈実行器（3 つの機械） |
 | `test_certificates_are_accepted` | 25 | 4 s | Python の検査と Lean の `sable-check` |
 | `test_parser_round_trip` | 150 | 2 s | 印字して読み直した構文木 |
 | `test_parser_round_trip_examples` | 全例題 | 1 s | 同上 |
@@ -89,6 +90,12 @@ qemu で動かします。`-O`（K=25）、`-O0 --regalloc=naive`、`-O` の K=9
 実行して同じ結果になること。割り付けは `tests/certcheck.py` の検査を使います。それに加えて同じ
 証明書を Lean の `lean/.lake/build/bin/sable-check` に渡し、受理されることを確かめます（ビルドされて
 いなければ Lean の部分は飛ばします）。
+
+**実数。**生成するプログラムの 4 分の 1 は実数の変数・フィールド・引数・結果を持ちます（[22 章](22-real.md)）。
+上の性質は全てそのまま実数にも掛かり、特に「畳み込みと実行時の計算が同じ」は、意味解析が Python の
+`float` で畳んだ値と、機械の浮動小数点の命令と `SysReal` が実行時に計算した値がビット単位で同じことを
+確かめます。`test_reals_agree_on_every_machine`（slow）は実数のあるプログラムだけを作り、解釈実行器と、
+RISC-V・AArch64・x86-64 のそれぞれの `-O`・`-O0 --regalloc=naive`・最小の K の出力を比べます。
 
 **構文解析の往復。** 生成したプログラムを構文解析し、構文木を `astprint.show` で Pascal に戻し、
 もう一度構文解析して、位置以外が同じ構文木になることを確かめます。印字器は括弧を必要なところにしか
@@ -192,7 +199,9 @@ qemu で動かし、どれも解釈実行器と同じ出力になることを確
 **型。** 式は全て**型を指定して**作ります。`expr(INT)` は結果が Integer になる形の中から選び、その形が
 必要とする型でオペランドを作ります。変数や手続きは、生成中の有効範囲にあるものから選ぶので、宣言より
 前に使うことはありません。型は Integer、Byte、Boolean、Char、列挙、部分範囲、配列、レコード、集合
-（`set of 0..63`）、文字列、ポインタです。
+（`set of 0..63`）、文字列、ポインタ、実数です。実数の定数式が ∞ になる、定数の 0 で割る、定数の
+`Trunc`・`Round` が整数の範囲を出る、という誤りは、モデルが Python の `float` で畳んで見つけ、その式を
+リテラルに替えて避けます（`Gen.steer`）。
 
 **定数。** Sable は定数式を意味解析で畳み、定数の 0 割りや範囲外の定数の添字をコンパイルの誤りにします。
 モデルは同じ規則で畳み（`Expr.const`）、生成器は両方を避けます。0 になる定数の除数は 1 に、定数の

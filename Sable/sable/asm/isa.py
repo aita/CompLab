@@ -1,4 +1,5 @@
-"""RV64IM instruction encodings: the six formats and the base instructions.
+"""RV64IMD instruction encodings: the six formats, the base instructions, and
+the D extension's that Sable uses (doc/22-real.md).
 
 Every RISC-V instruction is 32 bits in one of six formats, which differ only
 in where the immediate's bits go::
@@ -21,6 +22,11 @@ REGS = ["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
         "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
         "t3", "t4", "t5", "t6"]
 REG = {n: i for i, n in enumerate(REGS)} | {f"x{i}": i for i in range(32)} | {"fp": 8}
+FREGS = ["ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1",
+         "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7",
+         "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11",
+         "ft8", "ft9", "ft10", "ft11"]
+FREG = {n: i for i, n in enumerate(FREGS)} | {f"f{i}": i for i in range(32)}
 
 
 class EncodeError(ValueError):
@@ -88,6 +94,13 @@ I_OPS = {"addi": (0x13, 0), "slti": (0x13, 2), "sltiu": (0x13, 3), "xori": (0x13
 # funct3, the high bits of the immediate, and the shift-amount width
 SHIFTS = {"slli": (0x13, 1, 0x00, 6), "srli": (0x13, 5, 0x00, 6), "srai": (0x13, 5, 0x10, 6),
           "slliw": (0x1B, 1, 0x00, 5), "srliw": (0x1B, 5, 0x00, 5), "sraiw": (0x1B, 5, 0x20, 5)}
+# The D extension (OP-FP, 0x53): funct7 and funct3 of the instructions on two
+# doubles; with no rounding mode written, funct3 is 7 (dynamic), as GNU as has it.
+FP_OPS = {"fadd.d": (0x01, 7), "fsub.d": (0x05, 7), "fmul.d": (0x09, 7), "fdiv.d": (0x0D, 7),
+          "fsgnj.d": (0x11, 0), "fsgnjn.d": (0x11, 1), "fsgnjx.d": (0x11, 2)}
+FP_CMPS = {"feq.d": 2, "flt.d": 1, "fle.d": 0}            # funct7 0x51: x[rd] = f[rs1] op f[rs2]
+FP_SIGN = {"fmv.d": 0, "fneg.d": 1, "fabs.d": 2}          # fsgnj*.d rd, rs, rs
+ROUNDING = {"rne": 0, "rtz": 1, "rdn": 2, "rup": 3, "rmm": 4, "dyn": 7}
 LOADS = {"lb": 0, "lh": 1, "lw": 2, "ld": 3, "lbu": 4, "lhu": 5, "lwu": 6}
 STORES = {"sb": 0, "sh": 1, "sw": 2, "sd": 3}
 BRANCHES = {"beq": 0, "bne": 1, "blt": 4, "bge": 5, "bltu": 6, "bgeu": 7}

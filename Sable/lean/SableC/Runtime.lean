@@ -34,6 +34,7 @@ _start:\n\
 \x20   .globl __rt_error201\n\
 \x20   .globl __rt_error203\n\
 \x20   .globl __rt_error204\n\
+\x20   .globl __rt_error207\n\
 \x20   .globl __rt_flush\n\
 \x20   .globl __rt_write_char\n\
 \x20   .globl __rt_write_str\n\
@@ -96,6 +97,9 @@ __rt_error203:\n\
 \x20   j __rt_fail\n\
 __rt_error204:\n\
 \x20   li a0, 204\n\
+\x20   j __rt_fail\n\
+__rt_error207:\n\
+\x20   li a0, 207\n\
 \x20   j __rt_fail\n\
 __rt_fail:                      # print \"Runtime error N\" and exit with N\n\
 \x20   mv s1, a0\n\

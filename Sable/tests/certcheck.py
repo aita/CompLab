@@ -7,14 +7,22 @@ from typing import Any
 
 def check_regalloc(c: dict[str, Any]) -> None:
     ins = c["instrs"]
-    where = {}
+    where: dict[str, int] = {}
     for k, i in enumerate(ins):
         if i["kind"] == "label":
             where.setdefault(i["label"], k)
-    colour = {t: r for t, r in c["color"]}
+    colour: dict[int, int] = {t: r for t, r in c["color"]}
+    phys: int = c.get("physical", 32)   # 64 with the floating-point registers (doc/22-real.md)
+    assert phys in (32, 64), "physical is 32 or 64"
+    assert all(0 < r < phys for r in c["allocatable"]), "allocatable contains zero or a non-physical register"
+    if "classes" in c:
+        # the register classes: the integer registers below 32, the floating-point ones above
+        cl = c["classes"]
+        assert len(cl) == 2 and [r for k in cl for r in k] == c["allocatable"], "classes are not the allocatable"
+        assert all(r < 32 for r in cl[0]) and all(r >= 32 for r in cl[1]), "a class mixes register files"
 
     def col(t: int) -> int:
-        if t < 32:
+        if t < phys:
             return t
         assert t in colour, f"%{t} has no colour"
         assert colour[t] in c["allocatable"]
@@ -46,11 +54,15 @@ def check_regalloc(c: dict[str, Any]) -> None:
 
 
 # The machine tables of the Lean checker (archOf in lean/SableProof/Coloring.lean):
-# the register move, the call mnemonics and the caller-saved registers.
-ARCH: dict[str, tuple[str, tuple[str, ...], list[int]]] = {
-    "riscv64": ("mv `d0, `s0", ("call ", "jal ", "jalr "), [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17]),
-    "aarch64": ("mov `d0, `s0", ("bl ", "blr "), [9, 10, 11, 12, 13, 14, 15, 16, 19, 1, 2, 3, 4, 5, 6, 7, 8]),
-    "x86_64": ("mov `d0, `s0", ("call ",), [1, 8, 7, 3, 2, 9, 10, 11, 12]),
+# the register move, the call mnemonics and the caller-saved registers; then the
+# floating-point registers' move and caller-saved registers (temps 32..63).
+ARCH: dict[str, tuple[str, tuple[str, ...], list[int], str, list[int]]] = {
+    "riscv64": ("mv `d0, `s0", ("call ", "jal ", "jalr "), [5, 6, 7, 28, 29, 30, 10, 11, 12, 13, 14, 15, 16, 17],
+                "fmv.d `d0, `s0", [32 + r for r in [0, 1, 2, 3, 4, 5, 6, 7, 28, 29, 30, 31] + list(range(10, 18))]),
+    "aarch64": ("mov `d0, `s0", ("bl ", "blr "), [9, 10, 11, 12, 13, 14, 15, 16, 19, 1, 2, 3, 4, 5, 6, 7, 8],
+                "fmov `d0, `s0", [32 + r for r in list(range(16, 32)) + list(range(8))]),
+    "x86_64": ("mov `d0, `s0", ("call ",), [1, 8, 7, 3, 2, 9, 10, 11, 12],
+               "movapd `d0, `s0", [32 + r for r in range(16)]),
 }
 
 
@@ -79,15 +91,25 @@ def asm_labels(asm: str) -> list[str]:
 
 def check_metadata(c: dict[str, Any]) -> None:
     """The Lean checker's metadata checks: asm against defs, uses, jumps and kind."""
-    move, calls, caller = ARCH[c.get("target", "riscv64")]
-    clobber = [r for r in caller if r in c["allocatable"]]
+    move, calls, caller, fmove, fcaller = ARCH[c.get("target", "riscv64")]
+    phys = c.get("physical", 32)
+    clobber = [r for r in caller + fcaller if r in c["allocatable"]]
+    colour = {t: r for t, r in c["color"]}
+
+    def col(t: int) -> int:
+        return t if t < phys else colour.get(t, t)
     for k, i in enumerate(c["instrs"]):
         if i["kind"] == "label":
             continue
         d, u = i.get("defs", []), i.get("uses", [])
         assert 0 not in d, f"instr {k} defines x0"
         if i["kind"] == "move":
-            assert i["asm"] == move, f"instr {k}: a move must be '{move}'"
+            # each register class has its move, between two of its registers
+            if i["asm"] == move:
+                assert col(d[0]) < 32 and col(u[0]) < 32, f"instr {k}: '{move}' of a floating-point register"
+            else:
+                assert i["asm"] == fmove, f"instr {k}: a move must be '{move}' or '{fmove}'"
+                assert 32 <= col(d[0]) < 64 and 32 <= col(u[0]) < 64, f"instr {k}: '{fmove}' of an integer register"
             continue
         asm = i["asm"]
         for piece in asm.split("`")[1:]:
@@ -109,7 +131,7 @@ def check_metadata(c: dict[str, Any]) -> None:
         d0 = i0.get("defs", []) if i0["kind"] != "label" else []
         u0 = i0.get("uses", []) if i0["kind"] != "label" else []
         live_in = set(u0) | (set(c["live_out"][0]) - set(d0))
-        assert all(t < 32 for t in live_in), "a virtual temp is live on entry"
+        assert all(t < phys for t in live_in), "a virtual temp is live on entry"
 
 
 # The rematerialisation table of the Lean checker (rematArchOf in lean/SableProof/Remat.lean):
@@ -120,22 +142,26 @@ def check_metadata(c: dict[str, Any]) -> None:
 LSL = ("opt", ", lsl #")
 Shape = tuple[list[Any], list[Any]]
 REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
-    "riscv64": (8, [(["li `d0, ", "int"], []), (["la `d0, ", "sym"], [])],
+    "riscv64": (8, [(["li `d0, ", "int"], []), (["la `d0, ", "sym"], []),
+                    (["li t6, ", "int", "\n    fmv.d.x `d0, t6"], [])],
                 [(["addi `d0, `s0, ", "int"], []), (["addi `d0, `s0, {off} @slot ", "int"], [])]),
     "aarch64": (30, [(["mov `d0, #", "int"], []),
                      (["movz `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),
                      (["movn `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),
-                     (["adrp `d0, ", "sym", "\n    add `d0, `d0, :lo12:", "sym"], [])],
+                     (["adrp `d0, ", "sym", "\n    add `d0, `d0, :lo12:", "sym"], []),
+                     (["adrp x16, ", "sym", "\n    ldr `d0, [x16, :lo12:", "sym", "]"], [])],
                 [(["add `d0, `s0, #", "int"], []), (["add `d0, `s0, {off} @slot ", "int"], [])]),
     "x86_64": (6, [(["xor `d0.d, `d0.d"], []), (["mov `d0, ", "int"], []), (["mov `d0.d, ", "int"], []),
-                   (["movabs `d0, ", "int"], []), (["lea `d0, [rip + ", "sym", "]"], [])],
+                   (["movabs `d0, ", "int"], []), (["lea `d0, [rip + ", "sym", "]"], []),
+                   (["xorpd `d0, `d0"], []), (["movsd `d0, qword ptr [rip + ", "sym", "]"], [])],
                [(["lea `d0, [`s0]"], []), (["lea `d0, [`s0{off}] @slot ", "int"], [])]),
 }
 
 
 def cert_asm(i: dict[str, Any]) -> str:
     """The asm the Lean checker reads: with the slot, if any (Cert.lean)."""
-    return i["asm"] + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
+    asm: str = i["asm"]
+    return asm + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
 
 
 def _int(s: str) -> str | None:

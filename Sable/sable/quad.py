@@ -11,10 +11,24 @@ can never fail removes it by deleting one instruction.
 Arithmetic is that of RV64: 64-bit two's complement, ``DIV`` and ``REM``
 are total (division by zero gives -1 and the dividend), and shift
 amounts are taken modulo 64.
+
+A temp holds 64 bits and has no type. A real is the bit pattern of an IEEE
+754 double, and the operators whose names begin with ``f`` read their
+operands, and write their result, as doubles: ``f+ f- f* f/`` and ``fsqrt``
+round to nearest, ties to even, as the hardware of every target does, and
+never trap (1/0 is an infinity, 0/0 a NaN); ``f== f< f<=`` give 0 or 1 and
+are false when either side is a NaN; ``i2f`` converts an integer, rounding;
+``f2i`` truncates (only after a ``Check`` has made sure the value fits);
+``fbits`` and ``bitsf`` change nothing but the register class. A NaN they
+make is always 0x7FF8000000000000: no output shows one but as ``NaN``, and
+then constant folding gives the same bits everywhere. The back end finds
+which temps are reals from these operators (``fclass.py``).
 """
 
 from __future__ import annotations
 
+import math
+import struct
 from dataclasses import dataclass, field
 from enum import Enum
 from collections.abc import Callable
@@ -60,6 +74,98 @@ class Op(Enum):
     LEU = "<=u"
     GTU = ">u"
     GEU = ">=u"
+    # reals (the operands and the result are bit patterns of doubles)
+    FADD = "f+"
+    FSUB = "f-"
+    FMUL = "f*"
+    FDIV = "f/"
+    FEQ = "f=="      # 0 or 1
+    FLT = "f<"
+    FLE = "f<="
+    FNEG = "fneg"    # one operand: b is 0
+    FABS = "fabs"
+    FSQRT = "fsqrt"
+    I2F = "i2f"      # integer to real
+    F2I = "f2i"      # real to integer, truncated
+    F2B = "fbits"    # a real's bits, as an integer
+    B2F = "bitsf"    # an integer's bits, as a real
+
+
+# The operators that take one operand (the second is Imm(0)), the ones whose
+# result is a real, and the ones whose operands are reals.
+UNARY = frozenset({Op.FNEG, Op.FABS, Op.FSQRT, Op.I2F, Op.F2I, Op.F2B, Op.B2F})
+REAL_RESULT = frozenset({Op.FADD, Op.FSUB, Op.FMUL, Op.FDIV, Op.FNEG, Op.FABS, Op.FSQRT, Op.I2F, Op.B2F})
+REAL_OPERANDS = frozenset({Op.FADD, Op.FSUB, Op.FMUL, Op.FDIV, Op.FEQ, Op.FLT, Op.FLE, Op.FNEG, Op.FABS,
+                           Op.FSQRT, Op.F2I, Op.F2B})
+NAN_BITS = 0x7FF8000000000000
+
+
+def to_real(v: int) -> float:
+    """The double whose bits are v (a signed 64-bit integer)."""
+    return float(struct.unpack("<d", struct.pack("<q", signed(v)))[0])
+
+
+def real_bits(x: float) -> int:
+    """The bits of x as a signed 64-bit integer; every NaN is NAN_BITS."""
+    if math.isnan(x):
+        return NAN_BITS
+    return int(struct.unpack("<q", struct.pack("<d", x))[0])
+
+
+def real_div(x: float, y: float) -> float:
+    """x / y as IEEE 754 divides (Python raises on a zero divisor)."""
+    if y == 0:
+        if x == 0 or math.isnan(x):
+            return math.nan
+        return math.copysign(math.inf, x) * math.copysign(1.0, y)
+    return x / y
+
+
+def real_to_int(x: float) -> int:
+    """f2i: x truncated; outside the 64-bit integers (or NaN), the smallest
+    integer. Compiled code checks the range first (run-time error 207), so
+    which value this is does not matter, only that it is the same everywhere."""
+    if not -9223372036854775808.0 <= x < 9223372036854775808.0:
+        return -(1 << 63)
+    return math.trunc(x)
+
+
+def evaluate_real(op: Op, a: int, b: int) -> int:
+    x, y = to_real(a), to_real(b)
+    match op:
+        case Op.FADD:
+            return real_bits(x + y)
+        case Op.FSUB:
+            return real_bits(x - y)
+        case Op.FMUL:
+            return real_bits(x * y)
+        case Op.FDIV:
+            return real_bits(real_div(x, y))
+        case Op.FEQ:
+            return int(x == y)
+        case Op.FLT:
+            return int(x < y)
+        case Op.FLE:
+            return int(x <= y)
+        case Op.FNEG:
+            return real_bits(-x) if not math.isnan(x) else NAN_BITS
+        case Op.FABS:
+            return real_bits(abs(x))
+        case Op.FSQRT:
+            return real_bits(math.sqrt(x)) if x >= 0 or x == 0 else NAN_BITS
+        case Op.I2F:
+            return real_bits(float(signed(a)))
+        case Op.F2I:
+            return real_to_int(x)
+        case Op.F2B | Op.B2F:
+            return signed(a)
+    raise AssertionError(op)
+
+
+def show_real(v: int) -> str:
+    """A real operand in a dump: as Python's repr writes the double."""
+    x = to_real(v)
+    return "nan" if math.isnan(x) else repr(x)
 
 
 RELS = (Op.EQ, Op.NE, Op.LT, Op.LE, Op.GT, Op.GE, Op.LTU, Op.LEU, Op.GTU, Op.GEU)
@@ -76,6 +182,8 @@ def signed(v: int) -> int:
 
 def evaluate(op: Op, a: int, b: int) -> int:
     """The meaning of every binary operator, as RV64 computes it."""
+    if op in REAL_RESULT or op in REAL_OPERANDS:
+        return evaluate_real(op, a, b)
     ua, ub = a & MASK, b & MASK
     match op:
         case Op.ADD:
@@ -130,6 +238,7 @@ def evaluate(op: Op, a: int, b: int) -> int:
             return int(ua > ub)
         case Op.GEU:
             return int(ua >= ub)
+    raise AssertionError(op)
 
 
 # --------------------------------------------------------------- instructions
@@ -260,6 +369,16 @@ class Function:
     next_block: int
     has_calls: bool = False
     loop_depth: dict[BlockId, int] = field(default_factory=dict)
+    # the module uses reals: temps 32..63 are the floating-point registers, and
+    # virtual temps start at 64 instead of 32 (doc/22-real.md)
+    fregs: bool = False
+    # the virtual temps that selection put in floating-point registers (fclass)
+    freal: set[Temp] = field(default_factory=set)
+
+    @property
+    def phys(self) -> int:
+        """The temps below this are machine registers."""
+        return 64 if self.fregs else 32
 
     def new_temp(self) -> Temp:
         t = self.next_temp
@@ -288,6 +407,14 @@ class Module:
     data: list[Data]
     main: str
     exports: list[str] = field(default_factory=list)   # labels made .globl (a unit's interface)
+    # The routines with a real parameter or result, defined here or called from
+    # here: which of the arguments (in the order of Call.args, as Function.params)
+    # are reals, and whether the result is one. The calling convention passes
+    # those in floating-point registers.
+    fsig: dict[str, FSig] = field(default_factory=dict)
+
+
+type FSig = tuple[tuple[bool, ...], bool]
 
 
 # ---------------------------------------------------------------- utilities
@@ -388,9 +515,43 @@ def show_operand(o: Operand) -> str:
     return str(o.value) if isinstance(o, Imm) else f"%{o}"
 
 
-def show_quad(q: Quad | Term) -> str:
-    s = show_operand
+def show_real_quad(q: Quad | Term, reals: set[Temp], fsig: dict[str, FSig] | None,
+                   real_ret: bool) -> str | None:
+    """``q`` when one of its constants is a real (``show_quad``), else None."""
+    def r(o: Operand) -> str:
+        return show_real(o.value) if isinstance(o, Imm) else f"%{o}"
     match q:
+        case Copy(dst=d, src=Imm() as x) if d in reals:
+            return f"%{d} = {r(x)}"
+        case Call(dst=d, fn=fn, args=args, link=l) if fsig is not None and fn in fsig:
+            lk = "" if l is None else f" link {show_operand(l)}"
+            shown = [r(a) if real else show_operand(a) for a, real in zip(args, fsig[fn][0])]
+            call = f"call {fn}({', '.join(shown)}){lk}"
+            return call if d is None else f"%{d} = {call}"
+        case Ret(value=Imm() as v) if real_ret:
+            return f"ret {r(v)}"
+        case Phi(dst=d, args=args) if d in reals:
+            return f"%{d} = φ(" + ", ".join(f"B{k}: {r(v)}" for k, v in args.items()) + ")"
+    return None
+
+
+def show_quad(q: Quad | Term, reals: set[Temp] | None = None, fsig: dict[str, FSig] | None = None,
+              real_ret: bool = False) -> str:
+    """``reals`` (the temps that hold reals, ``fclass``) and ``fsig`` show the
+    constants that are reals as reals: copied into a real temp, passed as a
+    real argument, returned as a real result."""
+    s = show_operand
+    if reals is not None:
+        shown = show_real_quad(q, reals, fsig, real_ret)
+        if shown is not None:
+            return shown
+    match q:
+        case Bin(dst=d, op=op, a=a, b=b) if op in UNARY:
+            return f"%{d} = {op.value} {show_real(a.value) if isinstance(a, Imm) and op in REAL_OPERANDS else s(a)}"
+        case Bin(dst=d, op=op, a=a, b=b) if op in REAL_OPERANDS:
+            def rv(o: Operand) -> str:
+                return show_real(o.value) if isinstance(o, Imm) else f"%{o}"
+            return f"%{d} = {rv(a)} {op.value} {rv(b)}"
         case Bin(dst=d, op=op, a=a, b=b):
             return f"%{d} = {s(a)} {op.value} {s(b)}"
         case Copy(dst=d, src=x):
@@ -420,11 +581,18 @@ def show_quad(q: Quad | Term) -> str:
             return "ret" if v is None else f"ret {s(v)}"
 
 
-def show_function(f: Function) -> str:
+def show_function(f: Function, fsig: dict[str, FSig] | None = None) -> str:
+    """With the module's ``fsig``, a routine of a module with reals shows its
+    real constants as reals (``show_quad``)."""
+    reals: set[Temp] | None = None
+    if fsig is not None and f.fregs:
+        from .fclass import real_temps
+        reals = real_temps(f, fsig)
+    real_ret = fsig is not None and f.name in fsig and fsig[f.name][1]
     lines = [f"function {f.name}({', '.join(f'%{p}' for p in f.params)})"
              + ("" if f.link is None else f" link %{f.link}")]
     for b in f.blocks.values():
         lines.append(f"B{b.id}:")
         for q in [*b.phis, *b.body, b.term]:
-            lines.append("    " + show_quad(q))
+            lines.append("    " + show_quad(q, reals, fsig, real_ret))
     return "\n".join(lines)

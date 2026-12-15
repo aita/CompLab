@@ -52,6 +52,9 @@ def quad_json(q: Q.Quad | Q.Term) -> dict[str, Any]:
 
 
 def module_json(m: Q.Module) -> dict[str, Any]:
+    # reals (doc/22-real.md): the routines with real arguments or results, and the
+    # routines whose temps 32..63 are floating-point registers; absent when none
+    sig = {"fsig": {k: [list(a), r] for k, (a, r) in sorted(m.fsig.items())}} if m.fsig else {}
     return {
         "version": 1,
         "main": m.main,
@@ -59,13 +62,13 @@ def module_json(m: Q.Module) -> dict[str, Any]:
                   "init": None if d.init is None else list(d.init), "readonly": d.readonly} for d in m.data],
         "functions": [{
             "name": f.name, "params": f.params, "link": f.link, "entry": f.entry,
-            "next_temp": f.next_temp, "next_block": f.next_block,
+            "next_temp": f.next_temp, "next_block": f.next_block, **({"fregs": True} if f.fregs else {}),
             "slots": [[sid, s.size, s.align, s.name] for sid, s in f.slots.items()],
             "blocks": [{"id": b.id, "phis": [quad_json(p) for p in b.phis],
                         "body": [quad_json(q) for q in b.body], "term": quad_json(b.term)}
                        for b in f.blocks.values()],
         } for f in m.functions],
-    }
+    } | sig
 
 
 # ------------------------------------------------------------------- reading
@@ -129,5 +132,6 @@ def read_module(j: dict[str, Any]) -> Q.Module:
             blocks[bj["id"]] = Q.Block(bj["id"], cast(list[Q.Phi], phis), cast(list[Q.Quad], body), term)
         slots = {sid: Q.Slot(size, align, name) for sid, size, align, name in fj["slots"]}
         fs.append(Q.Function(fj["name"], fj["params"], fj["link"], fj["entry"], blocks, slots,
-                             fj["next_temp"], fj["next_block"]))
-    return Q.Module(fs, data, j["main"])
+                             fj["next_temp"], fj["next_block"], fregs=bool(fj.get("fregs", False))))
+    fsig = {k: (tuple(bool(x) for x in a), bool(r)) for k, (a, r) in j.get("fsig", {}).items()}
+    return Q.Module(fs, data, j["main"], fsig=fsig)

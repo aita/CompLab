@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
+from importlib import resources
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,14 +19,35 @@ from . import ast as A
 from . import quad as Q
 from .lower import lower
 from .parser import parse, parse_comp_unit
-from .semant import Checker, Info, UnitLoader, UnitSym, check
+from .semant import REAL_UNIT, Checker, Info, UnitLoader, UnitSym, check
 from .source import CompileError, read_source
 
 
 def front(text: str) -> tuple[Info, Q.Module]:
+    """A program without units; one that uses Real comes with SysReal, merged
+    into its module (``real_unit``)."""
     prog = parse(text)
     info = check(prog)
-    return info, lower(info)
+    m = lower(info)
+    if info.reals:
+        units = Units()
+        m = merge([m, real_unit(units).module])
+    return info, m
+
+
+def real_unit_source() -> str:
+    return resources.files("sable").joinpath("runtime", "sysreal.pas").read_text()
+
+
+def real_unit(units: Units) -> Part:
+    """SysReal (runtime/sysreal.pas), checked and lowered as a unit of this
+    compilation: the routines that every module using Real calls."""
+    ast = parse_comp_unit(real_unit_source())
+    assert isinstance(ast, A.Unit)
+    u = units.interface(ast, Path("sysreal.pas"))
+    p = units.implementation(u)
+    p.module = lower(p.info)
+    return p
 
 
 # ------------------------------------------------------------------- units
@@ -153,6 +175,12 @@ def front_file(path: Path, include: Sequence[Path] = (), full: bool = True) -> l
     parts += [units.implementation(u) for u in rest]
     for p in parts:
         p.module = lower(p.info)
+    # a module that uses Real uses SysReal, which comes last (it uses no unit)
+    if full and any(p.info.reals for p in parts) and not any(p.name == REAL_UNIT for p in parts):
+        parts.append(real_unit(units))
+        for p in parts[:-1]:
+            if p.info.reals:
+                p.uses.append(REAL_UNIT)
     return parts
 
 
@@ -162,6 +190,7 @@ def merge(modules: Sequence[Q.Module], main: str = "sable_main") -> Q.Module:
     module, so each module's are moved past the previous ones'."""
     funcs: list[Q.Function] = []
     data: list[Q.Data] = []
+    fsig: dict[str, Q.FSig] = {}
     base = 0
     for m in copy.deepcopy(list(modules)):
         top = 0
@@ -175,6 +204,7 @@ def merge(modules: Sequence[Q.Module], main: str = "sable_main") -> Q.Module:
                             q.slot += base
             funcs.append(f)
         data += m.data
+        fsig.update(m.fsig)
         base += top
-    return Q.Module(funcs, data, main)
+    return Q.Module(funcs, data, main, fsig=fsig)
 

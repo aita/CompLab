@@ -37,6 +37,10 @@ expect bad_remat_copy.json      1 "regalloc FAIL: copy differs from its original
 expect bad_remat_slot.json      1 "regalloc FAIL: copy differs from its original"
 expect bad_remat_label.json     1 "regalloc FAIL: copy differs from its original, or is not used once right after it"
 expect bad_remat_fp.json        1 "regalloc FAIL: operand of a rematerialised instruction is redefined"
+# 実数（doc/22-real.md §5）：レジスタのクラスが 2 つ。real_ok.json が元
+expect real_ok.json             0 "F regalloc ok"
+expect bad_real_move.json       1 "regalloc FAIL: move whose asm is not the target's register move of its class"
+expect bad_real_classes.json    1 "regalloc FAIL: classes are not the integer and the floating-point registers"
 expect mixed.json               1 "Gcd2 regalloc FAIL"
 expect mixed.json               1 "Gcd regalloc ok"
 echo "$pass passed, $fail failed"

@@ -27,6 +27,12 @@ class IntLit:
 
 
 @node
+class RealLit:
+    pos: Pos
+    value: float        # the double nearest to the literal
+
+
+@node
 class StrLit:
     pos: Pos
     value: str          # a one-character literal is a Char where one is wanted
@@ -79,6 +85,7 @@ class Arg:
     pos: Pos
     expr: Expr
     width: Expr | None  # Write(x:5)
+    decimals: Expr | None = None    # Write(x:8:3), fixed notation for a real
 
 
 @node
@@ -108,7 +115,7 @@ class AddrOf:
     operand: Expr
 
 
-type Expr = IntLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf | InitList
+type Expr = IntLit | RealLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf | InitList
 
 
 # ----------------------------------------------------------------- statements
