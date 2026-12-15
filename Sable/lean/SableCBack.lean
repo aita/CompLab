@@ -7,8 +7,10 @@ import SableC.QuadRead
 import SableC.Back
 import SableC.Runtime
 
+/-- 使い方の 1 行。 -/
 def usage : String := "usage: sablec-back in.json out.s [--k N] | sablec-back --runtime"
 
+/-- `sablec-back in.json out.s [--k N]` -/
 def main (args : List String) : IO UInt32 := do
   match args with
   | ["--runtime"] =>

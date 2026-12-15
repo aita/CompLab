@@ -10,6 +10,7 @@ namespace SableC
 /-- 型：型の表（`TyTab`）の添字。添字が等しいことが型の同一性。 -/
 abbrev Ty := Nat
 
+/-- Integer の範囲（64 ビット）。 -/
 def INT_MIN : Int := -(2 ^ 63)
 def INT_MAX : Int := 2 ^ 63 - 1
 
@@ -53,6 +54,7 @@ def NIL : Ty := 4
 def ERROR : Ty := 5
 def BYTE : Ty := 6
 
+/-- 前もって作る型の表。 -/
 def initialTypes : TyTab :=
   #[.int, .bool, .char, .string 255, .nil, .error, .subrange INTEGER 0 255 "Byte"]
 
@@ -65,6 +67,7 @@ def get (t : Ty) : TyD := ts[t]!
 /-- 型の種類。 -/
 def kind (t : Ty) : TyKind := (ts.get t).kind
 
+/-- 型の種類の判定。 -/
 def isInt (t : Ty) : Bool := ts.kind t == .int
 def isBool (t : Ty) : Bool := ts.kind t == .bool
 def isChar (t : Ty) : Bool := ts.kind t == .char
@@ -103,13 +106,20 @@ def bounds (t : Ty) : Int × Int :=
   | .subrange _ lo hi _ => (lo, hi)
   | _ => (0, 0)          -- Python では TypeError（順序型でない）
 
+/-- 集合の要素の型。 -/
 def setBase (t : Ty) : Ty := match ts.get t with | .set b _ => b | _ => ERROR
+/-- 文字列型の最大の長さ。 -/
 def maxlen (t : Ty) : Nat := match ts.get t with | .string n => n | _ => 255
+/-- 配列の添字の型。 -/
 def arrayIndex (t : Ty) : Ty := match ts.get t with | .array i _ _ => i | _ => ERROR
+/-- 配列の要素の型。 -/
 def arrayElem (t : Ty) : Ty := match ts.get t with | .array _ e _ => e | _ => ERROR
+/-- ポインタの行き先の型（未解決なら none）。 -/
 def pointerTarget (t : Ty) : Option Ty := match ts.get t with | .pointer x _ => x | _ => none
+/-- レコードの欄。 -/
 def recordFields (t : Ty) : Array (String × Int × Ty) :=
   match ts.get t with | .record fs .. => fs | _ => #[]
+/-- 欄のオフセットと型。 -/
 def field? (t : Ty) (f : String) : Option (Int × Ty) :=
   (ts.recordFields t).findSome? fun (n, o, ft) => if n == f then some (o, ft) else none
 

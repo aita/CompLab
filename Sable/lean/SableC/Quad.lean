@@ -7,15 +7,20 @@
 -/
 namespace SableC
 
+/-- temp の番号（0..31 は物理レジスタ）。 -/
 abbrev Temp := Nat
+/-- ブロックの番号。 -/
 abbrev BlockId := Nat
+/-- フレームのスロットの番号（モジュール全体で一意）。 -/
 abbrev SlotId := Nat
 
+/-- オペランド：temp か即値。 -/
 inductive Operand where
   | temp (t : Temp)
   | imm (v : Int)
   deriving Repr, BEq, Inhabited
 
+/-- 二項演算と比較。綴りは `Op.spelling`。 -/
 inductive Op where
   | add | sub | mul | div | rem | and | or | xor | shl | shr | sar
   | eq | ne | lt | le | gt | ge | ltu | leu | gtu | geu
@@ -29,23 +34,29 @@ def spelling : Op → String
   | eq => "==" | ne => "!=" | lt => "<" | le => "<=" | gt => ">" | ge => ">="
   | ltu => "<u" | leu => "<=u" | gtu => ">u" | geu => ">=u"
 
+/-- 全ての演算。 -/
 def all : List Op :=
   [add, sub, mul, div, rem, and, or, xor, shl, shr, sar, eq, ne, lt, le, gt, ge, ltu, leu, gtu, geu]
 
+/-- 綴りから演算へ。 -/
 def ofSpelling? (s : String) : Option Op := all.find? (·.spelling == s)
 
+/-- 比較か。 -/
 def isRel : Op → Bool
   | eq | ne | lt | le | gt | ge | ltu | leu | gtu | geu => true
   | _ => false
 
+/-- 比較の否定（`a < b` の否定は `a >= b`）。 -/
 def negate : Op → Op
   | eq => ne | ne => eq | lt => ge | ge => lt | le => gt | gt => le
   | ltu => geu | geu => ltu | leu => gtu | gtu => leu | o => o
 
+/-- 比較の左右を入れ替えたもの（`a < b` は `b > a`）。 -/
 def swap : Op → Op
   | lt => gt | gt => lt | le => ge | ge => le | ltu => gtu | gtu => ltu | leu => geu | geu => leu | o => o
 end Op
 
+/-- 基本ブロックの中の命令。 -/
 inductive Quad where
   | bin (dst : Temp) (op : Op) (a b : Operand)
   | copy (dst : Temp) (src : Operand)
@@ -60,18 +71,21 @@ inductive Quad where
   | check (code : Nat) (rel : Op) (a b : Operand)
   deriving Repr, Inhabited
 
+/-- ブロックの終端。 -/
 inductive Term where
   | branch (rel : Op) (a b : Operand) (thn els : BlockId)
   | jump (target : BlockId)
   | ret (value : Option Operand)
   deriving Repr, Inhabited
 
+/-- 基本ブロック。 -/
 structure Block where
   id : BlockId
   body : Array Quad
   term : Term
   deriving Repr, Inhabited
 
+/-- フレームのスロット：大きさと整列。 -/
 structure Slot where
   id : SlotId
   size : Nat
@@ -79,6 +93,7 @@ structure Slot where
   name : String := ""
   deriving Repr, Inhabited
 
+/-- 一つの手続き・関数。 -/
 structure Function where
   name : String
   params : List Temp
@@ -90,6 +105,7 @@ structure Function where
   nextBlock : Nat
   deriving Repr, Inhabited
 
+/-- 静的データ。 -/
 structure Data where
   label : String
   size : Nat
@@ -97,6 +113,7 @@ structure Data where
   init : Option ByteArray       -- none なら 0 で初期化（.bss）
   readonly : Bool := false
 
+/-- モジュール：関数と静的データ。 -/
 structure Module where
   functions : Array Function
   data : Array Data

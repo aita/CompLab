@@ -31,6 +31,7 @@ def regallocDiag (c : RegallocCert) : String :=
   let s2 := match badInt with | some i => s!" [interference first fails at instr {i}]" | none => ""
   s1 ++ s2
 
+/-- 検査一つの結果を 1 行に書く。 -/
 def report (name check : String) (ok : Bool) (why : Unit → String) : IO Bool := do
   if ok then
     IO.println s!"{name} {check} ok"
@@ -38,6 +39,7 @@ def report (name check : String) (ok : Bool) (why : Unit → String) : IO Bool :
     IO.println s!"{name} {check} FAIL: {why ()}"
   return ok
 
+/-- 関数一つの証明書の全ての検査。 -/
 def checkFunction (j : Json) : IO Bool := do
   let name := match (Cert.field j "name") >>= (·.getStr?) with
     | .ok n => n
@@ -69,6 +71,7 @@ def checkFunction (j : Json) : IO Bool := do
       fun _ => reasons (regallocChecks r) ++ regallocDiag r) && ok
   return ok
 
+/-- `sable-check cert.json` -/
 def main (args : List String) : IO UInt32 := do
   match args with
   | [path] =>

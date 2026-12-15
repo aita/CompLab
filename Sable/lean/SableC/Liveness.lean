@@ -24,6 +24,7 @@ def sortDedup (xs : Array Nat) : Array Nat := Id.run do
     if out.back? != some y then out := out.push y
   return out
 
+/-- 整列した配列の和（併合）。 -/
 def union (a b : Array Nat) : Array Nat := Id.run do
   let mut out : Array Nat := Array.mkEmpty (a.size + b.size)
   let mut i := 0
@@ -45,6 +46,7 @@ def union (a b : Array Nat) : Array Nat := Id.run do
 def diff (a b : Array Nat) : Array Nat :=
   if b.isEmpty then a else a.filter fun x => !b.binSearchContains x (· < ·)
 
+/-- 命令ごとの後継の添字。 -/
 def successors (code : Array Instr) : Array (List Nat) := Id.run do
   let mut whereL : HashMap String Nat := {}
   for k in [0:code.size] do

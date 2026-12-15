@@ -116,7 +116,9 @@ def showChar (c : Char) : String :=
   else "U+" ++ (hexDigits 4 c.toNat).toUpper
 
 namespace Token
+/-- 予約語 `k` か。 -/
 def isKw (t : Token) (k : Kw) : Bool := t.kind == .kw k
+/-- 記号 `s` か。 -/
 def isSym (t : Token) (s : Punct) : Bool := t.kind == .sym s
 /-- メッセージでの字句の表し方。 -/
 def describe (t : Token) : String := if t.kind == .eof then "end of file" else pyRepr t.text

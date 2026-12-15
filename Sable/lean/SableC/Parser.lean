@@ -143,6 +143,7 @@ private def identList : ParseM (List Name) := return (← sepBy1 ident).toList
 
 mutual
 
+/-- expr = simpleExpr [ relOp simpleExpr ] -/
 partial def expr : ParseM Expr := nested do
   let left ← simpleExpr
   let t ← tok
@@ -154,6 +155,7 @@ partial def expr : ParseM Expr := nested do
   setH (← grow (max h (← getH) + 1) t.pos)
   return e
 
+/-- simpleExpr = [ "+" | "-" ] term { addOp term } -/
 partial def simpleExpr : ParseM Expr := do
   let p := (← tok).pos
   let sign : Option UnOp ← match (← tok).kind with
@@ -174,6 +176,7 @@ partial def simpleExpr : ParseM Expr := do
     setH (← grow (max h (← getH) + 1) t.pos)
   return e
 
+/-- term = factor { mulOp factor } -/
 partial def term : ParseM Expr := do
   let mut e ← factor
   repeat
@@ -188,6 +191,7 @@ partial def term : ParseM Expr := do
     fail "'/' is real division, and Sable has no Real; use 'div'"
   return e
 
+/-- factor：定数、指示子、括弧と集成体、not、@、集合の構成子。 -/
 partial def factor : ParseM Expr := do
   let t ← tok
   let p := t.pos
@@ -248,6 +252,7 @@ partial def setElem : ParseM (Expr × Option Expr) := do
   setH (max h (← getH))
   return (lo, some hi)
 
+/-- 指示子：名前の後に `.f`、`[i, j]`、`^`、`(引数)` が続く。 -/
 partial def designator : ParseM Expr := do
   let nm ← ident
   let mut e : Expr := .name (← fresh) nm.pos nm
@@ -318,8 +323,10 @@ private def simpleType : ParseM TypeExpr := do
 
 mutual
 
+/-- 型（入れ子の深さを数える）。 -/
 partial def type_ : ParseM TypeExpr := nested typeInner
 
+/-- string、array、record、set、ポインタ、それ以外は simpleType。 -/
 partial def typeInner : ParseM TypeExpr := do
   let p := (← tok).pos
   match (← tok).kind with
@@ -383,6 +390,7 @@ private def typeRef : ParseM TypeExpr := do
 
 mutual
 
+/-- `begin stmtSeq end` -/
 partial def compound : ParseM (Pos × List Stmt) := do
   let p := (← kw .begin).pos
   let stmts ← stmtSeq
@@ -394,8 +402,10 @@ partial def stmtSeq : ParseM (List Stmt) := do
   let stmts ← sepBy1 stmt .semi
   return stmts.toList.filter fun | .empty _ => false | _ => true
 
+/-- 文（入れ子の深さを数える）。 -/
 partial def stmt : ParseM Stmt := nested stmtInner
 
+/-- 文の本体：先頭の字句で決まる（LL(1)）。 -/
 partial def stmtInner : ParseM Stmt := do
   let t ← tok
   let p := t.pos
@@ -448,6 +458,7 @@ partial def stmtInner : ParseM Stmt := do
     return .with_ (← fresh) p recs.toList body
   | _ => return .empty p
 
+/-- `case e of 腕 { ; 腕 } [ else 文の並び ] end` -/
 partial def case_ : ParseM Stmt := do
   let p := (← kw .case).pos
   let e ← expr
@@ -461,12 +472,14 @@ partial def case_ : ParseM Stmt := do
   let _ ← kw .end_
   return .case_ p e arms.toList els
 
+/-- case の腕：`ラベル { , ラベル } : 文`。 -/
 partial def caseArm : ParseM CaseArm := do
   let p := (← tok).pos
   let labels ← sepBy1 caseLabel
   let _ ← sym .colon
   return .mk p labels.toList (← stmt)
 
+/-- case のラベル：値か `lo..hi`。 -/
 partial def caseLabel : ParseM (Expr × Option Expr) := do
   let lo ← expr
   unless ← atSym .dotdot do return (lo, none)
@@ -525,6 +538,7 @@ private def paramGroup : ParseM Param := do
 
 mutual
 
+/-- ブロック：const・type・var の節と手続きの宣言の後に複文。 -/
 partial def block : ParseM Block := do
   let p := (← tok).pos
   let mut decls := #[]
@@ -538,6 +552,7 @@ partial def block : ParseM Block := do
   let (_, body) ← compound
   return .mk p decls.toList body
 
+/-- 手続き・関数の宣言（`forward` なら本体なし）。 -/
 partial def routine : ParseM Decl := do
   let isFn := (← advance).isKw .function
   let name ← ident

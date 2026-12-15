@@ -16,23 +16,24 @@ namespace SableC.Select
 
 open Assem
 
-def branchName : Op → String
+private def branchName : Op → String
   | .eq => "beq" | .ne => "bne" | .lt => "blt" | .ge => "bge" | .le => "ble" | .gt => "bgt"
   | .ltu => "bltu" | .geu => "bgeu" | .leu => "bleu" | .gtu => "bgtu" | _ => "?"
 
-def aluName : Op → String
+private def aluName : Op → String
   | .add => "add" | .sub => "sub" | .mul => "mul" | .div => "div" | .rem => "rem"
   | .and => "and" | .or => "or" | .xor => "xor" | .shl => "sll" | .shr => "srl" | .sar => "sra"
   | _ => "?"
 
-def aluImm? : Op → Option String
+private def aluImm? : Op → Option String
   | .add => some "addi" | .and => some "andi" | .or => some "ori" | .xor => some "xori"
   | .shl => some "slli" | .shr => some "srli" | .sar => some "srai" | _ => none
 
-def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
+private def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
 
 def blockLabel (fname : String) (b : BlockId) : String := s!".L{fname}.B{b}"
 
+/-- 命令選択の状態：出した命令、次の temp、呼ばれ側保存レジスタとその退避先。 -/
 structure St where
   fname : String
   out : Array Instr := #[]
@@ -41,21 +42,22 @@ structure St where
   saves : Array (Temp × Temp) := #[]
   long : Bool
 
-abbrev M := StateT St (Except BackError)
+/-- 命令選択のモナド。 -/
+abbrev SelectM := StateT St (Except BackError)
 
-def tmp : M Temp := modifyGet fun s => (s.nextTemp, { s with nextTemp := s.nextTemp + 1 })
+private def tmp : SelectM Temp := modifyGet fun s => (s.nextTemp, { s with nextTemp := s.nextTemp + 1 })
 
-def emit (i : Instr) : M Unit := modify fun s => { s with out := s.out.push i }
+private def emit (i : Instr) : SelectM Unit := modify fun s => { s with out := s.out.push i }
 
-def op (asm : String) (dst src : List Temp) (jumps : Option (List String) := none)
-    (slot : Option SlotId := none) : M Unit :=
+private def op (asm : String) (dst src : List Temp) (jumps : Option (List String) := none)
+    (slot : Option SlotId := none) : SelectM Unit :=
   emit (.oper asm dst src jumps slot)
 
-def mv (d s : Temp) : M Unit := do
+private def mv (d s : Temp) : SelectM Unit := do
   if d != s then emit (.move "mv `d0, `s0" d s)
 
 /-- オペランドをレジスタに：0 は zero、それ以外の即値は新しい temp へ li。 -/
-def reg : Operand → M Temp
+private def reg : Operand → SelectM Temp
   | .temp t => pure t
   | .imm v => do
     if v == 0 then return ZERO
@@ -63,11 +65,11 @@ def reg : Operand → M Temp
     op s!"li `d0, {v}" [t] []
     return t
 
-def to (d : Temp) : Operand → M Unit
+private def to (d : Temp) : Operand → SelectM Unit
   | .imm v => op s!"li `d0, {v}" [d] []
   | .temp t => mv d t
 
-def compare (d : Temp) (op0 : Op) (a0 b0 : Operand) : M Unit := do
+private def compare (d : Temp) (op0 : Op) (a0 b0 : Operand) : SelectM Unit := do
   let (o, a, b) := match op0 with
     | .gt | .gtu | .le | .leu => (op0.swap, b0, a0)
     | _ => (op0, a0, b0)
@@ -111,7 +113,7 @@ def compare (d : Temp) (op0 : Op) (a0 b0 : Operand) : M Unit := do
   if target != d then                                   -- GE：LT の否定
     op "xori `d0, `s0, 1" [d] [target]
 
-def binop (d : Temp) (o : Op) (a0 b0 : Operand) : M Unit := do
+private def binop (d : Temp) (o : Op) (a0 b0 : Operand) : SelectM Unit := do
   let (a, b) := match a0, b0 with
     | .imm _, .temp _ =>
       if [Op.add, .and, .or, .xor, .mul, .eq, .ne].contains o then (b0, a0) else (a0, b0)
@@ -135,7 +137,7 @@ def binop (d : Temp) (o : Op) (a0 b0 : Operand) : M Unit := do
   let rb ← reg b
   op s!"{aluName o} `d0, `s0, `s1" [d] [ra, rb]
 
-def load (d b : Temp) (o : Int) (w : Nat) : M Unit := do
+private def load (d b : Temp) (o : Int) (w : Nat) : SelectM Unit := do
   let ins := if w == 1 then "lbu" else "ld"
   if fits12 o then
     op s!"{ins} `d0, {o}(`s0)" [d] [b]
@@ -145,7 +147,7 @@ def load (d b : Temp) (o : Int) (w : Nat) : M Unit := do
     op "add `d0, `s0, `s1" [t] [b, t]
     op s!"{ins} `d0, 0(`s0)" [d] [t]
 
-def store (b : Temp) (o : Int) (s : Operand) (w : Nat) : M Unit := do
+private def store (b : Temp) (o : Int) (s : Operand) (w : Nat) : SelectM Unit := do
   let ins := if w == 1 then "sb" else "sd"
   let sr ← reg s
   if fits12 o then
@@ -156,7 +158,7 @@ def store (b : Temp) (o : Int) (s : Operand) (w : Nat) : M Unit := do
     op "add `d0, `s0, `s1" [t] [b, t]
     op s!"{ins} `s0, 0(`s1)" [] [sr, t]
 
-def quad : Quad → M Unit
+private def quad : Quad → SelectM Unit
   | .bin d o a b => binop d o a b
   | .copy d s => to d s
   | .load d b o w => load d b o w
@@ -186,7 +188,7 @@ def quad : Quad → M Unit
     -- `j` でなく `call`：ランタイムは全ての本文の後にあり、`j` の ±1 MiB を越えうる（戻らないので ra は壊してよい）
     op s!"{branchName r} `s0, `s1, 1f\n    call __rt_error{c}\n1:" [] [ra, rb]
 
-def term (t : Term) (nxt : Option BlockId) : M Unit := do
+private def term (t : Term) (nxt : Option BlockId) : SelectM Unit := do
   let fname := (← get).fname
   match t with
   | .jump tg =>
@@ -216,7 +218,7 @@ def term (t : Term) (nxt : Option BlockId) : M Unit := do
     let src := (if v.isSome then [ARGS.get! 0] else []) ++ saves.toList.map (·.1)
     op "ret" [] src (some [])
 
-def run (f : Function) (order : Array BlockId) : M Unit := do
+private def run (f : Function) (order : Array BlockId) : SelectM Unit := do
   emit (.label s!"{f.name}:" f.name)
   for s in (← get).calleeSaved do
     let t ← tmp

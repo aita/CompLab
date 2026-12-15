@@ -17,7 +17,9 @@ namespace SableC
 
 open Std (HashMap)
 
+/-- 変数の記号の番号（`Info.vars` の添字）。 -/
 abbrev VId := Nat
+/-- 手続きの記号の番号（`Info.rts` の添字）。 -/
 abbrev RId := Nat
 
 /-- 定数の値：整数か文字列（1 文字の文字列は Char）。 -/
@@ -139,13 +141,17 @@ structure Info where
   deriving Inhabited
 
 namespace Info
+/-- 変数の記号。 -/
 def var (I : Info) (v : VId) : VarSym := I.vars[v]!
+/-- 手続きの記号。 -/
 def rt (I : Info) (r : RId) : RoutineSym := I.rts[r]!
 /-- 値ではなく値のアドレスを持つ引数か。 -/
 def isRef (I : Info) (v : VId) : Bool :=
   let s := I.var v
   s.kind == .param && (s.mode == .var || (s.mode == .const && !I.tys.isScalar s.type))
+/-- 静的リンクを受け取るか（水準 2 以上）。 -/
 def hasLink (I : Info) (r : RId) : Bool := (I.rt r).level ≥ 2
+/-- 文字列を返す関数か（結果は呼出し側のバッファ）。 -/
 def returnsString (I : Info) (r : RId) : Bool :=
   match (I.rt r).result with
   | some t => I.tys.isString t
@@ -154,6 +160,7 @@ end Info
 
 -- ------------------------------------------------------------------ 定数の計算
 
+/-- 64 ビットの 2 の補数に丸める。 -/
 def wrap64 (v : Int) : Int :=
   let m : Int := 2 ^ 64
   let r := v % m
@@ -162,6 +169,7 @@ def wrap64 (v : Int) : Int :=
 /-- 64 ビットの符号なしの値（Nat）にする。 -/
 def toU64 (v : Int) : Nat := (v % (2 ^ 64 : Int)).toNat
 
+/-- 64 ビットのビット演算。 -/
 def bitAnd (a b : Int) : Int := wrap64 (toU64 a &&& toU64 b)
 def bitOr (a b : Int) : Int := wrap64 (toU64 a ||| toU64 b)
 def bitXor (a b : Int) : Int := wrap64 (toU64 a ^^^ toU64 b)
@@ -202,62 +210,62 @@ structure CState where
   pending : Array (Ty × String × Pos) := #[]    -- 行き先が未解決のポインタ型
 
 /-- 意味解析のモナド。誤りは投げずに `CState.errors` に集める。 -/
-abbrev CM := StateM CState
+abbrev CheckM := StateM CState
 
 namespace Checker
 open A
 
-def tys : CM TyTab := return (← get).info.tys
-def newTy (d : TyD) : CM Ty := modifyGet fun st =>
+private def tys : CheckM TyTab := return (← get).info.tys
+private def newTy (d : TyD) : CheckM Ty := modifyGet fun st =>
   (st.info.tys.size, { st with info := { st.info with tys := st.info.tys.push d } })
-def setTy (t : Ty) (d : TyD) : CM Unit :=
+private def setTy (t : Ty) (d : TyD) : CheckM Unit :=
   modify fun st => { st with info := { st.info with tys := st.info.tys.set! t d } }
 
-def getVar (v : VId) : CM VarSym := return (← get).info.var v
-def modVar (v : VId) (f : VarSym → VarSym) : CM Unit :=
+private def getVar (v : VId) : CheckM VarSym := return (← get).info.var v
+private def modVar (v : VId) (f : VarSym → VarSym) : CheckM Unit :=
   modify fun st => { st with info := { st.info with vars := st.info.vars.modify v f } }
-def newVar (s : VarSym) : CM VId := modifyGet fun st =>
+private def newVar (s : VarSym) : CheckM VId := modifyGet fun st =>
   (st.info.vars.size, { st with info := { st.info with vars := st.info.vars.push s } })
-def getR (r : RId) : CM RoutineSym := return (← get).info.rt r
-def modR (r : RId) (f : RoutineSym → RoutineSym) : CM Unit :=
+private def getR (r : RId) : CheckM RoutineSym := return (← get).info.rt r
+private def modR (r : RId) (f : RoutineSym → RoutineSym) : CheckM Unit :=
   modify fun st => { st with info := { st.info with rts := st.info.rts.modify r f } }
-def newR (s : RoutineSym) : CM RId := modifyGet fun st =>
+private def newR (s : RoutineSym) : CheckM RId := modifyGet fun st =>
   (st.info.rts.size, { st with info := { st.info with rts := st.info.rts.push s } })
-def modInfo (f : Info → Info) : CM Unit := modify fun st => { st with info := f st.info }
+private def modInfo (f : Info → Info) : CheckM Unit := modify fun st => { st with info := f st.info }
 
-def isRef (v : VId) : CM Bool := return (← get).info.isRef v
+private def isRef (v : VId) : CheckM Bool := return (← get).info.isRef v
 
-def err (pos : Pos) (msg : String) : CM Ty := do
+private def err (pos : Pos) (msg : String) : CheckM Ty := do
   modify fun st => { st with errors := st.errors.push ⟨pos, msg⟩ }
   return ERROR
 
-def err_ (pos : Pos) (msg : String) : CM Unit := discard <| err pos msg
+private def err_ (pos : Pos) (msg : String) : CheckM Unit := discard <| err pos msg
 
-def constOf (e : Expr) : CM (Option CVal) := return (← get).info.consts[e.nid]?
-def setConst (e : Expr) (v : CVal) : CM Unit :=
+private def constOf (e : Expr) : CheckM (Option CVal) := return (← get).info.consts[e.nid]?
+private def setConst (e : Expr) (v : CVal) : CheckM Unit :=
   modInfo fun I => { I with consts := I.consts.insert e.nid v }
-def typeOf? (e : Expr) : CM (Option Ty) := return (← get).info.types[e.nid]?
-def refOf? (e : Expr) : CM (Option Sym) := return (← get).info.refs[e.nid]?
-def setRef (e : Expr) (s : Sym) : CM Unit := modInfo fun I => { I with refs := I.refs.insert e.nid s }
-def setCall (e : Expr) (c : CallTarget) : CM Unit :=
+private def typeOf? (e : Expr) : CheckM (Option Ty) := return (← get).info.types[e.nid]?
+private def refOf? (e : Expr) : CheckM (Option Sym) := return (← get).info.refs[e.nid]?
+private def setRef (e : Expr) (s : Sym) : CheckM Unit := modInfo fun I => { I with refs := I.refs.insert e.nid s }
+private def setCall (e : Expr) (c : CallTarget) : CheckM Unit :=
   modInfo fun I => { I with calls := I.calls.insert e.nid c }
 
-def lookup (name : String) : CM (Option Sym) := do
+private def lookup (name : String) : CheckM (Option Sym) := do
   return (← get).scope.findSome? (·[name]?)
 
-def pushScope : CM Unit := modify fun st => { st with scope := {} :: st.scope }
+private def pushScope : CheckM Unit := modify fun st => { st with scope := {} :: st.scope }
 
-def headHas (name : String) : CM (Option Sym) := do
+private def headHas (name : String) : CheckM (Option Sym) := do
   match (← get).scope with
   | h :: _ => return h[name]?
   | [] => return none
 
-def setHead (name : String) (s : Sym) : CM Unit :=
+private def setHead (name : String) (s : Sym) : CheckM Unit :=
   modify fun st => match st.scope with
     | h :: rest => { st with scope := h.insert name s :: rest }
     | [] => { st with scope := [HashMap.empty.insert name s] }
 
-def declare (name : Name) (sym : Sym) : CM Unit := do
+private def declare (name : Name) (sym : Sym) : CheckM Unit := do
   if let some prev ← headHas name.id then
     -- 手続きが続けてよいのは自分の見出し（forward）だけ：本体のあるものには続けない
     let ok ← match sym, prev with
@@ -268,7 +276,7 @@ def declare (name : Name) (sym : Sym) : CM Unit := do
   setHead name.id sym
 
 /-- 一番外の有効範囲：組み込みの型・定数・手続き。 -/
-def topScope : HashMap String Sym := Id.run do
+private def topScope : HashMap String Sym := Id.run do
   let mut m : HashMap String Sym := {}
   for (n, t) in [("integer", INTEGER), ("longint", INTEGER), ("byte", BYTE), ("char", CHAR),
                  ("boolean", BOOLEAN)] do
@@ -282,24 +290,24 @@ def topScope : HashMap String Sym := Id.run do
   return m
 
 /-- 変数を使う：別の手続きからなら逃避する。 -/
-def touch (v : VId) : CM Unit := do
+private def touch (v : VId) : CheckM Unit := do
   let s ← getVar v
   if let some r := (← get).routine then
     if let some o := s.owner then
       if o != r && s.kind != .typedConst then modVar v fun s => { s with escapes := true }
 
-def isStringish (ts : TyTab) (t : Ty) : Bool :=
+private def isStringish (ts : TyTab) (t : Ty) : Bool :=
   ts.isString t || ts.isChar t || (ts.isSubrange t && ts.isChar (ts.baseOf t))
 
 /-- var 引数は引数の型と同じでなければならない。文字列の変数は引数の型より短くなければよい
     （呼ばれた側はその長さまで書く）。 -/
-def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
+private def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
   if p == a || ts.isError a then true
   else if ts.isString p && ts.isString a then ts.maxlen a ≥ ts.maxlen p
   else ts.isOrdinal p && ts.isOrdinal a && ts.sameOrdinalFamily p a
     && ts.bounds p == ts.bounds a && ts.sizeOf p == ts.sizeOf a
 
-def isDesignator (e : Expr) : CM Bool := do
+private def isDesignator (e : Expr) : CheckM Bool := do
   match e with
   | .name .. =>
     match ← refOf? e with
@@ -310,7 +318,7 @@ def isDesignator (e : Expr) : CM Bool := do
   | _ => return false
 
 /-- 指示子が含まれる const 引数（cs[1]、cr.f）。ポインタの先（cp^.f）なら引数は変わらない。 -/
-def constRoot (e : Expr) : CM (Option Name) := do
+private def constRoot (e : Expr) : CheckM (Option Name) := do
   match e with
   | .name _ _ nm =>
     if let some (.var v) ← refOf? e then
@@ -321,12 +329,12 @@ def constRoot (e : Expr) : CM (Option Name) := do
   | _ => return none
 
 /-- e を変える（Inc、Read、var 引数など）：const 引数ではいけない。 -/
-def noConst (e : Expr) : CM Unit := do
+private def noConst (e : Expr) : CheckM Unit := do
   if let some c ← constRoot e then
     err_ c.pos s!"cannot modify the const parameter '{c.text}'"
 
 /-- 指示子の根の変数のアドレスが要る。 -/
-def addressTaken (e : Expr) : CM Unit := do
+private def addressTaken (e : Expr) : CheckM Unit := do
   match e with
   | .name .. =>
     if let some (.var v) ← refOf? e then
@@ -338,7 +346,7 @@ def addressTaken (e : Expr) : CM Unit := do
     addressTaken b
   | _ => pure ()
 
-def inside (r : RId) : CM Bool := do
+private def inside (r : RId) : CheckM Bool := do
   let mut x := (← get).routine
   let I := (← get).info
   for _ in [0:I.rts.size + 1] do
@@ -348,7 +356,7 @@ def inside (r : RId) : CM Bool := do
   return false
 
 /-- 式が型の名前ならその型。 -/
-def typeSymOf (a : Expr) : CM (Option Ty) := do
+private def typeSymOf (a : Expr) : CheckM (Option Ty) := do
   match a with
   | .name _ _ nm =>
     match ← lookup nm.id with
@@ -360,12 +368,12 @@ def typeSymOf (a : Expr) : CM (Option Ty) := do
 
 mutual
 
-partial def expr (e : Expr) (want : Option Ty := none) (stmt : Bool := false) : CM Ty := do
+private partial def expr (e : Expr) (want : Option Ty := none) (stmt : Bool := false) : CheckM Ty := do
   let t ← expr_ e want stmt
   modInfo fun I => { I with types := I.types.insert e.nid t }
   return t
 
-partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
+private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM Ty := do
   match e with
   | .initList _ p _ => err p "a parenthesised list is only the value of a typed constant"
   | .intLit _ p v =>
@@ -473,7 +481,7 @@ partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CM Ty := do
     addressTaken x
     newTy (.pointer (some xt) "")
 where
-  mkSet (base : Option Ty) : CM Ty := do
+  mkSet (base : Option Ty) : CheckM Ty := do
     let ts ← tys
     match base with
     | some b =>
@@ -483,7 +491,7 @@ where
         newTy (.set sr "")
     | none => newTy (.set ERROR "")
 
-partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr) (want : Option Ty) : CM Ty := do
+private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr) (want : Option Ty) : CheckM Ty := do
   let mut lt ← expr left (if op.isSetArith then want else none)
   let rt ← if op == .in_ then expr right
     else do
@@ -542,7 +550,7 @@ partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr) (want :
     return INTEGER
   err p s!"operator '{op.spelling}' on {sh lt} and {sh rt}"
 
-partial def name (e : Expr) (nm : Name) (stmt : Bool) : CM Ty := do
+private partial def name (e : Expr) (nm : Name) (stmt : Bool) : CheckM Ty := do
   let some sym ← lookup nm.id | err nm.pos s!"'{nm.text}' is not declared"
   setRef e sym
   match sym with
@@ -559,7 +567,7 @@ partial def name (e : Expr) (nm : Name) (stmt : Bool) : CM Ty := do
     setCall e (.builtin b)
     builtin e b [] stmt
 
-partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stmt : Bool) : CM Ty := do
+private partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stmt : Bool) : CheckM Ty := do
   let .name _ _ nm := fn | err p "only a routine can be called"
   let some sym ← lookup nm.id | err p s!"'{nm.text}' is not declared"
   setRef fn sym
@@ -584,7 +592,7 @@ partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stmt : Bool
     err p s!"'{nm.text}' is not a routine"
   | _ => err p s!"'{nm.text}' is not a routine"
 
-partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Bool) : CM Ty := do
+private partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Bool) : CheckM Ty := do
   let R ← getR r
   if R.result.isNone && !stmt then return ← err e.pos s!"procedure '{R.name}' used as a value"
   if args.length != R.params.size then
@@ -608,15 +616,15 @@ partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Bool) : CM 
       addressTaken a.expr
   return R.result.getD ERROR
 
-partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : Bool) : CM Ty := do
+private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : Bool) : CheckM Ty := do
   let name := b.name
-  let arity (lo hi : Nat) : CM Bool := do
+  let arity (lo hi : Nat) : CheckM Bool := do
     if !(lo ≤ args.length && args.length ≤ hi) then
       err_ e.pos (if lo != hi then s!"{name} takes {lo}..{hi} arguments" else s!"{name} takes {lo} argument(s)")
       return false
     return true
   /- 整数の式であること（Inc の歩幅、Write の幅、Copy の位置と長さ）。 -/
-  let intArg (x : Expr) (pos : Pos) (msg : String) : CM Unit := do
+  let intArg (x : Expr) (pos : Pos) (msg : String) : CheckM Unit := do
     let t ← expr x
     let ts ← tys
     let bt := ts.baseOf t
@@ -769,7 +777,7 @@ end
 -- ------------------------------------------------------------------ 型の式
 
 /-- Python の `type_expr`。前方参照のポインタは `pending` に入れる。 -/
-def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
+private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
   match te with
   | .tname p n =>
     match ← lookup n with
@@ -851,14 +859,14 @@ decreasing_by
     | (have := List.sizeOf_lt_of_mem _hmem; simp at this; omega)
 
 /-- 未解決のポインタを捨てる `type_expr(te, "", [])`。 -/
-def typeExprFresh (te : TypeExpr) (name : String) : CM Ty := do
+private def typeExprFresh (te : TypeExpr) (name : String) : CheckM Ty := do
   let saved := (← get).pending
   modify fun st => { st with pending := #[] }
   let t ← typeExpr te name
   modify fun st => { st with pending := saved }
   return t
 
-def resolvePointers : CM Unit := do
+private def resolvePointers : CheckM Unit := do
   for (p, name, pos) in (← get).pending do
     match ← lookup name with
     | some (.type_ _ t) => setTy p (.pointer (some t) (match (← tys).get p with | .pointer _ n => n | _ => ""))
@@ -870,7 +878,7 @@ def resolvePointers : CM Unit := do
 -- ------------------------------------------------------------------ 文
 
 /-- ラベルの値。値のないものは none（誤りは報告済み）。 -/
-def caseLabel (e : Expr) (sel : Ty) : CM (Option Int) := do
+private def caseLabel (e : Expr) (sel : Ty) : CheckM (Option Int) := do
   let t ← expr e
   let some v ← constOf e | do err_ e.pos "case label must be a constant"; return some 0
   let ts ← tys
@@ -879,13 +887,13 @@ def caseLabel (e : Expr) (sel : Ty) : CM (Option Int) := do
   if !ts.isOrdinal t then return none
   return some v.ord
 
-def condition (e : Expr) : CM Unit := do
+private def condition (e : Expr) : CheckM Unit := do
   let t ← expr e
   let ts ← tys
   let b := ts.baseOf t
   unless ts.isBool b || ts.isError b do err_ e.pos s!"Boolean expected, {ts.showTy t} found"
 
-def lvalue (e : Expr) : CM Ty := do
+private def lvalue (e : Expr) : CheckM Ty := do
   if let .name _ _ nm := e then
     let sym ← lookup nm.id
     -- 関数の名前への代入は結果を決める（入れ子の手続きの中からでも）
@@ -910,7 +918,7 @@ def lvalue (e : Expr) : CM Ty := do
     return ← err c.pos s!"cannot assign to the const parameter '{c.text}'"
   return t
 
-partial def stmt (s : Stmt) : CM Unit := do
+private partial def stmt (s : Stmt) : CheckM Unit := do
   match s with
   | .assign p tgt val _ =>
     let tt ← lvalue tgt
@@ -1004,7 +1012,7 @@ partial def stmt (s : Stmt) : CM Unit := do
 -- ------------------------------------------------------------------ 宣言
 
 /-- 型つき定数の初期値を調べる。集成体は配列の要素ごとに。 -/
-def checkInit (init : Expr) (t : Ty) : CM Unit := do
+private def checkInit (init : Expr) (t : Ty) : CheckM Unit := do
   let ts ← tys
   if let .initList _ p items := init then
     if !ts.isArray t then
@@ -1025,7 +1033,7 @@ def checkInit (init : Expr) (t : Ty) : CM Unit := do
     else if ts.isOrdinal t && !((ts.bounds t).1 ≤ v.ord && v.ord ≤ (ts.bounds t).2) then
       err_ init.pos "constant out of range"
 
-def constDecl (d : Decl) (r : RId) : CM Unit := do
+private def constDecl (d : Decl) (r : RId) : CheckM Unit := do
   let .const _ nm ty value := d | return
   match ty with
   | none =>
@@ -1054,21 +1062,21 @@ def constDecl (d : Decl) (r : RId) : CM Unit := do
     modInfo fun I => { I with globals := I.globals.push v }
 
 /-- 見出しの型の書き方（Python の `same_heading` の `ref`）：型の名前か string。ほかは一つ一つ別物。 -/
-def tyKey : Option TypeExpr → String
+private def tyKey : Option TypeExpr → String
   | none => "-"
   | some (.tname _ n) => "n:" ++ n
   | some (.tstring _ none) => "s"
   | some t => s!"?{t.pos}"
 
 /-- 二つの見出しが同じか：引数の名前・渡し方・型の名前と、結果の型。 -/
-def sameHeading (a b : List Param × Option TypeExpr) : Bool :=
+private def sameHeading (a b : List Param × Option TypeExpr) : Bool :=
   let ps (h : List Param × Option TypeExpr) : List (ParamMode × List String × String) :=
     h.1.map fun g => (g.mode, g.names.map (·.id), tyKey (some g.type))
   ps a == ps b && tyKey a.2 == tyKey b.2
 
 /-- 新しい手続きの記号を作り、引数と結果の変数を宣言する。 -/
-def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params : List Param)
-    (result : Option TypeExpr) : CM RId := do
+private def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params : List Param)
+    (result : Option TypeExpr) : CheckM RId := do
   let label := if P.level == 0 then "P." ++ nm.text else s!"{P.label}.{nm.text}"
   let r ← newR { name := nm.id, label, level := P.level + 1, parent := some parent, pos := dpos,
                  head := (params, result) }
@@ -1097,7 +1105,7 @@ def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params 
 
 mutual
 
-partial def block (b : Block) (r : RId) : CM Unit := do
+private partial def block (b : Block) (r : RId) : CheckM Unit := do
   let .mk _ decls body := b
   let saved := (← get).pending
   modify fun st => { st with pending := #[] }
@@ -1123,7 +1131,7 @@ partial def block (b : Block) (r : RId) : CM Unit := do
   modify fun st => { st with routine := some r, pending := saved }
   for s in body do stmt s
 
-partial def routineDecl (d : Decl) (parent : RId) : CM Unit := do
+private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
   let .routine dpos nm params result body := d | return
   let P ← getR parent
   let prev ← headHas nm.id
@@ -1153,7 +1161,8 @@ partial def routineDecl (d : Decl) (parent : RId) : CM Unit := do
 
 end
 
-def program (prog : A.Program) : CM Unit := do
+/-- プログラム全体を調べる。 -/
+def program (prog : A.Program) : CheckM Unit := do
   modify fun st => { st with scope := [topScope] }
   let main ← newR { name := "main", label := "sable_main", level := 0, parent := none, pos := prog.pos }
   modInfo fun I => { I with main, routines := I.routines.push main }

@@ -97,8 +97,11 @@ def pos : Expr → Pos
 end Expr
 
 namespace Arg
+/-- 実引数の位置。 -/
 def pos : Arg → Pos | mk p _ _ => p
+/-- 実引数の式。 -/
 def expr : Arg → Expr | mk _ e _ => e
+/-- Write の桁数（`x:5` の 5）。 -/
 def width : Arg → Option Expr | mk _ _ w => w
 end Arg
 
@@ -154,6 +157,7 @@ structure Param where
   type : TypeExpr            -- TName か長さのない TString
 
 mutual
+/-- 宣言。 -/
 inductive Decl where
   /-- 型つき定数は初期値つきの変数。初期値は式（集成体も式）。 -/
   | const (pos : Pos) (name : Name) (type : Option TypeExpr) (value : Expr)

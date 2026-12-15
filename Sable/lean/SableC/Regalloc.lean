@@ -24,6 +24,7 @@ namespace SableC.Regalloc
 
 open Assem Std Lean
 
+/-- 機械レジスタの次数（無限）。 -/
 def INF : Nat := 1 <<< 60
 
 /-- 入口（命令 0）から `h` を通らずに着く命令。 -/
@@ -79,8 +80,10 @@ inductive MoveState where
   | idle | work | active | coalesced | constrained | frozen
   deriving BEq, DecidableEq, Inhabited, Repr
 
+/-- 作業リスト：小さい番号から取り出す（Python の順序と同じ）。 -/
 abbrev Tree := RBTree Nat compare
 
+/-- IRC の状態：干渉グラフ、作業リスト、move の表、色。全て ST の参照。 -/
 structure G (σ : Type) where
   K : Nat
   colours : List Temp
@@ -110,6 +113,7 @@ structure G (σ : Type) where
 
 variable {σ : Type}
 
+/-- 節点 `n` 個分の空の状態。 -/
 def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) : ST σ (G σ) := do
   return {
     K := colours.length
@@ -141,15 +145,15 @@ def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) : ST σ (G σ) 
 namespace G
 variable (g : G σ)
 
-@[inline] def at! {α} [Inhabited α] (r : ST.Ref σ (Array α)) (i : Nat) : ST σ α := do
+@[inline] private def at! {α} [Inhabited α] (r : ST.Ref σ (Array α)) (i : Nat) : ST σ α := do
   return (← r.get)[i]!
 
-@[inline] def setAt {α} (r : ST.Ref σ (Array α)) (i : Nat) (v : α) : ST σ Unit :=
+@[inline] private def setAt {α} (r : ST.Ref σ (Array α)) (i : Nat) (v : α) : ST σ Unit :=
   r.modify (·.set! i v)
 
 /-! ### Build -/
 
-def node (n : Nat) : ST σ Unit := do
+private def node (n : Nat) : ST σ Unit := do
   if ← at! g.isNode n then return
   setAt g.isNode n true
   if n < 32 then
@@ -158,7 +162,7 @@ def node (n : Nat) : ST σ Unit := do
   else
     g.initial.modify (·.push n)
 
-def addEdge (u v : Nat) : ST σ Unit := do
+private def addEdge (u v : Nat) : ST σ Unit := do
   if u == v || (← g.adjSet.get).contains (u, v) then return
   g.adjSet.modify fun s => (s.insert (u, v)).insert (v, u)
   if u ≥ 32 then
@@ -169,7 +173,7 @@ def addEdge (u v : Nat) : ST σ Unit := do
     g.degree.modify (·.modify v (· + 1))
 
 /-- 命令 1 つ分の Build。（長いループの本体は関数に分ける：ST の中で継続のクロージャを作るとスタックが伸びるため） -/
-def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := do
+private def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := do
   let d := i.defs
   let u := i.uses
   let w := Float.pow 10.0 (min depth 300).toFloat
@@ -195,45 +199,45 @@ def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := d
       node g y
       addEdge g x y
 
-def build (code : Array Instr) (liveOut : Array (Array Nat)) : ST σ Unit := do
+private def build (code : Array Instr) (liveOut : Array (Array Nat)) : ST σ Unit := do
   let depth := loopDepth code
   for k in [0:code.size] do
     buildInstr g code[k]! liveOut[k]! depth[k]!
 
 /-! ### 作業リスト -/
 
-def adjacent (n : Nat) : ST σ (Array Nat) := do
+private def adjacent (n : Nat) : ST σ (Array Nat) := do
   let adj ← at! g.adjList n
   let on ← g.onStack.get
   let co ← g.coalesced.get
   return adj.filter fun m => !on[m]! && !co[m]!
 
-def nodeMoves (n : Nat) : ST σ (Array Nat) := do
+private def nodeMoves (n : Nat) : ST σ (Array Nat) := do
   let ml ← at! g.moveList n
   let st ← g.moveState.get
   return ml.filter fun m => st[m]! == .active || st[m]! == .work
 
-def moveRelated (n : Nat) : ST σ Bool := do
+private def moveRelated (n : Nat) : ST σ Bool := do
   return !(← nodeMoves g n).isEmpty
 
-def classify (n : Nat) : ST σ Unit := do
+private def classify (n : Nat) : ST σ Unit := do
   if (← at! g.degree n) ≥ g.K then g.spillWL.modify (·.insert n)
   else if ← moveRelated g n then g.freezeWL.modify (·.insert n)
   else g.simplifyWL.modify (·.insert n)
 
-def makeWorklist : ST σ Unit := do
+private def makeWorklist : ST σ Unit := do
   let init := (← g.initial.get).qsort (· < ·)
   for n in init do classify g n
   g.initial.set #[]
 
-def enableMoves (nodes : Array Nat) : ST σ Unit := do
+private def enableMoves (nodes : Array Nat) : ST σ Unit := do
   for n in nodes do
     for m in ← nodeMoves g n do
       if (← at! g.moveState m) == .active then
         setAt g.moveState m .work
         g.worklistMoves.modify (·.insert m)
 
-def decrementDegree (m : Nat) : ST σ Unit := do
+private def decrementDegree (m : Nat) : ST σ Unit := do
   if m < 32 then return
   let d ← at! g.degree m
   setAt g.degree m (d - 1)
@@ -243,7 +247,7 @@ def decrementDegree (m : Nat) : ST σ Unit := do
     if ← moveRelated g m then g.freezeWL.modify (·.insert m)
     else g.simplifyWL.modify (·.insert m)
 
-def simplify : ST σ Unit := do
+private def simplify : ST σ Unit := do
   let some n := (← g.simplifyWL.get).min | return
   g.simplifyWL.modify (·.erase n)
   g.stack.modify (·.push n)
@@ -253,7 +257,7 @@ def simplify : ST σ Unit := do
 
 /-! ### Coalesce -/
 
-def getAlias (n0 : Nat) : ST σ Nat := do
+private def getAlias (n0 : Nat) : ST σ Nat := do
   let co ← g.coalesced.get
   let al ← g.alias.get
   let mut n := n0
@@ -262,19 +266,19 @@ def getAlias (n0 : Nat) : ST σ Nat := do
     n := al[n]!
   return n
 
-def addWorklist (u : Nat) : ST σ Unit := do
+private def addWorklist (u : Nat) : ST σ Unit := do
   if u ≥ 32 && !(← moveRelated g u) && (← at! g.degree u) < g.K then
     g.freezeWL.modify (·.erase u)
     g.simplifyWL.modify (·.insert u)
 
-def okTest (t r : Nat) : ST σ Bool := do
+private def okTest (t r : Nat) : ST σ Bool := do
   return (← at! g.degree t) < g.K || t < 32 || (← g.adjSet.get).contains (t, r)
 
-def conservative (nodes : Array Nat) : ST σ Bool := do
+private def conservative (nodes : Array Nat) : ST σ Bool := do
   let deg ← g.degree.get
   return (nodes.filter fun n => deg[n]! ≥ g.K).size < g.K
 
-def combine (u v : Nat) : ST σ Unit := do
+private def combine (u v : Nat) : ST σ Unit := do
   if (← g.freezeWL.get).contains v then g.freezeWL.modify (·.erase v)
   else g.spillWL.modify (·.erase v)
   setAt g.coalesced v true
@@ -294,7 +298,7 @@ def combine (u v : Nat) : ST σ Unit := do
     g.freezeWL.modify (·.erase u)
     g.spillWL.modify (·.insert u)
 
-def coalesce : ST σ Unit := do
+private def coalesce : ST σ Unit := do
   let some m := (← g.worklistMoves.get).min | return
   g.worklistMoves.modify (·.erase m)
   let (dst, src) := (← g.moves.get)[m]!
@@ -331,7 +335,7 @@ def coalesce : ST σ Unit := do
 
 /-! ### Freeze, spill -/
 
-def freezeMoves (u : Nat) : ST σ Unit := do
+private def freezeMoves (u : Nat) : ST σ Unit := do
   let au ← getAlias g u
   for m in ← nodeMoves g u do
     let (x, y) := (← g.moves.get)[m]!
@@ -343,13 +347,13 @@ def freezeMoves (u : Nat) : ST σ Unit := do
       g.freezeWL.modify (·.erase v)
       g.simplifyWL.modify (·.insert v)
 
-def freeze : ST σ Unit := do
+private def freeze : ST σ Unit := do
   let some u := (← g.freezeWL.get).min | return
   g.freezeWL.modify (·.erase u)
   g.simplifyWL.modify (·.insert u)
   freezeMoves g u
 
-def selectSpill : ST σ Unit := do
+private def selectSpill : ST σ Unit := do
   let cands := (← g.spillWL.get).toArray     -- 昇順。同じ優先度なら番号の小さいもの
   let ns ← g.noSpill.get
   let deg ← g.degree.get
@@ -369,7 +373,7 @@ def selectSpill : ST σ Unit := do
 
 /-! ### 彩色 -/
 
-def assignOne (n : Nat) : ST σ Unit := do
+private def assignOne (n : Nat) : ST σ Unit := do
   setAt g.onStack n false
   let mut ok := g.colours
   for w in ← at! g.adjList n do
@@ -383,11 +387,11 @@ def assignOne (n : Nat) : ST σ Unit := do
     setAt g.colored n true
     setAt g.color n (some c)
 
-def propagate (n : Nat) : ST σ Unit := do
+private def propagate (n : Nat) : ST σ Unit := do
   let a ← getAlias g n
   if let some c ← at! g.color a then setAt g.color n (some c)
 
-def assignColors : ST σ Unit := do
+private def assignColors : ST σ Unit := do
   let stk ← g.stack.get
   g.stack.set #[]
   for r in [0:stk.size] do
@@ -396,7 +400,7 @@ def assignColors : ST σ Unit := do
     propagate g n
 
 /-- 1 歩進める。何もすることがなければ false。 -/
-def step : ST σ Bool := do
+private def step : ST σ Bool := do
   if !(← g.simplifyWL.get).isEmpty then simplify g
   else if !(← g.worklistMoves.get).isEmpty then coalesce g
   else if !(← g.freezeWL.get).isEmpty then freeze g
@@ -404,12 +408,13 @@ def step : ST σ Bool := do
   else return false
   return true
 
-def loop : ST σ Unit := do
+private def loop : ST σ Unit := do
   repeat
     if !(← step g) then break
 
 end G
 
+/-- 1 回の IRC の結果：色と、実際に spill した temp。 -/
 structure Round where
   spilled : Array Nat
   color : Array (Option Nat)
@@ -469,6 +474,7 @@ def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
         out := out.push (.oper "sd `s0, {off}(`s1)" [] [ren[t]!, FP] none (some s))
   return (out, nt, ns, slots, fresh)
 
+/-- 割付けの結果：書き換えた命令列、色、足したスロット、次の temp とスロットの番号。 -/
 structure Result where
   code : Array Instr            -- 最終のプログラム（temp の上）
   colour : Array (Temp × Temp)  -- 仮想 temp → 機械レジスタ（昇順）
@@ -479,9 +485,11 @@ structure Result where
   nextSlot : Nat
   newSlots : Array Slot         -- spill で足したスロット（作った順）
 
+/-- 命令列に現れる最大の temp。 -/
 def maxTemp (code : Array Instr) : Nat :=
   code.foldl (fun m i => (i.defs ++ i.uses).foldl max m) 0
 
+/-- IRC を spill がなくなるまで繰り返す（20 回で諦める）。 -/
 def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) :
     Except BackError Result := do
   let colours ← Assem.colours k
@@ -519,6 +527,7 @@ def applyColour (code : Array Instr) (colour : Array (Temp × Temp)) : Array Ins
     | .oper a d s js sl => some (.oper a (d.map c) (s.map c) js sl)
     | .label .. => some i
 
+/-- 検査器 `Sable.checkRegalloc` に渡す割付けの証明書。 -/
 def certificate (code : Array Instr) (colour : Array (Temp × Temp)) (colours : List Temp)
     (result : Array Instr) : Sable.RegallocCert :=
   { allocatable := colours
