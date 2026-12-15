@@ -55,6 +55,21 @@ def test_sablec_reports_errors(tmp_path: Path) -> None:
     assert r.returncode == 1 and r.stderr.startswith(f"{bad}:1:")
 
 
+def test_sablec_fuel_out(tmp_path: Path) -> None:
+    """A bounded -O loop that runs out of fuel is an internal error: a message, exit 1 (as an uncaught
+    Python exception), and no .s. SABLEC_DEBUG_FUEL_OUT forces it (doc/17-sablec.md §9.5)."""
+    src = tmp_path / "a.pas"
+    shutil.copy(EXAMPLES[0], src)
+    out = tmp_path / "out.s"
+    env = {"PATH": "/usr/bin:/bin", "SABLEC_DEBUG_FUEL_OUT": "1", "LEAN_BACKTRACE": "0"}
+    for args in [["-o", str(out)], []]:
+        r = subprocess.run([str(SABLEC), str(src), "-O", "--dump", OPT_DUMPS, *args], capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, env=env)
+        assert (r.returncode, r.stdout, r.stderr) == (
+            1, "", "sablec: internal error: debug (SABLEC_DEBUG_FUEL_OUT): the loop did not end within its bound\n")
+        assert not out.exists() and not src.with_suffix(".s").exists()
+
+
 @pytest.mark.parametrize("args", [[], ["-O"], ["-O0"], ["-O", "-O0"], ["-O0", "-O"], ["--k=9"], ["--k", "+9"],
                                   ["--k", " 1_0 "], ["--k", "x"], ["--k", "30"], ["--du", "quad"],
                                   ["--d", "quad"], ["-O0", "--dump", "quad,asm,alloc"], ["--dump", "zz,aa"],

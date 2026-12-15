@@ -12,6 +12,10 @@
   `-cO`、値は Python の `int()`、誤りは使い方と `sablec: error: …` で終了コード 2）。
   -o を省くと prog.s（Python と同じく最後の拡張子を .s に替えた名前、`defaultOut`）に書く。
   誤りは ファイル:行:桁: メッセージ で標準エラーへ、終了コード 1。
+  内部の誤り（-O の上限つきの繰り返しが上限に届く `fuelOut` など）は `sablec: internal error: …` を
+  標準エラーへ、終了コード 1 で、.s は書かない（Python の捕まえない例外と同じ終了コード。§9.5）。
+  試験用に、環境変数 `SABLEC_DEBUG_FUEL_OUT` があれば -O の最初の関数で `fuelOut` を呼ぶ
+  （コマンド行は Python と同じに保つので、オプションにはしない）。
 
   ユニットを使うプログラムは、使う全てのユニットと一緒にコンパイルし、ユニットごとの .s
   （ユニット名の小文字 + .s、ランタイムなし）をプログラムの .s の隣に書く（Python の `__main__.py`）。
@@ -160,6 +164,9 @@ def argError (msg : String) : IO UInt32 := do
 
 /-- `sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP] [--emit-quad JSON] [--skip PASSES] [source]` -/
 def main (argv : List String) : IO UInt32 := do
+  -- 内部の誤り（panic）は、その場で終了コード 1 で終える（§9.5）。出力のファイルは全てを
+  -- コンパイルした後で書くので、書かれない
+  SableC.Opt.exitOnPanic
   let a ← match parseArgs argv with
     | .ok (some a) => pure a
     | .ok none => IO.print help; return 0
@@ -179,7 +186,8 @@ def main (argv : List String) : IO UInt32 := do
   let skip := (a.skip.splitOn ",").filter (· != "")
   let badp := skip.filter (!SableC.Opt.passNames.contains ·)
   if !badp.isEmpty then return ← argError s!"unknown pass(es) {", ".intercalate badp}"
-  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps }
+  let debugFuelOut := (← IO.getEnv "SABLEC_DEBUG_FUEL_OUT").isSome
+  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps, debugFuelOut }
   -- プログラム（かユニット）と、それが使うユニット。-c ならファイル自身のものだけ
   let parts ← match ← SableC.Front.frontFile src text a.search.toList (full := !a.compileOnly) with
     | .ok ps => pure ps
