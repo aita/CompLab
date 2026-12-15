@@ -4,7 +4,8 @@
   場所は（錨、オフセット、幅）。錨は基底をコピーと定数の足し引きで遡った temp で、
   それが `addr G.x` か `frameaddr slot s` で定まるなら大域・スロットという「もの」になる。
   ブロックは支配木の前順に見て、直接支配者の出口の表から、その間の領域の store が
-  書きうる場所（呼出しがあれば全て）を忘れて始める。
+  書きうる場所（呼出しがあれば全て）を忘れて始める。表（`Table`）はもの・オフセットで索引を引くので、
+  n 個の store のブロックは O(n^2) でなく O(n)。
 -/
 import SableC.Opt.Dom
 
@@ -44,8 +45,82 @@ def mayAlias (a b : MemLoc) : Bool :=
     | .frame _ x, .frame _ y => x != y   -- 二つのスロット：同じフレームなら離れている
     | _, _ => false                       -- 二つの大域、大域とスロット
 
-private def forget (table : HashMap MemLoc Operand) (w : MemLoc) : HashMap MemLoc Operand :=
-  table.filter fun k _ => !mayAlias k w
+/-- 他のもの w への store に対して、まとめて消えるか全く消えないかのもの：知らない temp 全部、
+  大域全部、基底の同じフレームのスロット。 -/
+inductive Group where
+  | temp
+  | addr
+  | frame (base : Int)
+  deriving BEq, Hashable, Inhabited
+
+private def groupOf : Obj → Group
+  | .temp _ => .temp
+  | .addr _ => .addr
+  | .frame _ b => .frame b
+
+/-- load の表：場所 → そこの値。`forget w` が消すものと w 自身のものの 15 個のオフセットだけを
+  見られるよう、もの・オフセットで索引を引く（Python の `_Table`）。 -/
+structure Table where
+  vals : HashMap MemLoc Operand := {}
+  /-- もの → オフセット → そこの場所（幅 1 と 8） -/
+  objs : HashMap Obj (HashMap Int (Array MemLoc)) := {}
+  groups : HashMap Group (HashSet Obj) := {}
+  /-- ±OFFSET_MAX の外のオフセット：何とでも重なりうる -/
+  wild : Array MemLoc := #[]
+  deriving Inhabited
+
+namespace Table
+
+def put (t : Table) (k : MemLoc) (v : Operand) : Table :=
+  if t.vals.contains k then { t with vals := t.vals.insert k v }
+  else if !inRange k.off then { t with vals := t.vals.insert k v, wild := t.wild.push k }
+  else
+    let offs := t.objs.getD k.obj {}
+    let objs := t.objs.insert k.obj (offs.insert k.off ((offs.getD k.off #[]).push k))
+    let g := groupOf k.obj
+    { vals := t.vals.insert k v, objs, groups := t.groups.insert g ((t.groups.getD g {}).insert k.obj),
+      wild := t.wild }
+
+private def dropObj (t : Table) (o : Obj) : Table :=
+  let vals := (t.objs.getD o {}).fold (init := t.vals) fun vals _ ks => ks.foldl (·.erase ·) vals
+  { t with vals, objs := t.objs.erase o }
+
+/-- `mayAlias k w` の場所 k を全て消す。 -/
+def forget (t0 : Table) (w : MemLoc) : Table := Id.run do
+  let mut t := { t0 with vals := t0.wild.foldl (·.erase ·) t0.vals, wild := #[] }
+  if !inRange w.off then return {}
+  let gw := groupOf w.obj
+  -- 知らない temp は何でもありうる。別のフレームのスロットは今のフレームのものかもしれない
+  let drop (g : Group) : Bool := match gw, g with
+    | .temp, _ | _, .temp => true
+    | .frame a, .frame b => a != b
+    | _, _ => false
+  for (g, os) in t.groups.toList do
+    if drop g then
+      let mut left : HashSet Obj := {}
+      for o in os do
+        if o == w.obj then left := left.insert o
+        else t := dropObj t o
+      t := { t with groups := if left.isEmpty then t.groups.erase g else t.groups.insert g left }
+  match t.objs[w.obj]? with
+  | none => return t
+  | some offs0 =>
+    -- 同じもの：[x, x + 幅) と [w.off, w.off + w.width) が重なる。幅は 1 か 8
+    let mut offs := offs0
+    let mut vals := t.vals
+    for i in [0:w.width + 7] do
+      let x := w.off - 7 + i
+      if let some ks := offs[x]? then
+        let (gone, kept) := ks.partition fun k => mayAlias k w
+        vals := gone.foldl (·.erase ·) vals
+        offs := if kept.isEmpty then offs.erase x else offs.insert x kept
+    if offs.isEmpty then
+      let os := (t.groups.getD gw {}).erase w.obj
+      return { t with vals, objs := t.objs.erase w.obj,
+                      groups := if os.isEmpty then t.groups.erase gw else t.groups.insert gw os }
+    return { t with vals, objs := t.objs.insert w.obj offs }
+
+end Table
 
 /-- y に x を通らずに届くブロック（y 自身は閉路を通るときだけ）。多すぎれば none。 -/
 def region (preds : HashMap BlockId (Array BlockId)) (x y : BlockId) : Option (HashSet BlockId) := Id.run do
@@ -101,10 +176,10 @@ def loadvn (f0 : Fn) : Fn × Bool := Id.run do
       | _ => pure ()
     effects := effects.insert b eff
   let mut f := f0
-  let mut exitTables : HashMap BlockId (HashMap MemLoc Operand) := {}
+  let mut exitTables : HashMap BlockId Table := {}
   let mut changed := false
   for y in d.preorder do
-    let mut table : HashMap MemLoc Operand := {}
+    let mut table : Table := {}
     if y != d.entry then
       let x := d.idom.getD y y
       if let some reg := region d.preds x y then
@@ -113,25 +188,25 @@ def loadvn (f0 : Fn) : Fn × Bool := Id.run do
           match effects.getD r none with
           | none => table := {}; break
           | some eff =>
-            for w in eff do table := forget table w
-            if table.isEmpty then break
+            for w in eff do table := table.forget w
+            if table.vals.isEmpty then break
     let blk := f.blk y
     let mut body : Array Quad := #[]
     for q in blk.body do
       match q with
       | .load dst base off w =>
         let k := loc base off w
-        match table[k]? with
+        match table.vals[k]? with
         | some v =>
           body := body.push (.copy dst v)
           changed := true
           continue
-        | none => table := table.insert k (.temp dst)
+        | none => table := table.put k (.temp dst)
       | .store base off src w =>
         let k := loc base off w
-        table := forget table k
-        if w == 8 then table := table.insert k src
-        else if let .imm v := src then table := table.insert k (.imm (v % 256))
+        table := table.forget k
+        if w == 8 then table := table.put k src
+        else if let .imm v := src then table := table.put k (.imm (v % 256))
       | .call .. => table := {}
       | _ => pure ()
       body := body.push q

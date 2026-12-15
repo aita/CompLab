@@ -38,6 +38,11 @@ Within a block, a load either finds its location in the table (and
 becomes a copy) or enters it; a store forgets what it may overwrite and
 enters its own value (an 8-byte store, or a 1-byte store of a constant,
 which reads back as the constant's low byte).
+
+**The table** (``_Table``) is indexed by object and offset, so that a store
+looks only at what it may overwrite: the entries of its own object within
+8 bytes of it, and whole groups of other objects (every pointer anchor;
+frames with another base). A block of n stores costs O(n), not O(n^2).
 """
 
 from __future__ import annotations
@@ -97,43 +102,44 @@ def loadvn(f: Q.Function) -> bool:
                 eff.append(loc(q.base, q.off, q.width))
         effects[b] = eff
 
-    exit_tables: dict[int, dict[Loc, Operand]] = {}
+    exit_tables: dict[int, _Table] = {}
     changed = False
     for y in d.preorder():
-        table: dict[Loc, Operand] = {}
+        table = _Table()
         if y != d.entry:
             x = d.idom[y]
             region = _region(d.preds, x, y)
             if region is not None:
-                table = dict(exit_tables[x])
+                table = exit_tables[x].copy()
                 for r in sorted(region):
                     eff = effects[r]
                     if eff is None:
-                        table = {}
+                        table = _Table()
                         break
                     for w in eff:
-                        _forget(table, w)
-                    if not table:
+                        table.forget(w)
+                    if not table.vals:
                         break
         blk = f.blocks[y]
         body: list[Q.Quad] = []
         for q in blk.body:
             if isinstance(q, Q.Load):
                 k = loc(q.base, q.off, q.width)
-                if k in table:
-                    body.append(Q.Copy(q.dst, table[k]))
+                v = table.vals.get(k)
+                if v is not None:
+                    body.append(Q.Copy(q.dst, v))
                     changed = True
                     continue
-                table[k] = q.dst
+                table.put(k, q.dst)
             elif isinstance(q, Q.Store):
                 k = loc(q.base, q.off, q.width)
-                _forget(table, k)
+                table.forget(k)
                 if q.width == 8:
-                    table[k] = q.src
+                    table.put(k, q.src)
                 elif isinstance(q.src, Imm):
-                    table[k] = Imm(q.src.value & 255)
+                    table.put(k, Imm(q.src.value & 255))
             elif isinstance(q, Q.Call):
-                table = {}
+                table = _Table()
             body.append(q)
         blk.body = body
         exit_tables[y] = table
@@ -156,9 +162,97 @@ def _region(preds: dict[int, list[int]], x: int, y: int) -> set[int] | None:
     return seen
 
 
-def _forget(table: dict[Loc, Operand], w: Loc) -> None:
-    for k in [k for k in table if may_alias(k, w)]:
-        del table[k]
+def _inside(x: int) -> bool:
+    return -OFFSET_MAX < x < OFFSET_MAX
+
+
+def _group(o: Obj) -> tuple[str, int]:
+    """Objects that a store to another object overwrites all together or not at all:
+    every pointer anchor; the globals; the slots of the frames with one base."""
+    if o[0] == "temp":
+        return ("temp", 0)
+    if o[0] == "addr":
+        return ("addr", 0)
+    assert len(o) == 3
+    return ("frame", o[2])
+
+
+class _Table:
+    """The loads' table: location -> the value there, with an index so that
+    ``forget`` visits only what it removes, plus at most 15 offsets of the
+    store's own object. ``forget(w)`` removes exactly the k with may_alias(k, w)."""
+
+    __slots__ = ("vals", "objs", "groups", "wild")
+
+    def __init__(self) -> None:
+        self.vals: dict[Loc, Operand] = {}
+        # object -> offset -> the locations there (widths 1 and 8)
+        self.objs: dict[Obj, dict[int, set[Loc]]] = {}
+        self.groups: dict[tuple[str, int], set[Obj]] = {}
+        self.wild: set[Loc] = set()     # offsets outside ±OFFSET_MAX: alias anything
+
+    def copy(self) -> _Table:
+        t = _Table()
+        t.vals = dict(self.vals)
+        t.objs = {o: {x: set(ks) for x, ks in offs.items()} for o, offs in self.objs.items()}
+        t.groups = {g: set(os) for g, os in self.groups.items()}
+        t.wild = set(self.wild)
+        return t
+
+    def put(self, k: Loc, v: Operand) -> None:
+        if k not in self.vals:
+            o, x, _ = k
+            if not _inside(x):
+                self.wild.add(k)
+            else:
+                self.objs.setdefault(o, {}).setdefault(x, set()).add(k)
+                self.groups.setdefault(_group(o), set()).add(o)
+        self.vals[k] = v
+
+    def _drop_obj(self, o: Obj) -> None:
+        for ks in self.objs.pop(o).values():
+            for k in ks:
+                del self.vals[k]
+
+    def forget(self, w: Loc) -> None:
+        ow, xw, ww = w
+        for k in self.wild:
+            del self.vals[k]
+        self.wild.clear()
+        if not _inside(xw):
+            self.vals.clear()
+            self.objs.clear()
+            self.groups.clear()
+            return
+        gw = _group(ow)
+        for g in list(self.groups):
+            # a pointer anchor may be anything; a slot of another frame may be ours
+            if gw[0] == "temp" or g[0] == "temp" or (g[0] == gw[0] == "frame" and g != gw):
+                os = self.groups[g]
+                for o in [o for o in os if o != ow]:
+                    self._drop_obj(o)
+                    os.discard(o)
+                if not os:
+                    del self.groups[g]
+        offs = self.objs.get(ow)
+        if offs is None:
+            return
+        # the same object: the bytes [x, x + width) and [xw, xw + ww) overlap; widths are 1 or 8
+        for x in range(xw - 7, xw + ww):
+            ks = offs.get(x)
+            if ks is None:
+                continue
+            for k in [k for k in ks if x < xw + ww and xw < x + k[2]]:
+                ks.discard(k)
+                del self.vals[k]
+            if not ks:
+                del offs[x]
+        if not offs:
+            del self.objs[ow]
+            os = self.groups[gw]
+            os.discard(ow)
+            if not os:
+                del self.groups[gw]
 
 
 def may_alias(a: Loc, b: Loc) -> bool:
