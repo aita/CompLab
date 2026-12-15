@@ -22,7 +22,7 @@ namespace SableC.Emit
 open Assem Std
 
 /-- 12 ビットの符号つき即値に収まるか。 -/
-private def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
+def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
 
 /-- 呼出しの 9 個目からの引数を置く、フレームの底（sp から上）の大きさ：最も多い呼出しに合わせる。
     `quadinterp.outgoing_size` と同じ。 -/

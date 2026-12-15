@@ -239,14 +239,19 @@ private def run (f : Function) (order : Array BlockId) : SelectM Unit := do
     for q in blk.body do quad q
     term blk.term nxt
 
-/-- 選択した命令列と、使い終えた後の次の temp 番号。 -/
-def select (f : Function) (calleeSaved : List Temp) : Except BackError (Array Instr × Nat) := do
+/-- 選択した命令列と、使い終えた後の次の temp 番号。
+    `long` なら条件分岐はすべて長い形（割付け後に長すぎた関数の選び直し、`Back.compileFunction`）。
+    そうでなければ短い形で選び、900 命令を超えたら長い形で選び直す（Python の `select.select`）。 -/
+def select (f : Function) (calleeSaved : List Temp) (long : Bool := false) :
+    Except BackError (Array Instr × Nat) := do
   let order ← Cfg.layout f
-  let go (long : Bool) : Except BackError (Array Instr × Nat) := do
-    let (_, s) ← (run f order).run { fname := f.name, nextTemp := f.nextTemp, calleeSaved, long }
+  let go (long : Bool) (nextTemp : Nat) : Except BackError (Array Instr × Nat) := do
+    let (_, s) ← (run f order).run { fname := f.name, nextTemp, calleeSaved, long }
     return (s.out, s.nextTemp)
-  let r ← go false
-  if r.1.size > 900 then go true      -- 条件分岐は ±4 KiB しか届かない
+  if long then return ← go true f.nextTemp
+  let r ← go false f.nextTemp
+  -- 条件分岐は ±4 KiB しか届かない。temp の番号は 1 回目の続きから（Python と同じ）
+  if r.1.size > 900 then go true r.2
   else return r
 
 end SableC.Select

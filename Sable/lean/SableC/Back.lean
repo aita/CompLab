@@ -15,20 +15,67 @@ import SableProof.Coloring
 
 namespace SableC.Back
 
-/-- 1 関数を割付けまで。返すのは spill スロットを足した関数と、検査器が受理した割付後の命令列。 -/
+/-- 割付け後の命令列を emit が最大で何命令に書くか（RV64IM、1 命令 4 バイト）。
+    Python の `target/riscv64.max_size`。`f` は spill スロットを足した関数、`code` は色を塗った命令列
+    （恒等 move は除去済みなので、残る move は 1 命令ずつ）。 -/
+def maxSize (f : Function) (code : Array Assem.Instr) : Nat := Id.run do
+  let offsets : Std.HashMap SlotId Int := (Emit.frameLayout f).1.foldl (fun m (s, o) => m.insert s o) {}
+  let mut n := 7                                    -- いちばん長いプロローグ
+  for i in code do
+    match i with
+    | .move .. => n := n + 1
+    | .label .. => pure ()
+    | .oper asm _ _ _ slot =>
+      if asm == "ret" then
+        n := n + 5
+        continue
+      for line in asm.splitOn "\n" do
+        let w := (line.split Char.isWhitespace).filter (!·.isEmpty)
+        match w with
+        | [] => pure ()
+        | w0 :: _ =>
+          if w0.endsWith ":" then continue
+          if w0 == "li" then
+            let v := (w.getLast!).toInt!
+            n := n + (if Emit.fits12 v then 1 else if -(2 ^ 31 : Int) ≤ v && v < 2 ^ 31 then 2 else 8)
+          else if w0 == "call" || w0 == "la" then n := n + 2      -- auipc と jalr、auipc と addi
+          else n := n + 1
+      if let some s := slot then
+        if !Emit.fits12 (offsets.getD s (-(2 ^ 20))) then n := n + 3   -- li t6（2）と add
+  return n
+
+/-- 条件分岐は ±4 KiB（1024 命令）しか届かない：短い条件分岐が残っていて、emit が 1024 命令を
+    超えて書くかもしれない関数は届かない。Python の `target/riscv64.out_of_reach`。 -/
+def outOfReach (f : Function) (code : Array Assem.Instr) : Bool :=
+  let short := code.any fun i => match i with
+    | .oper asm _ _ (some (_ :: _)) _ => asm.startsWith "b" && !asm.contains '\n'
+    | _ => false
+  short && maxSize f code > 1024
+
+/-- 1 関数を割付けまで。返すのは spill スロットを足した関数と、検査器が受理した割付後の命令列。
+    Python の `compiler.compile_module` と同じく、まず短い条件分岐で選び（900 命令を超えれば長い形）、
+    割付け後の関数が分岐の届く範囲を超えれば、長い条件分岐で選び直して、元のスロットから割り付け直す。
+    spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。 -/
 def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
     Except BackError (Function × Array Assem.Instr × Nat) := do
   let f ← Cfg.tidy f0
   let colours ← Assem.colours k
   -- 色になっている呼ばれ側保存レジスタだけを temp へ移す（Python の compiler.py と同じ）
-  let (instrs, nt) ← Select.select f (Assem.CALLEE.filter colours.contains)
-  let r ← Regalloc.allocate f.name instrs k nt nextSlot
-  let result := Regalloc.applyColour r.code r.colour
-  let cert := Regalloc.certificate r.code r.colour colours result
-  if !Sable.checkRegalloc cert then
-    throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
-  let f := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
-  return (f, result, r.nextSlot)
+  let callee := Assem.CALLEE.filter colours.contains
+  let attempt (f : Function) (long : Bool) (nextSlot : Nat) :
+      Except BackError (Function × Array Assem.Instr × Nat) := do
+    let (instrs, nt) ← Select.select f callee long
+    let r ← Regalloc.allocate f.name instrs k nt nextSlot
+    let result := Regalloc.applyColour r.code r.colour
+    let cert := Regalloc.certificate r.code r.colour colours result
+    if !Sable.checkRegalloc cert then
+      throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
+    let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
+    return (f', result, r.nextSlot)
+  let (f', result, ns) ← attempt f false nextSlot
+  -- temp の番号も 1 回目の続きから（Python の `f.new_temp` は関数の数を進める）
+  if outOfReach f' result then attempt { f with nextTemp := f'.nextTemp } true ns
+  else return (f', result, ns)
 
 /-- モジュール全体を .s の本文にする。 -/
 def compile (m : SableC.Module) (k : Nat := 25) : Except BackError String := do
