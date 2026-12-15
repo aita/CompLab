@@ -1,5 +1,5 @@
 /-
-  Loads：冗長な load の除去（メモリの値番号づけ、doc/21-backopt.md §10、H）。Python の `opt/loads.py`。
+  Loads：冗長な読み出しの除去（読み出しの値番号付け、doc/21-backopt.md §10、H）。Python の `opt/loads.py`。
 
   場所は（錨、オフセット、幅）。錨は基底をコピーと定数の足し引きで遡った temp で、
   それが `addr G.x` か `frameaddr slot s` で定まるなら大域・スロットという「もの」になる。
