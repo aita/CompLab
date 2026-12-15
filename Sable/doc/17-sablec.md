@@ -719,6 +719,8 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
   集め、`foldr` で同じ順に足します（浮動小数点なので、順が違えば値が変わりえます）。作り直せるかの判定
   （`isRemat`）は RISC-V の `li`・`la`・fp からの `addi` だけを見ます（sablec は RISC-V だけなので）。
   `biased` は Python の集合 `move_list` を昇順に回すので、重複のない配列を整列して回ります。
+  偏りのある彩色で spill が出たときに最初の色の規則で塗り直す所（`assignColors`・`paint`）は、塗る前の
+  `colored`・`color`・`onStack`・`spilled`・`events` を取っておいて戻し、費用の和を `foldl` で比べます。
 
 ### 9.2 検査器の関門
 

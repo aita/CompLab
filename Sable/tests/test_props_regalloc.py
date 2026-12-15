@@ -17,7 +17,8 @@ one counted loop. Properties, at K = 25, 16 and 9:
 Each is also run as -O allocates (``tuned``): there a spilled temp that holds a
 constant or a symbol's address (``li``, ``la``, or a move from such a temp) is
 built again before each use instead of going to a slot (doc/08-regalloc.md
-§12), and colours are biased towards the other ends of moves.
+§12), and colours are biased towards the other ends of moves, never at the
+price of a costlier spill than the first free colour gives.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from hypothesis import strategies as st
 from sable import assem as R
 from sable import quad as Q
 from sable.assem import Instr, LabelI, MoveI, Oper
-from sable.regalloc import allocate, apply_colour
+from sable.regalloc import IRC, allocate, apply_colour
 from tests.certcheck import check_regalloc
 from tests.props import examples
 from tests.props.certs import check_lean
@@ -211,3 +212,21 @@ def test_k9_terminates_under_pressure(n: int, rnd: Any) -> None:
         res = run_allocator(code, 9, tuned)
         assert res.rounds <= 20
         assert interpret(res.code, res.colour)[1] == n * (n - 1) // 2
+
+
+class Plain(IRC):
+    """IRC whose AssignColors always takes the first free colour."""
+
+    def biased(self, n: int, ok: list[int]) -> int:
+        return ok[0]
+
+
+@settings(max_examples=examples(100))
+@given(programs(), st.sampled_from([16, 9]))
+def test_biased_colouring_spills_no_more(code: list[Instr], k: int) -> None:
+    """-O's biased colouring is kept only when its spills cost no more (§12)."""
+    def lost(cls: type[IRC]) -> float:
+        irc = cls(list(code), R.colours(k), set(), [], snapshots=False, tuned=True)
+        irc.run()
+        return sum(irc.cost[n] for n in irc.spilled)
+    assert lost(IRC) <= lost(Plain)

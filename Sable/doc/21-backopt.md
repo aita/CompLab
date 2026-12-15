@@ -865,7 +865,7 @@ RISC-V が 14,094,448 から 14,080,156 に（−0.1%）、AArch64 が 17,267,42
 | `opt/arith.py` `divconst`・`divchecks`・`magic` | 2 の冪の乗除算、0 除算検査の除去、逆数 |
 | `target/x86_64.py` `divide` | x86-64 の逆数の乗算（`-O`） |
 | `regalloc.py` `weigh_callee_saved`・`loop_depth`・`calls_itself` | callee-saved の費用、自分を呼ぶループ |
-| `regalloc.py` `remat_values`・`dead_defs`・`rewrite`・`IRC.biased` | 再実体化と偏りのある彩色（[8 章 §12](08-regalloc.md)） |
+| `regalloc.py` `remat_values`・`dead_defs`・`rewrite`・`IRC.biased`・`IRC.assign_colors` | 再実体化と偏りのある彩色（[8 章 §12](08-regalloc.md)） |
 
 ---
 

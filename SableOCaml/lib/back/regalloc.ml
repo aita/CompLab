@@ -455,7 +455,7 @@ let biased g n ok c0 =
     c0
   with Found c -> c
 
-let rec assign_colors g =
+let rec paint g bias =
   match g.stack with
   | n :: rest ->
     g.stack <- rest;
@@ -473,13 +473,41 @@ let rec assign_colors g =
        (* a temp that keeps a callee-saved register takes that register when it is free *)
        let c = match List.find_opt (fun (_, t) -> t = n) g.saves with
          | Some (r, _) when List.mem r ok -> r
-         | _ -> if g.tuned then biased g n ok c0 else c0
+         | _ -> if bias then biased g n ok c0 else c0
        in
        g.colored <- IS.add n g.colored;
        Hashtbl.replace g.color n c);
-    assign_colors g
-  | [] ->
-    IS.iter
+    paint g bias
+  | [] -> ()
+
+(* -O: biased colouring (§12) can leave a temp without a colour that the first free
+   colour would have coloured: keep it only when its spills cost no more
+   (regalloc.py IRC.assign_colors). *)
+let rec assign_colors g =
+  if g.tuned then begin
+    let stack, on_stack, colored, color = g.stack, g.on_stack, g.colored, Hashtbl.copy g.color in
+    paint g true;
+    if g.spilled <> [] then begin
+      let cost l = List.fold_left (fun acc n -> acc +. Hashtbl.find g.cost n) 0.0 (List.rev l) in
+      let lost = cost g.spilled in
+      let b_colored, b_color, b_spilled = g.colored, Hashtbl.copy g.color, g.spilled in
+      g.stack <- stack;
+      g.on_stack <- on_stack;
+      g.colored <- colored;
+      Hashtbl.reset g.color;
+      Hashtbl.iter (Hashtbl.replace g.color) color;
+      g.spilled <- [];
+      paint g false;
+      if not (cost g.spilled < lost) then begin
+        g.colored <- b_colored;
+        Hashtbl.reset g.color;
+        Hashtbl.iter (Hashtbl.replace g.color) b_color;
+        g.spilled <- b_spilled
+      end
+    end
+  end
+  else paint g false;
+  IS.iter
       (fun n -> Option.iter (Hashtbl.replace g.color n) (Hashtbl.find_opt g.color (get_alias g n)))
       g.coalesced;
     weigh_callee_saved g
