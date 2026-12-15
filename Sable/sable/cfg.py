@@ -12,6 +12,8 @@ copies on edges, so every critical edge gets a block of its own.
 
 from __future__ import annotations
 
+import copy
+
 from . import quad as Q
 
 
@@ -185,6 +187,65 @@ def frame_label(f: Q.Function) -> str:
     return f".L{f.name}.frame"
 
 
+def frameless(b: Q.Block) -> bool:
+    return not any(isinstance(q, (Q.Call, Q.FrameAddr)) for q in b.body)
+
+
+def returns(f: Q.Function, b: Q.Block) -> Q.Ret | None:
+    """The return ``b`` ends in: its own, or that of a block that only returns."""
+    t = b.term
+    if isinstance(t, Q.Jump):
+        r = f.blocks[t.target]
+        if r.body or not isinstance(r.term, Q.Ret):
+            return None
+        t = r.term
+    return t if isinstance(t, Q.Ret) else None
+
+
+def peel_entry(f: Q.Function) -> bool:
+    """Give the entry of a routine whose recursion became a loop (opt/inline.py)
+    the test of the loop's head (doc/21-backopt.md §12), for shrink_wrap.
+
+    The entry, and the blocks after it that only it enters, jump to a head H
+    entered from elsewhere too (the loop), which makes no call and ends in a
+    branch one of whose successors, X, is entered only from H, makes no call
+    and returns. The entry then takes those blocks' quads and a copy of H's,
+    and branches as H does, to a copy of X that returns, or to H's other
+    successor. Only when some block needs the frame. Returns whether it did."""
+    preds = Q.predecessors(f)
+    if len(f.params) > 8 or preds[f.entry]:
+        return False
+    entry = f.blocks[f.entry]
+    body = list(entry.body)
+    cur, t = f.entry, entry.term
+    while isinstance(t, Q.Jump) and preds[t.target] == [cur] and t.target != f.entry:
+        cur = t.target
+        body += f.blocks[cur].body
+        t = f.blocks[cur].term
+    if not isinstance(t, Q.Jump) or t.target == f.entry:
+        return False
+    h = f.blocks[t.target]
+    ht = h.term
+    if not isinstance(ht, Q.Branch) or ht.then == ht.else_ or not frameless(h) \
+            or any(isinstance(q, (Q.Call, Q.FrameAddr)) for q in body) \
+            or all(frameless(b) for b in f.blocks.values()):
+        return False
+    for x in (ht.then, ht.else_):
+        xb = f.blocks[x]
+        ret = returns(f, xb)
+        if preds[x] != [h.id] or not frameless(xb) or ret is None:
+            continue
+        xc = f.new_block()
+        xc.body = [copy.copy(q) for q in xb.body]
+        xc.term = Q.Ret(ret.value)
+        entry.body = body + [copy.copy(q) for q in h.body]
+        entry.term = Q.Branch(ht.rel, ht.a, ht.b, xc.id if ht.then == x else ht.then,
+                              xc.id if ht.else_ == x else ht.else_)
+        remove_unreachable(f)
+        return True
+    return False
+
+
 def shrink_wrap(f: Q.Function) -> int | None:
     """Prepare a routine for shrink-wrapping (doc/21-backopt.md §3), out of SSA.
 
@@ -200,13 +261,11 @@ def shrink_wrap(f: Q.Function) -> int | None:
     the caller's values, then never share a live range with those of the
     rest, which live across calls. Returns F, or None.
     """
+    if isinstance(f.blocks[f.entry].term, Q.Jump) and not peel_entry(f):
+        return None
     preds = Q.predecessors(f)
     entry = f.blocks[f.entry]
     t = entry.term
-
-    def frameless(b: Q.Block) -> bool:
-        return not any(isinstance(q, (Q.Call, Q.FrameAddr)) for q in b.body)
-
     if len(f.params) > 8 or preds[f.entry] or not isinstance(t, Q.Branch) or t.then == t.else_ \
             or not frameless(entry):
         return None

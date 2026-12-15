@@ -225,12 +225,84 @@ let hoist_homes (f : function_) (saved : int) : (block_id, block_id) Hashtbl.t *
 (** The label where a shrink-wrapped routine sets up its frame. *)
 let frame_label (f : function_) = ".L" ^ f.name ^ ".frame"
 
+let frameless (b : block) = not (List.exists (function Call _ | FrameAddr _ -> true | _ -> false) b.body)
+
+(** Give the entry of a routine whose recursion became a loop the test of the
+    loop's head, for shrink_wrap (cfg.py's peel_entry, doc/21-backopt.md §12).
+    Returns whether it did. *)
+let peel_entry (f : function_) : bool =
+  let preds = predecessors f in
+  let entry = block f f.entry in
+  let returns (b : block) =
+    match b.term with
+    | Jump { target } ->
+      let r = block f target in
+      (match r.term with Ret { value } when r.body = [] -> Some value | _ -> None)
+    | Ret { value } -> Some value
+    | Branch _ -> None
+  in
+  let copy = function
+    | Bin r -> Bin { r with dst = r.dst }
+    | Copy r -> Copy { r with dst = r.dst }
+    | Load r -> Load { r with dst = r.dst }
+    | Store r -> Store { r with base = r.base }
+    | Check r -> Check { r with code = r.code }
+    | Addr r -> Addr { r with dst = r.dst }
+    | FrameAddr r -> FrameAddr { r with dst = r.dst }
+    | q -> q
+  in
+  if List.length f.params > 8 || Hashtbl.find preds f.entry <> [] then false
+  else begin
+    let body = ref entry.body in
+    let cur = ref f.entry and t = ref entry.term in
+    let continue_ () =
+      match !t with
+      | Jump { target } -> Hashtbl.find preds target = [ !cur ] && target <> f.entry
+      | _ -> false
+    in
+    while continue_ () do
+      (match !t with Jump { target } -> cur := target | _ -> ());
+      let b = block f !cur in
+      body := !body @ b.body;
+      t := b.term
+    done;
+    match !t with
+    | Jump { target } when target <> f.entry -> (
+      let h = block f target in
+      match h.term with
+      | Branch ht
+        when ht.then_ <> ht.else_ && frameless h
+             && frameless { entry with body = !body }
+             && not (List.for_all frameless (blocks f)) ->
+        let rec try_ = function
+          | [] -> false
+          | x :: more -> (
+            let xb = block f x in
+            match returns xb with
+            | Some value when Hashtbl.find preds x = [ h.id ] && frameless xb ->
+              let xc = new_block f in
+              xc.body <- List.map copy xb.body;
+              xc.term <- Ret { value };
+              entry.body <- !body @ List.map copy h.body;
+              entry.term <-
+                Branch { rel = ht.rel; a = ht.a; b = ht.b;
+                         then_ = (if ht.then_ = x then xc.id else ht.then_);
+                         else_ = (if ht.else_ = x then xc.id else ht.else_) };
+              ignore (Cfg.remove_unreachable f);
+              true
+            | _ -> try_ more)
+        in
+        try_ [ ht.then_; ht.else_ ]
+      | _ -> false)
+    | _ -> false
+  end
+
 (** Prepare a routine for shrink-wrapping (cfg.py's shrink_wrap,
     doc/21-backopt.md §3): returns the block that sets up the frame. *)
 let shrink_wrap (f : function_) : block_id option =
+  if (match (block f f.entry).term with Jump _ -> not (peel_entry f) | _ -> false) then None else
   let preds = predecessors f in
   let entry = block f f.entry in
-  let frameless (b : block) = not (List.exists (function Call _ | FrameAddr _ -> true | _ -> false) b.body) in
   match entry.term with
   | Branch t
     when List.length f.params <= 8 && Hashtbl.find preds f.entry = [] && t.then_ <> t.else_ && frameless entry ->
