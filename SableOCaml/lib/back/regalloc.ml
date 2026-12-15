@@ -33,67 +33,64 @@ let loop_depth (code : instr array) : int array =
   let pred = Array.make n [] in
   Array.iteri (fun k ss -> List.iter (fun m -> pred.(m) <- k :: pred.(m)) ss) succ;
   let pred = Array.map List.rev pred in
+  (* everything reachable from instruction 0 without passing [h] *)
   let reachable_without h =
     let seen = Hashtbl.create 64 in
-    let todo = ref (if n > 0 && h <> 0 then [ 0 ] else []) in
-    while !todo <> [] do
-      let x = List.hd !todo in
-      todo := List.tl !todo;
-      if not (Hashtbl.mem seen x || x = h) then begin
+    let rec walk = function
+      | [] -> ()
+      | x :: rest when Hashtbl.mem seen x || x = h -> walk rest
+      | x :: rest ->
         Hashtbl.replace seen x ();
-        todo := List.rev_append succ.(x) !todo
-      end
-    done;
+        walk (List.rev_append succ.(x) rest)
+    in
+    walk (if n > 0 && h <> 0 then [ 0 ] else []);
     seen
   in
   (* the edges back to an instruction on the stack of a depth-first walk:
      every back edge is one, whatever the order of the code *)
   let retreating = Hashtbl.create 16 in
   if n > 0 then begin
+    (* 0: not seen, 1: on the stack, 2: done *)
     let state = Array.make n 0 in
     let succ_a = Array.map Array.of_list succ in
-    let stack = ref [ (0, 0) ] in
-    state.(0) <- 1;
-    while !stack <> [] do
-      let x, k = List.hd !stack in
-      stack := List.tl !stack;
-      if k < Array.length succ_a.(x) then begin
-        stack := (x, k + 1) :: !stack;
+    let rec dfs = function
+      | [] -> ()
+      | (x, k) :: rest when k < Array.length succ_a.(x) ->
         let m = succ_a.(x).(k) in
-        if state.(m) = 0 then begin state.(m) <- 1; stack := (m, 0) :: !stack end
-        else if state.(m) = 1 then Hashtbl.replace retreating (x, m) ()
-      end
-      else state.(x) <- 2
-    done
+        let rest = (x, k + 1) :: rest in
+        if state.(m) = 0 then (state.(m) <- 1; dfs ((m, 0) :: rest))
+        else begin
+          if state.(m) = 1 then Hashtbl.replace retreating (x, m) ();
+          dfs rest
+        end
+      | (x, _) :: rest ->
+        state.(x) <- 2;
+        dfs rest
+    in
+    state.(0) <- 1;
+    dfs [ (0, 0) ]
   end;
   let depth = Array.make n 0 in
   let avoid = Hashtbl.create 16 in
+  (* the instructions that reach [k] without passing [h], and [h] *)
+  let rec body set = function
+    | [] -> set
+    | x :: rest when IS.mem x set -> body set rest
+    | x :: rest -> body (IS.add x set) (List.rev_append pred.(x) rest)
+  in
   Array.iteri
     (fun k ss ->
-        List.iter
-          (fun h ->
-            if Hashtbl.mem retreating (k, h) && (match code.(h) with Label _ -> true | _ -> false) then begin
-              let av =
-                match Hashtbl.find_opt avoid h with
-                | Some a -> a
-                | None -> let a = reachable_without h in Hashtbl.replace avoid h a; a
-              in
-              if not (Hashtbl.mem av k) then begin
-                let body = Hashtbl.create 64 in
-                Hashtbl.replace body h ();
-                let todo = ref [ k ] in
-                while !todo <> [] do
-                  let x = List.hd !todo in
-                  todo := List.tl !todo;
-                  if not (Hashtbl.mem body x) then begin
-                    Hashtbl.replace body x ();
-                    todo := List.rev_append pred.(x) !todo
-                  end
-                done;
-                Hashtbl.iter (fun x () -> depth.(x) <- depth.(x) + 1) body
-              end
-            end)
-          ss)
+      List.iter
+        (fun h ->
+          if Hashtbl.mem retreating (k, h) && (match code.(h) with Label _ -> true | _ -> false) then begin
+            let av =
+              match Hashtbl.find_opt avoid h with
+              | Some a -> a
+              | None -> let a = reachable_without h in Hashtbl.replace avoid h a; a
+            in
+            if not (Hashtbl.mem av k) then IS.iter (fun x -> depth.(x) <- depth.(x) + 1) (body (IS.singleton h) [ k ])
+          end)
+        ss)
     succ;
   depth
 
@@ -182,28 +179,30 @@ let build g (live_out : IS.t array) =
           if n >= 32 then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. (10.0 ** Float.of_int (min depth.(k) 300))))
         (defs i @ uses i))
     g.code;
-  let moves = ref [] and nmoves = ref 0 in
-  Array.iteri
-    (fun k i ->
-      let d = defs i in
-      let live =
-        match i with
-        | Move { dst; src; _ } ->
-          let ok = List.for_all (fun t -> t >= 32 || List.mem t g.mergeable) [ src; dst ] in
-          let m = !nmoves in
-          moves := (dst, src) :: !moves;
-          incr nmoves;
-          if ok && src <> dst then begin
-            Hashtbl.replace g.move_list src (IS.add m (move_list g src));
-            Hashtbl.replace g.move_list dst (IS.add m (move_list g dst));
-            g.worklist_moves <- IS.add m g.worklist_moves
-          end;
-          IS.remove src live_out.(k)
-        | _ -> live_out.(k)
-      in
-      List.iter (fun x -> IS.iter (fun y -> add_edge g x y) live; List.iter (fun y -> add_edge g x y) d) d)
-    g.code;
-  g.moves <- Array.of_list (List.rev !moves)
+  (* the moves are numbered in the order of the code *)
+  let moves =
+    Array.fold_left
+      (fun (k, nmoves, moves) i ->
+        let d = defs i in
+        let nmoves, moves, live =
+          match i with
+          | Move { dst; src; _ } ->
+            let ok = List.for_all (fun t -> t >= 32 || List.mem t g.mergeable) [ src; dst ] in
+            let m = nmoves in
+            if ok && src <> dst then begin
+              Hashtbl.replace g.move_list src (IS.add m (move_list g src));
+              Hashtbl.replace g.move_list dst (IS.add m (move_list g dst));
+              g.worklist_moves <- IS.add m g.worklist_moves
+            end;
+            (m + 1, (dst, src) :: moves, IS.remove src live_out.(k))
+          | _ -> (nmoves, moves, live_out.(k))
+        in
+        List.iter (fun x -> IS.iter (fun y -> add_edge g x y) live; List.iter (fun y -> add_edge g x y) d) d;
+        (k + 1, nmoves, moves))
+      (0, 0, []) g.code
+  in
+  let _, _, moves = moves in
+  g.moves <- Array.of_list (List.rev moves)
 
 let adjacent g n = IS.diff (IS.diff (adj_list g n) g.on_stack) g.coalesced
 let node_moves g n = IS.inter (move_list g n) (IS.union g.active_moves g.worklist_moves)
@@ -341,82 +340,76 @@ let select_spill g =
   g.simplify_wl <- IS.add m g.simplify_wl;
   freeze_moves g m
 
-let assign_colors g =
-  while g.stack <> [] do
-    let n = List.hd g.stack in
-    g.stack <- List.tl g.stack;
+let rec assign_colors g =
+  match g.stack with
+  | n :: rest ->
+    g.stack <- rest;
     g.on_stack <- IS.remove n g.on_stack;
-    let ok = ref g.colours in
+    let taken w ok =
+      let a = get_alias g w in
+      if IS.mem a g.colored || is_pre g a then
+        let c = Hashtbl.find g.color a in
+        List.filter (fun x -> x <> c) ok
+      else ok
+    in
+    (match IS.fold taken (adj_list g n) g.colours with
+     | [] -> g.spilled <- n :: g.spilled
+     | c :: _ ->
+       g.colored <- IS.add n g.colored;
+       Hashtbl.replace g.color n c);
+    assign_colors g
+  | [] ->
     IS.iter
-      (fun w ->
-        let a = get_alias g w in
-        if IS.mem a g.colored || is_pre g a then begin
-          let c = Hashtbl.find g.color a in
-          ok := List.filter (fun x -> x <> c) !ok
-        end)
-      (adj_list g n);
-    match !ok with
-    | [] -> g.spilled <- n :: g.spilled
-    | c :: _ ->
-      g.colored <- IS.add n g.colored;
-      Hashtbl.replace g.color n c
-  done;
-  IS.iter
-    (fun n ->
-      let a = get_alias g n in
-      match Hashtbl.find_opt g.color a with Some c -> Hashtbl.replace g.color n c | None -> ())
-    g.coalesced
+      (fun n -> Option.iter (Hashtbl.replace g.color n) (Hashtbl.find_opt g.color (get_alias g n)))
+      g.coalesced
 
 let run g =
   build g (Liveness.liveness g.code);
   make_worklist g;
-  while not (IS.is_empty g.simplify_wl && IS.is_empty g.worklist_moves && IS.is_empty g.freeze_wl
-             && IS.is_empty g.spill_wl) do
-    if not (IS.is_empty g.simplify_wl) then simplify g
-    else if not (IS.is_empty g.worklist_moves) then coalesce g
-    else if not (IS.is_empty g.freeze_wl) then freeze g
-    else select_spill g
-  done;
+  let rec loop () =
+    if not (IS.is_empty g.simplify_wl) then (simplify g; loop ())
+    else if not (IS.is_empty g.worklist_moves) then (coalesce g; loop ())
+    else if not (IS.is_empty g.freeze_wl) then (freeze g; loop ())
+    else if not (IS.is_empty g.spill_wl) then (select_spill g; loop ())
+  in
+  loop ();
   assign_colors g
 
+(* Load each spilled source into a new temp before the instruction, store
+   each spilled destination from a new temp after it. *)
 let rewrite (tg : Target.t) (f : Quad.function_) (code : instr list) (spilled : int list) (fresh : (int, unit) Hashtbl.t) =
   let slot = Hashtbl.create 16 in
   List.iter (fun t -> if not (Hashtbl.mem slot t) then Hashtbl.replace slot t (Naive.new_spill_slot f)) spilled;
-  let out = ref [] in
-  let push i = out := i :: !out in
-  List.iter
-    (fun i ->
-      match i with
-      | Label _ -> push i
-      | _ ->
-        let ren = Hashtbl.create 4 in
-        let nw t =
-          match Hashtbl.find_opt ren t with
-          | Some r -> r
-          | None ->
-            let r = Quad.new_temp f in
-            Hashtbl.replace ren t r;
-            Hashtbl.replace fresh r ();
-            r
-        in
-        let src = List.map (fun t -> if Hashtbl.mem slot t then nw t else t) (uses i) in
-        List.iter
-          (fun t ->
-            if Hashtbl.mem slot t then
-              push (tg.spill_load (Hashtbl.find ren t) (Hashtbl.find slot t)))
-          (uses i);
-        let dst = List.map (fun t -> if Hashtbl.mem slot t then nw t else t) (defs i) in
-        (match i with
-         | Move m -> push (Move { m with dst = List.hd dst; src = List.hd src })
-         | Oper o -> push (Oper { o with dst; src })
-         | Label _ -> ());
-        List.iter
-          (fun t ->
-            if Hashtbl.mem slot t then
-              push (tg.spill_store (Hashtbl.find ren t) (Hashtbl.find slot t)))
-          (defs i))
-    code;
-  List.rev !out
+  let rewrite_instr i =
+    match i with
+    | Label _ -> [ i ]
+    | Oper _ | Move _ ->
+      let ren = Hashtbl.create 4 in
+      let nw t =
+        match Hashtbl.find_opt ren t with
+        | Some r -> r
+        | None ->
+          let r = Quad.new_temp f in
+          Hashtbl.replace ren t r;
+          Hashtbl.replace fresh r ();
+          r
+      in
+      let rename t = if Hashtbl.mem slot t then nw t else t in
+      let spilled_of mk ts =
+        List.filter_map (fun t -> if Hashtbl.mem slot t then Some (mk (Hashtbl.find ren t) (Hashtbl.find slot t)) else None) ts
+      in
+      let src = List.map rename (uses i) in
+      let loads = spilled_of tg.spill_load (uses i) in
+      let dst = List.map rename (defs i) in
+      let i' =
+        match i with
+        | Move m -> Move { m with dst = List.hd dst; src = List.hd src }
+        | Oper o -> Oper { o with dst; src }
+        | Label _ -> i
+      in
+      loads @ (i' :: spilled_of tg.spill_store (defs i))
+  in
+  List.concat_map rewrite_instr code
 
 type result = {
   code : instr list;
