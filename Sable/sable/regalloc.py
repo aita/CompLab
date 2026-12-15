@@ -27,7 +27,8 @@ it: coalesced, the moves vanish; spilled, they become a save and a restore.
 At -O (``tuned``), a spilled temp that holds a constant or an address is built
 again before each use instead of going to a frame slot (rematerialisation,
 Chaitin and Briggs), when that costs no more, and AssignColors prefers the
-colour at the other end of a move (biased colouring): doc/08-regalloc.md §12.
+colour at the other end of a move (biased colouring), unless that spills more than
+the first free colour would: doc/08-regalloc.md §12.
 """
 
 from __future__ import annotations
@@ -518,6 +519,33 @@ class IRC:
     # -------------------------------------------------------------------- colour
 
     def assign_colors(self) -> None:
+        if self.tuned:
+            # biased colouring (§12) can leave a temp without a colour that the first
+            # free colour would have coloured: keep it only when its spills cost no more
+            before = (list(self.stack), set(self.colored), dict(self.color), len(self.ev))
+            self.paint(True)
+            if self.spilled:
+                lost = sum(self.cost[n] for n in self.spilled)
+                biased = (self.colored, self.color, self.spilled, self.ev[before[3]:])
+                self.stack, self.colored, self.color = list(before[0]), set(before[1]), dict(before[2])
+                self.on_stack = set(self.stack)
+                self.spilled = []
+                del self.ev[before[3]:]
+                self.paint(False)
+                if not sum(self.cost[n] for n in self.spilled) < lost:
+                    self.colored, self.color, self.spilled = biased[0], biased[1], biased[2]
+                    del self.ev[before[3]:]
+                    self.ev.extend(biased[3])
+        else:
+            self.paint(False)
+        for n in self.coalesced:
+            a = self.get_alias(n)
+            if a in self.color:
+                self.color[n] = self.color[a]
+        self.weigh_callee_saved()
+
+    def paint(self, bias: bool) -> None:
+        """Pop the stack and colour (Select, the first half of AssignColors)."""
         while self.stack:
             n = self.stack.pop()
             self.on_stack.discard(n)
@@ -534,15 +562,10 @@ class IRC:
             else:
                 # a temp that keeps a callee-saved register takes that register when it is free
                 c = self.keeps.get(n, -1)
-                c = c if c in ok else self.biased(n, ok) if self.tuned else ok[0]
+                c = c if c in ok else self.biased(n, ok) if bias else ok[0]
                 self.colored.add(n)
                 self.color[n] = c
                 self.ev.append(Event("select", n, c))
-        for n in self.coalesced:
-            a = self.get_alias(n)
-            if a in self.color:
-                self.color[n] = self.color[a]
-        self.weigh_callee_saved()
 
     def biased(self, n: int, ok: list[int]) -> int:
         """-O: a colour that makes one of n's moves (those not coalesced) go: the

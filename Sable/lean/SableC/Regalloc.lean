@@ -605,7 +605,7 @@ private def biased (n : Nat) (ok : List Temp) (c0 : Temp) : ST σ Temp := do
             if usable c then return c
   return c0
 
-private def assignOne (n : Nat) : ST σ Unit := do
+private def assignOne (n : Nat) (bias : Bool) : ST σ Unit := do
   setAt g.onStack n false
   let mut ok := g.order
   for w in ← at! g.adjList n do
@@ -620,8 +620,8 @@ private def assignOne (n : Nat) : ST σ Unit := do
   | c0 :: _ =>
     -- 呼ばれ側保存レジスタの値を持つ temp は、空いていればそのレジスタを取る
     let c ← match g.keeps[n]? with
-      | some r => if ok.contains r then pure r else if g.tuned then biased g n ok c0 else pure c0
-      | none => if g.tuned then biased g n ok c0 else pure c0
+      | some r => if ok.contains r then pure r else if bias then biased g n ok c0 else pure c0
+      | none => if bias then biased g n ok c0 else pure c0
     setAt g.colored n true
     setAt g.color n (some c)
     ev g "select" n c
@@ -630,11 +630,45 @@ private def propagate (n : Nat) : ST σ Unit := do
   let a ← getAlias g n
   if let some c ← at! g.color a then setAt g.color n (some c)
 
+private def paint (stk : Array Nat) (bias : Bool) : ST σ Unit := do
+  for r in [0:stk.size] do
+    assignOne g stk[stk.size - 1 - r]! bias
+
+/-- -O では、偏りのある彩色（§12）が、最初の空いた色なら塗れた temp を spill にすることがある。
+    spill の費用が増えないときだけそれを使う（Python の `IRC.assign_colors`）。 -/
 private def assignColors : ST σ Unit := do
   let stk ← g.stack.get
   g.stack.set #[]
-  for r in [0:stk.size] do
-    assignOne g stk[stk.size - 1 - r]!
+  if g.tuned then
+    let colored ← g.colored.get
+    let color ← g.color.get
+    let onStack ← g.onStack.get
+    let spilled ← g.spilled.get
+    let events ← g.events.get
+    paint g stk true
+    let sp ← g.spilled.get
+    if sp.size > spilled.size then
+      let cost ← g.cost.get
+      let lost := sp.foldl (fun s n => s + cost[n]!) 0.0
+      let bColored ← g.colored.get
+      let bColor ← g.color.get
+      let bOnStack ← g.onStack.get
+      let bEvents ← g.events.get
+      g.colored.set colored
+      g.color.set color
+      g.onStack.set onStack
+      g.spilled.set spilled
+      g.events.set events
+      paint g stk false
+      let sp2 ← g.spilled.get
+      if !(sp2.foldl (fun s n => s + cost[n]!) 0.0 < lost) then
+        g.colored.set bColored
+        g.color.set bColor
+        g.onStack.set bOnStack
+        g.spilled.set sp
+        g.events.set bEvents
+  else
+    paint g stk false
   for n in ← g.coalescedList.get do
     propagate g n
 
