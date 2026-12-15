@@ -66,7 +66,7 @@ let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
 
 let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : output =
   let dumps = Hashtbl.create 8 in
-  let dump s text = Hashtbl.replace dumps s (text :: (try Hashtbl.find dumps s with Not_found -> [])) in
+  let dump s text = Tbl.push dumps s text in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
   (* in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §9) *)
   let places = if optimize then Inplace.inplace_module m else [] in
@@ -79,38 +79,40 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
   in
   (* module-wide facts for register promotion, before any routine changes *)
   let promotion = if optimize then Some (Promote.analyse m) else None in
+  let callee_saved () =
+    let colours_k = Target.colours target k in
+    match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> []
+  in
   let tune =
-    if optimize then
-      let colours_k = Target.colours target k in
-      let callee = match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> [] in
-      Some { Target.default_tuning with near = near_routines m; saved = List.length callee }
+    if optimize then Some { Target.default_tuning with near = near_routines m; saved = List.length (callee_saved ()) }
     else None
+  in
+  (* -O: promotion, SSA, the optimisations and SSA destruction; the stats so
+     far and the shrink-wrapping plan *)
+  let optimise (f : Quad.function_) =
+    Option.iter (fun p -> ignore (Promote.rewrite p f)) promotion;
+    ignore (Ssa_build.build f);
+    dump "ssa" (Quad.show_function f);
+    let before = count_quads f in
+    let tail, inlined = List.assoc f.name calls in
+    let head = [ ("inplace", Int (List.assoc f.name places)); ("tail", Int tail); ("inlined", Int inlined) ] in
+    let passes = List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f) in
+    let quads = ("quads", Pair (before, count_quads f)) in
+    dump "opt" (Quad.show_function f);
+    Ssa_destruct.destruct f;
+    Cfg.tidy f;
+    let merged = ("merged", Int (Ssa_destruct.merge_latch_copies f)) in
+    let wrap = if regalloc = `Irc then Layout.shrink_wrap f else None in
+    dump "dessa" (Quad.show_function f);
+    (head @ passes @ [ quads; merged ], wrap)
   in
   let stats =
     List.map
       (fun (f : Quad.function_) ->
-        let st = ref [] in
-        let wrap = ref None in
         Cfg.tidy f;
         dump "quad" (Quad.show_function f);
-        if optimize then begin
-          Option.iter (fun p -> ignore (Promote.rewrite p f)) promotion;
-          ignore (Ssa_build.build f);
-          dump "ssa" (Quad.show_function f);
-          let before = count_quads f in
-          let tail, inlined = List.assoc f.name calls in
-          st := [ ("inplace", Int (List.assoc f.name places)); ("tail", Int tail); ("inlined", Int inlined) ];
-          st := !st @ List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f);
-          st := !st @ [ ("quads", Pair (before, count_quads f)) ];
-          dump "opt" (Quad.show_function f);
-          Ssa_destruct.destruct f;
-          Cfg.tidy f;
-          st := !st @ [ ("merged", Int (Ssa_destruct.merge_latch_copies f)) ];
-          if regalloc = `Irc then wrap := Layout.shrink_wrap f;
-          dump "dessa" (Quad.show_function f)
-        end;
-        let colours_k = Target.colours target k in
-        let callee = match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> [] in
+        let st, wrap = if optimize then optimise f else ([], None) in
+        let callee = callee_saved () in
         let saved = Ordered_table.bindings f.slots in
         (* Short conditional branches unless the code, allocated, is too long
            for them (RISC-V's reach ±4 KiB): then select again with long ones,
@@ -122,8 +124,8 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
           Ordered_table.clear f.slots;
           List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved
         in
-        let rec attempt long =
-          let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = !wrap }) tune in
+        let rec attempt ~long ~wrap =
+          let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap }) tune in
           let instrs = target.select f callee long ftune in
           let final, colour, irc =
             match regalloc with
@@ -132,27 +134,28 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
               let r = Regalloc.allocate ~target f instrs k in
               (r.code, r.colour, Some r)
           in
-          if !wrap <> None && not (wrap_ok f final target.fp) then begin
-            wrap := None;
+          if wrap <> None && not (wrap_ok f final target.fp) then begin
             restore ();
-            attempt long
+            attempt ~long ~wrap:None
           end
           else if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
           else begin
             restore ();
-            attempt true
+            attempt ~long:true ~wrap
           end
         in
-        let instrs, final, colour, irc = attempt false in
-        Option.iter
-          (fun (r : Regalloc.result) ->
-            st := !st @ [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ])
-          irc;
+        let instrs, final, colour, irc = attempt ~long:false ~wrap in
+        let alloc_stats =
+          match irc with
+          | Some (r : Regalloc.result) ->
+            [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ]
+          | None -> []
+        in
         dump "asm" (String.concat "\n" (List.map (fun i -> Target.format_instr target i) instrs));
         Hashtbl.replace code f.name final;
         Hashtbl.replace colours f.name colour;
         dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
-        (f.name, !st))
+        (f.name, st @ alloc_stats))
       m.functions
   in
   let program = Emit.emit_module ~light:optimize ~target m code colours in
