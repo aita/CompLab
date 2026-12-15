@@ -19,7 +19,8 @@ structure Args where
 
 def usage : String := "usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]"
 
-partial def parseArgs : List String → Args → Except String Args
+/-- コマンド行の引数を読む。 -/
+def parseArgs : List String → Args → Except String Args
   | [], a => .ok a
   | "-o" :: f :: rest, a => parseArgs rest { a with out := some f }
   | "--k" :: n :: rest, a => match n.toNat? with
@@ -47,10 +48,9 @@ def main (argv : List String) : IO UInt32 := do
     | .ok t => pure t
     | .error e => IO.eprintln s!"sablec: cannot read {src}: {e}"; return 1
   match SableC.Front.compile text with
-  | .error e =>
+  | .error ds =>
     -- 前半の誤りは Python 版と同じ形：ファイル名:行:桁: メッセージ
-    for line in e.splitOn "\n" do
-      if !line.isEmpty then IO.eprintln s!"{src}:{line}"
+    for d in ds do IO.eprintln s!"{src}:{d}"
     return 1
   | .ok m =>
     if let some q := a.quad then

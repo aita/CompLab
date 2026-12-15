@@ -14,9 +14,8 @@ def main (args : List String) : IO UInt32 := do
     | .ok m =>
       IO.FS.writeFile out (SableC.QuadJson.render m)
       return 0
-    | .error msg =>
-      for line in msg.splitOn "\n" do
-        IO.eprintln s!"{src}:{line}"
+    | .error ds =>
+      for d in ds do IO.eprintln s!"{src}:{d}"
       return 1
   | _ =>
     IO.eprintln "usage: sablec-front prog.pas out.json"

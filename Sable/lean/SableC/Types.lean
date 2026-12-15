@@ -7,11 +7,13 @@
 -/
 namespace SableC
 
+/-- 型：型の表（`TyTab`）の添字。添字が等しいことが型の同一性。 -/
 abbrev Ty := Nat
 
 def INT_MIN : Int := -(2 ^ 63)
 def INT_MAX : Int := 2 ^ 63 - 1
 
+/-- 型の中身。名前のある型は `name` を持つ（空なら無名）。 -/
 inductive TyD where
   | int
   | bool
@@ -28,6 +30,18 @@ inductive TyD where
   | error                                                    -- 誤りのあった式の型：何とでも互換
   deriving Inhabited, Repr
 
+/-- 型の種類（Python の `type(t)`）。 -/
+inductive TyKind where
+  | int | bool | char | enum | subrange | array | record | set | pointer | string | nil | error
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- 型の中身の種類。 -/
+def TyD.kind : TyD → TyKind
+  | .int => .int | .bool => .bool | .char => .char | .enum .. => .enum | .subrange .. => .subrange
+  | .array .. => .array | .record .. => .record | .set .. => .set | .pointer .. => .pointer
+  | .string _ => .string | .nil => .nil | .error => .error
+
+/-- 型の表：`Ty` はこの添字。 -/
 abbrev TyTab := Array TyD
 
 -- 前もって作る型（表の先頭に固定の添字で置く）
@@ -45,35 +59,41 @@ def initialTypes : TyTab :=
 namespace TyTab
 variable (ts : TyTab)
 
+/-- 型の中身。 -/
 def get (t : Ty) : TyD := ts[t]!
 
-/-- 型の種類（Python の `type(t)`）。 -/
-def tag (t : Ty) : Nat :=
-  match ts.get t with
-  | .int => 0 | .bool => 1 | .char => 2 | .enum .. => 3 | .subrange .. => 4 | .array .. => 5
-  | .record .. => 6 | .set .. => 7 | .pointer .. => 8 | .string _ => 9 | .nil => 10 | .error => 11
+/-- 型の種類。 -/
+def kind (t : Ty) : TyKind := (ts.get t).kind
 
-def isInt (t : Ty) : Bool := ts.tag t == 0
-def isBool (t : Ty) : Bool := ts.tag t == 1
-def isChar (t : Ty) : Bool := ts.tag t == 2
-def isEnum (t : Ty) : Bool := ts.tag t == 3
-def isSubrange (t : Ty) : Bool := ts.tag t == 4
-def isArray (t : Ty) : Bool := ts.tag t == 5
-def isRecord (t : Ty) : Bool := ts.tag t == 6
-def isSet (t : Ty) : Bool := ts.tag t == 7
-def isPointer (t : Ty) : Bool := ts.tag t == 8
-def isString (t : Ty) : Bool := ts.tag t == 9
-def isNil (t : Ty) : Bool := ts.tag t == 10
-def isError (t : Ty) : Bool := ts.tag t == 11
+def isInt (t : Ty) : Bool := ts.kind t == .int
+def isBool (t : Ty) : Bool := ts.kind t == .bool
+def isChar (t : Ty) : Bool := ts.kind t == .char
+def isEnum (t : Ty) : Bool := ts.kind t == .enum
+def isSubrange (t : Ty) : Bool := ts.kind t == .subrange
+def isArray (t : Ty) : Bool := ts.kind t == .array
+def isRecord (t : Ty) : Bool := ts.kind t == .record
+def isSet (t : Ty) : Bool := ts.kind t == .set
+def isPointer (t : Ty) : Bool := ts.kind t == .pointer
+def isString (t : Ty) : Bool := ts.kind t == .string
+def isNil (t : Ty) : Bool := ts.kind t == .nil
+def isError (t : Ty) : Bool := ts.kind t == .error
 
-def isOrdinal (t : Ty) : Bool := ts.tag t ≤ 4
+/-- 順序型（整数・Boolean・Char・列挙・部分範囲）。 -/
+def isOrdinal (t : Ty) : Bool :=
+  match ts.kind t with
+  | .int | .bool | .char | .enum | .subrange => true
+  | _ => false
 
 /-- 部分範囲型ならその親の型、ほかはそれ自身。 -/
+/- 次の四つは表の中の型をたどる。表は書き換えられる（前方参照のポインタ）ので構造に沿った
+   再帰ではなく、`partial` のままにする（意味解析が作る表に循環はない）。 -/
+
 partial def baseOf (t : Ty) : Ty :=
   match ts.get t with
   | .subrange b .. => baseOf b
   | _ => t
 
+/-- 順序型の下限と上限。 -/
 def bounds (t : Ty) : Int × Int :=
   match ts.get t with
   | .int => (INT_MIN, INT_MAX)
@@ -103,6 +123,7 @@ def isScalar (t : Ty) : Bool :=
   if ts.isSet t then ts.isSmallSet t
   else ts.isOrdinal t || ts.isPointer t || ts.isNil t || ts.isError t
 
+/-- バイト数。 -/
 partial def sizeOf (t : Ty) : Int :=
   match ts.get t with
   | .int | .pointer .. | .nil | .error => 8
@@ -114,6 +135,7 @@ partial def sizeOf (t : Ty) : Int :=
   | .array ix el _ => let (lo, hi) := ts.bounds ix; (hi - lo + 1) * sizeOf el
   | .record _ n _ => n
 
+/-- 整列（バイト）。 -/
 partial def alignOf (t : Ty) : Int :=
   match ts.get t with
   | .array _ el _ => alignOf el
@@ -122,6 +144,7 @@ partial def alignOf (t : Ty) : Int :=
   | .set .. => 8
   | _ => ts.sizeOf t
 
+/-- メッセージでの型の書き方（Python の `str(t)`）。 -/
 partial def showTy (t : Ty) : String :=
   match ts.get t with
   | .int => "Integer" | .bool => "Boolean" | .char => "Char"
@@ -135,11 +158,13 @@ partial def showTy (t : Ty) : String :=
   | .nil => "nil"
   | .error => "<error>"
 
+/-- 同じ順序型の族か（部分範囲は親で比べ、列挙型は同一でなければならない）。 -/
 def sameOrdinalFamily (a b : Ty) : Bool :=
   let ba := ts.baseOf a
   let bb := ts.baseOf b
-  ts.tag ba == ts.tag bb && (!ts.isEnum ba || ba == bb)
+  ts.kind ba == ts.kind bb && (!ts.isEnum ba || ba == bb)
 
+/-- 代入互換（Python の `assignable`）。 -/
 def assignable (dst src : Ty) : Bool :=
   if ts.isError dst || ts.isError src then true
   else if dst == src then true
