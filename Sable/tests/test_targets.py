@@ -173,7 +173,7 @@ def run_everywhere(src: str, opts: dict[str, object]) -> list[tuple[str, tuple[b
 @pytest.mark.parametrize("target", ["riscv64", *TARGETS])
 def test_tail_loops_return_early_without_a_frame(target: str) -> None:
     """A routine whose tail recursion became a loop gets the loop's test in its
-    entry (cfg.peel_entry, doc/21-backopt.md §12): the early return comes before
+    entry (cfg.peel_entry, doc/21-backopt.md §9): the early return comes before
     the frame is set up."""
     [(_, o)] = compile_program(EX / "peel.pas", Options(target=target), full=False)
     for name in ("Depth", "Count", "Steps"):

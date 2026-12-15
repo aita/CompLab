@@ -72,7 +72,7 @@ def destruct(f: Q.Function) -> list[dict[str, Any]]:
 
 
 def merge_latch_copies(f: Q.Function) -> int:
-    """Out of SSA at -O (doc/21-backopt.md §10, G): a copy ``d := v`` at the end
+    """Out of SSA at -O (doc/21-backopt.md §7, G): a copy ``d := v`` at the end
     of a loop's latch, where ``v`` has one definition and the two never
     interfere, is removed by naming ``v`` ``d`` throughout; returns how many.
 

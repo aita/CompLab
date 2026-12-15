@@ -10,7 +10,7 @@ val sequentialize : (Quad.temp * Quad.operand) list -> Quad.temp -> (Quad.temp *
     the predecessors. *)
 val destruct : Quad.function_ -> unit
 
-(** Out of SSA at -O (doc/21-backopt.md §10, G): a copy [d := v] at the end
+(** Out of SSA at -O (doc/21-backopt.md §7, G): a copy [d := v] at the end
     of a loop's latch, where [v] has one definition and the two never
     interfere, is removed by naming [v] [d] throughout (destruct.py's
     merge_latch_copies); returns how many. *)

@@ -208,7 +208,7 @@ begin x := 1; y := 2 end.""",
     [(_, o)] = compile_program(tmp_path / "u.pas", Options(optimize=False), full=False)
     labels = set(re.findall(r"^([^\s.][^\s:]*):", o.program, re.M))
     assert {"U$.init", "U$F", "U$F.G", "U$x", "U$y", "U$.C.j", "U$.C.F.k", "U$.inited"} <= labels
-    # with -O the nested G is expanded into F and then dropped (21-backopt §11)
+    # with -O the nested G is expanded into F and then dropped (21-backopt §8)
     [(_, o)] = compile_program(tmp_path / "u.pas", Options(), full=False)
     labels = set(re.findall(r"^([^\s.][^\s:]*):", o.program, re.M))
     assert {"U$.init", "U$F", "U$x", "U$y", "U$.C.j", "U$.C.F.k", "U$.inited"} <= labels

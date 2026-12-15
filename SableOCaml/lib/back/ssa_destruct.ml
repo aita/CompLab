@@ -44,7 +44,7 @@ let destruct (f : function_) =
       blk.body <- blk.body @ List.map (fun (d, s) -> Copy { dst = d; src = s }) seq)
     copies
 
-(** Out of SSA at -O (doc/21-backopt.md §10, G): a copy [d := v] at the end of
+(** Out of SSA at -O (doc/21-backopt.md §7, G): a copy [d := v] at the end of
     a loop's latch, where [v] has one definition and the two never interfere,
     is removed by naming [v] [d] throughout (destruct.py's merge_latch_copies);
     returns how many. *)
