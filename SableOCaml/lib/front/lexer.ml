@@ -165,8 +165,9 @@ let skip_space st =
   in
   go ()
 
+(* Trim the lexer's blanks (skip_space), the same as Python's strip(BLANKS). *)
 let strip_ascii (s : string) =
-  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' || c = '\011' in
+  let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' in
   let n = String.length s in
   let rec first i = if i < n && is_ws s.[i] then first (i + 1) else i in
   let i = first 0 in

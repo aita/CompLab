@@ -146,6 +146,9 @@ check_error crlines $'program p;\rvar x: Integer;\r\nbegin\r  x := \'a\'\rend.'
 check_error crstring $'program p; begin WriteLn(\'a\rb\') end.'
 check_error reprbackslash "program p; begin WriteLn(1) 'a\\b' end."
 check_error reprctl $'program p; begin WriteLn(1) \'a\tb\xc2\xa0c\xc3\xa9\' end.'
+# ファジングで見つかったもの（doc/22-fuzz.md。tests/fuzz/cases も下で）
+check_error bigrecord $'program p; type A = array[1..8000000] of Integer;\n  R1 = record a, b, c, d, e, f, g, h, i: A end;\n  R2 = record a: array[1..60000000] of Byte; b: array[1..7108865] of Byte end;\n  R3 = record a: array[1..60000000] of Byte; b: array[1..7108864] of Byte end;\n  R4 = record r: R1; s: R3 end;\nbegin end.'
+check_error longunit "program p; uses $(printf 'a%.0s' $(seq 300)); begin end."
 # ユニット：予約語の unit・interface・implementation、見つからない uses、修飾名 U.T（ユニットのファイルが
 # ないとき。ユニットを読む試験は lean/tests/units.sh）
 check_error kwunit "program p; var unit: Integer; begin unit := 1; WriteLn(unit) end."
@@ -157,6 +160,27 @@ check_error qualparam "program p; procedure q(a: Integer.Foo); begin end; begin 
 check_error qualvar "program p; var x: Integer.Foo; begin end."
 check_error qualptr "program p; type P = ^Integer.Foo; begin end."
 check_error qualmore $'program p; type R = record a: x.y; b: array[1..2] of q.r end; var s: set of z.w;\nfunction f(a: x.t): y.u; forward; function f(a: x.t): y.u; begin end; begin end.'
+
+# tests/fuzz/cases（ファジングの回帰。doc/22-fuzz.md）：Python が受け付けるものは出力と終了コードを、
+# 誤りになるものは診断を Python の前半と比べる
+for src in "$root"/tests/fuzz/cases/*.pas; do
+  name=fuzz/$(basename "$src" .pas)
+  if (cd "$root" && python3 -m sable "$src" -O0 -o "$work/fz.py.s" < /dev/null > /dev/null 2> "$work/fz.py.err"); then
+    if ! "$exe" "$src" "$work/fz.json" 2> "$work/fz.err"; then
+      echo "FAIL $name: front end rejected it: $(head -3 "$work/fz.err")"; fail=$((fail+1)); continue
+    fi
+    want=$(cd "$root" && python3 -m sable "$src" -O0 -o "$work/fz.py.s" --run < /dev/null 2>&1); want_code=$?
+    got=$(cd "$root" && python3 -m sable "$work/fz.json" -O0 --run < /dev/null 2>&1); code=$?
+    if [ "$got" == "$want" ] && [ "$code" == "$want_code" ]; then pass=$((pass+1))
+    else echo "FAIL $name: exit $code (want $want_code)"; fail=$((fail+1)); fi
+  elif "$exe" "$src" "$work/fz.json" 2> "$work/fz.err"; then
+    echo "FAIL $name: accepted"; fail=$((fail+1))
+  elif ! diff "$work/fz.err" "$work/fz.py.err" > /dev/null; then
+    echo "FAIL $name: diagnostics differ from Python's"; diff "$work/fz.err" "$work/fz.py.err" | head -5; fail=$((fail+1))
+  else
+    pass=$((pass+1))
+  fi
+done
 
 echo "front: $pass passed, $fail failed"
 [ "$fail" == 0 ]
