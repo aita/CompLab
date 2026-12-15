@@ -99,8 +99,10 @@ for target in $targets; do
         done
         s="$tmp/$tag/py/$name.s"
         if [ "$cfg" = "-O" ] && [ "$dir" = "$here/examples" ] && [ -e "$s" ]; then
-          (cd "$sable" && python3 -m sable.asm --target "$target" "$s" -o "$tmp/$tag/asm_py") &&
-            "$sableas" --target "$target" "$s" -o "$tmp/$tag/asm_ml" &&
+          r=$(dirname "$s")/sysreal.s; [ -e "$r" ] || r=
+          # shellcheck disable=SC2086
+          (cd "$sable" && python3 -m sable.asm --target "$target" "$s" $r -o "$tmp/$tag/asm_py") &&
+            "$sableas" --target "$target" "$s" $r -o "$tmp/$tag/asm_ml" &&
             same "sableas --target $target $name" "$tmp/$tag/asm_py" "$tmp/$tag/asm_ml"
         fi
         rm -rf "${tmp:?}/$tag"
