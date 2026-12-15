@@ -19,7 +19,7 @@ def blockMap (f : Function) : HashMap BlockId Block :=
   f.blocks.foldl (fun m b => m.insert b.id b) {}
 
 /-- 入口から到達できるブロック（逆後順）。 -/
-def reachable (f : Function) : Except String (Array BlockId) := do
+def reachable (f : Function) : Except BackError (Array BlockId) := do
   let bm := blockMap f
   let mut seen : HashSet BlockId := HashSet.empty.insert f.entry
   let mut post : Array BlockId := #[]
@@ -27,7 +27,7 @@ def reachable (f : Function) : Except String (Array BlockId) := do
   while stack.size > 0 do
     let (b, k) := stack.back!
     stack := stack.pop
-    let some blk := bm[b]? | throw s!"{f.name}: missing block {b}"
+    let some blk := bm[b]? | throw (.missingBlock f.name b)
     let succ := successors blk.term
     if k < succ.length then
       stack := stack.push (b, k + 1)
@@ -39,19 +39,19 @@ def reachable (f : Function) : Except String (Array BlockId) := do
       post := post.push b
   return post.reverse
 
-def removeUnreachable (f : Function) : Except String Function := do
+def removeUnreachable (f : Function) : Except BackError Function := do
   let keep : HashSet BlockId := (← reachable f).foldl (·.insert ·) {}
   return { f with blocks := f.blocks.filter (keep.contains ·.id) }
 
 /-- 本体が空で `jump B` だけのブロックを飛ばす（入口は除く。φ は -O0 には無い）。 -/
-def threadJumps (f : Function) : Except String Function := do
+def threadJumps (f : Function) : Except BackError Function := do
   let mut bm := blockMap f
-  let final (bm : HashMap BlockId Block) (b0 : BlockId) : Except String BlockId := do
+  let final (bm : HashMap BlockId Block) (b0 : BlockId) : Except BackError BlockId := do
     let mut seen : HashSet BlockId := {}
     let mut b := b0
     -- 鎖は高々ブロック数の長さ
     for _ in [0:f.blocks.size + 1] do
-      let some blk := bm[b]? | throw s!"{f.name}: missing block {b}"
+      let some blk := bm[b]? | throw (.missingBlock f.name b)
       match blk.term with
       | .jump nxt =>
         if b == f.entry || !blk.body.isEmpty || seen.contains b then return b
@@ -73,12 +73,12 @@ def threadJumps (f : Function) : Except String Function := do
     | .ret _ => pure ()
   return { f with blocks := f.blocks.map fun b => bm[b.id]! }
 
-def tidy (f : Function) : Except String Function := do
+def tidy (f : Function) : Except BackError Function := do
   removeUnreachable (← threadJumps f)
 
 /-- なるべく多くのジャンプが落下になる順。貪欲なトレース：置いたブロックから、
     まだ置いていない好みの後継（分岐の else、ジャンプの先）へ続ける。 -/
-def layout (f : Function) : Except String (Array BlockId) := do
+def layout (f : Function) : Except BackError (Array BlockId) := do
   let bm := blockMap f
   let mut order : Array BlockId := #[]
   let mut placed : HashSet BlockId := {}

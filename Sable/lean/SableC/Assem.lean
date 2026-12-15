@@ -34,9 +34,9 @@ def CALLER : List Temp := TEMPS ++ ARGS
 def ALLOCATABLE : List Temp := TEMPS ++ ARGS.reverse ++ CALLEE
 
 /-- 最初の `k` 色：a0..a7 は常に、その後 t0..、s1..。 -/
-def colours (k : Nat) : Except String (List Temp) :=
+def colours (k : Nat) : Except BackError (List Temp) :=
   if k ≥ ALLOCATABLE.length then .ok ALLOCATABLE
-  else if k < 9 then .error "K must be at least 9: a0..a7 are needed for every call"
+  else if k < 9 then .error .kTooSmall
   else
     let rest := (TEMPS ++ CALLEE).take (k - 8)
     .ok (ALLOCATABLE.filter fun r => ARGS.contains r || rest.contains r)

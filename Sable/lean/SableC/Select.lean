@@ -41,7 +41,7 @@ structure St where
   saves : Array (Temp × Temp) := #[]
   long : Bool
 
-abbrev M := StateT St (Except String)
+abbrev M := StateT St (Except BackError)
 
 def tmp : M Temp := modifyGet fun s => (s.nextTemp, { s with nextTemp := s.nextTemp + 1 })
 
@@ -238,9 +238,9 @@ def run (f : Function) (order : Array BlockId) : M Unit := do
     term blk.term nxt
 
 /-- 選択した命令列と、使い終えた後の次の temp 番号。 -/
-def select (f : Function) (calleeSaved : List Temp) : Except String (Array Instr × Nat) := do
+def select (f : Function) (calleeSaved : List Temp) : Except BackError (Array Instr × Nat) := do
   let order ← Cfg.layout f
-  let go (long : Bool) : Except String (Array Instr × Nat) := do
+  let go (long : Bool) : Except BackError (Array Instr × Nat) := do
     let (_, s) ← (run f order).run { fname := f.name, nextTemp := f.nextTemp, calleeSaved, long }
     return (s.out, s.nextTemp)
   let r ← go false

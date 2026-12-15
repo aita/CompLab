@@ -21,16 +21,17 @@ namespace SableC.Emit
 
 open Assem Std
 
-def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
+/-- 12 ビットの符号つき即値に収まるか。 -/
+private def fits12 (v : Int) : Bool := -2048 ≤ v && v < 2048
 
 /-- 呼出しの 9 個目からの引数を置く、フレームの底（sp から上）の大きさ：最も多い呼出しに合わせる。
     `quadinterp.outgoing_size` と同じ。 -/
-def outgoingSize (f : Function) : Nat := Id.run do
-  let mut n := 0
-  for b in f.blocks do
-    for q in b.body do
-      if let .call _ _ args _ := q then n := max n (args.length - 8)
-  return 8 * n
+def outgoingSize (f : Function) : Nat :=
+  8 * f.blocks.foldl (init := 0) fun n b =>
+    b.body.foldl (init := n) fun n q =>
+      match q with
+      | .call _ _ args _ => max n (args.length - 8)
+      | _ => n
 
 /-- スロットの fp からのオフセット（ra と古い fp が 16 バイト）と、フレームの大きさ（スロットと、
     その下の外向きの引数の領域）。`quadinterp.frame_layout` と同じ。 -/
@@ -44,6 +45,7 @@ def frameLayout (f : Function) : Array (SlotId × Int) × Nat := Id.run do
     offs := offs.push (s.id, -(off : Int))
   return (offs, (off + outgoingSize f + 15) / 16 * 16)
 
+/-- フレームが要るか：スロットがある、呼出しがある、fp を使う。 -/
 def needsFrame (f : Function) (code : Array Instr) : Bool :=
   !f.slots.isEmpty || code.any fun i => match i with
     | .oper a d s _ _ => a.startsWith "call " || s.contains FP || d.contains FP
@@ -51,7 +53,7 @@ def needsFrame (f : Function) (code : Array Instr) : Bool :=
     | .label .. => false
 
 /-- `{off}` を置き換える。収まらなければ t6 で番地を作る。 -/
-def substOff (text : String) (off : Int) : Except String String := do
+def substOff (text : String) (off : Int) : Except BackError String := do
   if fits12 off then return text.replace "{off}" (toString off)
   if text == "addi `d0, `s0, {off}" then
     return s!"li t6, {off}\n    add `d0, `s0, t6"
@@ -61,11 +63,11 @@ def substOff (text : String) (off : Int) : Except String String := do
       for base in ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"] do
         if text == s!"{ins} `{kind}0, \{off}(`s{base})" then
           return s!"li t6, {off}\n    add t6, `s{base}, t6\n    {ins} `{kind}0, 0(t6)"
-  throw s!"cannot place a large frame offset in: {text}"
+  throw (.largeOffset text)
 
 /-- 命令 1 つの出力。 -/
 def emitInstr (f : Function) (framed : Bool) (size : Nat) (offsets : HashMap SlotId Int) (i : Instr) :
-    Except String (Array String) := do
+    Except BackError (Array String) := do
   match i with
   | .label _ l =>
     let mut out := #[s!"{l}:"]
@@ -85,13 +87,14 @@ def emitInstr (f : Function) (framed : Bool) (size : Nat) (offsets : HashMap Slo
       return epi.push "    ret"
     let text ← match sl with
       | some slot => do
-        let some off := offsets[slot]? | throw s!"{f.name}: unknown slot {slot}"
+        let some off := offsets[slot]? | throw (.unknownSlot f.name slot)
         substOff a off
       | none => pure a
     return #["    " ++ subst text d s]
 
+/-- 関数 1 つの出力（行の並び）。 -/
 def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId Int) :
-    Except String (Array String) := do
+    Except BackError (Array String) := do
   let (_, size) := frameLayout f
   let framed := needsFrame f code
   let mut out : Array String :=
@@ -103,7 +106,8 @@ def emitFunction (f : Function) (code : Array Instr) (offsets : HashMap SlotId I
 /-- 整列の log2（Python の `max(align, 1).bit_length() - 1`）。 -/
 def log2 (n : Nat) : Nat := (max n 1).log2
 
-def emitModule (m : Module) (code : Array (Array Instr)) (runtime : Bool := true) : Except String String := do
+/-- モジュール全体の .s：本文、データ、（`runtime` なら）ランタイム。 -/
+def emitModule (m : Module) (code : Array (Array Instr)) (runtime : Bool := true) : Except BackError String := do
   let mut offsets : HashMap SlotId Int := {}
   for f in m.functions do
     for (s, o) in (frameLayout f).1 do offsets := offsets.insert s o
@@ -117,15 +121,12 @@ def emitModule (m : Module) (code : Array (Array Instr)) (runtime : Bool := true
     if !items.isEmpty then
       lines := lines.push s!"    {sec}"
       for d in items do
-        let some init := d.init | throw s!"read-only data {d.label} has no initial value"
+        let some init := d.init | throw (.noInit d.label)
         lines := lines.push s!"    .p2align {log2 d.align}"
         lines := lines.push s!"{d.label}:"
-        let bytes := init.toList
-        let mut k := 0
-        while k < bytes.length do
-          let chunk := (bytes.drop k).take 16
+        for k in [0:init.size:16] do
+          let chunk := (init.extract k (k + 16)).toList
           lines := lines.push ("    .byte " ++ ", ".intercalate (chunk.map (toString ·.toNat)))
-          k := k + 16
         if d.size > init.size then
           lines := lines.push s!"    .zero {d.size - init.size}"
   if !bss.isEmpty then
