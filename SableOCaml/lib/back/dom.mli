@@ -1,0 +1,27 @@
+(** Dominators (Cooper, Harvey and Kennedy), the dominator tree and
+    dominance frontiers (Sable/sable/ssa/dom.py).  Frontiers are
+    [Probe_set]s, built in Python's order, because SSA construction iterates
+    over them. *)
+
+open Sable_ir
+
+type t = {
+  rpo : Quad.block_id list;  (** the reachable blocks, in reverse postorder *)
+  idom : (Quad.block_id, Quad.block_id) Hashtbl.t;  (** the entry maps to itself *)
+  children : (Quad.block_id, Quad.block_id list) Hashtbl.t;  (** in the dominator tree, in rpo *)
+  frontier : (Quad.block_id, Probe_set.t) Hashtbl.t;
+  preds : (Quad.block_id, Quad.block_id list) Hashtbl.t;  (** the reachable predecessors *)
+  entry : Quad.block_id;
+  pre : (Quad.block_id, int) Hashtbl.t;  (** preorder number in the dominator tree *)
+  size : (Quad.block_id, int) Hashtbl.t;  (** number of blocks in the subtree *)
+}
+
+val dominators : Quad.function_ -> t
+
+(** [dominates d a b]: every path from the entry to [b] passes through [a]
+    (in constant time, by preorder numbers). *)
+val dominates : t -> Quad.block_id -> Quad.block_id -> bool
+
+val strictly_dominates : t -> Quad.block_id -> Quad.block_id -> bool
+val children : t -> Quad.block_id -> Quad.block_id list
+val preds : t -> Quad.block_id -> Quad.block_id list

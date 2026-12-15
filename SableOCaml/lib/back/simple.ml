@@ -120,35 +120,35 @@ let dvnt (f : function_) : bool =
       List.iter (Hashtbl.remove checks) added_checks;
       walk rest
     | `Enter b :: rest ->
-      let added = ref [] and added_checks = ref [] in
       let blk = block f b in
-      blk.body <-
-        List.filter_map
-          (fun q ->
+      (* what the block adds to the tables, to be taken out when leaving its subtree *)
+      let (added, added_checks), body =
+        List.fold_left_map
+          (fun (added, added_checks) q ->
             match key q with
             | Some k -> (
               let dst = List.hd (defs q) in
               match Hashtbl.find_opt table k with
               | Some t ->
                 changed := true;
-                Some (Copy { dst; src = Temp t })
+                ((added, added_checks), Some (Copy { dst; src = Temp t }))
               | None ->
                 Hashtbl.replace table k dst;
-                added := k :: !added;
-                Some q)
+                ((k :: added, added_checks), Some q))
             | None -> (
               match q with
               | Check { code; rel; a; b } ->
                 let ck = KCheck (code, rel, kv a, kv b) in
-                if Hashtbl.mem checks ck then (changed := true; None)
+                if Hashtbl.mem checks ck then (changed := true; ((added, added_checks), None))
                 else begin
                   Hashtbl.replace checks ck ();
-                  added_checks := ck :: !added_checks;
-                  Some q
+                  ((added, ck :: added_checks), Some q)
                 end
-              | _ -> Some q))
-          blk.body;
-      walk (List.map (fun c -> `Enter c) (Dom.children d b) @ (`Leave (!added, !added_checks) :: rest))
+              | _ -> ((added, added_checks), Some q)))
+          ([], []) blk.body
+      in
+      blk.body <- List.filter_map Fun.id body;
+      walk (List.map (fun c -> `Enter c) (Dom.children d b) @ (`Leave (added, added_checks) :: rest))
   in
   walk [ `Enter f.entry ];
   !changed
@@ -166,20 +166,23 @@ let dce (f : function_) : bool =
       List.iter (fun q -> List.iter (fun t -> Hashtbl.replace defq t q) (defs q)) b.body)
     (blocks f);
   let live = Hashtbl.create 64 in
-  let work = ref [] in
-  let mark us = List.iter (fun t -> if not (Hashtbl.mem live t) then (Hashtbl.replace live t (); work := t :: !work)) us in
-  List.iter
-    (fun b ->
-      List.iter (fun q -> if not (removable q) then mark (uses q)) b.body;
-      mark (term_uses b.term))
-    (blocks f);
-  while !work <> [] do
-    match !work with
+  (* mark the temps not yet live; the new ones, to propagate from *)
+  let mark work us =
+    List.fold_left (fun work t -> if Hashtbl.mem live t then work else (Hashtbl.replace live t (); t :: work)) work us
+  in
+  let roots =
+    List.fold_left
+      (fun work b ->
+        let work = List.fold_left (fun work q -> if removable q then work else mark work (uses q)) work b.body in
+        mark work (term_uses b.term))
+      [] (blocks f)
+  in
+  let rec propagate = function
     | [] -> ()
     | t :: rest ->
-      work := rest;
-      Option.iter (fun q -> mark (uses q)) (Hashtbl.find_opt defq t)
-  done;
+      propagate (match Hashtbl.find_opt defq t with Some q -> mark rest (uses q) | None -> rest)
+  in
+  propagate roots;
   let changed = ref false in
   List.iter
     (fun b ->

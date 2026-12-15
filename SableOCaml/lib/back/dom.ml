@@ -21,17 +21,8 @@ let dominates d a b =
   pa <= pb && pb < pa + Hashtbl.find d.size a
 
 let strictly_dominates d a b = a <> b && dominates d a b
-let children d b = try Hashtbl.find d.children b with Not_found -> []
-let preds d b = try Hashtbl.find d.preds b with Not_found -> []
-
-let preorder d =
-  let out = ref [] in
-  let rec go = function
-    | [] -> ()
-    | b :: rest -> out := b :: !out; go (children d b @ rest)
-  in
-  go [ d.entry ];
-  List.rev !out
+let children d b = Tbl.list d.children b
+let preds d b = Tbl.list d.preds b
 
 let dominators (f : function_) : t =
   let rpo = Cfg.reachable f in
@@ -47,37 +38,30 @@ let dominators (f : function_) : t =
   let idom = Hashtbl.create 16 in
   Hashtbl.replace idom f.entry f.entry;
   let n x = Hashtbl.find num x in
-  let intersect a b =
-    let a = ref a and b = ref b in
-    while !a <> !b do
-      while n !a > n !b do a := Hashtbl.find idom !a done;
-      while n !b > n !a do b := Hashtbl.find idom !b done
-    done;
-    !a
+  (* walk the finger with the later number up the tree until they meet *)
+  let rec intersect a b =
+    if a = b then a
+    else if n a > n b then intersect (Hashtbl.find idom a) b
+    else intersect a (Hashtbl.find idom b)
   in
   let rest = match rpo with [] -> [] | _ :: r -> r in
-  let changed = ref true in
-  while !changed do
-    changed := false;
-    List.iter
-      (fun b ->
-        match List.filter (Hashtbl.mem idom) (Hashtbl.find preds b) with
-        | [] -> assert false
-        | first :: others ->
-          let nw = List.fold_left (fun acc p -> intersect p acc) first others in
-          if Hashtbl.find_opt idom b <> Some nw then begin
-            Hashtbl.replace idom b nw;
-            changed := true
-          end)
-      rest
-  done;
+  let rec fixpoint () =
+    let changed =
+      List.fold_left
+        (fun changed b ->
+          match List.filter (Hashtbl.mem idom) (Hashtbl.find preds b) with
+          | [] -> assert false
+          | first :: others ->
+            let nw = List.fold_left (fun acc p -> intersect p acc) first others in
+            if Hashtbl.find_opt idom b <> Some nw then (Hashtbl.replace idom b nw; true) else changed)
+        false rest
+    in
+    if changed then fixpoint ()
+  in
+  fixpoint ();
   let children = Hashtbl.create 16 in
   List.iter (fun b -> Hashtbl.replace children b []) rpo;
-  List.iter
-    (fun b ->
-      let p = Hashtbl.find idom b in
-      Hashtbl.replace children p (Hashtbl.find children p @ [ b ]))
-    rest;
+  List.iter (fun b -> Tbl.push children (Hashtbl.find idom b) b) (List.rev rest);
   let frontier = Hashtbl.create 16 in
   List.iter (fun b -> Hashtbl.replace frontier b (Probe_set.create ())) rpo;
   let fr r = Hashtbl.find frontier r in
@@ -101,17 +85,16 @@ let dominators (f : function_) : t =
             up p)
           ps)
     rpo;
+  (* preorder numbers and subtree sizes, with an explicit stack *)
   let pre = Hashtbl.create 16 and size = Hashtbl.create 16 in
-  let counter = ref 0 in
-  let rec walk = function
+  let rec walk counter = function
     | [] -> ()
     | `Enter n :: rest ->
-      Hashtbl.replace pre n !counter;
-      incr counter;
-      walk (List.map (fun c -> `Enter c) (Hashtbl.find children n) @ (`Leave n :: rest))
+      Hashtbl.replace pre n counter;
+      walk (counter + 1) (List.map (fun c -> `Enter c) (Hashtbl.find children n) @ (`Leave n :: rest))
     | `Leave n :: rest ->
-      Hashtbl.replace size n (!counter - Hashtbl.find pre n);
-      walk rest
+      Hashtbl.replace size n (counter - Hashtbl.find pre n);
+      walk counter rest
   in
-  walk [ `Enter f.entry ];
+  walk 0 [ `Enter f.entry ];
   { rpo; idom; children; frontier; preds; entry = f.entry; pre; size }

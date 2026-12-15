@@ -53,7 +53,6 @@ let rem_text =
   "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n1:  xor edx, edx\n    jmp 3f\n2:  mov rdx, rax\n3:"
 
 let fits32 v = Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0
-let fits32i v = -2147483648 <= v && v < 2147483648
 let fits32l v = Int64.compare (-2147483648L) v <= 0 && Int64.compare v 2147483648L < 0
 let disp o = if o = 0 then "" else Printf.sprintf "%+d" o
 

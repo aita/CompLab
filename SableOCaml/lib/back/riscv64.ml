@@ -10,31 +10,31 @@ let max_size (f : Quad.function_) (code : instr list) (colour : Target.colour) =
   let offsets = Hashtbl.create 16 in
   List.iter (fun (s, o) -> Hashtbl.replace offsets s o) (fst (Quadinterp.frame_layout f));
   let col t = Option.value ~default:t (Hashtbl.find_opt colour t) in
-  let n = ref 7 in  (* the longest prologue *)
-  List.iter
-    (function
-      | Move { dst; src; _ } -> if col dst <> col src then incr n
-      | Oper { asm = "ret"; _ } -> n := !n + 5
-      | Oper { asm; slot; _ } ->
-        List.iter
-          (fun line ->
-            let w = List.filter (fun x -> x <> "") (String.split_on_char ' ' (String.map (fun c -> if c = '\t' then ' ' else c) line)) in
-            match w with
-            | [] -> ()
-            | w0 :: _ when w0.[String.length w0 - 1] = ':' -> ()
-            | "li" :: _ ->
-              let v = Int64.of_string (List.nth w (List.length w - 1)) in
-              n := !n + if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8
-            | ("call" | "la") :: _ -> n := !n + 2  (* auipc and jalr, auipc and addi *)
-            | _ -> incr n)
-          (String.split_on_char '\n' asm);
-        (match slot with
-         | Some s when not (Emit.fits12 (Option.value ~default:(-(1 lsl 20)) (Hashtbl.find_opt offsets s))) ->
-           n := !n + 3  (* li t6 (2) and add *)
-         | _ -> ())
-      | Label _ -> ())
-    code;
-  !n
+  let line_size line =
+    let words = List.filter (( <> ) "") (String.split_on_char ' ' (String.map (fun c -> if c = '\t' then ' ' else c) line)) in
+    match words with
+    | [] -> 0
+    | w0 :: _ when w0.[String.length w0 - 1] = ':' -> 0
+    | "li" :: _ ->
+      let v = Int64.of_string (List.nth words (List.length words - 1)) in
+      if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8
+    | ("call" | "la") :: _ -> 2  (* auipc and jalr, auipc and addi *)
+    | _ -> 1
+  in
+  let size = function
+    | Move { dst; src; _ } -> if col dst <> col src then 1 else 0
+    | Oper { asm = "ret"; _ } -> 5
+    | Oper { asm; slot; _ } ->
+      let far =
+        match slot with
+        | Some s when not (Emit.fits12 (Option.value ~default:(-(1 lsl 20)) (Hashtbl.find_opt offsets s))) ->
+          3  (* li t6 (2) and add *)
+        | _ -> 0
+      in
+      List.fold_left (fun n line -> n + line_size line) far (String.split_on_char '\n' asm)
+    | Label _ -> 0
+  in
+  List.fold_left (fun n i -> n + size i) 7 (* the longest prologue *) code
 
 (** A conditional branch reaches ±4 KiB, 1024 instructions: a function that
     may emit more, and still has a short branch, is out of reach. *)

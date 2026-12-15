@@ -4,36 +4,31 @@
 open Sable_ir
 open Quad
 
-(** Blocks reachable from the entry, in reverse postorder. *)
+module IS = Set.Make (Int)
+
+(** Blocks reachable from the entry, in reverse postorder.  The depth-first
+    search keeps its own stack of (block, next successor to visit). *)
 let reachable (f : function_) : block_id list =
   let seen = Hashtbl.create 16 in
-  let post = ref [] in
-  let stack = ref [ (f.entry, 0) ] in
   Hashtbl.replace seen f.entry ();
-  while !stack <> [] do
-    match !stack with
-    | [] -> ()
+  let rec dfs post = function
+    | [] -> post
     | (b, k) :: rest ->
-      stack := rest;
-      let succ = successors (block f b).term in
-      if k < List.length succ then begin
-        stack := (b, k + 1) :: !stack;
-        let s = List.nth succ k in
-        if not (Hashtbl.mem seen s) then begin
-          Hashtbl.replace seen s ();
-          stack := (s, 0) :: !stack
-        end
-      end else post := b :: !post
-  done;
-  !post
+      (match List.nth_opt (successors (block f b).term) k with
+       | None -> dfs (b :: post) rest
+       | Some s when Hashtbl.mem seen s -> dfs post ((b, k + 1) :: rest)
+       | Some s ->
+         Hashtbl.replace seen s ();
+         dfs post ((s, 0) :: (b, k + 1) :: rest))
+  in
+  dfs [] [ (f.entry, 0) ]
 
 let remove_unreachable (f : function_) : block_id list =
-  let keep = Hashtbl.create 16 in
-  List.iter (fun b -> Hashtbl.replace keep b ()) (reachable f);
-  let gone = List.filter (fun b -> not (Hashtbl.mem keep b)) (Ordered_table.keys f.blocks) in
+  let keep = IS.of_list (reachable f) in
+  let gone = List.filter (fun b -> not (IS.mem b keep)) (Ordered_table.keys f.blocks) in
   List.iter (Ordered_table.remove f.blocks) gone;
   List.iter
-    (fun b -> List.iter (fun p -> p.pargs <- List.filter (fun (k, _) -> Hashtbl.mem keep k) p.pargs) b.phis)
+    (fun b -> List.iter (fun p -> p.pargs <- List.filter (fun (k, _) -> IS.mem k keep) p.pargs) b.phis)
     (blocks f);
   gone
 
@@ -66,34 +61,32 @@ let thread_jumps (f : function_) =
 
 let split_critical_edges (f : function_) : (block_id * block_id * block_id) list =
   let preds = predecessors f in
-  let made = ref [] in
-  List.iter
-    (fun b ->
-      match b.term with
+  (* the edge b -> s, if s has other predecessors, through a new block *)
+  let split b s =
+    if List.length (Hashtbl.find preds s) > 1 then begin
+      let m = new_block f in
+      m.term <- Jump { target = s };
+      List.iter
+        (fun p ->
+          match List.assoc_opt b p.pargs with
+          | Some v -> phi_remove p b; phi_set p m.id v
+          | None -> ())
+        (block f s).phis;
+      Hashtbl.replace preds s (List.map (fun x -> if x = b then m.id else x) (Hashtbl.find preds s));
+      Some m.id
+    end else None
+  in
+  List.concat_map
+    (fun blk ->
+      match blk.term with
       | Branch r ->
-        let edge get set =
-          let s = get () in
-          if List.length (Hashtbl.find preds s) > 1 then begin
-            let m = new_block f in
-            m.term <- Jump { target = s };
-            set m.id;
-            List.iter
-              (fun p ->
-                if List.mem_assoc b.id p.pargs then begin
-                  let v = List.assoc b.id p.pargs in
-                  phi_remove p b.id;
-                  phi_set p m.id v
-                end)
-              (block f s).phis;
-            Hashtbl.replace preds s (List.map (fun x -> if x = b.id then m.id else x) (Hashtbl.find preds s));
-            made := (b.id, s, m.id) :: !made
-          end
-        in
-        edge (fun () -> r.then_) (fun v -> r.then_ <- v);
-        edge (fun () -> r.else_) (fun v -> r.else_ <- v)
-      | _ -> ())
-    (blocks f);
-  List.rev !made
+        let edge s set = Option.map (fun m -> set m; (blk.id, s, m)) (split blk.id s) in
+        (* the then edge first: it numbers the new block first *)
+        let t = edge r.then_ (fun m -> r.then_ <- m) in
+        let e = edge r.else_ (fun m -> r.else_ <- m) in
+        List.filter_map Fun.id [ t; e ]
+      | _ -> [])
+    (blocks f)
 
 let tidy f =
   thread_jumps f;
@@ -101,20 +94,15 @@ let tidy f =
 
 (** An order for the blocks in which as many jumps as possible fall through. *)
 let layout (f : function_) : block_id list =
-  let order = ref [] in
   let placed = Hashtbl.create 16 in
-  List.iter
-    (fun start ->
-      let rec go b =
-        if not (Hashtbl.mem placed b) then begin
-          order := b :: !order;
-          Hashtbl.replace placed b ();
-          match (block f b).term with
-          | Branch { else_; _ } -> go else_
-          | Jump { target } -> go target
-          | Ret _ -> ()
-        end
-      in
-      go start)
-    (reachable f);
-  List.rev !order
+  let rec chain order b =
+    if Hashtbl.mem placed b then order
+    else begin
+      Hashtbl.replace placed b ();
+      match (block f b).term with
+      | Branch { else_; _ } -> chain (b :: order) else_
+      | Jump { target } -> chain (b :: order) target
+      | Ret _ -> b :: order
+    end
+  in
+  List.rev (List.fold_left chain [] (reachable f))

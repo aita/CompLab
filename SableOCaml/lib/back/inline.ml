@@ -89,7 +89,7 @@ let call_sites (m : module_) : (string, int) Hashtbl.t =
       List.iter
         (fun b ->
           List.iter
-            (function Call { fn; _ } -> Hashtbl.replace n fn (1 + try Hashtbl.find n fn with Not_found -> 0) | _ -> ())
+            (function Call { fn; _ } -> Tbl.incr n fn | _ -> ())
             b.body)
         (blocks f))
     m.functions;
@@ -125,7 +125,7 @@ let inlinable (m : module_) : (string, function_) Hashtbl.t =
   List.iter
     (fun g ->
       let limit =
-        if g.link <> None && (try Hashtbl.find sites g.name with Not_found -> 0) = 1 then once_limit else small_limit
+        if g.link <> None && Tbl.count sites g.name = 1 then once_limit else small_limit
       in
       let qs = all_quads g in
       if not (List.mem g.name m.exports || g.name = m.main || Ordered_table.length g.slots > 0 || size g > limit
@@ -164,25 +164,26 @@ let link_slot (m : module_) (f : function_) : int option =
     (match find entry.body with
      | None -> None
      | Some slot ->
-       let stores = ref 0 in
-       let ok =
-         List.for_all
-           (fun g ->
-             let addrs = List.filter_map (function FrameAddr { dst; slot = Some s; _ } when s = slot -> Some dst | _ -> None) (all_quads g) in
-             let check q =
-               match q with
-               | Store { base; src; off; width } when List.mem base addrs ->
-                 incr stores;
-                 src = Temp l && g == f && off = 0L && width = 8
-               | Load { base; off; width; _ } when List.mem base addrs -> off = 0L && width = 8
-               | q -> not (List.exists (fun t -> List.mem t addrs) (Quad.uses q))
-             in
-             List.for_all
-               (fun b -> List.for_all check b.body && not (List.exists (fun t -> List.mem t addrs) (term_uses b.term)))
-               (blocks g))
-           m.functions
+       let addrs g =
+         List.filter_map (function FrameAddr { dst; slot = Some s; _ } when s = slot -> Some dst | _ -> None) (all_quads g)
        in
-       if ok && !stores = 1 then Some slot else None)
+       let ok g =
+         let addrs = addrs g in
+         let check = function
+           | Store { base; src; off; width } when List.mem base addrs -> src = Temp l && g == f && off = 0L && width = 8
+           | Load { base; off; width; _ } when List.mem base addrs -> off = 0L && width = 8
+           | q -> not (List.exists (fun t -> List.mem t addrs) (Quad.uses q))
+         in
+         List.for_all
+           (fun b -> List.for_all check b.body && not (List.exists (fun t -> List.mem t addrs) (term_uses b.term)))
+           (blocks g)
+       in
+       let stores g =
+         let addrs = addrs g in
+         List.length (List.filter (function Store { base; _ } -> List.mem base addrs | _ -> false) (all_quads g))
+       in
+       if List.for_all ok m.functions && List.fold_left (fun n g -> n + stores g) 0 m.functions = 1 then Some slot
+       else None)
 
 (** Replace the call [blk.body[k]] by a copy of [g]; returns the block after
     it. A nested [g] is called from its parent [f] with [f]'s own frame as its
@@ -227,17 +228,7 @@ let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) :
             end
             else let d = temp_of dst in [ Copy { dst = d; src = Temp fl } ]
           | _ ->
-            let c =
-              match q with
-              | Bin r -> Bin { r with dst = r.dst }
-              | Copy r -> Copy { r with dst = r.dst }
-              | Load r -> Load { r with dst = r.dst }
-              | Store r -> Store { r with base = r.base }
-              | Check r -> Check { r with code = r.code }
-              | Addr r -> Addr { r with dst = r.dst }
-              | FrameAddr r -> FrameAddr { r with dst = r.dst }
-              | q -> q
-            in
+            let c = copy_quad q in
             map_operands temp c;
             (match c with
              | Bin r -> r.dst <- temp_of r.dst
@@ -272,45 +263,38 @@ let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) :
 let drop_written_only (m : module_) (f : function_) : int =
   let named = Hashtbl.create 16 in
   List.iter
-    (fun g ->
-      List.iter
-        (function
-          | FrameAddr { slot = Some s; _ } as q -> Hashtbl.replace named s (q :: (try Hashtbl.find named s with Not_found -> []))
-          | _ -> ())
-        (all_quads g))
+    (fun g -> List.iter (function FrameAddr { slot = Some s; _ } as q -> Tbl.push named s q | _ -> ()) (all_quads g))
     m.functions;
-  let gone = ref 0 in
-  let slots = List.sort compare (Ordered_table.keys f.slots) in
-  List.iter
-    (fun sl ->
-      let here = all_quads f in
-      let fas = try Hashtbl.find named sl with Not_found -> [] in
-      let in_f x = List.exists (fun q -> q == x) here in
-      if List.for_all (fun x -> in_f x && (match x with FrameAddr { base = None; _ } -> true | _ -> false)) fas then begin
-        let mine = List.filter_map (function FrameAddr { dst; _ } -> Some dst | _ -> None) fas in
-        let is_mine t = List.mem t mine in
-        let ok_q q =
-          (not (List.exists is_mine (Quad.uses q)))
-          || (match q with Store { base; src; _ } -> is_mine base && not (match src with Temp t -> is_mine t | Imm _ -> false) | _ -> false)
-        in
-        let ok =
-          List.for_all (fun b -> List.for_all ok_q b.body && not (List.exists is_mine (term_uses b.term))) (blocks f)
-          && List.for_all (fun t -> ndefs f t = 1) mine
-        in
-        if ok then begin
-          List.iter
-            (fun b ->
-              b.body <-
-                List.filter
-                  (function Store { base; _ } -> not (is_mine base) | FrameAddr { dst; _ } -> not (is_mine dst) | _ -> true)
-                  b.body)
-            (blocks f);
-          Ordered_table.remove f.slots sl;
-          incr gone
-        end
-      end)
-    slots;
-  !gone
+  let drop sl =
+    let here = all_quads f in
+    let fas = Tbl.list named sl in
+    let in_f x = List.exists (fun q -> q == x) here in
+    List.for_all (fun x -> in_f x && (match x with FrameAddr { base = None; _ } -> true | _ -> false)) fas
+    &&
+    let mine = List.filter_map (function FrameAddr { dst; _ } -> Some dst | _ -> None) fas in
+    let is_mine t = List.mem t mine in
+    let ok_q q =
+      (not (List.exists is_mine (Quad.uses q)))
+      || (match q with Store { base; src; _ } -> is_mine base && not (match src with Temp t -> is_mine t | Imm _ -> false) | _ -> false)
+    in
+    let ok =
+      List.for_all (fun b -> List.for_all ok_q b.body && not (List.exists is_mine (term_uses b.term))) (blocks f)
+      && List.for_all (fun t -> ndefs f t = 1) mine
+    in
+    ok
+    && begin
+      List.iter
+        (fun b ->
+          b.body <-
+            List.filter
+              (function Store { base; _ } -> not (is_mine base) | FrameAddr { dst; _ } -> not (is_mine dst) | _ -> true)
+              b.body)
+        (blocks f);
+      Ordered_table.remove f.slots sl;
+      true
+    end
+  in
+  List.length (List.filter drop (List.sort compare (Ordered_table.keys f.slots)))
 
 (** Tail recursion, then inlining, in every routine of [m] (at -O, before
     promotion); (tail calls, calls inlined) for each routine. *)
@@ -318,53 +302,53 @@ let inline_module (m : module_) : (string * (int * int)) list =
   let tails = List.map (fun f -> (f.name, tailrec f)) m.functions in
   let inlined = Hashtbl.create 8 in
   List.iter (fun f -> Hashtbl.replace inlined f.name 0) m.functions;
-  let continue_ = ref true and round = ref 0 in
-  while !continue_ && !round < rounds do
-    incr round;
+  (* one round: inline into every routine; whether anything was inlined *)
+  let round () =
     let small = inlinable m in
-    let changed = ref false in
-    List.iter
-      (fun f ->
-        if size f < big_limit then begin
-          List.iter
-            (fun b ->
-              let blk = ref (block f b) in
-              let k = ref 0 in
-              while !k < List.length !blk.body do
-                match List.nth !blk.body !k with
-                | Call { fn; link; _ }
-                  when Hashtbl.mem small fn && fn <> f.name && size f < big_limit
-                       && (link = None) = ((Hashtbl.find small fn).link = None)
-                       && (link = None || own_frame f !blk !k link) ->
-                  let lslot = link_slot m f in
-                  blk := inline_call ?lslot f !blk !k (Hashtbl.find small fn);
-                  Hashtbl.replace inlined f.name (Hashtbl.find inlined f.name + 1);
-                  changed := true;
-                  k := 0
-                | _ -> incr k
-              done)
-            (Ordered_table.keys f.blocks);
-          if Hashtbl.find inlined f.name > 0 then begin
-            let used = uses_everywhere f in
-            List.iter
-              (fun b ->
-                b.body <-
-                  List.filter
-                    (function FrameAddr { slot = None; base = None; dst } -> List.mem dst used | _ -> true)
-                    b.body)
-              (blocks f);
-            Cfg.tidy f
-          end
-        end)
-      m.functions;
-    if not !changed then continue_ := false
-    else begin
+    let inline_into f =
+      let inlinable_call blk k = function
+        | Call { fn; link; _ } ->
+          Hashtbl.mem small fn && fn <> f.name && size f < big_limit
+          && (link = None) = ((Hashtbl.find small fn).link = None)
+          && (link = None || own_frame f blk k link)
+        | _ -> false
+      in
+      (* after inlining a call, the rest of the block is a new block: scan it from its start *)
+      let rec scan blk k = function
+        | [] -> ()
+        | (Call { fn; _ } as q) :: _ when inlinable_call blk k q ->
+          let lslot = link_slot m f in
+          let after = inline_call ?lslot f blk k (Hashtbl.find small fn) in
+          Tbl.incr inlined f.name;
+          scan after 0 after.body
+        | _ :: rest -> scan blk (k + 1) rest
+      in
+      let before = Hashtbl.find inlined f.name in
+      List.iter (fun b -> let blk = block f b in scan blk 0 blk.body) (Ordered_table.keys f.blocks);
+      if Hashtbl.find inlined f.name > 0 then begin
+        let used = uses_everywhere f in
+        List.iter
+          (fun b ->
+            b.body <-
+              List.filter (function FrameAddr { slot = None; base = None; dst } -> List.mem dst used | _ -> true) b.body)
+          (blocks f);
+        Cfg.tidy f
+      end;
+      Hashtbl.find inlined f.name > before
+    in
+    let changed =
+      List.fold_left (fun changed f -> if size f < big_limit then inline_into f || changed else changed) false m.functions
+    in
+    if changed then begin
       let sites = call_sites m in
       let dead g = g.link <> None && (not (List.mem g.name m.exports)) && not (Hashtbl.mem sites g.name) in
       if List.exists dead m.functions then begin
         m.functions <- List.filter (fun g -> not (dead g)) m.functions;
         List.iter (fun f -> if drop_written_only m f > 0 then Cfg.tidy f) m.functions
       end
-    end
-  done;
+    end;
+    changed
+  in
+  let rec go n = if n < rounds && round () then go (n + 1) in
+  go 0;
   List.map (fun f -> (f.name, (List.assoc f.name tails, Hashtbl.find inlined f.name))) m.functions

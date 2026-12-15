@@ -28,37 +28,30 @@ let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list)
   (* Scratch registers the caller expects back (x86-64's) are saved at entry
      and restored before every return; RISC-V's and AArch64's are caller-saved. *)
   let keep = List.filter_map (fun r -> if List.mem r tg.callee then Some (r, new_spill_slot f) else None) tg.naive_scratch in
-  let out = ref [] in
-  let push i = out := i :: !out in
-  List.iter
-    (fun i ->
-      match i with
-      | Label { label; _ } ->
-        push i;
-        if label = f.name then List.iter (fun (r, s) -> push (tg.spill_store r s)) keep
-      | _ ->
-        (match i with
-         | Oper { asm = "ret"; _ } -> List.iter (fun (r, s) -> push (tg.spill_load r s)) keep
-         | _ -> ());
-        let k = ref 0 in
-        let new_src =
-          List.map
-            (fun t ->
-              if t < 32 then t
-              else begin
-                let r = scratch.(!k) in
-                incr k;
-                push (tg.spill_load r (slot t));
-                r
-              end)
-            (uses i)
-        in
-        let dst = defs i in
-        let new_dst = List.map (fun d -> if d < 32 then d else scratch.(0)) dst in
-        (match i with
-         | Move m -> push (Move { m with dst = List.hd new_dst; src = List.hd new_src })
-         | Oper o -> push (Oper { o with dst = new_dst; src = new_src })
-         | Label _ -> ());
-        List.iter (fun d -> if d >= 32 then push (tg.spill_store scratch.(0) (slot d))) dst)
-    code;
-  List.rev !out
+  let rewrite i =
+    match i with
+    | Label { label; _ } -> i :: (if label = f.name then List.map (fun (r, s) -> tg.spill_store r s) keep else [])
+    | Oper _ | Move _ ->
+      let restore = match i with Oper { asm = "ret"; _ } -> List.map (fun (r, s) -> tg.spill_load r s) keep | _ -> [] in
+      (* the k-th virtual source goes to the k-th scratch register *)
+      let (_, loads), new_src =
+        List.fold_left_map
+          (fun (k, loads) t ->
+            if t < 32 then ((k, loads), t)
+            else
+              let r = scratch.(k) in
+              ((k + 1, tg.spill_load r (slot t) :: loads), r))
+          (0, []) (uses i)
+      in
+      let dst = defs i in
+      let new_dst = List.map (fun d -> if d < 32 then d else scratch.(0)) dst in
+      let i' =
+        match i with
+        | Move m -> Move { m with dst = List.hd new_dst; src = List.hd new_src }
+        | Oper o -> Oper { o with dst = new_dst; src = new_src }
+        | Label _ -> i
+      in
+      let stores = List.filter_map (fun d -> if d >= 32 then Some (tg.spill_store scratch.(0) (slot d)) else None) dst in
+      restore @ List.rev loads @ (i' :: stores)
+  in
+  List.concat_map rewrite code

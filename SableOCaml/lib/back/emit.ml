@@ -8,28 +8,6 @@ open Assem
 
 let fits12 v = -2048 <= v && v < 2048
 
-let needs_frame (f : function_) (code : instr list) =
-  Ordered_table.length f.slots > 0
-  || List.exists
-       (function
-         | Oper { asm; dst; src; _ } ->
-           (String.length asm >= 5 && String.sub asm 0 5 = "call ")
-           || (String.length asm >= 4 && String.sub asm 0 4 = "jal ")
-           || List.mem fp src || List.mem fp dst
-         | Move { dst; src; _ } -> dst = fp || src = fp
-         | Label _ -> false)
-       code
-
-let replace_all s sub by =
-  let b = Buffer.create (String.length s) in
-  let n = String.length s and m = String.length sub in
-  let i = ref 0 in
-  while !i < n do
-    if !i + m <= n && String.sub s !i m = sub then (Buffer.add_string b by; i := !i + m)
-    else (Buffer.add_char b s.[!i]; incr i)
-  done;
-  Buffer.contents b
-
 (* ^(ld|lbu|sd|sb) `([sd])0, \{off\}\(`s(\d)\)$ *)
 let match_mem text =
   match String.index_opt text ' ' with
@@ -43,63 +21,39 @@ let match_mem text =
     then Some (ins, rest.[1], rest.[13])
     else None
 
+(* A slot's offset in an instruction: past 12 bits, through t6. *)
+let frame_offset asm off =
+  if fits12 off then Target.replace_all asm "{off}" (string_of_int off)
+  else if asm = "addi `d0, `s0, {off}" then Printf.sprintf "li t6, %d\n    add `d0, `s0, t6" off
+  else
+    match match_mem asm with
+    | Some (ins, kind, base) -> Printf.sprintf "li t6, %d\n    add t6, `s%c, t6\n    %s `%c0, 0(t6)" off base ins kind
+    | None -> failwith ("emit: " ^ asm)
+
 let emit_function ?(globl = false) ?(light = false) (f : function_) (code : instr list) (colour : (int, int) Hashtbl.t) (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
-  let framed = needs_frame f code in
   (* -O: a frame under 2 KiB set up and taken down sp-relative; a shrink-wrapped
      routine sets it up at its frame label and returns without one before it *)
-  let wrap = Layout.frame_label f in
-  let start = if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap else f.name in
   let light = light && size < 2048 in
-  let inside = ref false in
-  let out = ref [] in
-  let add l = out := l :: !out in
-  if globl || f.name = "sable_main" then add ("    .globl " ^ f.name);
-  add "    .p2align 2";
-  let name t = reg_name ~colour t in
-  let col t = Option.value ~default:t (Hashtbl.find_opt colour t) in
-  List.iter
-    (fun i ->
-      match i with
-      | Label { label; _ } ->
-        add (label ^ ":");
-        if label = start then inside := true;
-        if label = start && framed && light then
-          List.iter add
-            [ Printf.sprintf "    addi sp, sp, %d" (-size); Printf.sprintf "    sd ra, %d(sp)" (size - 8);
-              Printf.sprintf "    sd s0, %d(sp)" (size - 16); Printf.sprintf "    addi s0, sp, %d" size ]
-        else if label = start && framed then begin
-          List.iter add [ "    addi sp, sp, -16"; "    sd ra, 8(sp)"; "    sd s0, 0(sp)"; "    addi s0, sp, 16" ];
-          if size > 16 then
-            if fits12 (16 - size) then add (Printf.sprintf "    addi sp, sp, %d" (16 - size))
-            else (add (Printf.sprintf "    li t6, %d" (size - 16)); add "    sub sp, sp, t6")
-        end
-      | Move { dst; src; _ } -> if col dst <> col src then add (Printf.sprintf "    mv %s, %s" (name dst) (name src))
-      | Oper { asm = "ret"; _ } ->
-        if framed && !inside && light then
-          List.iter add
-            [ Printf.sprintf "    ld ra, %d(sp)" (size - 8); Printf.sprintf "    ld s0, %d(sp)" (size - 16);
-              Printf.sprintf "    addi sp, sp, %d" size ]
-        else if framed && !inside then
-          List.iter add [ "    ld ra, -8(s0)"; "    mv t6, s0"; "    ld s0, -16(s0)"; "    mv sp, t6" ];
-        add "    ret"
-      | Oper { asm; dst; src; slot; _ } ->
-        let text =
-          match slot with
-          | None -> asm
-          | Some s ->
-            let off = Hashtbl.find offsets s in
-            if fits12 off then replace_all asm "{off}" (string_of_int off)
-            else if asm = "addi `d0, `s0, {off}" then Printf.sprintf "li t6, %d\n    add `d0, `s0, t6" off
-            else (
-              match match_mem asm with
-              | Some (ins, kind, base) ->
-                Printf.sprintf "li t6, %d\n    add t6, `s%c, t6\n    %s `%c0, 0(t6)" off base ins kind
-              | None -> failwith ("emit: " ^ asm))
-        in
-        add (format_instr ~colour (oper text dst src)))
-    code;
-  List.rev !out
+  let prologue size =
+    if light then
+      [ Printf.sprintf "    addi sp, sp, %d" (-size); Printf.sprintf "    sd ra, %d(sp)" (size - 8);
+        Printf.sprintf "    sd s0, %d(sp)" (size - 16); Printf.sprintf "    addi s0, sp, %d" size ]
+    else
+      [ "    addi sp, sp, -16"; "    sd ra, 8(sp)"; "    sd s0, 0(sp)"; "    addi s0, sp, 16" ]
+      @ if size <= 16 then []
+        else if fits12 (16 - size) then [ Printf.sprintf "    addi sp, sp, %d" (16 - size) ]
+        else [ Printf.sprintf "    li t6, %d" (size - 16); "    sub sp, sp, t6" ]
+  in
+  let epilogue size =
+    if light then
+      [ Printf.sprintf "    ld ra, %d(sp)" (size - 8); Printf.sprintf "    ld s0, %d(sp)" (size - 16);
+        Printf.sprintf "    addi sp, sp, %d" size ]
+    else [ "    ld ra, -8(s0)"; "    mv t6, s0"; "    ld s0, -16(s0)"; "    mv sp, t6" ]
+  in
+  let header = (if globl || f.name = "sable_main" then [ "    .globl " ^ f.name ] else []) @ [ "    .p2align 2" ] in
+  Common.emit_code ~fp ~format:(fun colour i -> format_instr ~colour i) ~header ~calls:[ "call "; "jal " ]
+    ~prologue ~epilogue ~frame_offset f code colour offsets
 
 let bit_length n =
   let rec go n k = if n = 0 then k else go (n lsr 1) (k + 1) in
@@ -111,43 +65,33 @@ let emit_module ?(light = false) ~(target : Target.t) (m : module_) (code : (str
     (colours : (string, (int, int) Hashtbl.t) Hashtbl.t) =
   let offsets = Hashtbl.create 64 in
   List.iter (fun f -> List.iter (fun (s, o) -> Hashtbl.replace offsets s o) (fst (Quadinterp.frame_layout f))) m.functions;
-  let lines = ref (List.rev ("# generated by Sable" :: target.prelude)) in
-  let add l = lines := l :: !lines in
-  List.iter
-    (fun (f : function_) ->
-      let colour = Option.value ~default:(Hashtbl.create 1) (Hashtbl.find_opt colours f.name) in
-      List.iter add (target.emit_function (List.mem f.name m.exports) light f (Hashtbl.find code f.name) colour offsets))
-    m.functions;
-  let ro = List.filter (fun d -> d.readonly) m.data in
-  let data = List.filter (fun d -> (not d.readonly) && d.init <> None) m.data in
-  let bss = List.filter (fun d -> d.init = None) m.data in
+  let routine (f : function_) =
+    let colour = Option.value ~default:(Hashtbl.create 1) (Hashtbl.find_opt colours f.name) in
+    target.emit_function (List.mem f.name m.exports) light f (Hashtbl.find code f.name) colour offsets
+  in
   let p2 d = Printf.sprintf "    .p2align %d" (bit_length (max d.dalign 1) - 1) in
-  List.iter
-    (fun (section, items) ->
-      if items <> [] then begin
-        add ("    " ^ section);
-        List.iter
-          (fun d ->
-            let init = Option.get d.init in
-            add (p2 d);
-            if List.mem d.label m.exports then add ("    .globl " ^ d.label);
-            add (d.label ^ ":");
-            let n = String.length init in
-            let k = ref 0 in
-            while !k < n do
-              let len = min 16 (n - !k) in
-              add ("    .byte " ^ String.concat ", " (List.init len (fun j -> string_of_int (Char.code init.[!k + j]))));
-              k := !k + 16
-            done;
-            if d.dsize > n then add (Printf.sprintf "    .zero %d" (d.dsize - n)))
-          items
-      end)
-    [ (".section .rodata", ro); (".data", data) ];
-  if bss <> [] then begin
-    add "    .bss";
-    List.iter (fun d ->
-        add (p2 d);
-        if List.mem d.label m.exports then add ("    .globl " ^ d.label);
-        add (d.label ^ ":"); add (Printf.sprintf "    .zero %d" d.dsize)) bss
-  end;
-  String.concat "\n" (List.filter (fun x -> x <> "") (List.rev !lines)) ^ "\n"
+  let label d = (if List.mem d.label m.exports then [ "    .globl " ^ d.label ] else []) @ [ d.label ^ ":" ] in
+  let bytes init =
+    List.init
+      ((String.length init + 15) / 16)
+      (fun row ->
+        let k = 16 * row in
+        let len = min 16 (String.length init - k) in
+        "    .byte " ^ String.concat ", " (List.init len (fun j -> string_of_int (Char.code init.[k + j]))))
+  in
+  let initialised d =
+    let init = Option.get d.init in
+    (p2 d :: label d) @ bytes init
+    @ if d.dsize > String.length init then [ Printf.sprintf "    .zero %d" (d.dsize - String.length init) ] else []
+  in
+  let section name items lines = if items = [] then [] else ("    " ^ name) :: List.concat_map lines items in
+  let lines =
+    List.concat
+      [ "# generated by Sable" :: target.prelude;
+        List.concat_map routine m.functions;
+        section ".section .rodata" (List.filter (fun d -> d.readonly) m.data) initialised;
+        section ".data" (List.filter (fun d -> (not d.readonly) && d.init <> None) m.data) initialised;
+        section ".bss" (List.filter (fun d -> d.init = None) m.data)
+          (fun d -> (p2 d :: label d) @ [ Printf.sprintf "    .zero %d" d.dsize ]) ]
+  in
+  String.concat "\n" (List.filter (fun x -> x <> "") lines) ^ "\n"
