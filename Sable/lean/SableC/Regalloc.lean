@@ -53,25 +53,80 @@ def loopBody (pred : Array (Array Nat)) (h k : Nat) : Array Nat := Id.run do
       todo := todo ++ pred[n]!
   return body
 
+/-- 入口からの深さ優先探索で後退する辺（Python の `loop_depth` の `retreating`）。 -/
+def retreating (succ : Array (List Nat)) : HashSet (Nat × Nat) := Id.run do
+  let mut out : HashSet (Nat × Nat) := {}
+  if succ.size == 0 then return out
+  let mut state : Array Nat := (Array.mkArray succ.size 0).set! 0 1     -- 0 未訪問、1 スタック上、2 済み
+  let mut stack : Array (Nat × Nat) := #[(0, 0)]
+  -- 各辺を一度ずつ見る：辺の数と節点の数の和で足りる
+  let fuel := succ.foldl (fun n s => n + s.length + 1) 1
+  for _ in [0:fuel] do
+    let some (n, k) := stack.back? | break
+    stack := stack.pop
+    let ss := succ[n]!
+    if h : k < ss.length then
+      stack := stack.push (n, k + 1)
+      let m := ss[k]
+      if state[m]! == 0 then
+        state := state.set! m 1
+        stack := stack.push (m, 0)
+      else if state[m]! == 1 then
+        out := out.insert (n, m)
+    else
+      state := state.set! n 2
+  return out
+
+/-- `body` の中を `h` から `avoid` を通らずに `k` へ着くか。 -/
+def reachesWithout (succ : Array (List Nat)) (h k : Nat) (body : HashSet Nat) (avoid : Nat) : Bool := Id.run do
+  let mut seen : HashSet Nat := {}
+  let mut todo : Array Nat := #[h]
+  for _ in [0:succ.foldl (fun n s => n + s.length + 1) 1] do
+    let some n := todo.back? | break
+    todo := todo.pop
+    if seen.contains n || n == avoid || !body.contains n then continue
+    if n == k then return true
+    seen := seen.insert n
+    todo := todo ++ succ[n]!.toArray
+  return false
+
+/-- 自分を呼ぶ命令か（`jal me` か `call me`）。 -/
+def callsItself (i : Instr) (me : Option String) : Bool :=
+  match me, i with
+  | some me, .oper asm _ _ none _ =>
+    match (asm.split Char.isWhitespace).filter (!·.isEmpty) with
+    | [w0, w1] => (w0 == "jal" || w0 == "call" || w0 == "bl") && w1 == me
+    | _ => false
+  | _, _ => false
+
 /-- 各命令のループの深さ：命令のグラフの自然ループから（Appel 18.1）。
-    `k` から前のラベル `h` への飛越しは、`h` が `k` を支配するときだけループ
-    （then 部が合流の後に置かれたときの後ろ向きジャンプは深さを足さない）。 -/
-def loopDepth (code : Array Instr) : Array Nat := Id.run do
+    後退する辺 `k → h`（h はラベル）は、`h` が `k` を支配するときだけループ
+    （then 部が合流の後に置かれたときの後ろ向きジャンプは深さを足さない）。
+    `recursion`（-O）なら、毎回の繰り返しが自分を呼ぶループは深さを足さない（doc/08-regalloc.md §9）。 -/
+def loopDepth (code : Array Instr) (recursion : Bool := false) : Array Nat := Id.run do
   let succ := Liveness.successors code
   let mut pred : Array (Array Nat) := Array.mkArray code.size #[]
   for n in [0:code.size] do
     for m in succ[n]! do
       pred := pred.modify m (·.push n)
+  let back := retreating succ
+  let me : Option String := if recursion then
+      match code[0]? with | some (.label _ l) => some l | _ => none
+    else none
   let mut depth : Array Nat := Array.mkArray code.size 0
   let mut avoid : HashMap Nat (Array Bool) := {}
   for k in [0:code.size] do
-    let .oper .. := code[k]! | continue
     for h in succ[k]! do
+      if !back.contains (k, h) then continue
       let .label .. := code[h]! | continue
-      if h > k then continue
       if !avoid.contains h then avoid := avoid.insert h (reachableWithout succ h)
       if avoid[h]![k]! then continue           -- h は k を支配しない：ループではない
-      for n in loopBody pred h k do
+      let body := loopBody pred h k
+      if me.isSome then
+        let bs : HashSet Nat := body.foldl (·.insert ·) {}
+        if body.any fun c => callsItself code[c]! me && !reachesWithout succ h k bs c then
+          continue                             -- 呼出しごとに高々一度
+      for n in body do
         depth := depth.modify n (· + 1)
   return depth
 
@@ -87,6 +142,10 @@ abbrev Tree := RBTree Nat compare
 structure G (σ : Type) where
   K : Nat
   colours : List Temp
+  /-- 色を試す順（-O：呼ばれ側保存のレジスタは後、前の回で退避したものはその前）。 -/
+  order : List Temp
+  /-- 呼ばれ側保存レジスタの値を持つ temp → そのレジスタ（-O）。 -/
+  keeps : HashMap Nat Temp
   degree : ST.Ref σ (Array Nat)
   isNode : ST.Ref σ (Array Bool)
   initial : ST.Ref σ (Array Nat)
@@ -114,10 +173,13 @@ structure G (σ : Type) where
 variable {σ : Type}
 
 /-- 節点 `n` 個分の空の状態。 -/
-def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) : ST σ (G σ) := do
+def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) (order : List Temp := colours)
+    (keeps : HashMap Nat Temp := {}) : ST σ (G σ) := do
   return {
     K := colours.length
     colours := colours
+    order := order
+    keeps := keeps
     degree := ← ST.mkRef (Array.mkArray n 0)
     isNode := ← ST.mkRef (Array.mkArray n false)
     initial := ← ST.mkRef #[]
@@ -199,8 +261,8 @@ private def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ U
       node g y
       addEdge g x y
 
-private def build (code : Array Instr) (liveOut : Array (Array Nat)) : ST σ Unit := do
-  let depth := loopDepth code
+private def build (code : Array Instr) (liveOut : Array (Array Nat)) (recursion : Bool) : ST σ Unit := do
+  let depth := loopDepth code recursion
   for k in [0:code.size] do
     buildInstr g code[k]! liveOut[k]! depth[k]!
 
@@ -375,7 +437,7 @@ private def selectSpill : ST σ Unit := do
 
 private def assignOne (n : Nat) : ST σ Unit := do
   setAt g.onStack n false
-  let mut ok := g.colours
+  let mut ok := g.order
   for w in ← at! g.adjList n do
     let a ← getAlias g w
     if (← at! g.colored a) || a < 32 then
@@ -383,7 +445,11 @@ private def assignOne (n : Nat) : ST σ Unit := do
         ok := ok.erase c
   match ok with
   | [] => g.spilled.modify (·.push n)
-  | c :: _ =>
+  | c0 :: _ =>
+    -- 呼ばれ側保存レジスタの値を持つ temp は、空いていればそのレジスタを取る
+    let c := match g.keeps[n]? with
+      | some r => if ok.contains r then r else c0
+      | none => c0
     setAt g.colored n true
     setAt g.color n (some c)
 
@@ -398,6 +464,23 @@ private def assignColors : ST σ Unit := do
     assignOne g stk[stk.size - 1 - r]!
   for n in ← g.coalescedList.get do
     propagate g n
+
+/-- 呼ばれ側保存レジスタを退避する代わりに、その色の temp を spill する（安くつくとき。
+    Python の `weigh_callee_saved`、doc/08-regalloc.md §6）。`saves` はレジスタ → その値を持つ temp。 -/
+private def weighCalleeSaved (saves : Array (Temp × Nat)) : ST σ Unit := do
+  for (r, keep) in saves do
+    let spilled ← g.spilled.get
+    if !spilled.contains keep || (← at! g.noSpill keep) then continue
+    let colored ← g.colored.get
+    let color ← g.color.get
+    let co ← g.coalesced.get
+    let users := (List.range colored.size).filter fun n => colored[n]! && color[n]! == some r && !co[n]!
+    let ns ← g.noSpill.get
+    if users.isEmpty || users.any (ns[·]!) then continue
+    let cost ← g.cost.get
+    if users.foldl (fun s n => s + cost[n]!) 0.0 ≤ cost[keep]! then
+      g.spilled.set ((spilled.filter (· != keep)) ++ users.toArray)
+      for n in users do setAt g.colored n false
 
 /-- 1 歩進める。何もすることがなければ false。 -/
 private def step : ST σ Bool := do
@@ -421,13 +504,19 @@ structure Round where
   coalesced : Nat
 
 /-- 1 回の IRC。`n` は temp の番号の上限。 -/
-def ircRound (code : Array Instr) (n : Nat) (colours : List Temp) (noSpill : Array Bool) : Round :=
+def ircRound (code : Array Instr) (n : Nat) (colours : List Temp) (noSpill : Array Bool)
+    (saves : Array (Temp × Nat) := #[]) (opened : List Temp := []) (tuned : Bool := false) : Round :=
   runST fun _ => do
-    let g ← G.new n colours noSpill
-    g.build code (Liveness.liveness code)
+    let inSaves (c : Temp) := saves.any (·.1 == c)
+    let order := colours.filter (fun c => !inSaves c && !opened.contains c)
+      ++ colours.filter opened.contains ++ colours.filter (fun c => inSaves c && !opened.contains c)
+    let keeps : HashMap Nat Temp := saves.foldl (fun m (r, t) => m.insert t r) {}
+    let g ← G.new n colours noSpill order keeps
+    g.build code (Liveness.liveness code) tuned
     g.makeWorklist
     g.loop
     g.assignColors
+    g.weighCalleeSaved saves
     return { spilled := ← g.spilled.get, color := ← g.color.get, coalesced := ← g.nCoalescedMoves.get }
 
 /-- 書き換え：spill した temp の使用の前に load、定義の後に store。新しい temp は二度と spill しない。 -/
@@ -490,7 +579,7 @@ def maxTemp (code : Array Instr) : Nat :=
   code.foldl (fun m i => (i.defs ++ i.uses).foldl max m) 0
 
 /-- IRC を spill がなくなるまで繰り返す（20 回で諦める）。 -/
-def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) :
+def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) (tuned : Bool := false) :
     Except BackError Result := do
   let colours ← Assem.colours k
   let mut code := code0
@@ -505,7 +594,20 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
     let n := max nt (maxTemp code + 1)
     let mut noSpill : Array Bool := Array.mkArray n false
     for t in fresh do noSpill := noSpill.set! t true
-    let r := ircRound code n colours noSpill
+    -- -O：呼ばれ側保存レジスタ → それを入口で受け取る temp（spill で作った temp でないもの）と、
+    -- 前の回で退避したレジスタ（doc/08-regalloc.md §6、§9）
+    let mut saves : Array (Temp × Nat) := #[]
+    let mut opened : List Temp := []
+    if tuned then
+      for i in code do
+        if let .move _ d s := i then
+          if CALLEE.contains s then
+            if d ≥ 32 && !fresh.contains d then
+              saves := match saves.findIdx? (·.1 == s) with
+                | some j => saves.set! j (s, d)
+                | none => saves.push (s, d)
+            else if fresh.contains d && !opened.contains s then opened := opened ++ [s]
+    let r := ircRound code n colours noSpill saves opened tuned
     if r.spilled.isEmpty then
       let colour := (List.range n).filterMap fun t =>
         if t ≥ 32 then (r.color[t]!).map (t, ·) else none

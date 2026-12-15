@@ -16,6 +16,7 @@ import SableC.Opt.Inline
 import SableC.Opt.Inplace
 import SableC.Opt.Loads
 import SableC.Opt.Arith
+import SableC.Opt.Backend
 
 namespace SableC.Opt
 
@@ -27,8 +28,7 @@ def passNames : List String :=
    "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light"]
 
 /-- まだ Lean に写していないパス。-O はこれらを `--skip` で外したときだけ走る。 -/
-def unported : List String :=
-  ["merge", "wrap", "rotate", "hoist", "near", "light"]
+def unported : List String := []
 
 /-- ダンプの段（Python の `STAGES`）。 -/
 def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
@@ -90,7 +90,7 @@ def optimize (c : Config) (f : Fn) : Fn :=
   (c.run "dce" dce f).1
 
 /-- 1 関数を割付けまで（Python の compile_module の、関数ごとの -O の部分）。 -/
-def compileFunction (c : Config) (promo : Promotion) (f0 : Fn) (nextSlot : Nat) :
+def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : Fn) (nextSlot0 : Nat) :
     OptM (Function × Array Assem.Instr × Nat) := do
   let f := f0.tidy
   dump c "quad" (showFn f)
@@ -111,23 +111,50 @@ def compileFunction (c : Config) (promo : Promotion) (f0 : Fn) (nextSlot : Nat) 
   for pc in pcs do
     if !Sable.checkPCopy pc then throw s!"{f.name}: parallel copy rejected by the checker"
   let f := f.tidy
+  -- ラッチの末尾のコピーの融合（G）と shrink-wrapping（§3。うまく行かなければ peel_entry も戻す）
+  let f := if c.skip.contains "merge" then f else (mergeLatchCopies f).1
+  let unwrapped := f
+  let (f, wrap0) := if c.skip.contains "wrap" then (f, none) else
+    match shrinkWrap f with
+    | some (g, w) => (g, some w)
+    | none => (f, none)
   dump c "dessa" (showFn f)
-  let fn := f.toFunction
   let colours ← lift (Assem.colours c.k)
   let callee := Assem.CALLEE.filter colours.contains
-  let attempt (f : Function) (long : Bool) (nextSlot : Nat) :
-      Except BackError (Function × Array Assem.Instr × Array Assem.Instr × Regalloc.Result) := do
-    let (instrs, nt) ← Select.select f callee long
-    let r ← Regalloc.allocate f.name instrs c.k nt nextSlot
+  -- 短い条件分岐で選び、割り付けた関数が届かなければ長い形で選び直す。shrink-wrap した手続きの
+  -- フレームなしの部分が（spill で）フレームを使えば、shrink_wrap の前の形で選び直す（Python と同じ順）
+  let mut f := f
+  let mut wrap := wrap0
+  let mut long := false
+  let mut nextSlot := nextSlot0
+  let mut last : Option (Function × Array Assem.Instr × Array Assem.Instr × Regalloc.Result) := none
+  for _ in [0:4] do
+    let (order, flip) := if c.skip.contains "rotate" then
+        (match Cfg.layout f.toFunction with | .ok o => o | .error _ => f.reachable, {})
+      else rotatedLayout f
+    let (homes, room) := if c.skip.contains "hoist" then ({}, {}) else hoistHomes f callee.length
+    let tune : Select.Tuning := { order, flip, homes, room, near, wrap }
+    let fn := f.toFunction
+    let (instrs, nt) ← lift (Select.select fn callee long (some tune))
+    let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true))
     let result := Regalloc.applyColour r.code r.colour
     let cert := Regalloc.certificate r.code r.colour colours result
     if !Sable.checkRegalloc cert then
-      throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
-    let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
-    return (f', instrs, result, r)
-  let mut (f', instrs, result, r) ← lift (attempt fn false nextSlot)
-  if Back.outOfReach f' result then
-    (f', instrs, result, r) ← lift (attempt { fn with nextTemp := f'.nextTemp } true r.nextSlot)
+      throw (toString (BackError.rejected fn.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
+    let f' := { fn with slots := fn.slots ++ r.newSlots, nextTemp := r.nextTemp }
+    last := some (f', instrs, result, r)
+    nextSlot := r.nextSlot
+    if wrap.isSome && !wrapOk fn.name r.code then
+      wrap := none                                 -- shrink_wrap の前の形
+      f := unwrapped
+      modify fun m => match m["dessa"]? with
+        | some a => if a.isEmpty then m else m.insert "dessa" (a.set! (a.size - 1) (showFn f))
+        | none => m
+    else if long || !Back.outOfReach f' result then break
+    else
+      long := true
+      f := { f with nextTemp := r.nextTemp }
+  let some (f', instrs, result, r) := last | throw s!"{f.name}: no selection"
   let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, x) => m.insert t x) {}
   dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
   dump c "alloc" ("\n".intercalate (r.code.toList.map (Assem.formatInstr · (cm[·]?))))
@@ -144,15 +171,16 @@ def compile (m : Module) (c : Config) : Except String Output := do
     let mut fns := m.functions.map Fn.ofFunction
     if !c.skip.contains "inplace" then fns := inplaceModule fns m.data
     fns := fns.map Fn.tidy
-    if !c.skip.contains "inline" then fns := inlineModule fns #[] m.main
+    if !c.skip.contains "inline" then fns := inlineModule fns m.exports m.main
+    let near := if c.skip.contains "near" then [] else nearRoutines fns m.exports.toList
     -- モジュール全体の事実（どの関数も変える前に。19 章）
     let promo := Promotion.make fns
     for f in fns do
-      let (f', code, ns) ← compileFunction c promo f nextSlot
+      let (f', code, ns) ← compileFunction c promo near f nextSlot
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code
-    lift (Emit.emitModule { m with functions := fs } codes)
+    lift (Emit.emitModule { m with functions := fs } codes (light := !c.skip.contains "light"))
   let (asm, ds) ← go.run {}
   return { asm, dumps := stages.filterMap fun s => (ds[s]?).map (s, ·) }
 
