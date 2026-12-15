@@ -33,7 +33,7 @@
 - 記号表（`.symtab`）の並び。Python は `dict` の挿入順に記号を集め、番地で**安定に**並べ替えます。
   同じ名前の局所記号が別のオブジェクトにあれば、後のものを `名前.i` に改名します。大域記号が後から
   来たときは、前の位置のまま値だけが上書きされます。OCaml では挿入順を保つ小さな表
-  `Linker.Otable` を作り、`List.stable_sort` で並べます。
+  `Linker.Ordered`（`Hashtbl` と、最初に来た順の鍵の並び）を作り、`List.stable_sort` で並べます。
 - `.dynsym` の並び。まず未定義の記号を「再配置に初めて現れた順」に、次に（共有ライブラリなら）
   定義した大域記号を `(番地, 名前)` の順に置きます。
 - `.rela.dyn` は `R_RISCV_RELATIVE` を先に、それぞれの中は番地の順（GNU ld と同じ）です。
@@ -48,22 +48,18 @@ OCaml の `int` は 63 ビットです。命令の語（32 ビット）、番地
 ### `li` の上半分
 
 `isa.py` の `li_sequence` は、64 ビットの値 `v` から下 12 ビット `lo`（符号付き）を除き、
-`hi = (v - lo) >> 12` を再帰で作ります。Python の整数は桁あふれしないので、`v` が `2^63` に近く
-`lo` が負のとき、`v - lo` は `2^63` 以上の正の数になり、`hi` は正です。
+`hi = sext(v - lo, 64) >> 12` を再帰で作ります。`v` が `2^63` に近く `lo` が負のとき、`v - lo` は
+64 ビットで**あふれて**負になります。これは GNU as と同じ計算です（`v` が `2^63` から 2048 以内で
+下 12 ビットが `0x800` 以上のとき、例えば `0x7ffffffffffff800` で、GNU も `addiw a0, zero, -1` ;
+`slli a0, a0, 63` ; `addi a0, a0, -2048` と書きます。`1 << 63` と `-1 << 63` は同じ値です）。
 
-`Int64` で同じ式を書くと `v - lo` があふれて負になり、結果が変わってしまいます。そこで、
-`v - lo` の下 12 ビットが 0 であることを使って、あふれない形に直しました。
+OCaml では `Int64` の引き算がそのまま 64 ビットで折り返すので、式は Python と同じ形です。
+`hi` の末尾の 0 は数えて `slli` の量に回します（`while` と `ref` ではなく末尾再帰で）。
 
 ```ocaml
-let hi = ref (add (shift_right v 12) (if lo < 0 then 1L else 0L)) in
+let rec strip_zeros hi s = if logand hi 1L = 0L then strip_zeros (shift_right hi 1) (s + 1) else (hi, s) in
+let hi, s = strip_zeros (shift_right (sub v (of_int lo)) 12) 0 in
 ```
-
-面白いことに、GNU as は 64 ビットで**あふれる方**の計算をしています。`v` が `2^63` から 2048 以内で
-下 12 ビットが `0x800` 以上のとき（例：`0x7ffffffffffff800`）、GNU は `addiw a0, zero, -1` ;
-`slli a0, a0, 63` ; `addi a0, a0, -2048`、Sable は `addiw a0, zero, 1` ; `slli` ; `addi` と書きます。
-`1 << 63` と `-1 << 63` は同じ値なので、どちらも正しい答えです。Sable の 13 章は「GNU as と
-一致する」と書いていますが、この範囲だけは一致しません（§6 のテストはこの範囲を除いて比べています）。
-SableOCaml は Python に合わせています。
 
 もう 1 つ、GNU as は `li zero, -2147483648` に `lui zero, 0x80000` の後ろに `sext.w zero, zero` を
 付けます。`zero` に書く `li` に意味はないので、これもテストから外しました。
@@ -84,10 +80,18 @@ SableOCaml は Python に合わせています。
 - 正規表現は使いません。ラベル（`[A-Za-z_.$][\w.$]*` か数字の並びの後に `:`）、数、`off(reg)` は
   手で書いた小さな関数で読みます。正規表現のライブラリに依存しないためです。
 - 数字のラベル `1:` は `.L1.k` に改名し、`1f` / `1b` をパス 1 の終わりに置き換えます。
-- 誤りは `Asm_error (行, 文)` で、文は Python の `AsmError` と同じです。そのために、被演算子は
-  Python と同じく**左から順に**評価します（OCaml は関数の引数を右から評価するので、`reg a.(0)` などを
-  `let` で先に束縛します。`addi t0 a0 5` は Python と同じ `not a register: t0 a0 5`）。配列の範囲外は
-  Python の `IndexError` と同じ `list index out of range`、`int` に入らない数は範囲の誤りの文で
+- 命令と指令は文字列のまま照合せず、パス 1 で閉じた variant に分類します。命令は `mnemonic`
+  （`Op "add"` のような `Isa` の表の命令、`Br_swapped ("bgt", "blt")` のような分岐の擬似命令、
+  `Li`, `Call_` などの擬似命令、`Unknown`）で、綴りは `mnemonic_name` 1 つが返します（パス 2 の誤りの文
+  `bgt t0, t1: ...` に使います）。指令は `directive`（`.dword` と `.quad` は同じ `Int 8` のように、
+  同じ意味の綴りを 1 つにまとめます）。パス 1 の状態は可変の欄を持つ 1 つのレコード `state` です。
+- 誤りは `Asm_error (行, 文)` で、文は Python の `AsmError` と同じです。行の中の誤りは内部の例外
+  `Bad_line 文` で、行番号の分かる所で `Asm_error` にします。被演算子は
+  Python と同じく**左から順に**評価します（OCaml は関数の引数を右から評価するので、`reg 0` などを
+  `let` で先に束縛します。`addi t0 a0 5` は Python と同じ `not a register: t0 a0 5`）。ただし
+  `ld`/`sd`/`jalr` は `off(reg)` を先に、`off(reg)` の中ではレジスタを先に読みます（以前の OCaml の
+  順を保っています）。被演算子が足りなければ
+  Python の `IndexError` と同じ `list index out of range`（`operand` が直接この文を出します）、`int` に入らない数は範囲の誤りの文で
   Python の値どおりに書きます（`Isa.big_shown`）。行の区切りは Python の `splitlines` と同じ
   （`\r`, `\v`, `\f`, U+2028 なども行の終わり）です。
 - `.p2align`/`.align` は 0〜16、`.balign` は 65536 までの 2 の冪、`.zero` は 0 以上で `.bss` では 1 TiB、
@@ -96,9 +100,12 @@ SableOCaml は Python に合わせています。
 
 ## 4. 静的リンカ
 
-`linker.ml` の `place` は、節の名前の並びと、リンカ自身が作る節の `(大きさ, 境界)` を受け取り、
-節を順に置きます。並びの中の `"|"` は「ここから次のページ（同じページ内オフセット）」の印です。
-静的リンクの並びは `[.text; .rodata; |; .data; .bss]` で、`.text` はファイルの `0xb0`
+`linker.ml` の `place` は、節の並びと、リンカ自身が作る節の `(大きさ, 境界)` を受け取り、
+節を順に置きます。節は名前の文字列ではなく閉じた variant `Linker.Section.t`（`Text`, `Dynsym`, ...。
+名前は `Section.name` だけが知っています）で、並びの要素は `Place of Section.t` か `New_page`
+（「ここから次のページ（同じページ内オフセット）」の印）です。番地と大きさは `Section.t` を鍵にした
+`Map` に入り、`layout` は抽象型です（`addr_of`, `size_of`, `out`, `part` で読みます）。
+静的リンクの並びは `[Place Text; Place Rodata; New_page; Place Data; Place Bss]` で、`.text` はファイルの `0xb0`
 （番地 `0x100b0`）から始まります。動的リンクも同じ `place` を使い、並びと合成した節を変えるだけです。
 
 `symbols` は輸出された記号と記号表を作り、`lookup` は「自分のオブジェクトのラベル、なければ
