@@ -197,8 +197,9 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 バックエンドの `Emit.emit_module` が `m.exports` を見て、Python の `emit_module` と同じ場所（ルーチンは
 `.p2align 2` の前、変数は `.p2align` の後）に `.globl` の行を書きます。
 
-`--viz`, `--cert`, `--verify`, `--serve` は Python にしかありません（可視化と Lean の証明書は
-Sable の側の機能です。`sablec` は使い方の誤りとして終了コード 2 で止めます。`--port N` は Python でも
+`--viz`, `--cert`, `--verify`, `--serve` は OCaml 版にはありません（前の 3 つは Python 版と Lean の `sablec` に、
+`--serve` は Python 版だけにあります。可視化と Lean の証明書は Sable の側の機能です。OCaml の `sablec.exe` は
+使い方の誤りとして終了コード 2 で止めます。`--port N` は Python でも
 `--serve` なしでは何もしないので、受け付けて無視します）。
 
 **コマンド行は argparse と同じ**（`lib/asm/pyargparse.ml`。`sableas` も使います）。Python 3.13 の

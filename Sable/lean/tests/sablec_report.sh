@@ -44,6 +44,29 @@ check() {
   fi
   pass=$((pass + 1))
 }
+# --viz の型紙は sablec に埋め込む（include_str）。Lake は sable/viz/viewer.html の変化を追わないので、
+# 埋め込んだものがファイルと同じかを、別の場所へ写した sablec の書くページを Python 版と比べて確かめる
+cp "$BIN" "$TMP/sablec-copy"
+$PYSABLE examples/hanoi.pas --viz "$TMP/viz-py.html" -o "$TMP/viz-py.s" </dev/null >/dev/null 2>&1
+(cd "$TMP" && ./sablec-copy "$OLDPWD/examples/hanoi.pas" --viz viz-lean.html -o viz-lean.s </dev/null >/dev/null 2>&1)
+if cmp -s "$TMP/viz-py.html" "$TMP/viz-lean.html"; then pass=$((pass + 1))
+else
+  echo "FAIL viewer: the page of a copied sablec differs from Python's" \
+    "(stale template? touch lean/SableCMain.lean && (cd lean && lake build))"; fail=$((fail + 1))
+fi
+# 検査器が退ける証明書（SABLEC_DEBUG_BAD_COLOUR：色を全て 1 つに）。--verify がなければ割付けの検査で
+# 止まる（終了コード 1）。--verify があれば Python と同じく全てを書いてから `certificate REJECTED`、終了コード 3
+SABLEC_DEBUG_BAD_COLOUR=1 "$BIN" examples/hanoi.pas -o "$TMP/bad.s" </dev/null >/dev/null 2>"$TMP/bad.err"
+bc=$?
+SABLEC_DEBUG_BAD_COLOUR=1 "$BIN" examples/hanoi.pas -o "$TMP/badv.s" --cert "$TMP/badv.json" --verify \
+  </dev/null >/dev/null 2>"$TMP/badv.err"
+vc=$?
+if [ $bc = 1 ] && grep -q 'rejected by the checker' "$TMP/bad.err" && [ $vc = 3 ] \
+   && [ "$(tail -1 "$TMP/badv.err")" = "certificate REJECTED" ] && [ -s "$TMP/badv.s" ] && [ -s "$TMP/badv.json" ]; then
+  pass=$((pass + 1))
+else
+  echo "FAIL bad certificate: exit $bc without --verify (want 1), $vc with --verify (want 3)"; fail=$((fail + 1))
+fi
 for o in -O -O0; do
   for k in 25 9; do
     for p in examples/*.pas; do

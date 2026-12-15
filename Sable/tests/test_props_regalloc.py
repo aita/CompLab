@@ -15,10 +15,14 @@ one counted loop. Properties, at K = 25, 16 and 9:
 * it terminates, also at K = 9 with far more live temps than registers.
 
 Each is also run as -O allocates (``tuned``): there a spilled temp that holds a
-constant or a symbol's address (``li``, ``la``, or a move from such a temp) is
-built again before each use instead of going to a slot (doc/08-regalloc.md
-§12), and colours are biased towards the other ends of moves, never at the
-price of a costlier spill than the first free colour gives.
+constant, a symbol's address or a frame address (``li``, ``la``, ``addi t, s0,
+{off}`` with a slot, or a move from such a temp) is built again before each use
+instead of going to a slot (doc/08-regalloc.md §12), and colours are biased
+towards the other ends of moves, never at the price of a costlier spill than the
+first free colour gives. The other targets' forms of a constant (AArch64's
+movz/movk lines, x86-64's mov/xor/movabs) are checked against ``Target.remat``
+and ``remat_size`` as their selectors build them; every form selected for the
+examples, against the shapes in tests/test_targets.py.
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from sable import assem as R
 from sable import quad as Q
 from sable.assem import Instr, LabelI, MoveI, Oper
 from sable.regalloc import IRC, allocate, apply_colour
+from sable.target import get
 from tests.certcheck import check_regalloc
 from tests.props import examples
 from tests.props.certs import check_lean
@@ -57,11 +62,13 @@ def programs(draw: st.DrawFn) -> list[Instr]:
     for p, a in zip(params, R.ARGS):
         code.append(MoveI("mv `d0, `s0", p, a))
     for t in temps:                    # every temp defined before any branch: no use is undefined
-        c = draw(st.integers(0, 3))
+        c = draw(st.integers(0, 4))
         if c == 0:
             code.append(Oper(f"li `d0, {draw(st.integers(-9, 9))}", [t], []))
         elif c == 1:
             code.append(Oper(f"la `d0, G.{draw(st.sampled_from('xyz'))}", [t], []))
+        elif c == 2:                    # a frame address: fp plus a slot's offset
+            code.append(Oper("addi `d0, `s0, {off}", [t], [R.FP], slot=draw(st.integers(1, 3))))
         else:
             code.append(MoveI("mv `d0, `s0", t, draw(st.sampled_from(params + temps[:temps.index(t)]))))
     pool = temps + params
@@ -138,6 +145,9 @@ def interpret(code: list[Instr], colour: dict[int, int] | None) -> tuple[list[tu
         s = [get(t) for t in i.src]
         if op in OPS:
             reg[i.dst[0]] = s64(OPS[op](s[0], s[1]))
+        elif op == "addi" and i.asm.endswith("{off}"):
+            assert i.slot is not None
+            reg[i.dst[0]] = s64(s[0] - 16 * i.slot)                  # below fp
         elif op == "addi":
             reg[i.dst[0]] = s64(s[0] + int(i.asm.split()[-1]))
         elif op == "li":
@@ -230,3 +240,39 @@ def test_biased_colouring_spills_no_more(code: list[Instr], k: int) -> None:
         irc.run()
         return sum(irc.cost[n] for n in irc.spilled)
     assert lost(IRC) <= lost(Plain)
+
+
+def built(target: str, v: int) -> Oper:
+    """The instruction that ``target``'s selector builds ``v`` with."""
+    if target == "riscv64":
+        return Oper(f"li `d0, {v}", [100], [])
+    from sable.target.aarch64 import Selector as A64
+    from sable.target.x86_64 import Selector as X64
+    sel = (A64 if target == "aarch64" else X64)(get(target), dummy(), [])
+    sel.li(100, v)
+    [i] = sel.out
+    assert isinstance(i, Oper)
+    return i
+
+
+@settings(max_examples=examples(200))
+@given(st.one_of(st.integers(-(1 << 63), (1 << 63) - 1), st.sampled_from([0, 1, -1, 4095, 4096, 65535, 65536,
+                                                                          (1 << 31) - 1, 1 << 31, (1 << 32) - 1, 1 << 32])),
+       st.sampled_from(["riscv64", "aarch64", "x86_64"]))
+def test_every_constant_is_rematerialisable(v: int, target: str) -> None:
+    """However a target builds a constant (RISC-V li; AArch64 mov or movz/movn and
+    movk lines; x86-64 xor, mov r32, mov, movabs), ``Target.remat`` takes it, and
+    ``remat_size`` counts its machine instructions; a load or an instruction with a
+    register source never."""
+    tg = get(target)
+    i = built(target, v)
+    assert tg.remat(i), i.asm
+    from sable.emit import fits12
+    from sable.target.aarch64 import mov_imm
+    want = {"riscv64": 1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8,
+            "aarch64": len(mov_imm(v)), "x86_64": 1}[target]
+    assert tg.remat_size(i) == want
+    assert not tg.remat(Oper(i.asm, [100], [101]))
+    assert not tg.remat(Oper(i.asm, [100, 102], []))
+    assert not tg.remat(Oper(i.asm, [100], [], [".L1"]))
+    assert not tg.remat(Oper(i.asm, [5], []))                  # a machine register

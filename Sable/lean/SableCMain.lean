@@ -27,8 +27,7 @@
     --cert JSON   検査器 sable-check の読む証明書（Python の `json.dumps` と同じバイト列）
     --verify      その証明書を、sable-check と同じ検査（`Sable.Check.run`）でその場で確かめる
     --viz HTML    アルゴリズムを再生するページ。型紙は Python 版と同じ `sable/viz/viewer.html` を、
-                  実行ファイルの場所（lean/.lake/build/bin）から辿って読む（環境変数 `SABLEC_VIEWER`
-                  があればそれ）。型紙は 1 つだけで、sablec に写しを持たない
+                  ビルドの時に埋め込む（`include_str`。ファイルは 1 つだけ）
   --serve（HTTP サーバと Quad IR のインタプリタが要る）は Python 版だけ。
 -/
 import SableC.Front
@@ -195,12 +194,10 @@ def htmlEscape (s : String) : String :=
     | c => acc.push c
 
 /-- `--viz` の型紙 `sable/viz/viewer.html`（Python 版の `viz/page.py` が読むのと同じファイル）。
-    `SABLEC_VIEWER` があればそれ、なければ実行ファイル（Sable/lean/.lake/build/bin/sablec）から辿る。 -/
-def viewerPath : IO System.FilePath := do
-  if let some p ← IO.getEnv "SABLEC_VIEWER" then return p
-  let app ← IO.appPath
-  let bin := app.parent.getD "."
-  return bin / ".." / ".." / ".." / ".." / "sable" / "viz" / "viewer.html"
+    ビルドの時に実行ファイルへ埋め込むので、sablec をどこへ写しても読めなくなることはない。
+    Lake はこのファイルの変化を追わない（`viewer.html` を直したら `SableCMain.lean` を touch して
+    作り直す）ので、`tests/sablec_report.sh` が、写した sablec の書くページが Python 版と同じかを確かめる。 -/
+def viewerTemplate : String := include_str "../sable/viz/viewer.html"
 
 /-- `--viz` のページ（Python の `viz/page.render`）：型紙の `@@TITLE@@` と `@@DATA@@` を埋める。 -/
 def vizPage (template title source : String) (functions : Array SableC.PyJson.Value) : String :=
@@ -244,8 +241,10 @@ def main (argv : List String) : IO UInt32 := do
   if !badp.isEmpty then return ← argError s!"unknown pass(es) {", ".intercalate badp}"
   let debugFuelOut := (← IO.getEnv "SABLEC_DEBUG_FUEL_OUT").isSome
   -- Python は --viz があれば（空でも）記録を取る。書くのは空でないときだけ
-  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps, debugFuelOut,
-                                   cert := a.cert.isSome || a.verify, trace := a.viz.isSome }
+  let debugBadColour := (← IO.getEnv "SABLEC_DEBUG_BAD_COLOUR").isSome
+  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps, debugFuelOut, debugBadColour,
+                                   cert := a.cert.isSome || a.verify, trace := a.viz.isSome,
+                                   verify := a.verify }
   -- プログラム（かユニット）と、それが使うユニット。-c ならファイル自身のものだけ
   let parts ← match ← SableC.Front.frontFile src text a.search.toList (full := !a.compileOnly) with
     | .ok ps => pure ps
@@ -285,11 +284,7 @@ def main (argv : List String) : IO UInt32 := do
       SableC.Front.join (SableC.Front.parent asmPath) (p.name.toLower ++ ".s") else asmPath
     IO.FS.writeFile path asm
   if let some viz := a.viz.filter (· != "") then
-    let tpl ← viewerPath
-    let template ← match ← (IO.FS.readFile tpl).toBaseIO with
-      | .ok t => pure t
-      | .error e => IO.eprintln s!"sablec: cannot read the viewer {tpl}: {e}"; return 1
-    IO.FS.writeFile viz (vizPage template (baseName src) text (reports.filterMap (·.trace)))
+    IO.FS.writeFile viz (vizPage viewerTemplate (baseName src) text (reports.filterMap (·.trace)))
   -- 証明書：Python の `json.dumps`（ensure_ascii）と同じ文字列
   let cert := SableC.PyJson.Value.obj #[("version", .int 1), ("functions", .arr (reports.filterMap (·.cert)))]
   let certText := if cfg.cert then cert.render (ascii := true) else ""

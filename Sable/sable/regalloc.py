@@ -310,11 +310,23 @@ class IRC:
 
         def saved(n: int) -> float:
             """What goes with n's definition: the instruction, and for a move from a
-            temp used nowhere else, what goes with that temp's (dead_defs)."""
-            i, w = made[n]
-            if isinstance(i, MoveI):
-                return w + (saved(i.src) if count[i.src] == 1 else 0.0)
-            return w * self.remat[n]
+            temp used nowhere else, what goes with that temp's (dead_defs). Along a
+            chain of moves w1 + (w2 + (... + w * size)), summed from the far end as
+            the recursive definition would (a loop: a long chain needs no stack)."""
+            ws: list[float] = []
+            while True:
+                i, w = made[n]
+                if not isinstance(i, MoveI):
+                    total = w * self.remat[n]
+                    break
+                ws.append(w)
+                if count[i.src] != 1:
+                    total = 0.0
+                    break
+                n = i.src
+            for w in reversed(ws):
+                total = w + total
+            return total
 
         # Spilled, a temp in remat costs its instruction before each use, no store, and
         # its definition goes: when that is no more than a store and the loads, that is
@@ -737,6 +749,9 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
                 out.append(t_.spill_load(ren[t], slot[t]))
             elif t in remat:
                 c = remat[t]
+                # what the certificate cannot see (doc/08-regalloc.md §12): the copy
+                # must depend on nothing that changes, and define one temp alone
+                assert len(c.dst) == 1 and c.jumps is None and c.src in ([], [t_.fp]), c.asm
                 out.append(Oper(c.asm, [ren[t]], list(c.src), None, c.slot))
         dst = [new(t) if t in slot else t for t in R.defs(i)]
         if isinstance(i, MoveI):

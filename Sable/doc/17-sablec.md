@@ -18,7 +18,7 @@ lake build sablec
 全ての段のダンプと `.s` が Python とバイト単位で同じです（§9）。
 
 `-O0` の段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
-**バイト単位で同じ**です。全例題（54 本）を K = 25 と K = 9 でコンパイルし、108 組すべてで `cmp` が一致します。
+**バイト単位で同じ**です。全例題（55 本）を K = 25 と K = 9 でコンパイルし、110 組すべてで `cmp` が一致します。
 この比較は試験（`lean/tests/sablec.sh` と `tests/test_sablec.py`）が毎回行います（§5）。そのうえで、レジスタ割り付けの結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
 通してから書き出します。つまり `sablec` が出すコードには、**毎回**定理 `regalloc_sound` が当てはまります
 （§3）。
@@ -371,17 +371,17 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
   `sablec` は、ここで Python と違う `.s` を出していました。大きな関数では、Sable 自身のリンカが
   `branch offset -4128 does not fit in 13 bits` で断る `.s` にもなりました。
 
-試験は 7 本あります（数は例題が 54 本のときのもの）。
+試験は 7 本あります（数は例題が 55 本のときのもの）。
 
 | スクリプト | 何をつなぐか | 結果 |
 |---|---|---|
-| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。`examples/units` のプログラムは全てのモジュールを 1 つにまとめた Quad で。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 187 passed |
-| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 109 passed |
-| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 108 passed |
+| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。`examples/units` のプログラムは全てのモジュールを 1 つにまとめた Quad で。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 189 passed |
+| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 111 passed |
+| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 110 passed |
 | `bash lean/tests/units.sh` | ユニット（§8）。以下の全てを `-O0` と `-O` で：`examples/units` の 6 本を K = 25 と 9 で、書いた `.s` の名前と中身が全て Python と同じ、静的にリンクして qemu で `.out` と `.code` のとおり、`--emit-quad` も同じ。各ファイルの `-c`。`lean/tests/units/` の 36 の場合の各ファイルを、`-c` ありとなしで：終了コード、誤りの文とその順序とファイル名、`.s` が全て同じ | 492 passed |
-| `bash lean/tests/sablec_opt.sh` | `-O` の段ごとのダンプと `.s` を Python の `-O` と（§9.3） | 109 passed |
-| `bash lean/tests/sablec_report.sh` | `--stats`・`--verify`・`--cert`・`--viz` の出力（§10）を Python と。全例題とユニットのプログラムを `-O`/`-O0` × K = 25/9、`examples/units` の各ファイルの `-c`、`gen(140)` の K = 9。sablec の証明書を `sable-check` にも | 275 passed |
-| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットと `-O` の段も。§10 の報告と、証明書を Lean と Python の検査器にかけることも）を pytest から。誤りの報告の形と、コマンド行の読み方も | 808 passed |
+| `bash lean/tests/sablec_opt.sh` | `-O` の段ごとのダンプと `.s` を Python の `-O` と（§9.3） | 111 passed |
+| `bash lean/tests/sablec_report.sh` | `--stats`・`--verify`・`--cert`・`--viz` の出力（§10）を Python と。全例題とユニットのプログラムを `-O`/`-O0` × K = 25/9、`examples/units` の各ファイルの `-c`、`gen(140)` の K = 9。sablec の証明書を `sable-check` にも。写した sablec の `--viz` と、退けられる証明書の終了コードも | 281 passed |
+| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットと `-O` の段も。§10 の報告と、証明書を Lean と Python の検査器にかけることも）を pytest から。誤りの報告の形と、コマンド行の読み方も | 820 passed |
 
 `back.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`（なければ 0）と
 比べます。`sablec.sh` と `test_sablec.py` はそれに加えて、K = 25 と 9 の `.s` を Python の `-O0` の
@@ -714,12 +714,13 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
   shrink_wrap（と peel_entry）の前の形に戻して選び直します（`dessa` のダンプもその形に差し替える）。
   temp の番号は戻した形の続きから、スピルのスロットの番号は続きから取ります。分岐が届かないときの
   長い形での選び直しは -O0 と同じです。
-- **再実体化の費用の足し算の順**（[8 章 §12](08-regalloc.md)）。消える定義の重みを、Python は
-  `saved` の再帰で w₁ + (w₂ + (… + w·大きさ)) と右から足します。`Regalloc.rematCosts` は鎖をたどって項を
-  集め、`foldr` で同じ順に足します（浮動小数点なので、順が違えば値が変わりえます）。作り直せるかの判定
+- **再実体化の費用の足し算の順**（[8 章 §12](08-regalloc.md)）。消える定義の重みを、Python の `saved` は
+  move の鎖をたどって w₁ + (w₂ + (… + w·大きさ)) と右から足します（再帰の定義と同じ順を、長い鎖でも
+  スタックを使わないループで）。`Regalloc.rematCosts` も鎖をたどって項を集め、`foldr` で同じ順に足します
+  （浮動小数点なので、順が違えば値が変わりえます）。作り直せるかの判定
   （`isRemat`）は RISC-V の `li`・`la`・fp からの `addi` だけを見ます（sablec は RISC-V だけなので）。
   `biased` は Python の集合 `move_list` を昇順に回すので、重複のない配列を整列して回ります。
-  偏りのある彩色で spill が出たときに最初の色の規則で塗り直す所（`assignColors`・`paint`）は、塗る前の
+  偏りのある彩色で実スピルが出たときに最初の色の規則で塗り直す所（`assignColors`・`paint`）は、塗る前の
   `colored`・`color`・`onStack`・`spilled`・`events` を取っておいて戻し、費用の和を `foldl` で比べます。
 
 ### 9.2 検査器の関門
@@ -728,7 +729,15 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
 （`Sable.checkDom`）とできたばかりの SSA（`Sable.checkSSAF`、11 章の速い版）を確かめ、`opt` の段の
 後でもう一度、作り直した支配木と最適化した SSA を確かめます。SSA から出るときに作る並列コピーは
 1 つずつ `Sable.checkPCopy` に通します。割り付けは -O0 と同じく `Sable.checkRegalloc` です。どれかが
-受理しなければ `sablec` はそこで止まります。
+受理しなければ `sablec` はそこで止まります（終了コード 1）。
+
+ただし `--verify`（§10）を付けたときは、証明書に書く検査（`opt` の後の支配木と SSA、並列コピー、割り付け。
+-O0 は割り付けだけ）ではそこで止まらず、Python 版と同じく全てのファイルを書いてから証明書を検査し、
+`certificate REJECTED` と終了コード 3 で終えます（Python 版は途中で検査しないので、拒否は `--verify` でしか
+分かりません）。証明書に入らない検査（できたばかりの SSA とその支配木、下の `Opt.reachingCheck`）は
+`--verify` があってもそこで止まります。Python 版にはこの検査がないので、そこで止まるのは sablec だけです。
+試験は、色を全て 1 つのレジスタにする試験用の環境変数 `SABLEC_DEBUG_BAD_COLOUR` で、`--verify` なしなら
+終了コード 1、ありなら全てを書いて 3 になることを確かめます（`lean/tests/sablec_report.sh`）。
 
 これらの検査器が示すのは**形の正しさ**です：支配木は支配木であり、SSA は厳格（定義は 1 つ、使用は
 定義に支配される）であり、並列コピーの逐次化は並列コピーと同じ値を写し、割り付けは干渉を守る。
@@ -837,31 +846,36 @@ certificate accepted
 
 | オプション | 書くもの | Lean の側 |
 |---|---|---|
-| `--stats` | 関数ごとに 1 行、標準エラーへ。`-O` は in-place・末尾再帰・展開・ループの各パスの数、`quads=(SSA 直後, 最適化後)`、ラッチの写しの融合、割り付けの回数・スピル・合併した move。`-O0` は割り付けの 3 つだけ | 各パスが数も返す（`inplaceModule`・`inlineModule`・`loops`・`mergeLatchCopies`）。`Opt.FnReport.stats` |
+| `--stats` | 関数ごとに 1 行、標準エラーへ。`-O` はその場の更新（`inplace`）・末尾再帰・展開・ループの各パスの数、`quads=(SSA 直後, 最適化後)`、ラッチの写しの融合、割り付けの回数・スピル・融合した move。`-O0` は割り付けの 3 つだけ | 各パスが数も返す（`inplaceModule`・`inlineModule`・`loops`・`mergeLatchCopies`）。`Opt.FnReport.stats` |
 | `--cert JSON` | 検査器の読む証明書（[11 章](11-lean.md)）。`-O` は関数ごとに `dom`・`ssa`・`pcopies`・`regalloc`、`-O0` は `regalloc` だけ。`regalloc` には `"target": "riscv64"` | sablec が関門で検査したのと同じ証明書の値（`Sable.DomCert` など）を `Opt.Report` が JSON に |
-| `--verify` | 証明書を検査して、検査器の行と `certificate accepted`（拒否なら `certificate REJECTED` で終了コード 3）を標準エラーへ | `sable-check` の検査を `SableProof/Check.lean` の `Sable.Check.run` に移し、`sable-check` と sablec の両方がそれを呼ぶ。sablec は別のプロセスを起こさず、書いた証明書の文字列をその場で検査する |
-| `--viz HTML` | アルゴリズムを再生するページ（[10 章](10-viz.md)） | `Regalloc` が事象（`Event`）と Build 直後のグラフ（`Snapshot`）を記録し、`Opt.Report` が `trace.py` と同じ形に |
+| `--verify` | 証明書を検査して、検査器の行と `certificate accepted`（拒否なら `certificate REJECTED` で終了コード 3）を標準エラーへ | `sable-check` の検査を `SableProof/Check.lean` の `Sable.Check.run` に移し、`sable-check` と sablec の両方がそれを呼ぶ。sablec は別のプロセスを起こさず、書いた証明書の文字列をその場で検査する。証明書に書く関門（§9.2）では止まらず、拒否はここで出す |
+| `--viz HTML` | アルゴリズムを再生するページ（[10 章](10-viz.md)） | `Regalloc` が出来事（`Event`）と Build 直後のグラフ（`Snapshot`）を記録し、`Opt.Report` が `trace.py` と同じ形に |
 
 ### 10.1 同じにするために写したもの
 
 - **JSON の文字列**。Lean の `Lean.Json` の書き方は区切りや数の書き方が違うので、`SableC/PyJson.lean` に
-  Python の `json.dumps` の書き方を写しました。区切りは `", "` と `": "`、文字列の逃がし方は `ensure_ascii`
+  Python の `json.dumps` の書き方を写しました。区切りは `", "` と `": "`、文字列のエスケープは `ensure_ascii`
   の有無の両方（証明書は Python の既定どおり ASCII だけ、ページは `ensure_ascii=False`）。
 - **浮動小数点数**。干渉グラフのコスト（10 のループの深さ乗の和）は Python の `repr(float)`、
-  `potential-spill` の事象の注記は `f"{x:.3g}"` で書きます。どちらも浮動小数点数のビットから正確な
+  `potential-spill` の出来事の注記は `f"{x:.3g}"` で書きます。どちらも浮動小数点数のビットから正確な
   有理数を作り、その上で 10 進に丸めます（偶数への丸め。`repr` は読み戻せる最短の桁数を探す）。
-  非正規化数を含む 3000 個の値で Python と同じ文字列になることを確かめました。
+  仮数がちょうど 2^52 の値（2 の冪など）では、下の隣りとの間が上の半分なので、最も近い p 桁が読み戻せなくても
+  1 つ上の p 桁が読み戻せることがあり、Python はその短い方を書きます（2^-24 は `5.960464477539063e-08`）。
+  `floatRepr` もそれを試します。2 の冪の全て（2^-1074〜2^1023）と非正規化数を含む 5600 個ほどの値で Python と
+  同じ文字列になることを確かめ、`PyJson.lean` の末尾の `#guard` が `lake build` のたびにいくつかを確かめます。
 - **dict の順**。JSON のオブジェクトのキーは Python の辞書の挿入順です。割り付けの記録の `colour` は
-  `irc.color` の順で、それは「色を選んだ順、次に併合された temp を `set` の反復の順に」です。後者は
+  `irc.color` の順で、それは「色を選んだ順、次に融合された temp を `set` の反復の順に」です。後者は
   §9 の `ProbeSet`（CPython の `set` の写し）で並べます。
 - **段の値を取る時**。証明書の `dom` は、最適化の直後に作った値です。後で SSA から出た関数で作り直すと、
   後継が変わって違うものになります（最初の比較で見つかった食い違い）。記録の `quad`・`ssa`・`opt` も
   その段の直後の文字列です。選び直し（§3、§9）があれば、`select`・`regalloc`・証明書の `regalloc`・
   `--stats` の割り付けの数は、Python と同じく最後の選択のものです。
-- **`--viz` の型紙**。ページの本体は Python 版の `sable/viz/viewer.html` 1 つだけで、sablec は写しを
-  持ちません。実行時に、実行ファイルの場所（`lean/.lake/build/bin/sablec`）から `../../../../sable/viz/viewer.html`
-  を読みます（環境変数 `SABLEC_VIEWER` があればそのファイル）。ビルドのときに埋め込むと、`viewer.html` を
-  直しても Lake は sablec を作り直さないので、古い型紙が残ります。`@@TITLE@@` には `html.escape` した
+- **`--viz` の型紙**。ページの本体は Python 版の `sable/viz/viewer.html` 1 つだけです。sablec はそれを
+  ビルドのときに `include_str` で実行ファイルに埋め込むので、sablec をどこへ写しても動きます（実行時に
+  ファイルを探していた前の版は、写した sablec では型紙が読めず、証明書も書かずに終了コード 1 で終えていました）。
+  Lake（Lean 4.15）は `include_str` で読んだファイルの変化を追わないので、`viewer.html` を直したら
+  `SableCMain.lean` を touch して作り直します。古い型紙が残っていないことは、`lean/tests/sablec_report.sh` が、
+  別の場所へ写した sablec の書くページを Python 版のものと比べて確かめます。`@@TITLE@@` には `html.escape` した
   ファイル名、`@@DATA@@` には `</` を `<\/` にした JSON を、Python と同じ順で入れます。
 
 ### 10.2 確かめ方
@@ -870,9 +884,11 @@ certificate accepted
 の各ファイルを `-c` で、`bench/big.py` の `gen(140)` を K = 9（割り付けの後の選び直し）で、
 `--stats --verify --cert --viz` を付けて両方のコンパイラにかけ、終了コード・標準出力・標準エラー・証明書・
 ページ・全ての `.s` を `cmp` で比べます。そのうえで sablec の証明書を `sable-check` にかけます。
+そのほかに、別の場所へ写した sablec の `--viz`（埋め込んだ型紙）と、検査器が退ける証明書での終了コード
+（`--verify` なしで 1、ありで 3。§9.2）を 1 つずつ確かめます。
 `tests/test_sablec.py` の `test_sablec_reports` が例題について同じことを、`test_sablec_cert_python_checks`
 が sablec の証明書を Lean の `sable-check` と Python の写し（`tests/certcheck.py` の `check_regalloc`）の
-両方にかけること、`test_sablec_viz_title` がファイル名の HTML の逃がし方・`</`・ASCII でない文字・
+両方にかけること、`test_sablec_viz_title` がファイル名の HTML のエスケープ・`</`・ASCII でない文字・
 空の `--cert ''` を確かめます。
 
 ### 10.3 写していないもの

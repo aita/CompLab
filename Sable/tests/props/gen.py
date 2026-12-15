@@ -1171,7 +1171,33 @@ class Gen:
             return Lit(INT, self.int_(-2, 4))
         return Bin("mod", e, Lit(INT, 4), INT)
 
+    def const_loop(self) -> Stmt:
+        """A loop with more constants than registers, mostly ones no instruction
+        takes as an immediate: -O builds them once before the loop, and at a small
+        K spills some and builds them again at each use (doc/08-regalloc.md §12:
+        li on RISC-V, mov/movz+movk on AArch64, mov/movabs on x86-64)."""
+        vs = [self.new_local(INT, "r") for _ in range(4)]
+
+        def k() -> Lit:
+            if self.chance(80):
+                return Lit(INT, self.pick([1000003, 77777, -77771, 91, -93, 4294967295, 12345678901,
+                                           98765432101, -(1 << 40) - 7, 1311768467463790320]))
+            return Lit(INT, self.int_(MININT, MAXINT))
+        out: list[Stmt] = [Assign(Var(v, INT), Lit(INT, self.int_(-9, 9))) for v in vs]
+        body: list[Stmt] = []
+        for n in range(6):
+            x, y, z = (Var(vs[(n + j) % len(vs)], INT) for j in range(3))
+            body.append(Assign(x, Bin("+", Bin("*", Bin("xor", x, k(), INT), k(), INT),
+                                      Bin("-", Bin(self.pick(["and", "or", "*"]), y, k(), INT),
+                                          Bin("*", z, k(), INT), INT), INT)))
+        i = self.new_local(INT, "i")
+        out.append(For(i, Lit(INT, 1), Lit(INT, self.int_(1, 6)), False, body))
+        self.frame.vars += [VarInfo(v, INT, assignable=True) for v in vs]
+        return Block(out)
+
     def for_(self, d: int) -> Stmt:
+        if self.chance(10):
+            return self.const_loop()
         fr = self.frame
         free = [v for v in fr.for_vars if v not in fr.active_for]
         if free and self.chance(70):

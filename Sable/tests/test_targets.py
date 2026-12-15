@@ -19,6 +19,7 @@ import json
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -215,6 +216,217 @@ def test_runtime_checks_reach_past_a_mebibyte() -> None:
               "  WriteLn(a[0] + a[5]); g := 11; a[g] := 1; WriteLn('unreached')", "end."]
     got = run_everywhere("\n".join(lines) + "\n", {"optimize": False, "regalloc": "naive"})
     assert got and all(r == (b"4893\nRuntime error 201\n", 201) for _, r in got), got
+
+
+# ------------------------------------------------------------ rematerialisation
+
+# Values the -O allocator builds again at their uses (doc/08-regalloc.md §12), in
+# the forms the three targets have: Walk's local array, a frame address live across
+# the recursive calls; P's z, x mod -1, a zero (x86-64's xor), and its loop's 32-
+# and 64-bit masks (mov r32, movabs); Q's loop, with more constants than registers
+# at the smallest K; Move's tail loop, which compares with constants that take two
+# AArch64 instructions and keeps global and string addresses across its calls.
+REMAT_SRC = """program T;
+var g, moves, big: Integer;
+function F(x: Integer): Integer;
+begin
+  if x > 100 then F := F(x mod 100) else F := x + g;
+  g := g + 1
+end;
+procedure P(n: Integer);
+var i, s, z: Integer;
+begin
+  s := 0;
+  z := F(n) mod (-1);
+  for i := 1 to n do
+    s := s + (F(i) and 4294967295) + (F(s) xor 12345678901) + z;
+  WriteLn(s, ' ', z)
+end;
+procedure Q(n: Integer);
+var i, s, t, u: Integer;
+begin
+  s := 1; t := 2; u := 3;
+  for i := 1 to n do
+  begin
+    s := (s xor 12345678901) * 1000003 + i * 77777;
+    t := (t xor 22345678901) * 1000033 + s * (-77771) + (t and 4294967295);
+    u := (u xor 32345678901) * 1000037 + t * 77773 + (u and 4294967294) + (s and 4294967293);
+    s := s - u * 91 + t * (-93) + (s or 98765432101) - (t or 98765432103)
+  end;
+  WriteLn(s, ' ', t, ' ', u)
+end;
+procedure Move(n: Integer; from, to_, via: Char);
+begin
+  if n = 0 then Exit;
+  Move(n - 1, from, via, to_);
+  Inc(moves);
+  if moves >= 1000000 then WriteLn('far ', n);
+  if moves <= -1000000 then WriteLn('below ', n);
+  if big = 1311768467463790320 then Inc(big);
+  Move(n - 1, via, to_, from)
+end;
+procedure Walk(n, depth: Integer);
+var buf: array[1..4] of Integer;
+    i: Integer;
+begin
+  if n <= 0 then Exit;
+  for i := 1 to 4 do buf[i] := n * i + depth;
+  Walk(n - 1, depth + 1);
+  g := (g * 7 + buf[1] + buf[4]) mod 1000003;
+  Walk(n - 2, depth + 1)
+end;
+begin
+  Walk(9, 0); WriteLn(g);
+  g := 3; moves := 0; big := 0;
+  P(10); Q(50);
+  Move(6, 'A', 'C', 'B');
+  WriteLn(moves, ' moves ', big)
+end.
+"""
+# (mnemonic, lines, from fp) of each form REMAT_SRC must rematerialise somewhere
+REMAT_FORMS = {
+    "riscv64": {("li", 1, False), ("la", 1, False), ("addi", 1, True)},
+    "aarch64": {("mov", 1, False), ("movz", 2, False), ("adrp", 2, False), ("add", 1, True)},
+    "x86_64": {("mov", 1, False), ("xor", 1, False), ("movabs", 1, False), ("lea", 1, False), ("lea", 1, True)},
+}
+
+
+class Spy:
+    """Records what the allocator is given (``allocate``) and what it builds
+    again (``rewrite``), for the duration of a ``with``."""
+
+    def __init__(self) -> None:
+        self.selected: list[R.Instr] = []
+        self.rebuilt: set[tuple[str, str, int, bool]] = set()
+
+    def __enter__(self) -> Spy:
+        import sable.regalloc as RA
+        self.allocate, self.rewrite = RA.allocate, RA.rewrite
+        allocate, rewrite = self.allocate, self.rewrite
+
+        def spy_allocate(f: Any, instrs: list[R.Instr], *a: Any, **kw: Any) -> Any:
+            self.selected.extend(instrs)
+            return allocate(f, instrs, *a, **kw)
+
+        def spy_rewrite(f: Any, code: list[R.Instr], spilled: list[int], fresh: set[int], target: Any = None,
+                        remat: dict[int, R.Oper] | None = None, cheap: set[int] | None = None) -> list[R.Instr]:
+            for t in spilled:
+                if cheap and remat and t in cheap and t in remat:
+                    i = remat[t]
+                    self.rebuilt.add((target.name, i.asm.split()[0], i.asm.count("\n") + 1, bool(i.src)))
+            return rewrite(f, code, spilled, fresh, target, remat, cheap)
+
+        RA.allocate, RA.rewrite = spy_allocate, spy_rewrite  # type: ignore[assignment]
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        import sable.regalloc as RA
+        RA.allocate, RA.rewrite = self.allocate, self.rewrite
+
+
+def test_rematerialisation_reaches_every_form(tmp_path: Path) -> None:
+    """Every form of ``Target.remat`` is built again somewhere in REMAT_SRC at the
+    largest and the smallest K, and the program prints what the interpreter does."""
+    from sable.compiler import link_own, run_exe
+    from sable.driver import front
+    from sable.quadinterp import run
+    _, m = front(REMAT_SRC)
+    want = run(m, b"")
+    assert want.code == 0
+    with Spy() as spy:
+        for target in REMAT_FORMS:
+            tg = get(target)
+            for k in (tg.kmax, tg.kmin):
+                _, m = front(REMAT_SRC)
+                o = compile_module(m, Options(k=k, target=target))
+                for fn in o.cert["functions"]:
+                    check_regalloc(fn["regalloc"])
+                if not tg.available():
+                    continue
+                exe = tmp_path / f"{target}-{k}"
+                if target == "riscv64":
+                    exe.write_bytes(link_own(o.program))
+                    exe.chmod(0o755)
+                    assert run_exe(exe, b"") == (want.output, want.code), (target, k)
+                else:
+                    tg.link_exe([o.asm], exe)
+                    assert tg.run(exe, b"") == (want.output, want.code), (target, k)
+    for target, forms in REMAT_FORMS.items():
+        got = {x[1:] for x in spy.rebuilt if x[0] == target}
+        assert forms <= got, (target, sorted(forms - got))
+
+
+SYM = r"[\w.]+"
+# What builds a constant or a symbol's address from nothing, and a frame address from fp
+REMAT_SHAPES = {
+    "riscv64": ([r"li `d0, -?\d+", rf"la `d0, {SYM}"], [r"addi `d0, `s0, (\{off\}|-?\d+)"]),
+    "aarch64": ([r"(mov `d0, #-?\d+|movz `d0, #\d+(, lsl #\d+)?|movn `d0, #\d+(, lsl #\d+)?)"
+                 r"(\n    movk `d0, #\d+, lsl #\d+)*",
+                 rf"adrp `d0, ({SYM})\n    add `d0, `d0, :lo12:\1"],
+                [r"add `d0, `s0, (\{off\}|#\d+)"]),
+    "x86_64": ([r"mov `d0(\.d)?, -?\d+", r"xor `d0\.d, `d0\.d", r"movabs `d0, -?\d+", rf"lea `d0, \[rip \+ {SYM}\]"],
+               [r"lea `d0, \[`s0(\{off\})?\]"]),
+}
+
+
+def selected(target: str) -> list[R.Instr]:
+    """The instructions -O selects for every example and REMAT_SRC."""
+    from sable.compiler import compile_source
+    with Spy() as spy:
+        for src in [p.read_text() for p in sorted(EX.glob("*.pas"))] + [REMAT_SRC]:
+            compile_source(src, Options(k=get(target).kmax, target=target))
+    return spy.selected
+
+
+@pytest.mark.parametrize("target", ["riscv64", *TARGETS])
+def test_remat_accepts_exactly_constants_and_addresses(target: str) -> None:
+    """``Target.remat`` accepts an instruction selection gives exactly when it builds
+    one temp from a constant or a symbol's address alone, or a frame address from
+    fp alone (the shapes above, written apart from the targets' own lists); never a
+    load (x86-64's ``mov .. ptr [rip + ..]`` has no register source either)."""
+    import re
+    tg = get(target)
+    plain, framed = REMAT_SHAPES[target]
+    count = 0
+    for i in selected(target):
+        if not isinstance(i, R.Oper) or i.jumps is not None or len(i.dst) != 1 or i.dst[0] < 32:
+            assert not tg.remat(i), getattr(i, "asm", i)
+            continue
+        shapes = plain if not i.src else framed if i.src == [tg.fp] else []
+        want = any(re.fullmatch(s, i.asm) for s in shapes)
+        assert tg.remat(i) == want, i.asm
+        count += want
+    assert count > 0
+    load = {"riscv64": ("ld `d0, 0(`s0)", [tg.fp]), "aarch64": ("ldr `d0, [`s0, #0]", [tg.fp]),
+            "x86_64": ("mov `d0, qword ptr [rip + G.x]", [])}[target]
+    assert not tg.remat(R.Oper(load[0], [100], load[1]))
+
+
+def test_x86_flags_consumers_carry_their_compare() -> None:
+    """x86-64 rebuilds a zero as ``xor r32, r32``, which writes the flags, and the
+    allocator puts rebuilt values (and spill code) between two selected
+    instructions. That is safe only while every instruction that reads the flags
+    (jcc, setcc, cmovcc, adc, sbb) is in the same ``Oper`` as, and after, the one
+    that sets them: then nothing is ever put between the two. A selection that
+    splits them must first stop rematerialising ``xor`` (x86_64.py remat_ops)."""
+    import re
+    reads = re.compile(r"(j(?!mp\b)[a-z]+|set[a-z]+|cmov[a-z]+|adc|sbb)\b")
+    sets = re.compile(r"(cmp|test|add|sub|and|or|xor|neg|inc|dec|sar|shr|shl|imul)\b")
+    with Spy() as spy:
+        from sable.compiler import compile_source
+        for src in [p.read_text() for p in sorted(EX.glob("*.pas"))] + [REMAT_SRC]:
+            for k in (9, 14):
+                compile_source(src, Options(k=k, target="x86_64"))
+    readers = 0
+    for i in spy.selected:
+        if not isinstance(i, R.Oper):
+            continue
+        lines = [ln.split(":", 1)[-1].strip() for ln in i.asm.split("\n")]
+        for k, ln in enumerate(lines):
+            if reads.match(ln):
+                readers += 1
+                assert any(sets.match(x) for x in lines[:k]), i.asm
+    assert readers > 0
 
 
 # ------------------------------------------------------------- random programs
