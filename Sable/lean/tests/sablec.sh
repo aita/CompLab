@@ -1,6 +1,7 @@
 #!/bin/sh
 # sablec（Lean だけのコンパイラ）で全例題をコンパイルし、Sable のアセンブラ・リンカで実行形式にして
 # qemu で走らせ、.out と .code に合うかを見る。K = 25 と K = 9 の両方。
+# あわせて、出力した .s が Python の `python3 -m sable -O0` の .s とバイト単位で同じかを cmp で見る。
 # 使い方: sh lean/tests/sablec.sh   （Sable/ から。lake build sablec 済みであること）
 set -u
 cd "$(dirname "$0")/../.."
@@ -13,6 +14,10 @@ for k in 25 9; do
   for p in examples/*.pas; do
     n=$(basename "$p" .pas)
     if "$BIN" "$p" -o "$TMP/$n.s" --k $k 2>"$TMP/err" && python3 -m sable.asm "$TMP/$n.s" -o "$TMP/$n" 2>>"$TMP/err"; then
+      if ! python3 -m sable "$p" -O0 --k $k -o "$TMP/$n.py.s" </dev/null 2>>"$TMP/err" || ! cmp -s "$TMP/$n.s" "$TMP/$n.py.s"; then
+        echo "FAIL $n (K=$k): .s differs from python3 -m sable -O0"
+        fail=$((fail + 1)); continue
+      fi
       in=/dev/null; [ -f "examples/$n.in" ] && in="examples/$n.in"
       timeout 20 qemu-riscv64 "$TMP/$n" <"$in" >"$TMP/out" 2>/dev/null
       code=$?
