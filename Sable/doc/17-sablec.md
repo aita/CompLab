@@ -764,9 +764,26 @@ hypothesis で作ったランダムなプログラム 150 本（K = 25 と 9）�
    （in-place の作業リスト、展開の本体の走査も）。止まることは Python と同じ論法によるので、それぞれの
    前に一言書きました。止まらないとすれば誤りで、そのとき `sablec` は止まりません（出力が変わることはない）。
 4. 止まることの証拠から上限を決めた繰り返し（支配木を上る、表を探る、写しの連鎖をたどる、選び直し）：
-   上限はブロック・定義・表の大きさです。上限に届くのは内部の誤りなので、`fuelOut` が `panic!` で
-   `PANIC … internal error: …` を標準エラーに書きます（選び直しは `sablec: internal error` で止まる）。
-   Python ならそこで AssertionError か KeyError で止まるか、止まらないところです。
+   上限はブロック・定義・表の大きさです。上限に届くのは内部の誤りなので、`sablec` はそこで止まります：
+   `sablec: internal error: Dom.preorder: the loop did not end within its bound` のような文を標準エラーに
+   書き、終了コード 1 で終わり、`.s` は書きません（選び直しも `sablec: internal error: …` で同じく止まる）。
+   Python ならそこで AssertionError か KeyError で止まるか、止まらないところです。終了コード 1 は、Python が
+   捕まえない例外でトレースバックを書いて終わるときと同じです。
+
+`fuelOut` は純粋な関数の奥から呼ばれます（`ProbeSet.contains` のように `Bool` を返し、200 か所を超える
+ところから使うものも）。そこから `Except` で誤りを返すと、ほとんど全てのパスの型が変わるので、Lean の
+実行時の panic を使います。`fuelOut` は panic で文を書き、`sablec` は `main` の始めに `exitOnPanic`
+（実行時の `lean_set_exit_on_panic`）を呼んでおくので、panic は文を書いた後に終了コード 1 でプロセスを
+終えます。`.s` は全てのモジュールをコンパイルした後で書くので、書かれません。`a[i]!` の範囲外のような
+ほかの内部の誤りも、同じく止まります（`PANIC at …` の文で）。Lean の実行時は文の後にバックトレースも
+書きます（環境変数 `LEAN_BACKTRACE=0` で消える）。`fuelOut` には `@[never_extract]` が要ります。
+`fuelOut "Dom.preorder"` は閉じた項なので、印がなければコンパイラが初期化のときに 1 度だけ評価する
+定数にしてしまい、panic は（初期化の間は文を書かないので）黙って起き、上限に届いても既定の値が返る
+だけでした。
+
+試験用に、環境変数 `SABLEC_DEBUG_FUEL_OUT` があれば、`sablec -O` は最初の関数の頭で `fuelOut` を呼びます
+（デバッグのためのもので、使い方には書きません。コマンド行を Python と同じに保つため、オプションにはしない）。
+`tests/test_sablec.py` の `test_sablec_fuel_out` が、文・終了コード 1・`.s` のないことを確かめます。
 
 以前は in-place の作業リストと展開の走査が 100000 回の燃料で、`ProbeSet` の探査が燃料の尽きたとき
 0 番を返しました。どれも、上限を超えれば Python と違う出力を黙って書くところでした。

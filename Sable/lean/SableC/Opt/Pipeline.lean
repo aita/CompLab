@@ -35,6 +35,9 @@ structure Config where
   k : Nat := 25
   skip : List String := []
   dumps : List String := []
+  /-- 試験用：最初の関数の頭で `fuelOut` を呼ぶ（燃料が尽きたときの道を試す。§9.5）。sablec は
+      環境変数 `SABLEC_DEBUG_FUEL_OUT` があればこれを立てる。 -/
+  debugFuelOut : Bool := false
 
 /-- -O の出力：アセンブリと、段ごとのダンプ（関数ごとの文字列）。 -/
 structure Output where
@@ -89,6 +92,7 @@ def optimize (c : Config) (f : Fn) : Fn :=
 /-- 1 関数を割付けまで（Python の compile_module の、関数ごとの -O の部分）。 -/
 def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : Fn) (nextSlot0 : Nat) :
     OptM (Function × Array Assem.Instr × Nat) := do
+  let f0 : Fn := if c.debugFuelOut then fuelOut "debug (SABLEC_DEBUG_FUEL_OUT)" else f0
   let f := f0.tidy
   dump c "quad" (showFn f)
   let f := if c.skip.contains "promote" then f else promo.rewrite f
