@@ -63,7 +63,7 @@ let private_ p body t i name size =
   | Temp t -> (
     match def_before body t i with
     | Some (_, FrameAddr { base = None; slot = Some s; _ }) when (try Hashtbl.find p.refs s with Not_found -> 0) = 1 -> (
-      match Odict.find_opt p.f.slots s with
+      match Ordered_table.find_opt p.f.slots s with
       | Some sl when sl.name = name && sl.size = size ->
         let n =
           List.fold_left (fun n b -> n + List.length (List.filter (fun x -> List.mem t (defs x)) b.body)) 0 (blocks p.f)
@@ -160,7 +160,7 @@ let known_aligned p body t i =
   | Temp t -> (
     match place body t i with
     | Some (PAddr s) -> List.mem s p.aligned
-    | Some (PSlot s) -> (match Odict.find_opt p.f.slots s with Some sl -> sl.align >= 8 | None -> false)
+    | Some (PSlot s) -> (match Ordered_table.find_opt p.f.slots s with Some sl -> sl.align >= 8 | None -> false)
     | None -> false)
 
 let splice (body : quad array) i n (qs : quad list) =
@@ -400,7 +400,7 @@ let inplace_module (m : module_) : (string * int) list =
     List.map
       (fun f ->
         let p = { f; refs; aligned; count = 0 } in
-        let work = ref (Odict.keys f.blocks) in
+        let work = ref (Ordered_table.keys f.blocks) in
         while !work <> [] do
           let id = List.hd !work in
           work := List.tl !work;
@@ -436,6 +436,6 @@ let inplace_module (m : module_) : (string * int) list =
   List.iter
     (fun f ->
       if List.assoc f.name out > 0 then
-        List.iter (fun s -> if not (Hashtbl.mem used s) then Odict.remove f.slots s) (Odict.keys f.slots))
+        List.iter (fun s -> if not (Hashtbl.mem used s) then Ordered_table.remove f.slots s) (Ordered_table.keys f.slots))
     m.functions;
   out

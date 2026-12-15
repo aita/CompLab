@@ -9,7 +9,7 @@ open Assem
 let fits12 v = -2048 <= v && v < 2048
 
 let needs_frame (f : function_) (code : instr list) =
-  Odict.length f.slots > 0
+  Ordered_table.length f.slots > 0
   || List.exists
        (function
          | Oper { asm; dst; src; _ } ->

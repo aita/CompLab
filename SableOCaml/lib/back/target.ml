@@ -132,7 +132,7 @@ let generic_format t colour i =
 (** A frame is needed for slots, for a call (it overwrites the return
     address), and wherever the frame pointer is used (target/common.py). *)
 let needs_frame (f : Quad.function_) (code : instr list) fp call =
-  Odict.length f.slots > 0
+  Ordered_table.length f.slots > 0
   || List.exists
        (function
          | Oper { asm; dst; src; _ } ->

@@ -67,7 +67,7 @@ let resize s minused =
   s.fill <- s.used
 
 let add s k =
-  if k < 0 then invalid_arg "Pyset.add: negative";
+  if k < 0 then invalid_arg "Probe_set.add: negative";
   if not (mem s k) then begin
     (* the first empty slot on the probe sequence *)
     let mask = s.mask in

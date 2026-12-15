@@ -48,7 +48,7 @@ let tail_target (f : function_) (blk : block) : int option =
 (** Turn tail calls of [f] to itself into jumps; returns how many. *)
 let tailrec (f : function_) : int =
   let framed =
-    Odict.length f.slots > 0
+    Ordered_table.length f.slots > 0
     || List.exists
          (fun b -> List.exists (function FrameAddr { base = None; _ } -> true | _ -> false) b.body)
          (blocks f)
@@ -85,7 +85,7 @@ let inlinable (m : module_) : (string, function_) Hashtbl.t =
   let out = Hashtbl.create 8 in
   List.iter
     (fun g ->
-      if not (List.mem g.name m.exports || g.name = m.main || g.link <> None || Odict.length g.slots > 0
+      if not (List.mem g.name m.exports || g.name = m.main || g.link <> None || Ordered_table.length g.slots > 0
               || size g > small_limit
               || List.exists
                    (fun b -> List.exists (function Call _ | FrameAddr _ -> true | _ -> false) b.body)
@@ -180,7 +180,7 @@ let inline_module (m : module_) : (string * (int * int)) list =
                   k := 0
                 | _ -> incr k
               done)
-            (Odict.keys f.blocks);
+            (Ordered_table.keys f.blocks);
           if Hashtbl.find inlined f.name > 0 then Cfg.tidy f
         end)
       m.functions;

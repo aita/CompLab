@@ -26,20 +26,20 @@ let sequentialize (par : (temp * operand) list) (fresh : temp) : (temp * operand
 
 let destruct (f : function_) =
   ignore (Cfg.split_critical_edges f);
-  let copies : (block_id, (temp * operand) list) Odict.t = Odict.create () in
+  let copies : (block_id, (temp * operand) list) Ordered_table.t = Ordered_table.create () in
   List.iter
     (fun b ->
       List.iter
         (fun p ->
           List.iter
             (fun (pred, a) ->
-              let l = Option.value ~default:[] (Odict.find_opt copies pred) in
-              Odict.replace copies pred (l @ [ (p.pdst, a) ]))
+              let l = Option.value ~default:[] (Ordered_table.find_opt copies pred) in
+              Ordered_table.replace copies pred (l @ [ (p.pdst, a) ]))
             p.pargs)
         b.phis;
       b.phis <- [])
     (blocks f);
-  Odict.iter
+  Ordered_table.iter
     (fun pred par ->
       let blk = block f pred in
       (match blk.term with

@@ -51,20 +51,20 @@ Python の命令は `eq=False` で、同一性で比べられます。OCaml で�
 `id(p)` の代わりに `List.assq` を使っています）。
 終端命令は別の型 `term`（`Branch | Jump | Ret`）で、`uses`/`defs` も `uses`/`term_uses` のように分けました。
 
-### dict と順序：`Odict`
+### dict と順序：`Ordered_table`
 
 Python の dict は挿入順に反復します。この順序は出力に現れます（ブロックの並び、スロットの配置、
-φ の引数の並び）。そこで `lib/ir/odict.ml` に、Python の dict と同じ意味の順序付き辞書を書きました。
+φ の引数の並び）。そこで `lib/ir/ordered_table.ml` に、Python の dict と同じ意味の順序付き辞書を書きました。
 
 * 新しいキーは末尾に入る。
 * 既にあるキーの値を置き換えても位置は変わらない。
 * 削除してから入れ直すと末尾に行く。
 
-`function_.blocks` と `function_.slots` が `Odict` です。φ の引数は小さいので、同じ規則を守る
+`function_.blocks` と `function_.slots` が `Ordered_table` です。φ の引数は小さいので、同じ規則を守る
 連想リスト（`phi_set`・`phi_remove`）で持っています。ほかの表（liveness、値番号表など）は
 順序が結果に影響しないので、普通の `Hashtbl` や `Set.Make (Int)` です。
 
-### set の順序：`Pyset`
+### set の順序：`Probe_set`
 
 Python のパスのうち、**set を反復する順序が出力を変える**ところが三つあります。
 
@@ -75,7 +75,7 @@ Python のパスのうち、**set を反復する順序が出力を変える**�
 
 CPython の int は自分自身にハッシュされるので、set の反復順は挿入の列から決定的に決まります
 （小さい数だけならほぼ昇順ですが、表の大きさを越える数があると崩れます）。
-`lib/ir/pyset.ml` は CPython の `Objects/setobject.c` と同じ開番地法
+`lib/ir/probe_set.ml` は CPython の `Objects/setobject.c` と同じ開番地法
 （線形探索 9 回、その後 `perturb` による探索、3/5 で 4 倍に拡張、`set_merge` による複写と和）を
 非負整数について再現し、同じ順で反復します。削除は使わないので実装していません。
 この実装は、乱数で作った挿入列について Python の set と反復順が一致することを確かめてあります。
@@ -83,7 +83,7 @@ CPython の int は自分自身にハッシュされるので、set の反復順
 ### 支配木・ループ・レジスタ割り付け
 
 `Dom.t` は Python の `DomInfo` と同じフィールドを `Hashtbl` で持ちます。
-`frontier` だけが `Pyset.t` です。再帰的な木の走査は、Python と同じく明示的なスタック
+`frontier` だけが `Probe_set.t` です。再帰的な木の走査は、Python と同じく明示的なスタック
 （作業リスト）で書き、深い木でもスタックを使い切らないようにしています。
 
 レジスタ割り付け（IRC）は、Python 版の時点ですでに set の順序に依存しないよう作られています。
@@ -123,7 +123,7 @@ Python のタプルの比較と同じ順です。
   被演算子の順、最後に仮引数）で作ります。OCaml のレコードの更新 `{ r with ... }` で命令を写し、
   `map_operands` で temp を付け替えます。
 - ループの回転・定数の行き先・shrink-wrap（`layout.ml`）は Python の `cfg.py` の対応する関数の写しです。
-  自然ループの体は `Pyset.t` ですが、結果に順序が出る所では番号順に並べるか、順序によらない値
+  自然ループの体は `Probe_set.t` ですが、結果に順序が出る所では番号順に並べるか、順序によらない値
   （個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
 - 番地の帰納変数（`Loopopts.ivpointers`）の、どの和をポインタにするかは、ループの体を番号順に、
   各ブロックの命令を前から見て決めます（Python の `sorted(l.blocks)`）。命令を挿入しながら走査するので、

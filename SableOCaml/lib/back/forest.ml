@@ -1,5 +1,5 @@
 (* Natural loops, the loop-nesting forest, and preheaders (port of
-   Sable/sable/loop/forest.py).  A loop's blocks are a [Pyset], as in
+   Sable/sable/loop/forest.py).  A loop's blocks are a [Probe_set], as in
    Python, because the induction-variable code takes the first exit test
    it finds in that set. *)
 
@@ -8,7 +8,7 @@ open Quad
 
 type loop = {
   header : block_id;
-  blocks : Pyset.t;
+  blocks : Probe_set.t;
   mutable latches : block_id list;
   mutable parent : loop option;
   mutable children : loop list;
@@ -21,19 +21,19 @@ let depth l =
 
 (** All natural loops, innermost first. *)
 let find_loops (f : function_) (d : Dom.t) : loop list =
-  let by_header : (block_id, loop) Odict.t = Odict.create () in
+  let by_header : (block_id, loop) Ordered_table.t = Ordered_table.create () in
   List.iter
     (fun b ->
       List.iter
         (fun s ->
           if Dom.dominates d s b then begin
             let lp =
-              match Odict.find_opt by_header s with
+              match Ordered_table.find_opt by_header s with
               | Some l -> l
               | None ->
-                let l = { header = s; blocks = Pyset.of_list [ s ]; latches = []; parent = None; children = [];
+                let l = { header = s; blocks = Probe_set.of_list [ s ]; latches = []; parent = None; children = [];
                           preheader = None } in
-                Odict.replace by_header s l;
+                Ordered_table.replace by_header s l;
                 l
             in
             lp.latches <- lp.latches @ [ b ];
@@ -43,8 +43,8 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
               | [] -> ()
               | x :: rest ->
                 work := rest;
-                if not (Pyset.mem lp.blocks x) then begin
-                  Pyset.add lp.blocks x;
+                if not (Probe_set.mem lp.blocks x) then begin
+                  Probe_set.add lp.blocks x;
                   (* work.extend(preds): the last pred is popped first *)
                   work := List.rev_append (Dom.preds d x) !work
                 end
@@ -52,11 +52,11 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
           end)
         (successors (block f b).term))
     d.rpo;
-  let loops = List.stable_sort (fun a b -> compare (Pyset.length a.blocks) (Pyset.length b.blocks)) (Odict.values by_header) in
+  let loops = List.stable_sort (fun a b -> compare (Probe_set.length a.blocks) (Probe_set.length b.blocks)) (Ordered_table.values by_header) in
   let rec nest = function
     | [] -> ()
     | l :: outers ->
-      (match List.find_opt (fun o -> Pyset.mem o.blocks l.header && o != l) outers with
+      (match List.find_opt (fun o -> Probe_set.mem o.blocks l.header && o != l) outers with
        | Some o ->
          l.parent <- Some o;
          o.children <- o.children @ [ l ]
@@ -64,15 +64,15 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
       nest outers
   in
   nest loops;
-  List.iter (fun b -> Hashtbl.replace f.loop_depth b 0) (Odict.keys f.blocks);
+  List.iter (fun b -> Hashtbl.replace f.loop_depth b 0) (Ordered_table.keys f.blocks);
   List.iter
-    (fun l -> Pyset.iter (fun b -> Hashtbl.replace f.loop_depth b (max (Hashtbl.find f.loop_depth b) (depth l))) l.blocks)
+    (fun l -> Probe_set.iter (fun b -> Hashtbl.replace f.loop_depth b (max (Hashtbl.find f.loop_depth b) (depth l))) l.blocks)
     loops;
   loops
 
 let insert_preheader (f : function_) (l : loop) (d : Dom.t) : block_id =
   let h = block f l.header in
-  let outside = List.filter (fun p -> not (Pyset.mem l.blocks p)) (Dom.preds d l.header) in
+  let outside = List.filter (fun p -> not (Probe_set.mem l.blocks p)) (Dom.preds d l.header) in
   let pre = new_block f in
   pre.term <- Jump { target = h.id };
   List.iter
@@ -103,7 +103,7 @@ let insert_preheader (f : function_) (l : loop) (d : Dom.t) : block_id =
         pre.phis <- pre.phis @ [ np ];
         phi_set phi pre.id (Temp t))
     h.phis;
-  let rec up = function None -> () | Some p -> Pyset.add p.blocks pre.id; up p.parent in
+  let rec up = function None -> () | Some p -> Probe_set.add p.blocks pre.id; up p.parent in
   up l.parent;
   l.preheader <- Some pre.id;
   pre.id

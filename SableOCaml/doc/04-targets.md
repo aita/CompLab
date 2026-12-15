@@ -87,14 +87,14 @@ temp n が x(n−1)、x86-64 は temp n がハードウェアの番号 n−1 の
 Sable 18 章 §7 の直しも写しました。`Back.compile` は関数ごとに
 
 ```ocaml
-let saved = Odict.bindings f.slots in
+let saved = Ordered_table.bindings f.slots in
 let rec attempt long =
   let instrs = target.select f callee long in
   ... naive または IRC ...
   if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
   else begin
-    Odict.clear f.slots;
-    List.iter (fun (s, v) -> Odict.replace f.slots s v) saved;   (* 1 回目のスピルの枠を捨てる *)
+    Ordered_table.clear f.slots;
+    List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved;   (* 1 回目のスピルの枠を捨てる *)
     attempt true
   end
 ```

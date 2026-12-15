@@ -198,13 +198,13 @@ let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
       let top = ref 0 in
       List.iter
         (fun (f : Q.function_) ->
-          top := List.fold_left max !top (Sable_ir.Odict.keys f.slots);
+          top := List.fold_left max !top (Sable_ir.Ordered_table.keys f.slots);
           let f =
             if !base = 0 then f
             else begin
               let b = !base in
-              let slots = Sable_ir.Odict.create () in
-              Sable_ir.Odict.iter (fun s v -> Sable_ir.Odict.replace slots (s + b) v) f.slots;
+              let slots = Sable_ir.Ordered_table.create () in
+              Sable_ir.Ordered_table.iter (fun s v -> Sable_ir.Ordered_table.replace slots (s + b) v) f.slots;
               List.iter
                 (fun (blk : Q.block) ->
                   List.iter
