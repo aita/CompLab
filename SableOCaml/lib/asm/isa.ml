@@ -20,20 +20,26 @@ let regs =
      "s2"; "s3"; "s4"; "s5"; "s6"; "s7"; "s8"; "s9"; "s10"; "s11";
      "t3"; "t4"; "t5"; "t6" |]
 
-let reg_table : (string, int) Hashtbl.t =
+let reg_table =
   let h = Hashtbl.create 80 in
   Array.iteri (fun i n -> Hashtbl.replace h n i) regs;
   for i = 0 to 31 do Hashtbl.replace h (Printf.sprintf "x%d" i) i done;
   Hashtbl.replace h "fp" 8;
   h
 
-let reg_of_name s = Hashtbl.find_opt reg_table s
+let reg_of_name = Hashtbl.find_opt reg_table
 
-(* A number too large for an OCaml int, clamped by the assembler, and how
-   Python prints it (Assembler.number sets it). *)
-let big_shown : (int * string) option ref = ref None
+(* the major opcodes *)
+let op_load = 0x03 and op_imm = 0x13 and op_auipc = 0x17 and op_imm32 = 0x1B and op_store = 0x23
+and op_reg = 0x33 and op_lui = 0x37 and op_reg32 = 0x3B and op_branch = 0x63 and op_jalr = 0x67
+and op_jal = 0x6F
 
-let check v bits signed what =
+let ecall = 0x00000073
+let ebreak = 0x00100073
+
+let big_shown = ref None
+
+let check ~bits ~signed what v =
   let lo, hi =
     if signed then (-(1 lsl (bits - 1)), (1 lsl (bits - 1)) - 1)
     else (0, (1 lsl bits) - 1)
@@ -42,39 +48,41 @@ let check v bits signed what =
     let shown = match !big_shown with Some (c, t) when c = v -> t | _ -> string_of_int v in
     raise (Encode_error (Printf.sprintf "%s %s does not fit in %d bits" what shown bits))
 
-let r_type op f3 f7 rd rs1 rs2 =
+let r_type ~op ~f3 ~f7 ~rd ~rs1 ~rs2 =
   (f7 lsl 25) lor (rs2 lsl 20) lor (rs1 lsl 15) lor (f3 lsl 12) lor (rd lsl 7) lor op
 
-let i_type op f3 rd rs1 imm =
-  check imm 12 true "immediate";
+let i_type ~op ~f3 ~rd ~rs1 imm =
+  check ~bits:12 ~signed:true "immediate" imm;
   ((imm land 0xFFF) lsl 20) lor (rs1 lsl 15) lor (f3 lsl 12) lor (rd lsl 7) lor op
 
-let s_type op f3 rs1 rs2 imm =
-  check imm 12 true "offset";
+let s_type ~op ~f3 ~rs1 ~rs2 imm =
+  check ~bits:12 ~signed:true "offset" imm;
   let imm = imm land 0xFFF in
   ((imm lsr 5) lsl 25) lor (rs2 lsl 20) lor (rs1 lsl 15) lor (f3 lsl 12)
   lor ((imm land 0x1F) lsl 7) lor op
 
-let b_type op f3 rs1 rs2 off =
-  check off 13 true "branch offset";
+let b_type ~op ~f3 ~rs1 ~rs2 off =
+  check ~bits:13 ~signed:true "branch offset" off;
   if off land 1 <> 0 then raise (Encode_error "branch offset is odd");
   let o = off land 0x1FFF in
   (((o lsr 12) land 1) lsl 31) lor (((o lsr 5) land 0x3F) lsl 25) lor (rs2 lsl 20)
   lor (rs1 lsl 15) lor (f3 lsl 12) lor (((o lsr 1) land 0xF) lsl 8)
   lor (((o lsr 11) land 1) lsl 7) lor op
 
-let u_type op rd imm20 =
-  check imm20 20 false "upper immediate";
+let u_type ~op ~rd imm20 =
+  check ~bits:20 ~signed:false "upper immediate" imm20;
   (imm20 lsl 12) lor (rd lsl 7) lor op
 
-let j_type op rd off =
-  check off 21 true "jump offset";
+let j_type ~op ~rd off =
+  check ~bits:21 ~signed:true "jump offset" off;
   if off land 1 <> 0 then raise (Encode_error "jump offset is odd");
   let o = off land 0x1FFFFF in
   (((o lsr 20) land 1) lsl 31) lor (((o lsr 1) land 0x3FF) lsl 21)
   lor (((o lsr 11) land 1) lsl 20) lor (((o lsr 12) land 0xFF) lsl 12) lor (rd lsl 7) lor op
 
-(* opcode, funct3, funct7 of the R-type instructions (OP and OP-32) *)
+let addi ~rd ~rs1 imm = i_type ~op:op_imm ~f3:0 ~rd ~rs1 imm
+let nop = addi ~rd:0 ~rs1:0 0
+
 let r_ops = [
   "add", (0x33, 0, 0x00); "sub", (0x33, 0, 0x20); "sll", (0x33, 1, 0x00); "slt", (0x33, 2, 0x00);
   "sltu", (0x33, 3, 0x00); "xor", (0x33, 4, 0x00); "srl", (0x33, 5, 0x00); "sra", (0x33, 5, 0x20);
@@ -86,11 +94,9 @@ let r_ops = [
   "remw", (0x3B, 6, 0x01); "remuw", (0x3B, 7, 0x01);
 ]
 
-(* opcode, funct3 of the I-type arithmetic instructions *)
 let i_ops = [ "addi", (0x13, 0); "slti", (0x13, 2); "sltiu", (0x13, 3); "xori", (0x13, 4);
               "ori", (0x13, 6); "andi", (0x13, 7); "addiw", (0x1B, 0) ]
 
-(* opcode, funct3, the high bits of the immediate, the shift-amount width *)
 let shifts = [ "slli", (0x13, 1, 0x00, 6); "srli", (0x13, 5, 0x00, 6); "srai", (0x13, 5, 0x10, 6);
                "slliw", (0x1B, 1, 0x00, 5); "srliw", (0x1B, 5, 0x00, 5); "sraiw", (0x1B, 5, 0x20, 5) ]
 
@@ -98,13 +104,12 @@ let loads = [ "lb", 0; "lh", 1; "lw", 2; "ld", 3; "lbu", 4; "lhu", 5; "lwu", 6 ]
 let stores = [ "sb", 0; "sh", 1; "sw", 2; "sd", 3 ]
 let branches = [ "beq", 0; "bne", 1; "blt", 4; "bge", 5; "bltu", 6; "bgeu", 7 ]
 
-let shift name rd rs1 sh =
+let shift name ~rd ~rs1 sh =
   let op, f3, hi, width = List.assoc name shifts in
-  check sh width false "shift amount";
+  check ~bits:width ~signed:false "shift amount" sh;
   (if width = 6 then hi lsl 26 else hi lsl 25)
   lor (sh lsl 20) lor (rs1 lsl 15) lor (f3 lsl 12) lor (rd lsl 7) lor op
 
-(* sign-extend the low [bits] bits of v (bits <= 62) *)
 let sext v bits =
   let v = v land ((1 lsl bits) - 1) in
   if (v lsr (bits - 1)) land 1 = 1 then v - (1 lsl bits) else v
@@ -116,31 +121,29 @@ let sext v bits =
    shifted right, shift it back, add the low 12 bits. Inside such a sequence
    the first instruction is addiw, not addi: the value is the same, and it is
    what GNU as emits, so the bytes match. *)
-let rec li_sequence ?(top = true) rd (v : int64) : int list =
+let rec li_sequence ?(top = true) rd (v : int64) =
   let open Int64 in
   if compare v (-2048L) >= 0 && compare v 2048L < 0 then
-    [ i_type (if top then 0x13 else 0x1B) 0 rd 0 (to_int v) ]
+    [ i_type ~op:(if top then op_imm else op_imm32) ~f3:0 ~rd ~rs1:0 (to_int v) ]
   else if compare v (neg 0x8000_0000L) >= 0 && compare v 0x8000_0000L < 0 then begin
     let vi = to_int v in
     let hi = ((vi + 0x800) asr 12) land 0xFFFFF in
     let lo = sext vi 12 in
-    u_type 0x37 rd hi :: (if lo <> 0 then [ i_type 0x1B 0 rd rd lo ] else [])
+    u_type ~op:op_lui ~rd hi :: (if lo <> 0 then [ i_type ~op:op_imm32 ~f3:0 ~rd ~rs1:rd lo ] else [])
   end else begin
     let lo = sext (to_int (logand v 0xFFFL)) 12 in
-    (* (v - lo) wrapped to 64 bits, then >> 12: GNU as's value near 2^63 *)
-    let hi = ref (shift_right (sub v (of_int lo)) 12) in
-    let s = ref 0 in
-    while logand !hi 1L = 0L do
-      hi := shift_right !hi 1;
-      incr s
-    done;
-    li_sequence ~top:false rd !hi
-    @ [ shift "slli" rd rd (12 + !s) ]
-    @ (if lo <> 0 then [ i_type 0x13 0 rd rd lo ] else [])
+    (* (v - lo) wrapped to 64 bits, then >> 12: GNU as's value near 2^63;
+       then the trailing zeros go into the shift *)
+    let rec strip_zeros hi s = if logand hi 1L = 0L then strip_zeros (shift_right hi 1) (s + 1) else (hi, s) in
+    let hi, s = strip_zeros (shift_right (sub v (of_int lo)) 12) 0 in
+    li_sequence ~top:false rd hi
+    @ [ shift "slli" ~rd ~rs1:rd (12 + s) ]
+    @ (if lo <> 0 then [ addi ~rd ~rs1:rd lo ] else [])
   end
 
-(* Split a 32-bit PC-relative offset for auipc + a 12-bit signed part. *)
+let li_sequence rd v = li_sequence rd v
+
 let hi_lo off =
-  check off 32 true "PC-relative offset";
+  check ~bits:32 ~signed:true "PC-relative offset" off;
   let hi = ((off + 0x800) asr 12) land 0xFFFFF in
   (hi, sext off 12)
