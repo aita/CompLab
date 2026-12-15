@@ -18,29 +18,32 @@ let str_lit (s : string) =
   if s = "" then "''"
   else begin
     let b = Buffer.create (String.length s + 2) in
-    let inq = ref false in
-    String.iter
-      (fun ch ->
-        let c = Char.code ch in
-        if c >= 32 && c < 127 then begin
-          if not !inq then (Buffer.add_char b '\''; inq := true);
-          if ch = '\'' then Buffer.add_string b "''" else Buffer.add_char b ch
-        end
-        else begin
-          if !inq then (Buffer.add_char b '\''; inq := false);
-          Buffer.add_string b (Printf.sprintf "#%d" c)
-        end)
-      s;
-    if !inq then Buffer.add_char b '\'';
+    (* inq: inside quotes *)
+    let inq =
+      String.fold_left
+        (fun inq ch ->
+          let c = Char.code ch in
+          if c >= 32 && c < 127 then begin
+            if not inq then Buffer.add_char b '\'';
+            if ch = '\'' then Buffer.add_string b "''" else Buffer.add_char b ch;
+            true
+          end
+          else begin
+            if inq then Buffer.add_char b '\'';
+            Buffer.add_string b (Printf.sprintf "#%d" c);
+            false
+          end)
+        false s
+    in
+    if inq then Buffer.add_char b '\'';
     Buffer.contents b
   end
 
 let level (e : expr) =
   match e.e with
-  | Binary (op, _, _) when List.mem op [ "="; "<>"; "<"; "<="; ">"; ">="; "in" ] -> 0
-  | Binary (op, _, _) when List.mem op [ "+"; "-"; "or"; "xor" ] -> 1
-  | Unary (("+" | "-"), _) -> 1
-  | Binary _ -> 2
+  | Binary ((Eq | Ne | Lt | Le | Gt | Ge | In), _, _) -> 0
+  | Binary ((Add | Sub | Or | Xor), _, _) | Unary ((Pos | Neg), _) -> 1
+  | Binary ((Mul | Div | Mod | And | Shl | Shr), _, _) -> 2
   | _ -> 3
 
 type printer = { b : Buffer.t; hex : int64 -> bool }
@@ -70,12 +73,12 @@ and expr_ p (e : expr) =
           match a.width with Some w -> add p ":"; expr p w | None -> ())
         args;
       add p ")"
-  | Unary ("not", x) -> add p "not "; expr ~at:3 p x
-  | Unary (op, x) -> add p op; expr ~at:2 p x
+  | Unary (Not, x) -> add p "not "; expr ~at:3 p x
+  | Unary (op, x) -> add p (unop_text op); expr ~at:2 p x
   | Binary (op, l, r) ->
       let lv = level e in
       expr ~at:(max lv 1) p l;   (* relational operators do not associate *)
-      add p (if op.[0] >= 'a' && op.[0] <= 'z' then " " ^ op ^ " " else " " ^ op ^ " ");
+      add p (" " ^ binop_text op ^ " ");
       expr ~at:(lv + 1) p r
   | SetCons elems ->
       add p "[";

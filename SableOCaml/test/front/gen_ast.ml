@@ -56,10 +56,10 @@ and expr st d rc : expr =
     let sub () = expr st (d - 1 - rint st 2) rc in
     match rint st 12 with
     | 0 | 1 -> designator st d rc
-    | 2 -> mk (Unary (pick st [ "not"; "-"; "+" ], sub ()))
+    | 2 -> mk (Unary (pick st [ Not; Neg; Pos ], sub ()))
     | 3 | 4 | 5 ->
         let op =
-          pick st [ "="; "<>"; "<"; "<="; ">"; ">="; "in"; "+"; "-"; "or"; "xor"; "*"; "div"; "mod"; "and"; "shl"; "shr" ]
+          pick st [ Eq; Ne; Lt; Le; Gt; Ge; In; Add; Sub; Or; Xor; Mul; Div; Mod; And; Shl; Shr ]
         in
         mk (Binary (op, sub (), sub ()))
     | 6 -> mk (SetCons (List.init (rint st 3) (fun _ -> (sub (), if chance st 2 then Some (sub ()) else None))))

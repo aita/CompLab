@@ -155,17 +155,17 @@ let new_routine ?parent ?decl ?(unit = "") ?(defined = false) name label level p
 let fold op a b : int64 option =
   let open Int64 in
   match op with
-  | "+" -> Some (add a b)
-  | "-" -> Some (sub a b)
-  | "*" -> Some (mul a b)
-  | "div" -> if b = 0L then None else Some (div a b)
-  | "mod" -> if b = 0L then None else Some (rem a b)
-  | "and" -> Some (logand a b)
-  | "or" -> Some (logor a b)
-  | "xor" -> Some (logxor a b)
-  | "shl" -> Some (shift_left a (to_int (logand b 63L)))
-  | "shr" -> Some (shift_right_logical a (to_int (logand b 63L)))
-  | _ -> None
+  | Ast.Add -> Some (add a b)
+  | Sub -> Some (sub a b)
+  | Mul -> Some (mul a b)
+  | Div -> if b = 0L then None else Some (div a b)
+  | Mod -> if b = 0L then None else Some (rem a b)
+  | And -> Some (logand a b)
+  | Or -> Some (logor a b)
+  | Xor -> Some (logxor a b)
+  | Shl -> Some (shift_left a (to_int (logand b 63L)))
+  | Shr -> Some (shift_right_logical a (to_int (logand b 63L)))
+  | Eq | Ne | Lt | Le | Gt | Ge | In -> None
 
 let is_stringish t =
   match t with
@@ -389,7 +389,7 @@ and expr_ c e want stmt : ty =
       let xt = expr ?want c x in
       let xv = get_const c x in
       if is_error xt then xt
-      else if op = "not" then
+      else if op = Not then
         match base_of xt with
         | TBool ->
             (match xv with Some v -> set_const c e (CInt (Int64.sub 1L (ordinal_value v))) | None -> ());
@@ -402,34 +402,34 @@ and expr_ c e want stmt : ty =
         match base_of xt with
         | TInt ->
             (match xv with
-             | Some (CInt v) -> set_const c e (CInt (if op = "-" then Int64.neg v else v))
+             | Some (CInt v) -> set_const c e (CInt (if op = Neg then Int64.neg v else v))
              | _ -> ());
             TInt
-        | _ -> err c e.epos (Printf.sprintf "'%s' on %s" op (show xt)))
+        | _ -> err c e.epos (Printf.sprintf "'%s' on %s" (unop_text op) (show xt)))
   | Binary (op, l, r) -> binary c e op l r want
   | SetCons elems ->
-      let base = ref None in
-      List.iter
-        (fun (lo, hi) ->
-          List.iter
-            (fun x ->
-              let xt = expr c x in
-              if (not (is_ordinal xt)) && not (is_error xt) then
-                err_ c x.epos "set elements must be ordinal"
-              else
-                match !base with
-                | None -> base := Some (base_of xt)
-                | Some TError -> base := Some (base_of xt)
-                | Some b -> if not (same_ordinal_family b xt) then err_ c x.epos "set elements of different types")
-            (lo :: (match hi with Some h -> [ h ] | None -> [])))
-        elems;
+      (* the base type of the first ordinal element (after an erroneous one) *)
+      let base =
+        List.fold_left
+          (fun base x ->
+            let xt = expr c x in
+            if (not (is_ordinal xt)) && not (is_error xt) then (err_ c x.epos "set elements must be ordinal"; base)
+            else
+              match base with
+              | None | Some TError -> Some (base_of xt)
+              | Some b ->
+                  if not (same_ordinal_family b xt) then err_ c x.epos "set elements of different types";
+                  base)
+          None
+          (List.concat_map (fun (lo, hi) -> lo :: Option.to_list hi) elems)
+      in
       let st =
         match want with
         | Some (TSet _ as w) -> w
         | _ -> (
-            match !base with
+            match base with
             | Some (TError | TEnum _ | TBool) | None ->
-                TSet { sbase = (match !base with Some b -> b | None -> TError); setname = "" }
+                TSet { sbase = Option.value base ~default:TError; setname = "" }
             | Some b -> TSet { sbase = TSub { base = b; lo = 0L; hi = 255L; sname = "" }; setname = "" })
       in
       Hashtbl.replace c.info.set_ctx e.eid st;
@@ -463,28 +463,27 @@ and expr_ c e want stmt : ty =
       end
 
 and binary c e op l r want : ty =
-  let lt = ref (expr ?want:(if List.mem op [ "+"; "-"; "*" ] then want else None) c l) in
-  let rt =
-    if op = "in" then expr c r
+  let lt = expr ?want:(match op with Add | Sub | Mul -> want | _ -> None) c l in
+  let lt, rt =
+    if op = In then (lt, expr c r)
     else begin
-      let rt = expr ?want:(match !lt with TSet _ -> Some !lt | _ -> None) c r in
-      (match rt, l.e with TSet _, SetCons _ -> lt := expr ~want:rt c l | _ -> ());
-      rt
+      let rt = expr ?want:(match lt with TSet _ -> Some lt | _ -> None) c r in
+      (* a set constructor on the left takes the right's set type *)
+      match rt, l.e with TSet _, SetCons _ -> (expr ~want:rt c l, rt) | _ -> (lt, rt)
     end
   in
-  let lt = !lt in
   let lv = get_const c l and rv = get_const c r in
   if is_error lt || is_error rt then TError
   else begin
     let lb = base_of lt and rb = base_of rt in
-    if op = "in" then
+    if op = In then
       match rt with
       | TSet { sbase; _ } ->
           if (not (same_ordinal_family lt sbase)) && not (is_error sbase) then
             err c e.epos (Printf.sprintf "%s is not an element type of %s" (show lt) (show rt))
           else TBool
       | _ -> err c e.epos "'in' needs a set on the right"
-    else if List.mem op [ "="; "<>"; "<"; "<="; ">"; ">=" ] then begin
+    else if is_rel op then begin
       if is_ordinal lt && is_ordinal rt then begin
         if not (same_ordinal_family lt rt) then
           err c e.epos (Printf.sprintf "cannot compare %s with %s" (show lt) (show rt))
@@ -495,7 +494,7 @@ and binary c e op l r want : ty =
                let k = Int64.compare a b in
                let res =
                  match op with
-                 | "=" -> k = 0 | "<>" -> k <> 0 | "<" -> k < 0 | "<=" -> k <= 0 | ">" -> k > 0 | _ -> k >= 0
+                 | Eq -> k = 0 | Ne -> k <> 0 | Lt -> k < 0 | Le -> k <= 0 | Gt -> k > 0 | _ -> k >= 0
                in
                set_const c e (CInt (if res then 1L else 0L))
            | _ -> ());
@@ -505,20 +504,20 @@ and binary c e op l r want : ty =
       else if is_stringish lt && is_stringish rt then TBool
       else
         match lt, rt with
-        | (TPointer _ | TNil), (TPointer _ | TNil) when op = "=" || op = "<>" -> TBool
-        | TSet _, TSet _ when List.mem op [ "="; "<>"; "<="; ">=" ] -> TBool
+        | (TPointer _ | TNil), (TPointer _ | TNil) when op = Eq || op = Ne -> TBool
+        | TSet _, TSet _ when List.mem op [ Eq; Ne; Le; Ge ] -> TBool
         | _ -> err c e.epos (Printf.sprintf "cannot compare %s with %s" (show lt) (show rt))
     end
-    else if List.mem op [ "and"; "or"; "xor" ] && lb = TBool && rb = TBool then begin
+    else if List.mem op [ And; Or; Xor ] && lb = TBool && rb = TBool then begin
       (match lv, rv with
        | Some lv, Some rv ->
            let a = ordinal_value lv and b = ordinal_value rv in
            set_const c e
-             (CInt (match op with "and" -> Int64.logand a b | "or" -> Int64.logor a b | _ -> Int64.logxor a b))
+             (CInt (match op with And -> Int64.logand a b | Or -> Int64.logor a b | _ -> Int64.logxor a b))
        | _ -> ());
       TBool
     end
-    else if op = "+" && is_stringish lt && is_stringish rt
+    else if op = Add && is_stringish lt && is_stringish rt
             && (is_string lt || is_string rt
                || (match l.e with StrLit _ -> true | _ -> false)
                || (match r.e with StrLit _ -> true | _ -> false)) then begin
@@ -532,12 +531,12 @@ and binary c e op l r want : ty =
     end
     else
       match lt, rt with
-      | TSet _, TSet _ when List.mem op [ "+"; "-"; "*" ] ->
+      | TSet _, TSet _ when List.mem op [ Add; Sub; Mul ] ->
           (* a set in memory on either side makes the result one: no element is lost *)
           if is_small_set lt && not (is_small_set rt) then rt else lt
       | _ ->
           if lb = TInt && rb = TInt
-             && List.mem op [ "+"; "-"; "*"; "div"; "mod"; "and"; "or"; "xor"; "shl"; "shr" ] then begin
+             && not (is_rel op || op = In) then begin
             match lv, rv with
             | Some (CInt a), Some (CInt b) -> (
                 match fold op a b with
@@ -545,7 +544,7 @@ and binary c e op l r want : ty =
                 | Some v -> set_const c e (CInt v); TInt)
             | _ -> TInt
           end
-          else err c e.epos (Printf.sprintf "operator '%s' on %s and %s" op (show lt) (show rt))
+          else err c e.epos (Printf.sprintf "operator '%s' on %s and %s" (binop_text op) (show lt) (show rt))
   end
 
 and name c e (n : name) stmt : ty =
@@ -951,28 +950,32 @@ let rec stmt c (s : stmt) =
   | Case (e, arms, el) ->
       let et = expr c e in
       if (not (is_ordinal et)) && not (is_error et) then err_ c e.epos "case selector must be ordinal";
-      let seen = ref [] in
-      List.iter
-        (fun arm ->
-          List.iter
-            (fun ((lo : expr), hi) ->
-              let a = case_label c lo et in
-              let b = match hi with Some h -> case_label c h et | None -> a in
-              match a, b with
-              | Some a, Some b ->
-                  if Int64.compare a b > 0 then err_ c lo.epos "empty range in a case label"
-                  else begin
-                    List.iter
-                      (fun (x, y) ->
-                        if Int64.compare a y <= 0 && Int64.compare x b <= 0 then
-                          err_ c lo.epos "duplicate case label")
-                      (List.rev !seen);
-                    seen := (a, b) :: !seen
-                  end
-              | _ -> ())
-            arm.labels;
-          stmt c arm.body)
-        arms;
+      (* seen: the label ranges so far, reversed *)
+      ignore
+        (List.fold_left
+           (fun seen arm ->
+             let seen =
+               List.fold_left
+                 (fun seen ((lo : expr), hi) ->
+                   let a = case_label c lo et in
+                   let b = match hi with Some h -> case_label c h et | None -> a in
+                   match a, b with
+                   | Some a, Some b ->
+                       if Int64.compare a b > 0 then (err_ c lo.epos "empty range in a case label"; seen)
+                       else begin
+                         List.iter
+                           (fun (x, y) ->
+                             if Int64.compare a y <= 0 && Int64.compare x b <= 0 then
+                               err_ c lo.epos "duplicate case label")
+                           (List.rev seen);
+                         (a, b) :: seen
+                       end
+                   | _ -> seen)
+                 seen arm.labels
+             in
+             stmt c arm.body;
+             seen)
+           [] arms);
       Option.iter (List.iter (stmt c)) el
   | With (recs, b) ->
       let outer = c.scope in
@@ -1056,25 +1059,26 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
         else TArray { index = it; elem = et; aname = tname }
       end
   | TRecord groups ->
-      let fields = ref [] in
-      let off = ref 0 in
-      List.iter
-        (fun (names, fte) ->
-          let ft = type_expr c fte "" pending in
-          if not (is_error ft) then begin
-            let a = align_of ft in
-            List.iter
-              (fun (n : name) ->
-                off := (!off + a - 1) / a * a;
-                if List.mem_assoc n.id !fields then err_ c n.npos (Printf.sprintf "duplicate field '%s'" n.text);
-                fields := replace_field !fields n.id (!off, ft);
-                off := !off + size_of ft)
-              names
-          end)
-        groups;
-      let rec_ = TRecord { fields = !fields; size = 0; rname = tname } in
+      (* the fields so far and the offset after them *)
+      let fields, off =
+        List.fold_left
+          (fun (fields, off) (names, fte) ->
+            let ft = type_expr c fte "" pending in
+            if is_error ft then (fields, off)
+            else begin
+              let a = align_of ft in
+              List.fold_left
+                (fun (fields, off) (n : name) ->
+                  let off = (off + a - 1) / a * a in
+                  if List.mem_assoc n.id fields then err_ c n.npos (Printf.sprintf "duplicate field '%s'" n.text);
+                  (replace_field fields n.id (off, ft), off + size_of ft))
+                (fields, off) names
+            end)
+          ([], 0) groups
+      in
+      let rec_ = TRecord { fields; size = 0; rname = tname } in
       let a = align_of rec_ in
-      (match rec_ with TRecord r -> r.size <- max 1 ((!off + a - 1) / a * a) | _ -> ());
+      (match rec_ with TRecord r -> r.size <- max 1 ((off + a - 1) / a * a) | _ -> ());
       rec_
   | TSet b ->
       let bt = type_expr c b "" pending in

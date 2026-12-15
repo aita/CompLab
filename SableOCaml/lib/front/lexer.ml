@@ -10,32 +10,64 @@
 
 open Source
 
-(* An integer literal's value; [None] when it is above Integer's maximum
+(* The reserved words, in the order of Python's KEYWORDS. *)
+module Kw = struct
+  type t =
+    | And | Array | Begin | Case | Const | Div | Do | Downto | Else | End
+    | For | Forward | Function | If | Implementation | In | Interface | Mod
+    | Nil | Not | Of | Or | Packed | Procedure | Program | Record | Repeat
+    | Set | Shl | Shr | String | Then | To | Type | Unit | Until | Uses
+    | Var | While | With | Xor
+
+  let all =
+    [ And; Array; Begin; Case; Const; Div; Do; Downto; Else; End; For; Forward; Function; If;
+      Implementation; In; Interface; Mod; Nil; Not; Of; Or; Packed; Procedure; Program; Record;
+      Repeat; Set; Shl; Shr; String; Then; To; Type; Unit; Until; Uses; Var; While; With; Xor ]
+
+  (* lower case, as the lexer folds it *)
+  let to_string = function
+    | And -> "and" | Array -> "array" | Begin -> "begin" | Case -> "case" | Const -> "const"
+    | Div -> "div" | Do -> "do" | Downto -> "downto" | Else -> "else" | End -> "end"
+    | For -> "for" | Forward -> "forward" | Function -> "function" | If -> "if"
+    | Implementation -> "implementation" | In -> "in" | Interface -> "interface" | Mod -> "mod"
+    | Nil -> "nil" | Not -> "not" | Of -> "of" | Or -> "or" | Packed -> "packed"
+    | Procedure -> "procedure" | Program -> "program" | Record -> "record" | Repeat -> "repeat"
+    | Set -> "set" | Shl -> "shl" | Shr -> "shr" | String -> "string" | Then -> "then"
+    | To -> "to" | Type -> "type" | Unit -> "unit" | Until -> "until" | Uses -> "uses"
+    | Var -> "var" | While -> "while" | With -> "with" | Xor -> "xor"
+
+  let of_string w = List.find_opt (fun k -> to_string k = w) all
+end
+
+(* The symbols, longest first, so that maximal munch is a plain scan of [all]. *)
+module Sym = struct
+  type t =
+    | Becomes | Le | Ge | Ne | Dotdot | Plus | Minus | Star | Slash | Eq | Lt | Gt
+    | Lparen | Rparen | Lbrack | Rbrack | Comma | Semi | Colon | Dot | Caret | At
+
+  let all =
+    [ Becomes; Le; Ge; Ne; Dotdot; Plus; Minus; Star; Slash; Eq; Lt; Gt; Lparen; Rparen;
+      Lbrack; Rbrack; Comma; Semi; Colon; Dot; Caret; At ]
+
+  let to_string = function
+    | Becomes -> ":=" | Le -> "<=" | Ge -> ">=" | Ne -> "<>" | Dotdot -> ".." | Plus -> "+"
+    | Minus -> "-" | Star -> "*" | Slash -> "/" | Eq -> "=" | Lt -> "<" | Gt -> ">"
+    | Lparen -> "(" | Rparen -> ")" | Lbrack -> "[" | Rbrack -> "]" | Comma -> ","
+    | Semi -> ";" | Colon -> ":" | Dot -> "." | Caret -> "^" | At -> "@"
+end
+
+(* An integer literal's value is [None] when it is above Integer's maximum
    (Python keeps the big number; the semantic analysis then reports it). *)
 type tok =
   | IDENT of string        (* lower case *)
   | INT of int64 option
   | STRING of string       (* the decoded text, one byte per character *)
   | DIRECTIVE of string    (* {$R+} -> "R+" *)
-  | KEYWORD of string      (* lower case *)
-  | SYM of string
+  | KEYWORD of Kw.t
+  | SYM of Sym.t
   | EOF
 
 type token = { tok : tok; text : string; pos : pos }
-
-let keywords =
-  [ "and"; "array"; "begin"; "case"; "const"; "div"; "do"; "downto"; "else"; "end";
-    "for"; "forward"; "function"; "if"; "implementation"; "in"; "interface"; "mod";
-    "nil"; "not"; "of"; "or"; "packed"; "procedure"; "program"; "record"; "repeat";
-    "set"; "shl"; "shr"; "string"; "then"; "to"; "type"; "unit"; "until"; "uses";
-    "var"; "while"; "with"; "xor" ]
-
-let is_keyword w = List.mem w keywords
-
-(* Longest first, so that maximal munch is a plain scan of this list. *)
-let symbols =
-  [ ":="; "<="; ">="; "<>"; ".."; "+"; "-"; "*"; "/"; "="; "<"; ">"; "("; ")";
-    "["; "]"; ","; ";"; ":"; "."; "^"; "@" ]
 
 let show_token t = if t.tok = EOF then "end of file" else py_repr t.text
 
@@ -73,31 +105,19 @@ let hex_value (ds : int list) : int64 option =
 
 (* A big number in decimal, for "character code N is out of range". *)
 let big_decimal (base : int) (ds : int list) : string =
-  (* little-endian base-10^4 limbs *)
-  let limbs = ref [| 0 |] in
-  List.iter
-    (fun d ->
-      let v = if base = 16 then hex_digit d else d - 48 in
-      let carry = ref v in
-      let a = Array.copy !limbs in
-      for k = 0 to Array.length a - 1 do
-        let x = (a.(k) * base) + !carry in
-        a.(k) <- x mod 10000;
-        carry := x / 10000
-      done;
-      let extra = ref [] in
-      while !carry > 0 do
-        extra := (!carry mod 10000) :: !extra;
-        carry := !carry / 10000
-      done;
-      limbs := Array.append a (Array.of_list (List.rev !extra)))
-    ds;
-  let a = !limbs in
-  let n = Array.length a in
-  let b = Buffer.create 16 in
-  Buffer.add_string b (string_of_int a.(n - 1));
-  for k = n - 2 downto 0 do Buffer.add_string b (Printf.sprintf "%04d" a.(k)) done;
-  Buffer.contents b
+  (* little-endian base-10^4 limbs: multiply by the base and add the digit *)
+  let step limbs d =
+    let rec go carry = function
+      | [] -> if carry = 0 then [] else (carry mod 10000) :: go (carry / 10000) []
+      | l :: rest ->
+          let x = (l * base) + carry in
+          (x mod 10000) :: go (x / 10000) rest
+    in
+    go (if base = 16 then hex_digit d else d - 48) limbs
+  in
+  match List.rev (List.fold_left step [ 0 ] ds) with
+  | top :: rest -> String.concat "" (string_of_int top :: List.map (Printf.sprintf "%04d") rest)
+  | [] -> assert false
 
 (* ------------------------------------------------------------ the lexer *)
 
@@ -112,11 +132,17 @@ let cur_pos st = { line = st.line; col = st.col }
 let advance st n =
   for _ = 1 to n do
     if st.i < Array.length st.s then begin
-      if st.s.(st.i) = 10 then (st.line <- st.line + 1; st.col <- 1)
+      if st.s.(st.i) = 10 then begin
+        st.line <- st.line + 1;
+        st.col <- 1
+      end
       else st.col <- st.col + 1
     end;
     st.i <- st.i + 1
   done
+
+(* Advance over the characters that satisfy [p]. *)
+let rec skip_while st p = if p (peek st 0) then (advance st 1; skip_while st p)
 
 let is_alpha c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
 let is_digit c = c >= 48 && c <= 57
@@ -125,13 +151,9 @@ let is_hex c = is_digit c || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
 
 let starts_with st (sym : string) =
   let n = String.length sym in
-  let ok = ref (st.i + n <= Array.length st.s) in
-  let k = ref 0 in
-  while !ok && !k < n do
-    if st.s.(st.i + !k) <> Char.code sym.[!k] then ok := false;
-    incr k
-  done;
-  !ok
+  st.i + n <= Array.length st.s
+  && (let rec go k = k = n || (st.s.(st.i + k) = Char.code sym.[k] && go (k + 1)) in
+      go 0)
 
 let text st a b = utf8_of_cps st.s a b
 
@@ -146,10 +168,10 @@ let skip_space st =
 let strip_ascii (s : string) =
   let is_ws c = c = ' ' || c = '\t' || c = '\n' || c = '\r' || c = '\012' || c = '\011' in
   let n = String.length s in
-  let i = ref 0 and j = ref n in
-  while !i < n && is_ws s.[!i] do incr i done;
-  while !j > !i && is_ws s.[!j - 1] do decr j done;
-  String.sub s !i (!j - !i)
+  let rec first i = if i < n && is_ws s.[i] then first (i + 1) else i in
+  let i = first 0 in
+  let rec last j = if j > i && is_ws s.[j - 1] then last (j - 1) else j in
+  String.sub s i (last n - i)
 
 (* Skip a comment; return the directive text if it was one. *)
 let comment st : string option =
@@ -158,10 +180,14 @@ let comment st : string option =
     if peek st 0 = 123 then (advance st 1; "}") else (advance st 2; "*)")
   in
   let body = st.i in
-  while not (starts_with st close) do
-    if st.i >= Array.length st.s then raise (error p "unterminated comment");
-    advance st 1
-  done;
+  let rec skip () =
+    if not (starts_with st close) then begin
+      if st.i >= Array.length st.s then raise (error p "unterminated comment");
+      advance st 1;
+      skip ()
+    end
+  in
+  skip ();
   let t = text st body st.i in
   advance st (String.length close);
   if String.length t > 0 && t.[0] = '$' then
@@ -194,7 +220,7 @@ let string_lit st p : string =
       let d = st.i in
       if peek st 0 = 36 then begin
         advance st 1;
-        while is_hex (peek st 0) do advance st 1 done;
+        skip_while st is_hex;
         if d + 1 = st.i then raise (error p "hexadecimal digits expected after '#$'");
         let ds = Array.to_list (Array.sub st.s (d + 1) (st.i - d - 1)) in
         (match hex_value ds with
@@ -203,7 +229,7 @@ let string_lit st p : string =
              raise (error p (Printf.sprintf "character code %s is out of range" (big_decimal 16 ds))))
       end
       else begin
-        while is_digit (peek st 0) do advance st 1 done;
+        skip_while st is_digit;
         if d = st.i then raise (error p "character code expected after '#'");
         let ds = Array.to_list (Array.sub st.s d (st.i - d)) in
         match dec_value ds with
@@ -230,20 +256,20 @@ let rec next st : token =
     let start = st.i in
     if c = -1 then { tok = EOF; text = ""; pos = p }
     else if is_alpha c || c = 95 then begin
-      while is_alnum (peek st 0) || peek st 0 = 95 do advance st 1 done;
+      skip_while st (fun c -> is_alnum c || c = 95);
       let t = text st start st.i in
       let low = String.lowercase_ascii t in
-      { tok = (if is_keyword low then KEYWORD low else IDENT low); text = t; pos = p }
+      { tok = (match Kw.of_string low with Some k -> KEYWORD k | None -> IDENT low); text = t; pos = p }
     end
     else if is_digit c then begin
-      while is_digit (peek st 0) do advance st 1 done;
+      skip_while st is_digit;
       let ds = Array.to_list (Array.sub st.s start (st.i - start)) in
       { tok = INT (dec_value ds); text = text st start st.i; pos = p }
     end
     else if c = 36 then begin
       advance st 1;
       let h = st.i in
-      while is_hex (peek st 0) do advance st 1 done;
+      skip_while st is_hex;
       if h = st.i then raise (error p "hexadecimal digits expected after '$'");
       let ds = Array.to_list (Array.sub st.s h (st.i - h)) in
       { tok = INT (hex_value ds); text = text st start st.i; pos = p }
@@ -253,8 +279,11 @@ let rec next st : token =
       { tok = STRING v; text = text st start st.i; pos = p }
     end
     else
-      match List.find_opt (starts_with st) symbols with
-      | Some sym -> advance st (String.length sym); { tok = SYM sym; text = sym; pos = p }
+      match List.find_opt (fun sym -> starts_with st (Sym.to_string sym)) Sym.all with
+      | Some sym ->
+          let text = Sym.to_string sym in
+          advance st (String.length text);
+          { tok = SYM sym; text; pos = p }
       | None -> raise (error p ("unexpected character " ^ show_char c))
   end
 

@@ -28,29 +28,24 @@ let format_diags ds =
    A byte that is not valid UTF-8 is taken as the code point of its value. *)
 let decode_utf8 (s : string) : int array =
   let n = String.length s in
-  let out = ref [] in
-  let i = ref 0 in
   let byte k = Char.code s.[k] in
   let cont k = k < n && byte k land 0xC0 = 0x80 in
-  while !i < n do
-    let c = byte !i in
-    if c < 0x80 then (out := c :: !out; incr i)
-    else if c land 0xE0 = 0xC0 && cont (!i + 1) && c >= 0xC2 then begin
-      out := ((c land 0x1F) lsl 6) lor (byte (!i + 1) land 0x3F) :: !out;
-      i := !i + 2
-    end
-    else if c land 0xF0 = 0xE0 && cont (!i + 1) && cont (!i + 2) then begin
-      out := ((c land 0x0F) lsl 12) lor ((byte (!i + 1) land 0x3F) lsl 6)
-             lor (byte (!i + 2) land 0x3F) :: !out;
-      i := !i + 3
-    end
-    else if c land 0xF8 = 0xF0 && cont (!i + 1) && cont (!i + 2) && cont (!i + 3) then begin
-      out := ((c land 0x07) lsl 18) lor ((byte (!i + 1) land 0x3F) lsl 12)
-             lor ((byte (!i + 2) land 0x3F) lsl 6) lor (byte (!i + 3) land 0x3F) :: !out;
-      i := !i + 4
-    end
-    else (out := c :: !out; incr i)
-  done;
+  let low k = byte k land 0x3F in
+  (* the code points so far, reversed *)
+  let rec go i acc =
+    if i >= n then acc
+    else
+      let c = byte i in
+      if c < 0x80 then go (i + 1) (c :: acc)
+      else if c land 0xE0 = 0xC0 && cont (i + 1) && c >= 0xC2 then
+        go (i + 2) ((((c land 0x1F) lsl 6) lor low (i + 1)) :: acc)
+      else if c land 0xF0 = 0xE0 && cont (i + 1) && cont (i + 2) then
+        go (i + 3) ((((c land 0x0F) lsl 12) lor (low (i + 1) lsl 6) lor low (i + 2)) :: acc)
+      else if c land 0xF8 = 0xF0 && cont (i + 1) && cont (i + 2) && cont (i + 3) then
+        go (i + 4)
+          ((((c land 0x07) lsl 18) lor (low (i + 1) lsl 12) lor (low (i + 2) lsl 6) lor low (i + 3)) :: acc)
+      else go (i + 1) (c :: acc)
+  in
   (* universal newlines: "\r\n" and "\r" become "\n" *)
   let rec nl acc = function
     | 13 :: 10 :: rest -> nl (10 :: acc) rest
@@ -58,7 +53,7 @@ let decode_utf8 (s : string) : int array =
     | c :: rest -> nl (c :: acc) rest
     | [] -> List.rev acc
   in
-  Array.of_list (nl [] (List.rev !out))
+  Array.of_list (nl [] (List.rev (go 0 [])))
 
 let encode_utf8 (b : Buffer.t) (c : int) =
   if c < 0x80 then Buffer.add_char b (Char.chr c)
