@@ -18,3 +18,4 @@ import SableC.Select
 import SableC.Semant
 import SableC.Source
 import SableC.Types
+import SableC.Opt.Pipeline

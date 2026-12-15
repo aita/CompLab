@@ -10,6 +10,7 @@
 import SableC.Front
 import SableC.Back
 import SableC.QuadJson
+import SableC.Opt.Pipeline
 
 /-- コマンド行の引数。 -/
 structure Args where
@@ -17,6 +18,9 @@ structure Args where
   out : Option String := none
   k : Nat := 25
   quad : Option String := none
+  opt : Bool := false
+  dumps : List String := []
+  skip : List String := []
 
 /-- 使い方の 1 行。 -/
 def usage : String := "usage: sablec prog.pas [-o prog.s] [--k N] [--emit-quad out.json]"
@@ -33,7 +37,9 @@ def optionLike (s : String) : Bool :=
 def parseArgs : List String → Args → Except String Args
   | [], a => .ok a
   | o :: rest, a =>
-    if o == "-o" || o == "--k" || o == "--emit-quad" then
+    if o == "-O" then parseArgs rest { a with opt := true }
+    else if o == "-O0" then parseArgs rest { a with opt := false }
+    else if o == "-o" || o == "--k" || o == "--emit-quad" || o == "--dump" || o == "--skip" then
       match rest with
       | v :: rest =>
         if optionLike v then .error s!"argument {o}: expected one argument"
@@ -44,6 +50,8 @@ def parseArgs : List String → Args → Except String Args
               if 9 ≤ k ∧ k ≤ 25 then parseArgs rest { a with k := k }
               else .error "--k must be between 9 and 25: a0..a7 are needed for every call"
             | none => .error s!"argument --k: invalid int value: '{v}'"
+          | "--dump" => parseArgs rest { a with dumps := (v.splitOn ",").filter (· != "") }
+          | "--skip" => parseArgs rest { a with skip := (v.splitOn ",").filter (· != "") }
           | _ => parseArgs rest { a with quad := some v }
       | [] => .error s!"argument {o}: expected one argument"
     else if optionLike o then .error s!"unknown option '{o}'"
@@ -80,6 +88,20 @@ def main (argv : List String) : IO UInt32 := do
   | .ok m =>
     if let some q := a.quad then
       IO.FS.writeFile q (SableC.QuadJson.render m)
+    if a.opt then
+      let missing := SableC.Opt.unported.filter (!a.skip.contains ·)
+      if !missing.isEmpty then
+        IO.eprintln s!"sablec: -O is not complete yet: {", ".intercalate missing} not ported (add --skip with them to run the rest)"
+        return 2
+      match SableC.Opt.compile m { k := a.k, skip := a.skip, dumps := a.dumps } with
+      | .error e =>
+        IO.eprintln s!"sablec: {e}"
+        return 1
+      | .ok out =>
+        for (s, fs) in out.dumps do
+          IO.println s!"==== {s} ====\n{"\n\n".intercalate fs.toList}\n"
+        IO.FS.writeFile (a.out.getD (defaultOut src)) out.asm
+        return 0
     match SableC.Back.compile m a.k with
     | .error e =>
       IO.eprintln s!"sablec: {e}"
