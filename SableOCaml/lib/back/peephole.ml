@@ -12,7 +12,9 @@ let reg (colour : colour) t = Option.value (Hashtbl.find_opt colour t) ~default:
 
 (** The temps joined by moves whose ends have one colour become one temp, the
     least of them (Python also keeps copies of rematerialised temps from being
-    the name, which only the certificate sees); the moves go. *)
+    the name, which is never in the output); the moves go. The certificate is
+    the allocator's, from before this pass and the scheduler, and does not
+    cover them (doc/21-backopt.md §19). *)
 let merge_moves (code : instr list) (colour : colour) : instr list =
   let parent = Hashtbl.create 64 in
   let rec find t = match Hashtbl.find_opt parent t with Some p -> find p | None -> t in

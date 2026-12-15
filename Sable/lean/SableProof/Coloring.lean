@@ -587,10 +587,10 @@ theorem remat_sound_result {V M : Type} [Inhabited V] (cert : RegallocCert)
   たどって）であることと、`instrs` が `input` から作り直し（`remat` のコピーを入れ、`removed` の定義を
   除く）と spill のコードだけでできていることも確かめる。`remat_origin` は前者の意味：`input` を
   実行したとき、鎖の temp を読む所で読む値は、元の命令の値（コピーが運ぶ値と同じ）か、まだ定義して
-  いない鎖の temp の入口の値。`remat_aligned` は後者を `Aligned` の形で言う。 -/
+  いない鎖の temp（仮想 temp）の入口の値。`remat_aligned` は後者を `Aligned` の形で言う。 -/
 
 /-- `input` を実行した全ての一般命令の出来事で、作り直した temp の鎖の temp から読んだ引数は、
-    元の命令を入口の環境で実行した値か、鎖の temp の入口の値。 -/
+    元の命令を入口の環境で実行した値か、鎖の temp（仮想 temp）の入口の値。 -/
 theorem remat_origin {V M : Type} [Inhabited V] (cert : RegallocCert)
     (hc : checkRegalloc cert = true) (sem : Sem V M)
     (hpure : ∀ ra, rematArchOf cert.target = some ra → RematPure sem ra)
@@ -601,7 +601,8 @@ theorem remat_origin {V M : Type} [Inhabited V] (cert : RegallocCert)
       args.length = us.length ∧
       ∀ r ∈ cert.remat, r.temp ∈ rematChain q r.temp ∧
         ∀ x ∈ rematChain q r.temp, ∀ k : Nat, us[k]? = some x → ∀ m,
-          args[k]? = some (rematValue sem r.orig e0 m) ∨ ∃ z ∈ rematChain q r.temp, args[k]? = some (e0 z) := by
+          args[k]? = some (rematValue sem r.orig e0 m) ∨
+            ∃ z ∈ rematChain q r.temp, 32 ≤ z ∧ args[k]? = some (e0 z) := by
   have hall : ∀ c ∈ regallocChecks cert, c.2 = true := by
     unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
   have hrm : (rematChecks cert.target cert.instrs (some q) cert.removed cert.remat).all (·.2) = true := by
@@ -618,7 +619,8 @@ theorem remat_origin {V M : Type} [Inhabited V] (cert : RegallocCert)
     命令を除き、定義を spill の新しい temp に、使用をそれか、その temp を鎖に持つコピーに付け替えて
     できている。 -/
 theorem remat_aligned (cert : RegallocCert) (hc : checkRegalloc cert = true) {q : Prog}
-    (hq : cert.input = some q) : Aligned (mkEnv q cert.instrs cert.remat cert.removed) q cert.instrs := by
+    (hq : cert.input = some q) :
+    ∃ ra, rematArchOf cert.target = some ra ∧ Aligned (mkEnv ra q cert.instrs cert.remat cert.removed) q cert.instrs := by
   have hall : ∀ c ∈ regallocChecks cert, c.2 = true := by
     unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
   have hrm : (rematChecks cert.target cert.instrs (some q) cert.removed cert.remat).all (·.2) = true := by

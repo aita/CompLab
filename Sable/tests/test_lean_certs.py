@@ -37,7 +37,9 @@ def test_run_sh() -> None:
                                      ("remat_ok", True), ("bad_remat_load", False), ("bad_remat_copy", False),
                                      ("bad_remat_slot", False), ("bad_remat_label", False), ("bad_remat_fp", False),
                                      ("bad_remat_value", False), ("bad_remat_notremat", False),
-                                     ("bad_remat_missing", False), ("bad_remat_copies", False)])
+                                     ("bad_remat_missing", False), ("bad_remat_copies", False),
+                                     ("bad_remat_entry", False), ("bad_spill_write", False),
+                                     ("bad_spill_jump", False), ("bad_no_input", False)])
 def test_python_mirror(name: str, ok: bool) -> None:
     cert = json.loads((LEAN / "tests" / f"{name}.json").read_text())
     rejected = False

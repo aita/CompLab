@@ -42,6 +42,12 @@ expect bad_remat_value.json     1 "regalloc FAIL: rematerialised temp is not def
 expect bad_remat_notremat.json  1 "regalloc FAIL: rematerialised temp is not defined in input by its original$"
 expect bad_remat_missing.json   1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
 expect bad_remat_copies.json    1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+# 第 5 回の見直しの偽造（review5 forge1〜4）：鎖に入口の値（a0）を持つ temp、a0 を書く「スピルのコード」、
+# 入力の命令を飛ばす分岐を「スピルのコード」と偽る、input を remat・removed ごと落とした IRC の証明書
+expect bad_remat_entry.json     1 "regalloc FAIL: rematerialised temp is not defined in input by its original$"
+expect bad_spill_write.json     1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+expect bad_spill_jump.json      1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+expect bad_no_input.json        1 "regalloc FAIL: certificate without input names a virtual temp$"
 expect mixed.json               1 "Gcd2 regalloc FAIL"
 expect mixed.json               1 "Gcd regalloc ok"
 echo "$pass passed, $fail failed"

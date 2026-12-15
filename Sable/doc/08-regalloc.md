@@ -1112,7 +1112,10 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
 - (e) **元の命令は `input` での定義。** 作り直した temp の**鎖**（`rematChain`：その temp と、鎖の temp を
   `input` で定義する move の元を繰り返し足したもの）の temp を `input` で定義する命令は、鎖の中からの
   move か、元の命令（定義先だけ違う）だけです。作り直した temp の定義と、鎖のどれかを元の命令で定義する
-  命令が `input` にあります。上のそろえて偽った証明書は
+  命令が `input` にあります。鎖の temp は全て仮想 temp（番号 32 以上）です。引数や callee-saved の
+物理レジスタからの move をたどって鎖を始めると（関数の入口の物理レジスタの値を「作り直した」ことに
+なる）、`rematerialised temp is not defined in input by its original` で拒否します（試験
+`bad_remat_entry`）。上のそろえて偽った証明書は
   `rematerialised temp is not defined in input by its original` で拒否されます。`input` で読み出し
   （`ld`）や足し算が定義する temp を「作り直した」と書いた証明書も同じです。
 - (f) **`input` でも fp は変わらず、コピーは新しい temp。** 元の命令の使用を `input` も定義せず、コピーの
@@ -1120,8 +1123,11 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
 - (g) **消した定義は鎖のもの。** `removed` の temp はどれかの鎖の temp で、最後の命令列に現れません。
 - (h) **ほかに何もしていない**（`alignGo`）。最後の命令列 `instrs` を `input` と先頭から照らし、`instrs` が
   `input` から次のことだけでできていることを確かめます：定義が `removed` の temp 1 つだけの命令を除く。
-  コピー（`remat` のコピーを定義する命令）と、スピルのコード（`input` が名指さないスロットの命令）を
-  入れる。残す命令は同じ命令（asm・スロット・`jumps`）で、定義はスピルのコードが読み書きする新しい
+  コピー（`remat` のコピーを定義する命令）と、スピルのコードを入れる。スピルのコードは、その機械の
+  スピルの load か store の形（riscv64 なら `ld`/`sd`、`input` が名指さない新しいスロット、土台は
+  元の命令が読む fp）そのままで、読み書きするのは `input` に現れずコピーでもない新しい仮想 temp
+  1 つだけの命令です。それ以外の命令（例えば `input` の temp に書く命令や、ジャンプ）を足した証明書は
+  下の文言で拒否します（試験 `bad_spill_write`、`bad_spill_jump`）。残す命令は同じ命令（asm・スロット・`jumps`）で、定義はスピルのコードが読み書きする新しい
   temp に、使用はそれか、**使用していた temp を鎖に持つ** `remat` のコピーに付け替えてよい。
   `remat` の項やコピーを書き落とすと、そのコピーはどれにも当たらず
   `instrs is not input with rematerialisation and spill code` で拒否されます。
@@ -1133,8 +1139,8 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
   `RematPure`）。彩色の定理で `result` の観測は `instrs` と同じなので、割り付け後のプログラムでも同じです
   （`remat_sound_result`）。
 - `remat_origin`：`input` を同じ入口の環境から実行したとき、鎖の temp を読む全ての命令が読む値は、
-  元の命令を入口の環境で実行した値（コピーが運ぶのと同じ値）か、まだ定義していない鎖の temp の入口の
-  値です。作り直した temp は鎖に入っています。
+  元の命令を入口の環境で実行した値（コピーが運ぶのと同じ値）か、まだ定義していない鎖の temp（仮想
+  temp、`32 ≤ z`）の入口の値です。物理レジスタの入口の値は含みません。作り直した temp は鎖に入っています。
 - `remat_aligned`：`instrs` は `input` と (h) の関係（`Aligned`：入れる・除く・付け替えて残すの 3 つの
   規則で作る関係）にあります。
 
@@ -1146,7 +1152,10 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
 `remat_aligned` は命令の対応を言うだけで、`input` と `instrs` が同じ値を計算することを 1 つの定理として
 示してはいません。枠に置くスピル（§5）の書き換えも、スロットとスピルの temp が対応していること
 （store したスロットから load していること）は検査していません。素朴な割り付けの証明書には `input` が
-なく、そこに `remat` や `removed` があれば `rematerialisation without input` で拒否します。
+なく、そこに `remat` や `removed` があれば `rematerialisation without input` で拒否します。`input`
+のない証明書は仮想 temp を 1 つも名指してはいけません（素朴な割り付けの出力は全て物理レジスタです）。
+IRC の証明書から `input` を取り除くと `certificate without input names a virtual temp` で拒否します
+（試験 `bad_no_input`）。IRC の証明書は常に `input` を持ちます。
 x86-64 の `xor` がフラグを書くことも、値の検査とは別の話です（下）。
 `-O` で割り付けの後に走る覗き穴の最適化と命令のスケジューリング（[21 章 §17、§18](21-backopt.md)）も
 証明書の外です。証明書の `instrs` と `result` は割り付けの出力（その 2 つを通す前）のもので、出力する

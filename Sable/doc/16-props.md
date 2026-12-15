@@ -200,8 +200,9 @@ K=9 で（`thorough` では 9〜27 からでたらめに選んだ K も、ター
 たくさん起こします。
 
 **3 つの実装の同一性。** 同じプログラムを Python（プロセスの中で `compile_module`）、SableOCaml の
-`_build/default/bin/sablec.exe`、Lean の `lean/.lake/build/bin/sablec` で `-O` と `-O0` の riscv64 に
-コンパイルし、`.s` がバイト単位で同じことを確かめます。ビルドされていない実装は飛ばし、両方とも
+`_build/default/bin/sablec.exe`、Lean の `lean/.lake/build/bin/sablec` で `-O` と `-O0` にコンパイルし、
+`.s` がバイト単位で同じことを確かめます。SableOCaml は 3 つのターゲット全て、Lean は riscv64 だけ
+（`sablec` のターゲットは riscv64 だけです）を比べます。ビルドされていない実装は飛ばし、両方とも
 なければ試験ごと飛ばします。例題の `.s` は `test_sablec.py` と `SableOCaml/test/identity/compare.sh` が
 比べていますが、例題は人が書いたものだけです。この性質がバグ 9（§5）を見つけました。
 
@@ -271,6 +272,7 @@ K=9 で（`thorough` では 9〜27 からでたらめに選んだ K も、ター
 | `set of 0..255`（32 バイト）と文字列の `S := S + [x]`、`s := s + c`（範囲外の要素も） | `update` | その場の更新 |
 | 定数での `div`・`mod`（2 の冪、奇数、負、`MinInt`、`MaxInt`、2⁶²） | `int_expr`・`pure_int` | `divconst`、`divchecks` |
 | `Break` や `Exit` で抜ける `for` | `search` | ループ最適化 |
+| Integer の配列の、同じかもしれない添字（`Abs(e mod n)`）への store と load をループの中で交互に。同じかもしれない 2 つの `^Integer` を通しても | `shuffle` | 命令のスケジューリング（メモリの依存）、AArch64 の `scaled`、`loadvn` |
 | 広い範囲と遠い値の `case`（2⁴⁰ や −2⁶² の近く） | `wide_case` | 比較の連鎖、SCCP |
 | 10〜22 個の値を同時に生かし、呼び出しをまたいで印字する（多くは即値に入らない定数） | `pressure` | K=9 の退避と再計算 |
 | 9 個以上の引数 | `routine` | 呼び出しの規約 |
@@ -547,8 +549,8 @@ Python に合わせました）。
 - ユニットの分割は「型と大域変数」「手続きの組」「主プログラム」の形だけです。interface と
   implementation で公開する名前を絞る形、ユニットの初期化部、修飾名 `U.x` はまだ生成しません。
 - 入力（`Read`・`ReadLn`）を使うプログラムは生成しません。標準入力はいつも空です。
-- 3 つの実装の同一性は、1 本のプログラムの riscv64 の `.s` だけを比べます。ユニットに分けたもの、
-  ほかのターゲット、`--dump` と `--cert` の同一性は、例題についてだけ `SableOCaml/test/identity/compare.sh`
+- 3 つの実装の同一性は、1 本のプログラムの `.s` だけを比べます（Lean とは riscv64 だけ）。ユニットに
+  分けたもの、`--dump` と `--cert` の同一性は、例題についてだけ `SableOCaml/test/identity/compare.sh`
   と `test_sablec.py` が確かめています。
 
 ---

@@ -10,8 +10,9 @@ oracle (``--interp`` runs the same interpreter); doc/16-props.md §2.7.
     random K under the thorough profile), print what the interpreter prints
     and exit with its code (slow);
 (i) the three implementations: Python's, SableOCaml's and the Lean sablec's
-    .s for riscv64 are byte for byte the same at -O and -O0 (each binary is
-    skipped if it is not built);
+    .s are byte for byte the same at -O and -O0, on riscv64, and on aarch64
+    and x86_64 for SableOCaml (the Lean sablec has riscv64 only; each binary
+    is skipped if it is not built);
 
 The per-pass property (every pass of the middle end keeps the meaning) and
 the certificates (accepted by the Lean checker at -O, at K=25 and K=9) are
@@ -80,7 +81,9 @@ def test_every_target_agrees_with_interpreter(p: Program, k: int | None) -> None
                 exe.unlink()
 
 
-IMPLS = [(n, b) for n, b in [("OCaml", OCAML), ("Lean", LEAN)] if b.exists()]
+# each implementation and the targets it has
+IMPLS = [(n, b, ts) for n, b, ts in [("OCaml", OCAML, ["riscv64", "aarch64", "x86_64"]),
+                                     ("Lean", LEAN, ["riscv64"])] if b.exists()]
 
 
 @pytest.mark.skipif(not IMPLS, reason="neither SableOCaml's sablec.exe nor the Lean sablec is built")
@@ -91,13 +94,17 @@ def test_three_implementations_agree(p: Program) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         pas = Path(tmp) / "gen.pas"
         pas.write_text(src)
-        for flag in ("-O", "-O0"):
-            _, m = front(src)
-            want = compile_module(m, Options(optimize=flag == "-O")).asm
-            for name, exe in IMPLS:
-                out = Path(tmp) / f"{name}.s"
-                r = subprocess.run([str(exe), str(pas), flag, "-o", str(out)], stdin=subprocess.DEVNULL,
-                                   capture_output=True, text=True, timeout=300)
-                assert r.returncode == 0, f"{name} {flag}: {r.stderr}"
-                assert out.read_text() == want, f"{name} {flag}: the .s differs from Python's"
-                out.unlink()
+        for t in ("riscv64", "aarch64", "x86_64"):
+            for flag in ("-O", "-O0"):
+                impls = [(n, b) for n, b, ts in IMPLS if t in ts]
+                if not impls:
+                    continue
+                _, m = front(src)
+                want = compile_module(m, Options(optimize=flag == "-O", k=get(t).kmax, target=t)).asm  # sablec's K
+                for name, exe in impls:
+                    out = Path(tmp) / f"{name}.s"
+                    r = subprocess.run([str(exe), str(pas), flag, "--target", t, "-o", str(out)],
+                                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+                    assert r.returncode == 0, f"{name} {t} {flag}: {r.stderr}"
+                    assert out.read_text() == want, f"{name} {t} {flag}: the .s differs from Python's"
+                    out.unlink()

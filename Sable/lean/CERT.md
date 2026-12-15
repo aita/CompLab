@@ -167,13 +167,14 @@ x86_64 は 6）、asm（スロットつき）は `rematArchOf` の形のどれ�
 (14) `def` の `uses` の temp を定義する命令が `instrs` にない。
 (15) `temp` の鎖（`rematChain`：`temp` と、鎖の temp を `input` で定義する move の元を繰り返し足したもの）の temp を
 `input` で定義する命令は、鎖の中からの move か、`def` と `defs` だけが違う `oper` だけ。`temp` の定義と、鎖のどれかを
-`def` で定義する命令が `input` にある。`def` の `uses` を `input` も定義しない。コピーは `input` の temp でない。
+`def` で定義する命令が `input` にある。鎖の temp は全て仮想 temp（32 以上）。`def` の `uses` を `input` も定義しない。コピーは `input` の temp でない。
 (16) `removed` の temp はどれかの鎖の temp で、`instrs` に現れない。
 (17) `instrs` は `input` から次だけでできる（`alignGo`）：定義が `removed` の temp 1 つだけの命令を除く。コピーを定義する
-命令と、`input` が名指さないスロットの命令（スピルの load と store）を入れる。残す命令は同じ（asm・スロット・`jumps`）で、
+命令と、スピルのコード（機械のスピルの load/store の形そのままで、`input` が名指さないスロット、土台は fp、読み書きするのは
+新しい仮想 temp 1 つ）を入れる。残す命令は同じ（asm・スロット・`jumps`）で、
 `defs` は同じか、スピルの命令に現れる新しい temp（`input` になくコピーでない）、`uses` はそれか、元の temp を鎖に持つコピー。
-(18) `input` がなければ `remat` と `removed` は空。
+(18) `input` がなければ `remat` と `removed` は空で、命令は仮想 temp を名指さない（素朴な割り付けの出力）。
 定理（`remat_sound`、`remat_sound_result`）：受理されれば、`instrs`（と `result`）を実行したとき、一般命令が
 コピーから読む値は、元の命令を入口の環境で実行した値。(11) の形の命令の値がメモリによらないこと（`RematPure`）を仮定する。
-`remat_origin`：`input` を実行したとき、鎖の temp から読む値は、元の命令の値か、鎖の temp の入口の値。
+`remat_origin`：`input` を実行したとき、鎖の temp から読む値は、元の命令の値か、鎖の temp（仮想 temp）の入口の値。
 `remat_aligned`：`instrs` は `input` と (17) の関係（`Aligned`）にある。

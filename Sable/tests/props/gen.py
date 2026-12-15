@@ -35,7 +35,9 @@ the same place as an earlier one (aliasing), or a global the routine also
 changes by name. There are pointers to Integers, records, sets and strings
 (``New`` again, ``p := q``, ``if p <> nil``), ``with`` on a field, an array
 element or ``p^``, arrays whose bounds are far from 0, sets of 0..255 and
-strings updated from themselves (``S := S + [x]``, ``s := s + c``), ``div``
+strings updated from themselves (``S := S + [x]``, ``s := s + c``), loops
+that store to and load from Integer array elements (and through two pointers)
+whose indices may be the same, ``div``
 and ``mod`` by constants (negative, powers of two, ``MinInt``, ``MaxInt``),
 ``for`` loops left by ``Break`` or ``Exit``, ``case`` with wide ranges far
 from 0, blocks of 10 to 22 values live at once across a call (many of them
@@ -1109,7 +1111,7 @@ class Gen:
         return [self.stmt(d) for _ in range(self.int_(lo, hi))]
 
     def stmt(self, d: int) -> Stmt:
-        k = self.int_(0, 23) if d > 0 else self.int_(0, 7)
+        k = self.int_(0, 24) if d > 0 else self.int_(0, 7)
         if k <= 3:
             return self.assign(d)
         if k <= 6:
@@ -1157,7 +1159,9 @@ class Gen:
             return self.pressure()
         if k == 22:
             return self.pointer_stmt(d)
-        return self.search(d)
+        if k == 23:
+            return self.search(d)
+        return self.shuffle()
 
     def assign(self, d: int) -> Stmt:
         ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET]
@@ -1426,6 +1430,72 @@ class Gen:
                 n, t = self.pick(ints)
                 body = [Assign(Fld(at, n, t), self.expr(INT, 2))]
         return If(Bin("<>", tgt, Nil(ty), BOOL), body, [self.write()] if self.chance(30) else None)
+
+    def shuffle(self) -> Stmt:
+        """Loads and stores of Integer array elements whose indices may be equal, in
+        a loop: ``j := Abs((j * 5 + i + 3) mod n); a[j] := a[k] + i; s := s + a[..]``
+        (the scheduler must keep a store and a load of the same element in order;
+        on AArch64 an element read once is ``ldr d, [b, i, lsl #3]``, the
+        ``scaled`` rule of sable/peephole.py), and the same through two pointers
+        to Integers that may be the same."""
+        vs = [v for v in self.visible_vars() if v.assignable and v.ty.kind == "arr" and v.ty.elem is INT]
+        out: list[Stmt] = []
+        if vs and self.chance(60):
+            v = self.pick(vs)
+            arr, ty = v.name, v.ty
+        else:
+            cands = [t for t in self.types if t.kind == "arr" and t.elem is INT]
+            if cands and self.chance(50):
+                ty = self.pick(cands)
+            else:
+                lo = self.pick([0, 0, 0, 1, -2])
+                ty = Ty("arr", self.fresh("TA"), elem=INT, lo=lo, hi=lo + self.int_(2, 12))
+                self.types.append(ty)
+            arr = self.new_local(ty, "a")
+            i0 = self.new_local(INT, "i")
+            out.append(For(i0, Lit(INT, ty.lo), Lit(INT, ty.hi), False,
+                           [Assign(Idx(Var(arr, ty), Var(i0, INT), INT), self.expr(INT, 1))]))
+            self.frame.vars.append(VarInfo(arr, ty, assignable=True))
+        n = ty.hi - ty.lo + 1
+
+        def mod(e: Expr) -> Expr:
+            return Call("Abs", [Bin("mod", e, Lit(INT, n), INT)], INT)
+
+        def idx(e: Expr) -> Expr:
+            """``arr[lo + e]``, ``e`` in 0..n-1"""
+            return Idx(Var(arr, ty), Bin("+", Lit(INT, ty.lo), e, INT) if ty.lo else e, INT)
+
+        def at(e: Expr) -> Expr:
+            return idx(mod(e))
+
+        # not "k": the hoisted literals are k1, k2, ... (Printer)
+        i, j, k, acc = (self.new_local(INT, x) for x in ("i", "j", "m", "s"))
+        I, J, K, S = (Var(x, INT) for x in (i, j, k, acc))
+        out += [Assign(J, mod(self.expr(INT, 2))), Assign(S, Lit(INT, 0))]
+        body: list[Stmt] = [
+            Assign(J, mod(Bin("+", Bin("*", J, Lit(INT, self.pick([3, 5, 7])), INT), Bin("+", I, Lit(INT, 3), INT), INT))),
+            Assign(K, mod(Bin("+", Bin("*", J, Lit(INT, self.pick([2, 3])), INT), Lit(INT, 1), INT))),
+            Assign(idx(J), Bin(self.pick(["+", "-", "xor"]), idx(K), I, INT)),
+            Assign(S, Bin("-", S, idx(K), INT)),         # k may be j
+            Assign(S, Bin("+", S, at(Bin("+", K, I, INT)), INT))]
+        if self.chance(50):
+            body.append(Assign(idx(K), Bin("+", S, idx(J), INT)))
+        if self.chance(50):
+            body.append(Assign(S, Bin("xor", S, at(Bin("*", S, Lit(INT, 3), INT)), INT)))
+        out.append(For(i, Lit(INT, 0), Lit(INT, self.int_(2, 2 * n + 2)), False, body))
+        ps = {v.name: v.ty for v in self.visible_vars() if v.ty.kind == "ptr" and v.ty.elem is INT}
+        if ps and self.chance(60):
+            p = self.pick(sorted(ps))
+            same = [q for q in sorted(ps) if ps[q] == ps[p]]
+            q = p if self.chance(40) else self.pick(same)
+            P, Q = Der(Var(p, ps[p]), INT), Der(Var(q, ps[q]), INT)
+            out.append(If(Bin("<>", Var(p, ps[p]), Nil(ps[p]), BOOL),
+                          [If(Bin("<>", Var(q, ps[q]), Nil(ps[q]), BOOL),
+                              [Assign(P, Bin("+", P, S, INT)), Assign(S, Bin("-", S, Q, INT)),
+                               Assign(Q, Bin("xor", Q, S, INT)), Assign(S, Bin("+", S, P, INT))], None)], None))
+        out.append(Write([(S, None)], True))
+        self.frame.vars += [VarInfo(x, INT, assignable=True) for x in (j, k, acc)]
+        return Block(out)
 
     def search(self, d: int) -> Stmt:
         """A loop that leaves early: ``for i := a to b do if cond then Break``."""

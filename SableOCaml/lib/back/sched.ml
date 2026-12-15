@@ -3,7 +3,8 @@
    allocated code, with a dependence graph between registers (through the
    colours) and memory, critical-path priority, and the latencies of a simple
    in-order core. A run's new order is kept only if the model says it ends
-   sooner. *)
+   sooner. Like Python, nothing checks the scheduled code (Lean's sablec
+   re-checks its colouring); the certificate is the allocator's (doc/21-backopt.md §19). *)
 
 open Assem
 
