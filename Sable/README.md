@@ -37,9 +37,10 @@ unchanged. These two are assembled and linked with GNU `as` and `ld`
 ([chapter 18](doc/18-targets.md)).
 
 `lean/` also holds **`sablec`**, a second compiler written in Lean alone: the
-`-O0` path from source to RISC-V assembly, byte-for-byte the same as the
-Python's `-O0` output, whose register allocation goes through the proved
-checker on every run ([chapter 17](doc/17-sablec.md)). And **property tests**
+whole compiler from source to RISC-V assembly, units and `-O` included, byte
+for byte the same as the Python's output at `-O0` and at `-O`, whose SSA (at
+`-O`) and register allocation go through the proved checkers on every run
+([chapter 17](doc/17-sablec.md)). And **property tests**
 (`tests/props/`, Hypothesis) generate random programs and require every
 configuration to agree with the interpreter ([chapter 16](doc/16-props.md)).
 
@@ -117,13 +118,15 @@ source ─ lexer ─ parser ─ semant ─ lower ──► Quad IR (three-addres
     of small leaf routines, nested ones included (doc/21)
   ─ register promotion of the variables nested routines share (doc/19)
   ─ SSA (Cooper–Harvey–Kennedy dominators, pruned φ, renaming)
-  ─ SCCP ─ copy propagation ─ dominator-based value numbering ─ DCE
+  ─ SCCP ─ copy propagation ─ dominator-based value numbering
+    ─ redundant loads ─ division by powers of two, zero checks ─ DCE
   ─ loops: preheaders, LICM, range-check elimination, strength reduction,
     pointer induction variables and linear-function test replacement
   ─ out of SSA (critical edges, parallel copies) ─ merging of latch copies
   ─ shrink-wrapping (with the loop's test copied to the entry)
   ─ instruction selection (loop rotation, constants built before loops)
-  ─ liveness ─ iterated register coalescing ─ frames ─ RV64 assembly + runtime
+  ─ liveness ─ iterated register coalescing (weighing callee-saved saves)
+  ─ frames ─ RV64 assembly + runtime
 ```
 
 `-O0` skips the SSA part; `--regalloc=naive` keeps every temp in memory, the

@@ -340,68 +340,87 @@ case Q.Ret(value=v):                 # 出口
 
 ### 実例
 
-`examples/queens.pas` の入れ子の関数 `Safe` を `--dump=asm` で見ます。まず解体後の Quad IR
-（`--dump=dessa`）の入口と最初のブロックです。
+`examples/queens.pas` の入れ子の関数 `Safe` を `--dump=asm` で見ます（`-O`）。まず解体後の Quad IR
+（`--dump=dessa`）の入口と、ループに入るまでのブロックです。
 
 ```
 function P.Solve.Safe(%33, %34) link %32
 B0:
     %56 = %33 - 1
-    if 1 > %56 goto B13 else B12
+    if 1 > %56 goto B13 else B17
 ...
 B12:
-    %60 = frameaddr %32 slot1
+    %60 = frameaddr %88 slot1
+    %79 = %60 + 8
+    %80 = %79 + -8
     %59 = 1
-    %78 = 8
+    %81 = %80
     jump B2
-B2:
-    %62 = %60 + %78
-    %63 = load8 [%62 + -8]
-    if %63 == %34 goto B6 else B8
+B13:
+    %76 = 1
+    ret %76
+...
+B17:
+    %88 = %32
+    %89 = %33
+    %90 = %34
+    %91 = %56
+    jump B12
 ```
 
 選択後です。
 
 ```
 P.Solve.Safe:
-    mv %85, s1
-    mv %86, s2
-    ...
-    mv %95, s11
     mv %33, a0
     mv %34, a1
     mv %32, t2
 .LP.Solve.Safe.B0:
     addi %56, %33, -1
-    li %96, 1
-    bgt %96, %56, .LP.Solve.Safe.B13
-.LP.Solve.Safe.B12:
-    addi %60, %32, {off}
-    li %59, 1
-    li %78, 8
-.LP.Solve.Safe.B2:
-    add %62, %60, %78
-    ld %63, -8(%62)
-    beq %63, %34, .LP.Solve.Safe.B6
-.LP.Solve.Safe.B8:
+    li %103, 1
+    ble %103, %56, .LP.Solve.Safe.B17
+.LP.Solve.Safe.B13:
+    li %76, 1
+    mv a0, %76
+    ret
+.LP.Solve.Safe.B17:
+.LP.Solve.Safe.frame:
+    mv %92, s1
     ...
+    mv %102, s11
+    mv %88, %32
+    mv %89, %33
+    mv %90, %34
+    mv %91, %56
+.LP.Solve.Safe.B12:
+    addi %60, %88, {off}
+    addi %79, %60, 8
+    addi %80, %79, -8
+    li %59, 1
+    mv %81, %80
+    j .LP.Solve.Safe.B2
+...
 .LP.Solve.Safe.B1:
     mv a0, %76
-    mv s1, %85
+    mv s1, %92
     ...
-    mv s11, %95
+    mv s11, %102
     ret
 ```
 
 読みどころを挙げます。
 
-- 入口で `s1`..`s11` を `%85`..`%95` に、引数を `a0`, `a1` から、静的リンクを `t2` から写しています。
+- 入口で引数を `a0`, `a1` から、静的リンクを `t2` から写しています。`s1`..`s11` を `%92`..`%102` に写すのは
+  入口ではなく、フレームを作るブロック（`.frame`）です。`1 > %56`（`for` を 1 度も回らない）で早く返る経路 `B13` は、
+  フレームも保存もなしに `ret` します（`-O` の shrink-wrapping、[21 章 §3・§9](21-backopt.md)。`-O0` では
+  入口で写します）。
 - `%33 - 1` は `addi %56, %33, -1`（`sub` に即値形式がないので符号を反転）。
-- `if 1 > %56` は分岐に即値がないので `li %96, 1` を作ります。`bgt` は `blt` の左右を入れ替えた
-  アセンブラの擬似命令です（`ble`, `bgtu`, `bleu` も同様）。
-- 外側の `row` 配列のアドレスは、静的リンク `%32` を基準にした `addi %60, %32, {off}` です。
-  `frameaddr %32 slot1` の `slot1` は外側の手続き `Solve` の枠なので、ベースが `s0` ではなく `%32` に
-  なっています。
+- `if 1 > %56` は分岐に即値がないので `li %103, 1` を作ります。`B13` を落下先に置いたので、分岐は条件を
+  反転して `B17` へ飛ぶ `ble` です。`ble` は `bge` の左右を入れ替えたアセンブラの擬似命令です
+  （`bgt`, `bgtu`, `bleu` も同様）。
+- 外側の `row` 配列のアドレスは、静的リンクを基準にした `addi %60, %88, {off}` です（`%88` は静的リンク
+  `%32` の写し）。`frameaddr %88 slot1` の `slot1` は外側の手続き `Solve` の枠なので、ベースが `s0` では
+  なく静的リンクになっています。
 
 ---
 
@@ -417,12 +436,11 @@ P.Solve.Safe:
 self.op(f"{BRANCH[r]} `s0, `s1, 1f\n    call __rt_error{c}\n1:", [], [ra, rb])
 ```
 
-`examples/ranges.pas` の範囲検査です。
+`examples/ranges.pas` の範囲検査です（`%188` はループの前ヘッダで `li` した 19。[21 章 §2](21-backopt.md)）。
 
 ```
     addi %124, %122, -1
-    li %182, 19
-    bleu %124, %182, 1f
+    bleu %124, %188, 1f
     call __rt_error201
 1:
     slli %125, %124, 3

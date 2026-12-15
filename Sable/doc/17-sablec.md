@@ -15,8 +15,8 @@ lake build sablec
 全ての段のダンプと `.s` が Python とバイト単位で同じです（§9）。
 
 `-O0` の段の構成は、Python 版の `-O0 --regalloc irc`（SSA と最適化を飛ばす道筋）と同じです。出力も
-**バイト単位で同じ**です。全例題（48 本）を K = 25 と K = 9 でコンパイルし、96 組すべてで `cmp` が一致します。
-この比較は試験（`lean/tests/sablec.sh` と `tests/test_sablec.py`）が毎回行います（§5）。そのうえで、レジスタ割付の結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
+**バイト単位で同じ**です。全例題（54 本）を K = 25 と K = 9 でコンパイルし、108 組すべてで `cmp` が一致します。
+この比較は試験（`lean/tests/sablec.sh` と `tests/test_sablec.py`）が毎回行います（§5）。そのうえで、レジスタ割り付けの結果は関数ごとに、11 章で証明した検査器 `Sable.checkRegalloc` に
 通してから書き出します。つまり `sablec` が出すコードには、**毎回**定理 `regalloc_sound` が当てはまります
 （§3）。
 
@@ -53,19 +53,24 @@ let parts ← match ← SableC.Front.frontFile src text a.search.toList (full :=
   | .error e => for l in e.lines do IO.eprintln l; return 1 -- ファイル名:行:桁: メッセージ
 ...
 for p in parts do                                           -- Quad IR → .s（モジュールごと）
-  match SableC.Back.compile p.module a.k (runtime := !alone && !p.isUnit) with
-  | .error e => IO.eprintln s!"sablec: {e}"; return 1       -- BackError の文
-  | .ok asm => outs := outs.push asm
+  match compileModule a.opt cfg p.module (runtime := !alone && !p.isUnit) with
+  | .error e => IO.eprintln s!"sablec: {e}"; return 1       -- 後半の誤りの文
+  | .ok out => outs := outs.push out                        -- .s と段ごとのダンプ
 ```
 
 ユニットを使わないプログラムでは `parts` はプログラムの 1 つだけで、`.s` もランタイムをつないだ
-1 つです。
+1 つです。`compileModule` は、`-O`（既定）なら `SableC.Opt.compile`（§9）を、`-O0` なら
+`SableC.Opt.compileO0` を呼びます。`compileO0` は関数ごとに `SableC.Back.compileFunction` を呼ぶもので、
+`.s` は後半だけの `sablec-back` が使う `SableC.Back.compile` と同じです。§2〜§7 は、主にこの `-O0` の
+道筋の話です。
 
 ```
 SableC.Front.frontFile : String → String → List String → Bool → IO (Except Located (List Part))
     構文解析 ─（uses のユニットのファイルを探して読む。§8）─ 意味解析 ─ 下降   -- Located = ファイル + List Diag
+SableC.Opt.compile   : SableC.Module → Config → Except String Output          -- -O（§9）
+    その場の更新・展開・昇格 ─ SSA ─ 最適化 ─（検査器）─ SSA から出る ─ 命令選択 ─ IRC ─ checkRegalloc ─ emit
 SableC.Back.compile  : SableC.Module → (k : Nat := 25) → (runtime : Bool := true) → Except BackError String
-    tidy ─ 命令選択 ─ IRC ─ checkRegalloc ─（届かなければ長い分岐で選び直し）─ emit
+    tidy ─ 命令選択 ─ IRC ─ checkRegalloc ─（届かなければ長い分岐で選び直し）─ emit       -- -O0
 ```
 
 2 つの半分は、別々のエージェントが並行して書きました。境界の型 `SableC.Quad` と、その JSON の形
@@ -74,11 +79,11 @@ SableC.Back.compile  : SableC.Module → (k : Nat := 25) → (runtime : Bool := 
 - 前半だけ：`sablec-front prog.pas out.json` → Python の後半 `python3 -m sable out.json --run`
 - 後半だけ：`python3 -m sable prog.pas --emit-quad out.json` → `sablec-back out.json out.s`
 
-実際に動かすとこうなります（`examples/gcd.pas`）。
+実際に動かすとこうなります（`examples/gcd.pas`、`-O0`）。
 
 ```
-$ sablec gcd.pas --emit-quad gcd.json
-$ python3 -m sable gcd.pas -O0 -o gcd.py.s
+$ sablec gcd.pas -O0 --emit-quad gcd.json
+$ python3 -m sable gcd.pas -O0 -o gcd.py.s --emit-quad gcd.py.json
 $ cmp gcd.s gcd.py.s && echo identical
 identical
 $ python3 -m sable.asm gcd.s -o gcd && qemu-riscv64 gcd
@@ -232,7 +237,7 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) := do
 選び直した方も同じ検査器を通ります。
 
 `certificate` は、Python が JSON に書く証明書と同じものを、検査器の型 `Sable.RegallocCert` で直接
-作ります。中身は、割付前の命令列、生存集合、色、割付後の命令列 `result` です。それを 11 章の
+作ります。中身は、割り付け前の命令列、生存集合、色、割り付け後の命令列 `result` です。それを 11 章の
 `checkRegalloc` に渡し、`false` ならその関数の名前と、通らなかった検査の名前を付けて止まります
 （`BackError.rejected`。表示は `P.Q: register allocation rejected by the checker: ...`）。JSON を通さないので、11 章 §8 に
 書いた「JSON の読み込みは証明していない」という穴も、ここにはありません。
@@ -247,13 +252,13 @@ theorem regalloc_sound (cert : RegallocCert) (hc : checkRegalloc cert = true) (s
 定理が述べているのは `cert.result` です。`sablec` がアセンブリにするのも、検査器が受理した
 `result` の配列そのものです。Python では、証明書を書き出すことと `.s` を書くことが別々でした
 （11 章 §9 の「Lean が検査した命令列から .s を書き出す」は、まだありません）。それに対して
-`sablec` では、**検査を通ったものだけが出力になる**ので、出したコードの割付には毎回この定理が
+`sablec` では、**検査を通ったものだけが出力になる**ので、出したコードの割り付けには毎回この定理が
 当てはまります。
 
 なお、検査器の `Sable.Instr` にはスロットの番号（`{off}` の置き換え先）がありません。そこで後半は、
 自前の `Assem.Instr`（スロットつき）の列から検査器の命令列を `toMach` で作り、それを検査にかけて
-います。検査器は、`result` の文字列・`defs`・`uses`・`jumps` が割付前の色付けと一致することを確かめ
-ます。スロット番号は割付前の命令から写しただけのもので、検査の対象ではありません。11 章 §9 に
+います。検査器は、`result` の文字列・`defs`・`uses`・`jumps` が割り付け前の色付けと一致することを確かめ
+ます。スロット番号は割り付け前の命令から写しただけのもので、検査の対象ではありません。11 章 §9 に
 書いたとおり、スピル、フレーム、プロローグとエピローグも、定理の外です。
 
 ### 3.1 ST モナドとスタック
@@ -300,7 +305,7 @@ Stack overflow detected. Aborting.
    ブロックの**後ろ**に置かれることがあり、そこからの `j` も後ろ向きです。そのため、ループの外の
    命令の深さが数百になっていました。
 2. スピルで作った temp（二度とスピルしない）の優先度を `INF = 2^60` で表していた。深さが 18 を
-   超えると、`10.0 ** depth` のコストがそれを上回ります。その結果、割付器は自分の作った temp を
+   超えると、`10.0 ** depth` のコストがそれを上回ります。その結果、割り付け器は自分の作った temp を
    スピルし続け、Python はメモリを使い果たして殺されました。深さが 308 を超えると、
    `10.0 ** depth` そのものが `OverflowError` になります。
 
@@ -343,7 +348,7 @@ _start:\n\
 $ for k in 25 9; do for p in examples/*.pas; do ...
     sablec $p -O0 -o l.s --k $k; python3 -m sable $p -O0 --k $k -o p.s; cmp -s l.s p.s || echo DIFF
   done; done
-96 compared, 0 differ
+108 compared, 0 differ
 ```
 
 同じになるのは、アルゴリズムの細部まで写したからです。たとえば次のような点です。
@@ -361,15 +366,16 @@ $ for k in 25 9; do for p in examples/*.pas; do ...
   `sablec` は、ここで Python と違う `.s` を出していました。大きな関数では、Sable 自身のリンカが
   `branch offset -4128 does not fit in 13 bits` で断る `.s` にもなりました。
 
-試験は 5 本あります（数は例題が 48 本のときのもの）。
+試験は 6 本あります（数は例題が 54 本のときのもの）。
 
 | スクリプト | 何をつなぐか | 結果 |
 |---|---|---|
-| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。`examples/units` のプログラムは全てのモジュールを 1 つにまとめた Quad で。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 175 passed |
-| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 97 passed |
-| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 96 passed |
-| `bash lean/tests/units.sh` | ユニット（§8）。`examples/units` の 6 本を K = 25 と 9 で：書いた `.s` の名前と中身が全て Python と同じ、静的にリンクして qemu で `.out` と `.code` のとおり、`--emit-quad` も同じ。各ファイルの `-c`。`lean/tests/units/` の 36 の場合の各ファイルを、`-c` ありとなしで：終了コード、誤りの文とその順序とファイル名、`.s` が全て同じ | 246 passed |
-| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットも）を pytest から。誤りの報告の形も | 258 passed |
+| `bash lean/tests/front.sh` | Lean の前半 → Python の後半（`-O0` と `-O`）。`examples/units` のプログラムは全てのモジュールを 1 つにまとめた Quad で。誤りのあるプログラムでは、診断の文字列が Python と同じであること（ユニットの予約語、見つからない `uses`、修飾名 `U.T` も） | 187 passed |
+| `sh lean/tests/back.sh` | Python の前半（`--emit-quad`）→ Lean の後半 → GNU as/ld → qemu。K = 25 と 9。ランタイムの一致も | 109 passed |
+| `sh lean/tests/sablec.sh` | `sablec` だけ → Sable のアセンブラ・リンカ（13 章）→ qemu。K = 25 と 9。出した `.s` が `python3 -m sable -O0` の `.s` と `cmp` で同じであることも | 108 passed |
+| `bash lean/tests/units.sh` | ユニット（§8）。以下の全てを `-O0` と `-O` で：`examples/units` の 6 本を K = 25 と 9 で、書いた `.s` の名前と中身が全て Python と同じ、静的にリンクして qemu で `.out` と `.code` のとおり、`--emit-quad` も同じ。各ファイルの `-c`。`lean/tests/units/` の 36 の場合の各ファイルを、`-c` ありとなしで：終了コード、誤りの文とその順序とファイル名、`.s` が全て同じ | 492 passed |
+| `bash lean/tests/sablec_opt.sh` | `-O` の段ごとのダンプと `.s` を Python の `-O` と（§9.3） | 109 passed |
+| `pytest tests/test_sablec.py` | 上と同じもの（実行と、Python の `.s` とのバイト単位の比較を別の試験に分けて。ユニットと `-O` の段も）を pytest から。誤りの報告の形と、コマンド行の読み方も | 478 passed |
 
 `back.sh` は、各例題の標準出力を `examples/X.out` と比べ、終了コードを `X.code`（なければ 0）と
 比べます。`sablec.sh` と `test_sablec.py` はそれに加えて、K = 25 と 9 の `.s` を Python の `-O0` の
@@ -403,8 +409,8 @@ Lean の 30 ms は、ほぼ起動の時間です（`sablec-back --runtime` で�
 （`sablec` をコマンドとして測った時間です。後ろの 3 列は、他の仕事が載った機械で測ったので 2 割ほど
 ぶれます。）
 
-**割付そのものは Python より速い**です。n = 2000 で、Python は全体で 1.5 秒かかりますが、Lean の
-割付は 0.6 秒です。前は**検査器**が遅く、時間のほとんどがそこにかかっていました。11 章の検査器の
+**割り付けそのものは Python より速い**です。n = 2000 で、Python は全体で 1.5 秒かかりますが、Lean の
+割り付けは 0.6 秒です。前は**検査器**が遅く、時間のほとんどがそこにかかっていました。11 章の検査器の
 仕様は、証明を書きやすいように命令列も生存集合も `List` で持っています。`p[i]?`・`lo.getD i`・
 `labelPos` はどれも先頭からたどるので、検査全体は命令数の 2 乗でした（n = 2000 で検査だけで 37 s）。
 
@@ -506,13 +512,15 @@ IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
 戻る相互再帰。字句の位置が進むことで止まりますが、それを型に書くと全ての関数に証明が要ります）、
 意味解析と下降の式・文の相互再帰（引数の `List` を `for` で回しながら `expr` を呼ぶので、構造的な
 再帰にならない）、型の表をたどる `sizeOf`・`alignOf`・`showTy`（配列の要素やポインタの行き先は
-表の添字なので、構造に沿った再帰ではない）。`partial def` の数は 67 から 52 になりました。
+表の添字なので、構造に沿った再帰ではない）。`partial def` の数は 67 から 52 になりました（その後、
+ユニット（§8）の `Front.load`・`interface`・`loadUses` と、構文解析と意味解析に 1 つずつ増え、今は 57 個です）。
 
 `while` は 26 から 11 になりました。区切りのついた並び（`a, b, c` や `s1; s2`）は `sepBy1` に
 まとめ、`emit` のバイト列の 16 個ずつの区切りは `for k in [0:init.size:16]` にしました。残る
 `while` は、生存解析の不動点の反復、整列した配列の併合、IRC の作業リスト、深さ優先探索のスタック、
 命令の書式の `` `d0 `` を探す走査、区切り記号が続く間だけ読む構文解析（`sepBy1` の中など）の
-ように、`while` で書くのがいちばん素直なものです。
+ように、`while` で書くのがいちばん素直なものです。その後、コマンド行の `ArgParse.lean` に 2 つ増えて 13 個です。
+§9 の `Opt/` には、Python の `while` を写した `while` が別に 28 個あります（止まり方は §9.5）。
 
 ほかに、モジュールの中だけで使う補助の定義は `private` にし、公開する定義には `/-- -/` の説明を
 付けました。
@@ -657,11 +665,11 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 `sablec -O` は、Python の `compiler.compile_module` の -O の道筋を、パスの順も含めてそのまま写したものです。
 
 ```
-in-place 更新 ─ tidy ─ 末尾再帰と展開（入れ子の手続きも）─ 昇格の事実（モジュール全体）
+その場の更新 ─ tidy ─ 末尾再帰と展開（入れ子の手続きも）─ 昇格の事実（モジュール全体）
   ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー ─ addrfold ─ dce
   ─（検査器：支配木、厳格な SSA）─ SSA から出る（検査器：並列コピーごと）─ tidy
-  ─ ラッチのコピーの融合 ─ shrink-wrapping（peel_entry）─ 命令選択（回転した配置、定数の持ち上げ、jal）
-  ─ IRC（呼ばれ側保存のコスト、検査器）─ emit（軽いフレーム）
+  ─ ラッチの写しの融合 ─ shrink-wrapping（peel_entry）─ 命令選択（回転した配置、定数の前出し、jal）
+  ─ IRC（callee-saved の費用、検査器）─ emit（軽いフレーム）
 ```
 
 スカラーは `sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce` を、何も変わらなく
@@ -675,16 +683,16 @@ in-place 更新 ─ tidy ─ 末尾再帰と展開（入れ子の手続きも）
 | `Opt/Dom.lean` | 支配木と支配辺境、証明書 | `ssa/dom.py` |
 | `Opt/Ssa.lean` | SSA の構築（Cytron）と、そこから出ること（並列コピーの逐次化と証明書） | `ssa/build.py` `ssa/destruct.py` |
 | `Opt/Scalar.lean` | SCCP、copyprop、DVNT、DCE、addrfold | `opt/sccp.py` `opt/simple.py` |
-| `Opt/Loads.lean` `Opt/Arith.lean` | 冗長な load（H）、定数での割り算（I）、0 除算の検査（J） | `opt/loads.py` `opt/arith.py` |
+| `Opt/Loads.lean` `Opt/Arith.lean` | 読み出しの値番号付け（H）、定数の乗除算（I）、0 除算検査の除去（J） | `opt/loads.py` `opt/arith.py` |
 | `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
-| `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、in-place の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
-| `Opt/Backend.lean` | ラッチのコピーの融合、peel_entry と shrink_wrap、定数の家、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
+| `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
+| `Opt/Backend.lean` | ラッチの写しの融合、peel_entry と shrink_wrap、定数の前出し、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
 | `Opt/Pipeline.lean` | 道筋、`--dump`・`--skip`、検査器の関門、選び直し | `compiler.py` `pipeline.py` |
 
 後半の -O の分は、既存のファイルに引数を足しました。`Select.select` は `Tuning`（ブロックの順、
-then へ飛ぶ分岐、定数を作る前置ブロックとその数、jal で呼ぶ手続き、フレームを作るブロック）を、
-`Regalloc.allocate` は `tuned`（呼ばれ側保存のレジスタの退避とスピルの比較、毎回自分を呼ぶ
-ループは深さを足さない）を、`Emit.emitModule` は `light`（2 KiB 未満のフレームを sp 相対で）を
+then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ手続き、フレームを作るブロック）を、
+`Regalloc.allocate` は `tuned`（callee-saved の保存とスピルの比較、どの周回も自分を呼ぶ
+ループは深くしない）を、`Emit.emitModule` は `light`（2 KiB 未満のフレームを sp 相対で）を
 受け取ります。-O0 ではどれも渡さないので、-O0 の出力は変わりません。
 
 ### 9.1 同じにするために写したもの
@@ -706,11 +714,11 @@ then へ飛ぶ分岐、定数を作る前置ブロックとその数、jal で�
 -O でも、出力の前に証明済みの検査器を通します。SSA を作った直後に、φ を置くのに使った支配木
 （`Sable.checkDom`）とできたばかりの SSA（`Sable.checkSSAF`、11 章の速い版）を確かめ、`opt` の段の
 後でもう一度、作り直した支配木と最適化した SSA を確かめます。SSA から出るときに作る並列コピーは
-1 つずつ `Sable.checkPCopy` に通します。割付は -O0 と同じく `Sable.checkRegalloc` です。どれかが
+1 つずつ `Sable.checkPCopy` に通します。割り付けは -O0 と同じく `Sable.checkRegalloc` です。どれかが
 受理しなければ `sablec` はそこで止まります。
 
 これらの検査器が示すのは**形の正しさ**です：支配木は支配木であり、SSA は厳格（定義は 1 つ、使用は
-定義に支配される）であり、並列コピーの逐次化は並列コピーと同じ値を写し、割付は干渉を守る。
+定義に支配される）であり、並列コピーの逐次化は並列コピーと同じ値を写し、割り付けは干渉を守る。
 出力がソースと同じ意味であることは示しません。たとえば φ を 1 つも置かない SSA も厳格になりえます。
 そこで SSA を作った直後に、もう 1 つ、証明のない実行時の確かめ `Opt.reachingCheck` を通します。
 名前を付け替える前の関数で、各使用（本体と終端のオペランド、位置で対応させる）に届く元の定義の
@@ -722,7 +730,7 @@ then へ飛ぶ分岐、定数を作る前置ブロックとその数、jal で�
 交わりを飛ばす）、どれも、止まるか、出力が変わらないかで、違う出力を受理した例はありませんでした
 （この確かめを足す前は、φ を置かない場合で 52 本中 41 本が違う出力のまま通りました）。
 
-それでも残る限界：最適化のパス（スカラー、ループ、in-place、展開、昇格）、`mergeLatchCopies`、
+それでも残る限界：最適化のパス（スカラー、ループ、その場の更新、展開、昇格）、`mergeLatchCopies`、
 `shrinkWrap`、命令選択が意味を保つことは確かめていません。SSA から出る並列コピーの証明書は、
 コードが使うのと同じ `par` から作ります。`uses`・`defs`（`Opt/Fn.lean`）はパスと証明書の両方が
 使うので、そこにある誤りは両方に同じく現れます。
@@ -736,22 +744,24 @@ then へ飛ぶ分岐、定数を作る前置ブロックとその数、jal で�
 
 | 試験 | 何を比べるか |
 |---|---|
-| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc` の出力と `.s` が `python3 -m sable -O` と同じ |
-| `pytest tests/test_sablec.py -k opt` | 同じものを pytest から（全例題 × K = 25, 9） |
+| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc` の出力と `.s` が `python3 -m sable -O` と同じ。あわせて `bench/big.py` の `gen(140)` を K = 9 で（割り付けた後で分岐が届かず、長い分岐で選び直す道） |
+| `pytest tests/test_sablec.py -k opt` | 同じものを pytest から（全例題 × K = 25, 9 と `gen(140)`） |
 
-試験の外でも、次の全てで 6 段のダンプと `.s` が一致しました：全例題（52 本）を K = 25 と 9、
+試験の外でも、次の全てで 6 段のダンプと `.s` が一致しました：全例題（当時 52 本）を K = 25 と 9、
 hypothesis で作ったランダムなプログラム 150 本（K = 25 と 9）、`bench/programs` の 10 本、
 `lean/tests/front` の 5 本、12 章の大きな手続き（n = 800、2000）、`examples/units` の全ファイル
 （`-c` ありとなし、K = 25 と 9）。
 
 ### 9.4 速さ
 
-12 章の大きな手続き（n = 2000、K = 25）を、コマンドとして測りました。
+12 章の大きな手続き（n = 2000、K = 25）を、コマンドとして測りました（3 回のうち最も速いもの）。
+§6 の表や 20 章 §7 とは別の回の測定です。他の仕事が載った機械なので、回ごとに 2 割ほどぶれます。
+比べるなら同じ行の 2 つを比べてください。`.s` は両者で同じです。
 
 | | Lean（`sablec`） | Python |
 |---|---|---|
-| -O0 | 1.0 s | 1.7 s |
-| -O | 4.5 s | 6.8 s |
+| -O0 | 0.95 s | 1.6 s |
+| -O | 3.4 s | 6.8 s |
 
 ### 9.5 繰り返しの止まり方
 
@@ -791,17 +801,17 @@ hypothesis で作ったランダムなプログラム 150 本（K = 25 と 9）�
 ### 9.6 写していないもの
 
 - x86-64 の逆数による割り算（`magic`）。RISC-V だけの `sablec` には要りません。
-- `--trace`、`--viz`、`--cert`、統計（`st`）。
+- `--trace`、`--viz`、`--cert`、統計（`--stats`）。
 
 ---
 
 ## 10. まだしないこと
 
 - **実行形式を作ること**（`--run`、`--exe`、`--interp`、`--toolchain`）と**動的リンク**（§8.3）。
-- **ナイーブな割付器**（`--regalloc naive`）、`--viz`、`--cert`、`--stats`。
+- **ナイーブな割り付け器**（`--regalloc naive`）、`--viz`、`--cert`、`--stats`。
 - **ほかの機械**（`--target`）。割り付けの後の長い分岐の選び直し（[18 章 §7](18-targets.md)）は、
   RISC-V の分だけ写しました（§3、§5）。
-- **スピルとフレームの証明**。§3 のとおり、定理が当てはまるのはスピル後の命令列の割付までです。
+- **スピルとフレームの証明**。§3 のとおり、定理が当てはまるのはスピル後の命令列の割り付けまでです。
   スピルの書き換え、`{off}` の置き換え、プロローグとエピローグは、Python 版と同じく信用しています。
 
 ---
