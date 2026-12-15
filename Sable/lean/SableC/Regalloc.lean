@@ -16,6 +16,7 @@
 -/
 import SableC.Assem
 import SableC.Liveness
+import SableC.PyJson
 import SableProof.Coloring
 import Lean.Data.RBTree
 import Std.Data.HashSet
@@ -135,6 +136,26 @@ inductive MoveState where
   | idle | work | active | coalesced | constrained | frozen
   deriving DecidableEq, Inhabited, Repr
 
+/-- アルゴリズムの 1 歩（`--viz` のため。Python の `regalloc.Event`）。 -/
+structure Event where
+  kind : String
+  node : Option Nat := none
+  other : Option Nat := none
+  note : String := ""
+
+/-- Build が作ったグラフ（`--viz` のため。Python の `IRC.snapshot`）。 -/
+structure Snapshot where
+  nodes : Array Nat
+  /-- 仮想 temp 同士の辺 (u, v)、u < v、昇順。 -/
+  edges : Array (Nat × Nat)
+  /-- 仮想 temp → 干渉する機械レジスタ（昇順）。 -/
+  precolored : Array (Nat × Array Nat)
+  /-- 作業リストの move (dst, src)、重複なし、昇順。 -/
+  moves : Array (Nat × Nat)
+  cost : Array (Nat × Float)
+  K : Nat
+  colours : List Temp
+
 /-- 作業リスト：小さい番号から取り出す（Python の順序と同じ）。 -/
 abbrev Tree := RBTree Nat compare
 
@@ -169,12 +190,15 @@ structure G (σ : Type) where
   color : ST.Ref σ (Array (Option Nat))
   cost : ST.Ref σ (Array Float)
   noSpill : ST.Ref σ (Array Bool)
+  /-- 事象を記録するか（`--viz`）。 -/
+  trace : Bool
+  events : ST.Ref σ (Array Event)
 
 variable {σ : Type}
 
 /-- 節点 `n` 個分の空の状態。 -/
 def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) (order : List Temp := colours)
-    (keeps : HashMap Nat Temp := {}) : ST σ (G σ) := do
+    (keeps : HashMap Nat Temp := {}) (trace : Bool := false) : ST σ (G σ) := do
   return {
     K := colours.length
     colours := colours
@@ -202,7 +226,9 @@ def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) (order : List T
     alias := ← ST.mkRef (Array.mkArray n 0)
     color := ← ST.mkRef (Array.mkArray n none)
     cost := ← ST.mkRef (Array.mkArray n 0.0)
-    noSpill := ← ST.mkRef (noSpill ++ Array.mkArray (n - noSpill.size) false) }
+    noSpill := ← ST.mkRef (noSpill ++ Array.mkArray (n - noSpill.size) false)
+    trace := trace
+    events := ← ST.mkRef #[] }
 
 namespace G
 variable (g : G σ)
@@ -212,6 +238,11 @@ variable (g : G σ)
 
 @[inline] private def setAt {α} (r : ST.Ref σ (Array α)) (i : Nat) (v : α) : ST σ Unit :=
   r.modify (·.set! i v)
+
+/-- 事象を 1 つ記録する（`trace` のときだけ）。 -/
+private def ev (kind : String) (node : Option Nat := none) (other : Option Nat := none) (note : String := "") :
+    ST σ Unit :=
+  if g.trace then g.events.modify (·.push { kind, node, other, note }) else pure ()
 
 /-! ### Build -/
 
@@ -314,6 +345,7 @@ private def simplify : ST σ Unit := do
   g.simplifyWL.modify (·.erase n)
   g.stack.modify (·.push n)
   setAt g.onStack n true
+  ev g "simplify" n
   for m in ← adjacent g n do
     decrementDegree g m
 
@@ -371,10 +403,12 @@ private def coalesce : ST σ Unit := do
     setAt g.moveState m .coalesced
     g.nCoalescedMoves.modify (· + 1)
     addWorklist g u
+    ev g "coalesce" u v "same"
   else if v < 32 || (← g.adjSet.get).contains (u, v) then
     setAt g.moveState m .constrained
     addWorklist g u
     addWorklist g v
+    ev g "constrain" u v
   else
     let canMerge ←
       if u < 32 then do
@@ -392,6 +426,7 @@ private def coalesce : ST σ Unit := do
       g.nCoalescedMoves.modify (· + 1)
       combine g u v
       addWorklist g u
+      ev g "coalesce" u v (if u < 32 then "George" else "Briggs")
     else
       setAt g.moveState m .active
 
@@ -413,6 +448,7 @@ private def freeze : ST σ Unit := do
   let some u := (← g.freezeWL.get).min | return
   g.freezeWL.modify (·.erase u)
   g.simplifyWL.modify (·.insert u)
+  ev g "freeze" u
   freezeMoves g u
 
 private def selectSpill : ST σ Unit := do
@@ -428,9 +464,10 @@ private def selectSpill : ST σ Unit := do
     match b with
     | some (_, bp) => if less p bp then some (n, p) else b
     | none => some (n, p)
-  let some (m, _) := best | return
+  let some (m, (_, c)) := best | return
   g.spillWL.modify (·.erase m)
   g.simplifyWL.modify (·.insert m)
+  ev g "potential-spill" m (note := s!"cost {PyJson.fmtG 3 c}")
   freezeMoves g m
 
 /-! ### 彩色 -/
@@ -444,7 +481,9 @@ private def assignOne (n : Nat) : ST σ Unit := do
       if let some c ← at! g.color a then
         ok := ok.erase c
   match ok with
-  | [] => g.spilled.modify (·.push n)
+  | [] =>
+    g.spilled.modify (·.push n)
+    ev g "actual-spill" n
   | c0 :: _ =>
     -- 呼ばれ側保存レジスタの値を持つ temp は、空いていればそのレジスタを取る
     let c := match g.keeps[n]? with
@@ -452,6 +491,7 @@ private def assignOne (n : Nat) : ST σ Unit := do
       | none => c0
     setAt g.colored n true
     setAt g.color n (some c)
+    ev g "select" n c
 
 private def propagate (n : Nat) : ST σ Unit := do
   let a ← getAlias g n
@@ -481,6 +521,25 @@ private def weighCalleeSaved (saves : Array (Temp × Nat)) : ST σ Unit := do
     if users.foldl (fun s n => s + cost[n]!) 0.0 ≤ cost[keep]! then
       g.spilled.set ((spilled.filter (· != keep)) ++ users.toArray)
       for n in users do setAt g.colored n false
+      ev g "callee-saved" r (note := s!"spill {users.length} rather than save")
+
+/-- Build の直後のグラフ（Python の `snapshot`）。 -/
+private def snapshot : ST σ Snapshot := do
+  let isNode ← g.isNode.get
+  let virt := (List.range isNode.size).filter (fun n => n ≥ 32 && isNode[n]!) |>.toArray
+  let edges := ((← g.adjSet.get).toArray.filter fun (u, v) => 32 ≤ u && u < v).qsort
+    fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)
+  let adj ← g.adjList.get
+  let st ← g.moveState.get
+  let mvs ← g.moves.get
+  let moves := ((List.range mvs.size).filter (st[·]! == .work)).toArray.map (mvs[·]!)
+  let moves := (moves.qsort fun a b => a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)).toList.eraseReps.toArray
+  let cost ← g.cost.get
+  return { nodes := virt, edges
+           precolored := virt.map fun n => (n, (adj[n]!.filter (· < 32)).qsort (· < ·))
+           moves
+           cost := virt.map fun n => (n, cost[n]!)
+           K := g.K, colours := g.colours }
 
 /-- 1 歩進める。何もすることがなければ false。 -/
 private def step : ST σ Bool := do
@@ -502,22 +561,28 @@ structure Round where
   spilled : Array Nat
   color : Array (Option Nat)
   coalesced : Nat
+  /-- `trace` のとき：この回の事象と、Build の直後のグラフ。 -/
+  events : Array Event := #[]
+  graph : Option Snapshot := none
 
 /-- 1 回の IRC。`n` は temp の番号の上限。 -/
 def ircRound (code : Array Instr) (n : Nat) (colours : List Temp) (noSpill : Array Bool)
-    (saves : Array (Temp × Nat) := #[]) (opened : List Temp := []) (tuned : Bool := false) : Round :=
+    (saves : Array (Temp × Nat) := #[]) (opened : List Temp := []) (tuned : Bool := false)
+    (trace : Bool := false) : Round :=
   runST fun _ => do
     let inSaves (c : Temp) := saves.any (·.1 == c)
     let order := colours.filter (fun c => !inSaves c && !opened.contains c)
       ++ colours.filter opened.contains ++ colours.filter (fun c => inSaves c && !opened.contains c)
     let keeps : HashMap Nat Temp := saves.foldl (fun m (r, t) => m.insert t r) {}
-    let g ← G.new n colours noSpill order keeps
+    let g ← G.new n colours noSpill order keeps trace
     g.build code (Liveness.liveness code) tuned
+    let graph ← if trace then some <$> g.snapshot else pure none
     g.makeWorklist
     g.loop
     g.assignColors
     g.weighCalleeSaved saves
-    return { spilled := ← g.spilled.get, color := ← g.color.get, coalesced := ← g.nCoalescedMoves.get }
+    return { spilled := ← g.spilled.get, color := ← g.color.get, coalesced := ← g.nCoalescedMoves.get,
+             events := ← g.events.get, graph }
 
 /-- 書き換え：spill した temp の使用の前に load、定義の後に store。新しい temp は二度と spill しない。 -/
 def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
@@ -573,14 +638,16 @@ structure Result where
   nextTemp : Nat
   nextSlot : Nat
   newSlots : Array Slot         -- spill で足したスロット（作った順）
+  /-- `trace` のとき：回ごとの事象と Build の直後のグラフ（`--viz`）。 -/
+  traceRounds : Array (Array Event × Option Snapshot) := #[]
 
 /-- 命令列に現れる最大の temp。 -/
 def maxTemp (code : Array Instr) : Nat :=
   code.foldl (fun m i => (i.defs ++ i.uses).foldl max m) 0
 
 /-- IRC を spill がなくなるまで繰り返す（20 回で諦める）。 -/
-def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) (tuned : Bool := false) :
-    Except BackError Result := do
+def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) (tuned : Bool := false)
+    (trace : Bool := false) : Except BackError Result := do
   let colours ← Assem.colours k
   let mut code := code0
   let mut fresh : Array Nat := #[]
@@ -589,6 +656,7 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
   let mut nt := nextTemp
   let mut ns := nextSlot
   let mut rounds := 0
+  let mut traced : Array (Array Event × Option Snapshot) := #[]
   repeat
     rounds := rounds + 1
     let n := max nt (maxTemp code + 1)
@@ -607,12 +675,13 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
                 | some j => saves.set! j (s, d)
                 | none => saves.push (s, d)
             else if fresh.contains d && !opened.contains s then opened := opened ++ [s]
-    let r := ircRound code n colours noSpill saves opened tuned
+    let r := ircRound code n colours noSpill saves opened tuned trace
+    if trace then traced := traced.push (r.events, r.graph)
     if r.spilled.isEmpty then
       let colour := (List.range n).filterMap fun t =>
         if t ≥ 32 then (r.color[t]!).map (t, ·) else none
       return { code, colour := colour.toArray, rounds, spilled := spilledAll, coalesced := r.coalesced,
-               nextTemp := nt, nextSlot := ns, newSlots := slots }
+               nextTemp := nt, nextSlot := ns, newSlots := slots, traceRounds := traced }
     if rounds > 20 then throw (.noConvergence fname)
     spilledAll := spilledAll ++ r.spilled
     let (c, nt', ns', sl, fr) := rewrite code r.spilled nt ns fresh

@@ -1,0 +1,103 @@
+/-
+  Report：`--cert` の証明書と `--viz` の記録を、Python 版と同じ JSON の値にする。
+    証明書：Python の `ssa/dom.dom_cert`・`ssa/build.ssa_cert`・`ssa/destruct.destruct` の返す形・
+            `regalloc.certificate`（"target" も）。検査器 `sable-check` がそのまま読む。
+    記録  ：Python の `trace.dom_trace` と `trace.regalloc_trace`（`viz/viewer.html` が再生する）。
+  どれも値を作るだけで、文字列にするのは `PyJson.Value.render`。
+-/
+import SableC.PyJson
+import SableC.Regalloc
+import SableC.Opt.Dom
+import SableProof.SSA
+import SableProof.PCopy
+
+namespace SableC.Opt.Report
+
+open PyJson Std
+
+/-! ## 証明書 -/
+
+/-- 支配木の証明書（Python の `dom_cert`）。 -/
+def dom (c : Sable.DomCert) : Value :=
+  .obj #[("entry", (c.entry : Nat)), ("succ", .arr (c.succ.toArray.map fun (b, ss) => .arr #[(b : Nat), nats ss])),
+         ("idom", natPairs c.idom)]
+
+/-- 厳格 SSA の証明書（Python の `ssa_cert`）。 -/
+def ssa (c : Sable.SSACert) : Value :=
+  let block (b : Sable.SBlock) : Value := .obj #[
+    ("id", (b.id : Nat)),
+    ("phis", .arr (b.phis.toArray.map fun p => .obj #[("dst", (p.dst : Nat)), ("args", natPairs p.args)])),
+    ("body", .arr (b.body.toArray.map fun i => .obj #[("defs", nats i.defs), ("uses", nats i.uses)])),
+    ("term", .obj #[("uses", nats b.termUses), ("succ", nats b.termSucc)])]
+  .obj #[("entry", (c.entry : Nat)), ("params", nats c.params), ("blocks", .arr (c.blocks.toArray.map block)),
+         ("idom", natPairs c.idom)]
+
+/-- 並列コピーの証明書（Python の `destruct` の返すもの）。 -/
+def pcopy (c : Sable.PCopyCert) : Value :=
+  .obj #[("parallel", natPairs c.parallel), ("fresh", (c.fresh : Nat)), ("seq", natPairs c.seq)]
+
+/-- 命令 1 つ（Python の `instr_json`）。 -/
+def instr : Sable.Instr → Value
+  | .label l => .obj #[("kind", "label"), ("label", l)]
+  | .move a d s => .obj #[("kind", "move"), ("asm", a), ("defs", nats [d]), ("uses", nats [s]), ("jumps", .null)]
+  | .oper a d s js => .obj #[("kind", "oper"), ("asm", a), ("defs", nats d), ("uses", nats s),
+      ("jumps", match js with | some ls => .arr (ls.toArray.map .str) | none => .null)]
+
+/-- 割付けの証明書（Python の `regalloc.certificate`）。 -/
+def regalloc (c : Sable.RegallocCert) : Value :=
+  .obj #[("allocatable", nats c.allocatable), ("instrs", .arr (c.instrs.toArray.map instr)),
+         ("live_out", .arr (c.liveOut.toArray.map nats)), ("color", natPairs c.color),
+         ("result", .arr (c.result.toArray.map instr)), ("target", "riscv64")]
+
+/-- 割付けの結果から、その証明書（Back と Pipeline が検査したものと同じ）。 -/
+def regallocOf (r : Regalloc.Result) (colours : List Temp) : Value :=
+  regalloc (Regalloc.certificate r.code r.colour colours (Regalloc.applyColour r.code r.colour))
+
+/-! ## 記録（`--viz`） -/
+
+/-- 支配木の計算の結果（Python の `dom_trace`）。`f` は SSA にした関数、`d` はその前に求めた支配木。 -/
+def domTrace (f : Fn) (d : DomInfo) : Value :=
+  let block (b : BlockId) : Value :=
+    let x := f.blk b
+    let code := x.phis.map showPhi ++ x.body.map showQuad ++ #[showTerm x.term]
+    .obj #[("id", (b : Nat)), ("code", .arr (code.map .str)), ("succ", nats (successors x.term))]
+  .obj #[("entry", (f.entry : Nat)), ("rpo", nats d.rpo.toList), ("blocks", .arr (d.rpo.map block)),
+         ("idom", .obj ((d.rpo.filter (· != f.entry)).map fun b => (toString b, .int (d.idom.getD b b)))),
+         ("frontier", .obj (d.rpo.map fun b =>
+           (toString b, nats ((d.frontier.getD b {}).toArray.qsort (· < ·)).toList)))]
+
+/-- 事象 1 つ：`[kind, node, other, note]`。 -/
+private def event (e : Regalloc.Event) : Value :=
+  .arr #[.str e.kind, optNat e.node, optNat e.other, .str e.note]
+
+/-- Build の直後のグラフ（Python の `regalloc_trace` が整えた `snapshot`）。 -/
+private def graph (g : Regalloc.Snapshot) : Value :=
+  .obj #[("nodes", nats g.nodes.toList), ("edges", natPairs g.edges.toList),
+         ("precolored", .obj (g.precolored.map fun (n, rs) => (toString n, nats rs.toList))),
+         ("moves", natPairs g.moves.toList),
+         ("cost", .obj (g.cost.map fun (n, c) => (toString n, .float c))),
+         ("K", (g.K : Nat)), ("colours", nats g.colours)]
+
+/-- 色の表を Python の `irc.color` の挿入の順に：最後の回で色を選んだ順、次に併合された temp を
+    Python の `set`（`irc.coalesced`）の反復の順に。 -/
+private def colourOrder (events : Array Regalloc.Event) : Array Nat :=
+  let selected := events.filterMap fun e => if e.kind == "select" then e.node else none
+  let merged := events.filterMap fun e =>
+    if e.kind == "coalesce" && e.note != "same" then e.other else none
+  selected ++ (ProbeSet.ofArray merged).toArray
+
+/-- 割付けの記録（Python の `regalloc_trace`）。`selected` は選んだ命令列（割付けの前）。 -/
+def regallocTrace (r : Regalloc.Result) : Value :=
+  let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, c) => m.insert t c) {}
+  let last := (r.traceRounds.back?.map (·.1)).getD #[]
+  let colour := (colourOrder last).filterMap fun t => (cm.get? t).map fun (c : Nat) => (toString t, Value.int c)
+  .obj #[("names", .arr (Assem.NAMES.map .str)),
+         ("rounds", .arr (r.traceRounds.map fun (evs, g) =>
+           .obj (#[("events", .arr (evs.map event))] ++ (match g with | some g => #[("graph", graph g)] | none => #[])))),
+         ("code", .arr (r.code.map fun i => .str (Assem.formatInstr i))),
+         ("live_out", .arr ((Liveness.liveness r.code).map fun s => nats s.toList)),
+         ("colour", .obj colour),
+         ("final", .arr ((Regalloc.applyColour r.code r.colour).map fun i => .str (Assem.formatInstr i))),
+         ("spilled", nats r.spilled.toList)]
+
+end SableC.Opt.Report

@@ -10,6 +10,7 @@ import SableC.Lexer
 import SableC.Liveness
 import SableC.Lower
 import SableC.Parser
+import SableC.PyJson
 import SableC.Quad
 import SableC.QuadJson
 import SableC.QuadRead
@@ -20,3 +21,4 @@ import SableC.Semant
 import SableC.Source
 import SableC.Types
 import SableC.Opt.Pipeline
+import SableC.Opt.Report

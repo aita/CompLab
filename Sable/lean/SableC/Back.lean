@@ -57,7 +57,7 @@ def outOfReach (f : Function) (code : Array Assem.Instr) : Bool :=
     Python の `compiler.compile_module` と同じく、まず短い条件分岐で選び（900 命令を超えれば長い形）、
     割付け後の関数が分岐の届く範囲を超えれば、長い条件分岐で選び直して、元のスロットから割り付け直す。
     spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。 -/
-def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
+def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := false) :
     Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
   let f ← Cfg.tidy f0
   let colours ← Assem.colours k
@@ -66,7 +66,7 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) :
   let attempt (f : Function) (long : Bool) (nextSlot : Nat) :
       Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
     let (instrs, nt) ← Select.select f callee long
-    let r ← Regalloc.allocate f.name instrs k nt nextSlot
+    let r ← Regalloc.allocate f.name instrs k nt nextSlot (trace := trace)
     let result := Regalloc.applyColour r.code r.colour
     let cert := Regalloc.certificate r.code r.colour colours result
     if !Sable.checkRegalloc cert then
