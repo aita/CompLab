@@ -290,9 +290,9 @@ AArch64 と x86-64 の 5 つの構成（`--target` 付きの `-O`、`-O0`、`--k
 `test/identity/compare.sh` は、全ての例題と 4 つの構成（`-O`, `-O0`, `--k 9`, naive）について、
 Python と SableOCaml で `.s`、静的な実行形式、動的な実行形式と隣に書かれる全ての `.so` を作り、
 `cmp` で比べます。アセンブラだけ（`sableas` と `python3 -m sable.asm`）、`--shared` の `rt.s` と
-`ldsable.s` も比べます。ユニットを使う例題も含めて、3 つの機械を合わせて比べた 3746 個のファイルが全てバイト単位で一致しました。
+`ldsable.s` も比べます。ユニットを使う例題も含めて、3 つの機械を合わせて比べた 4071 個のファイルが全てバイト単位で一致しました。
 最後に `test/identity/driver.sh` が、ドライバーの振る舞い（エラーメッセージ・終了コード・`--interp`・`--run`・
-書き出す全てのファイル）を 346 通りの呼び出しで比べ、これも全て一致しています。
+書き出す全てのファイル）を 366 通りの呼び出しで比べ、これも全て一致しています。
 AArch64 と x86-64 の比較は [4 章](04-targets.md) にあります。
 
 `test/identity/driver.sh`（`compare.sh` が最後に呼びます。`IDENTITY_NO_DRIVER=1` で飛ばせます）は、
@@ -306,7 +306,7 @@ RISC-V の `--dump` と `--stats`（4 つの構成）、`--toolchain gnu` の実
 誤った・変わったコマンド行とファイル（argparse の形、存在しない・書けないファイル、
 4300 桁を越える整数リテラル）、`sableas` に与える壊れたアセンブリ（足りないオペランド、
 64 ビットを越える数、`.align`・`.zero` の不正な値、UTF-8 でないファイル）とコマンド行です。
-全部で 346 件、約 50 秒です（`compare.sh` 全体では 3746 件と合わせて）。`IDENTITY_SLOW=1` で `--run` の 60 秒の打ち切りも比べます。
+全部で 366 件、約 50 秒です（`compare.sh` 全体では 4071 件と合わせて）。`IDENTITY_SLOW=1` で `--run` の 60 秒の打ち切りも比べます。
 
 `test_interop` は、Python が作った `libsablert.so` と `ld-sable.so`（ユニットがあれば `lib<unit>.so` も）を
 OCaml が作った実行形式の隣に置いて動かし、その逆もします。

@@ -49,8 +49,9 @@ class Event:
 ```
 
 `kind` は `simplify`, `coalesce`（`note` が `George`, `Briggs`, `same`）, `constrain`, `freeze`,
-`potential-spill`（`note` が費用）, `select`（`other` が色）, `actual-spill` で、回の始まりに
-`round` が入ります。[8章 §8](08-regalloc.md)の出来事の表は、この列をそのまま印字したものです。
+`potential-spill`（`note` が費用）, `select`（`other` が色）, `actual-spill`、`-O` だけの
+`callee-saved`（`node` が保存をやめた `s` レジスタ、`note` がスピルに回した temp の数。8 章 §6）で、
+回の始まりに `round` が入ります。[8章 §8](08-regalloc.md)の出来事の表は、この列をそのまま印字したものです。
 
 出来事だけでは再生できません。どの節点がどこにあり、どれとどれが干渉しているかが要ります。
 そこで各回の Build の直後に `IRC.snapshot` がグラフを写し取ります。
