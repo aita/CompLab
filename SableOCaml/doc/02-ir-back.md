@@ -67,6 +67,10 @@ Python の dict は挿入順に反復します。この順序は出力に現れ�
 * 既にあるキーの値を置き換えても位置は変わらない。
 * 削除してから入れ直すと末尾に行く。
 
+実装は、値と挿入番号を持つ `Hashtbl`（引くのは O(1)）と、挿入番号から (キー, 値) への `Map.Make (Int)`
+（反復の順）の組です。置き換えは番号を変えず、削除は両方から消し、入れ直すと新しい番号が付きます。
+`bindings` の結果は次に表を変えるまで取っておきます。`.mli` は Python の dict の操作だけを見せます。
+
 `function_.blocks` と `function_.slots` が `Ordered_table` です。φ の引数は小さいので、同じ規則を守る
 連想リスト（`phi_set`・`phi_remove`）で持っています。ほかの表（liveness、値番号表など）は
 順序が結果に影響しないので、普通の `Hashtbl` や `Set.Make (Int)` です。
@@ -132,8 +136,8 @@ Python のタプルの比較と同じ順です。
   入れ子の手続きの展開（`link_slot`、`drop_written_only`）も同じ順で、呼び出しの無くなった入れ子の
   手続きは `m.functions` から消します（そのため `Quad.module_` の `functions` は `mutable` です）。
 - ループの回転・定数の行き先・shrink-wrap（`layout.ml`、ループで始まる手続きの入口への写し `peel_entry` を含む）は Python の `cfg.py` の対応する関数の写しです。
-  自然ループの体は `Probe_set.t` ですが、結果に順序が出る所では番号順に並べるか、順序によらない値
-  （個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
+  自然ループの体は `Layout.IS.t`（`Set.Make (Int)`）で、結果に順序が出る所では番号順に並べるか、
+  順序によらない値（個数、最大値）だけを使います。ループの重みは `10^min(9, 深さ)` で、63 ビットの `int` に収まります。
 - 番地の帰納変数（`Loopopts.ivpointers`）の、どの和をポインタにするかは、ループの体を番号順に、
   各ブロックの命令を前から見て決めます（Python の `sorted(l.blocks)`）。命令を挿入しながら走査するので、
   Python と同じく添字で進めます。
@@ -157,8 +161,11 @@ OCaml で書いています。
 ただし Pascal の呼び出しは OCaml の呼び出しにしません。フレーム（一時変数の表、ブロックの残りの命令、
 戻り値の行き先）をリストに積んで 1 つのループで回すので、再帰の深さを決めるのは OCaml の
 スタックではなく、Python と同じ 8 MiB のゲストのスタックです（`F(100000)` のような深い再帰も
-動きます）。それを越えたとき（`stack overflow`）と不正な番地は `result.fault` に理由が入り、
-`code` は SIGSEGV（-11）です。燃料が尽きると `Out_of_fuel_after (出力, 命令数)` を投げます。
+動きます）。結果は `{ output; steps; ending }` で、`ending` は `Exited of int | Fault of string | Out_of_fuel`
+です。スタックを越えたとき（`stack overflow`）と不正な番地は `Fault` に理由が入り、終了コード
+（`Quadinterp.exit_code`）は SIGSEGV（-11）です。燃料が尽きても例外は投げず `Out_of_fuel`（124）です。
+ランタイム呼び出しは名前の文字列ではなく `routine` のヴァリアント（`routine_of_name` で 1 度だけ引く）で
+振り分けます。
 `sablec --interp` はどちらも Python と同じに扱います：出力の後に `sable: --interp: <理由>` で終了コード 245、
 `sable: --interp: stopped after 50000000 steps` で 124。`Read` で整数を読むとき入力が尽きていれば
 `Runtime error 106` です（Python の `runtime.py` も同じに直しました）。

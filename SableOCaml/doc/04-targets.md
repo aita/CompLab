@@ -79,7 +79,8 @@ temp n が x(n−1)、x86-64 は temp n がハードウェアの番号 n−1 の
 （x86-64 は `.intel_syntax noprefix` と `.text`）、各ルーチンを `target.emit_function` で書きます。
 データの部分は 3 つの機械で同じです。AArch64 と x86-64 の `emit_function` は、繰り返しを
 `Common.emit_function` に任せ、プロローグ・エピローグ・`{off}` の埋め方・`.p2align`（2 と 4）を
-渡します。ランタイムは `lib/asm/dune` の規則が `runtime/aarch64/*.s` と `runtime/x86_64/*.s` も
+渡します。RISC-V の `Emit` も同じ骨組み `Common.emit_code`（見出しの行、呼び出し命令の接頭辞、
+プロローグ・エピローグ、`{off}` の埋め方を引数に取る）を使うので、命令を書き出すループは 1 つです。ランタイムは `lib/asm/dune` の規則が `runtime/aarch64/*.s` と `runtime/x86_64/*.s` も
 文字列として埋め込み、`Toolchain.target_runtime` が `crt0.s` と `rt.s` をつなげて返します。
 
 ## 4.2 長い分岐は割り付けの後で決める
