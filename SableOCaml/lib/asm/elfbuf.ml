@@ -31,9 +31,9 @@ let shdr b ~name ~typ ~flags ~addr ~offset ~size ?(link = 0) ?(info = 0) ?(align
 let phdr b ~typ ~flags ~offset ~vaddr ~filesz ~memsz ~align =
   u32 b typ; u32 b flags; u64 b offset; u64 b vaddr; u64 b vaddr; u64 b filesz; u64 b memsz; u64 b align
 
-let ehdr b ~typ ~entry ~phoff ~shoff ~phnum ~shnum ~shstrndx =
+let ehdr ?(em = em_riscv) b ~typ ~entry ~phoff ~shoff ~phnum ~shnum ~shstrndx =
   bytes b "\x7fELF\x02\x01\x01\x00"; zeros b 8;
-  u16 b typ; u16 b em_riscv; u32 b 1; u64 b entry; u64 b phoff; u64 b shoff; u32 b 0;
+  u16 b typ; u16 b em; u32 b 1; u64 b entry; u64 b phoff; u64 b shoff; u32 b 0;
   u16 b 64; u16 b 56; u16 b phnum; u16 b 64; u16 b shnum; u16 b shstrndx
 
 type strtab = { sb : Buffer.t; seen : (string, int) Hashtbl.t }

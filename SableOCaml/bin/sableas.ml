@@ -1,4 +1,4 @@
-(* sableas a.s [b.s ...] [lib.so ...] [-o a.out] — the same as python3 -m sable.asm:
+(* sableas [--target T] a.s [b.s ...] [lib.so ...] [-o a.out] — the same as python3 -m sable.asm:
    assemble each .s, link them (statically, or with --dynamic / --shared
    against the .so files named). The command line is argparse's, as Python's
    (Pyargparse): the same arguments accepted, the same messages and exit codes. *)
@@ -6,18 +6,21 @@
 open Sable_asm
 
 let usage =
-  "usage: sableas [-h] [-o OUTPUT] [-e ENTRY] [--dynamic | --shared]\n\
-  \               [--dynamic-linker PATH] [-rpath DIR] [--no-origin]\n\
-  \               [--soname SONAME]\n\
+  "usage: sableas [-h] [-o OUTPUT] [--target {riscv64,aarch64,x86_64}]\n\
+  \               [-e ENTRY] [--dynamic | --shared] [--dynamic-linker PATH]\n\
+  \               [-rpath DIR] [--no-origin] [--soname SONAME]\n\
   \               sources [sources ...]"
 
 let help =
-  usage ^ "\n\nAssemble and link RV64IM assembly into an ELF file.\n\n\
+  usage ^ "\n\nAssemble and link RV64IM, AArch64 or x86-64 assembly into an ELF file.\n\n\
   positional arguments:\n\
   \  sources               .s files to assemble; .so files to link against\n\n\
   options:\n\
   \  -h, --help            show this help message and exit\n\
   \  -o OUTPUT\n\
+  \  --target {riscv64,aarch64,x86_64}\n\
+  \                        the machine (default riscv64; --dynamic and --shared\n\
+  \                        are riscv64 only)\n\
   \  -e ENTRY              entry symbol (default _start)\n\
   \  --dynamic             a dynamically linked executable\n\
   \  --shared              a shared library (ET_DYN)\n\
@@ -35,11 +38,12 @@ let error msg =
   Printf.eprintf "sableas: error: %s\n" msg;
   exit 2
 
-type opt = Help | Output | Entry | Dynamic_ | Shared | Interp | Rpath | No_origin | Soname
+type opt = Help | Output | Target | Entry | Dynamic_ | Shared | Interp | Rpath | No_origin | Soname
 
 (* in argparse's order *)
 let table =
-  [| Help, [ "-h"; "--help" ], false; Output, [ "-o" ], true; Entry, [ "-e" ], true;
+  [| Help, [ "-h"; "--help" ], false; Output, [ "-o" ], true; Target, [ "--target" ], true;
+     Entry, [ "-e" ], true;
      Dynamic_, [ "--dynamic" ], false; Shared, [ "--shared" ], false;
      Interp, [ "--dynamic-linker" ], true; Rpath, [ "-rpath" ], true;
      No_origin, [ "--no-origin" ], false; Soname, [ "--soname" ], true |]
@@ -51,6 +55,7 @@ let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then So
 type args = {
   srcs : string list;
   out : string;
+  target : string;
   entry : string;
   dynamic : bool;
   shared : bool;
@@ -61,7 +66,7 @@ type args = {
 }
 
 let defaults =
-  { srcs = []; out = "a.out"; entry = "_start"; dynamic = false; shared = false; interp = Dynamic.default_interp;
+  { srcs = []; out = "a.out"; target = "riscv64"; entry = "_start"; dynamic = false; shared = false; interp = Dynamic.default_interp;
     rpath = []; no_origin = false; soname = "" }
 
 (* What one option on the command line does (-h exits there and then, as argparse). *)
@@ -71,6 +76,9 @@ let setting i v : args -> args =
   match opt with
   | Help -> print_string help; exit 0
   | Output -> fun a -> { a with out = v }
+  | Target ->
+      Pyargparse.choice ~options i v [ "riscv64"; "aarch64"; "x86_64" ];
+      fun a -> { a with target = v }
   | Entry -> fun a -> { a with entry = v }
   | Dynamic_ -> fun a -> { a with dynamic = true }
   | Shared -> fun a -> { a with shared = true }
@@ -98,7 +106,7 @@ let main () =
     else begin
       (* Path.read_text: UTF-8, or an uncaught UnicodeDecodeError *)
       Option.iter (fun m -> prerr_endline m; exit 1) (Toolchain.utf8_error data);
-      (Assembler.assemble data :: objs, libs)
+      (Toolchain.assemble ~target:a.target data :: objs, libs)
     end in
   let objs, libs =
     List.fold_left (fun acc s ->
@@ -106,6 +114,7 @@ let main () =
         | Assembler.Asm_error (l, m) -> Printf.eprintf "%s: line %d: %s\n" s l m; exit 1
         | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) ([], []) a.srcs in
   let objs = List.rev objs and libs = List.rev libs in
+  if (a.dynamic || a.shared) && a.target <> "riscv64" then error "--dynamic and --shared are riscv64 only";
   let dyn =
     if a.dynamic || a.shared then
       Some { Dynamic.shared = a.shared; needed = libs; interp = a.interp;

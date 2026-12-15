@@ -127,17 +127,18 @@ x86-64 では常に偽です。
 * `--target riscv64|aarch64|x86_64`（既定は riscv64）。
 * `--k` の既定は機械の最大（25、27、14）。範囲外は Python と同じ文で止まります
   （例：`--k must be between 9 and 14 on x86_64: ...`）。
-* `--toolchain` の既定は RISC-V では `sable`、ほかでは `gnu`。ほかの機械に `--toolchain sable` を
-  付けると誤りです。`--dynamic` は RISC-V だけです。
-* AArch64 は `aarch64-linux-gnu-as`・`-ld` で作り `qemu-aarch64` で、x86-64 はホストの `as`・`ld` で
-  作ってそのまま動かします（`Toolchain.link_target`、`run_target`）。
+* `--toolchain` の既定はどの機械でも `sable`（自前のアセンブラとリンカ、[3章 §4.1](03-asm-link.md)。
+  `Toolchain.link_units ~target`）。`--toolchain gnu` なら AArch64 は `aarch64-linux-gnu-as`・`-ld`、
+  x86-64 はホストの `as`・`ld` です（`Toolchain.link_target`）。`--dynamic` は RISC-V だけです。
+* AArch64 は `qemu-aarch64` で、x86-64 はそのまま動かします（`run_target`）。
 
 ## 4.4 確かめたこと
 
 **Python との比較**（`test/identity/compare.sh`）。AArch64 と x86-64 のそれぞれで、`examples/` と
 `examples/units/` の全てのプログラムを `-O`・`-O0` × IRC の K 最大・K 最小（`--k 9`）・naive の
 6 構成でコンパイルし、アセンブリ（ランタイム込みの本体と各ユニットの `.s`）、全ての `--dump` の
-出力、`--stats`、GNU as と ld が作る実行形式を `cmp` で比べます。RISC-V の比較（静的・動的な実行形式と共有ライブラリを含む）と合わせて、3 つの機械で 4071 個の
+出力、`--stats`、自前のアセンブラとリンカが作る実行形式を `cmp` で比べ、`-O` では `sableas --target`
+だけでも Python の `.s` から同じ実行形式を作ることを見ます。RISC-V の比較（静的・動的な実行形式と共有ライブラリを含む）と合わせて、3 つの機械で 4071 個の
 ファイルが全て一致しました。残っていた farbranch の違いもなくなりました。`IDENTITY_TARGETS="aarch64 x86_64"` で
 機械を選べます。
 

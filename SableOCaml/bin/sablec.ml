@@ -31,8 +31,7 @@ let help =
   \  -O0                   no SSA, no optimisation\n\
   \  --regalloc {irc,naive}\n\
   \  --target {riscv64,aarch64,x86_64}\n\
-  \                        the machine to compile for (default riscv64); aarch64 and x86_64 are assembled\n\
-  \                        and linked with GNU as and ld\n\
+  \                        the machine to compile for (default riscv64)\n\
   \  --k K                 number of registers the allocator may use (9..25 on riscv64, 9..27 on aarch64,\n\
   \                        9..14 on x86_64; default: all of them)\n\
   \  --dump DUMP           comma-separated stages to print: " ^ String.concat "," Sable_back.Back.stages ^ "\n\
@@ -40,8 +39,7 @@ let help =
   \  --run                 assemble, link and run (under qemu-riscv64, qemu-aarch64, or directly on an x86-64 host)\n\
   \  --exe FILE            write an executable (with Sable's own assembler and linker)\n\
   \  --toolchain {sable,gnu}\n\
-  \                        assembler and linker for --run: Sable's own (default) or GNU as/ld;\n\
-  \                        riscv64 only (the other targets always use GNU as/ld)\n\
+  \                        assembler and linker for --exe and --run: Sable's own (default) or GNU as/ld\n\
   \  --dynamic             link dynamically: lib<unit>.so per unit, libsablert.so and ld-sable.so beside the executable\n\
   \  --dynamic-linker PATH\n\
   \                        PT_INTERP with --dynamic (default: the ld-sable.so written beside the executable)\n\
@@ -227,12 +225,8 @@ let main () =
   let k = match a.k with Some k -> k | None -> Sable_back.Target.kmax tg in
   if k < tg.kmin || k > Sable_back.Target.kmax tg then error (Sable_back.Target.k_error tg);
   let riscv = a.target = Riscv64 in
-  if not riscv then begin
-    if a.toolchain = Some Sable then
-      error (Printf.sprintf "--toolchain sable assembles RISC-V only; %s uses GNU as and ld" target);
-    if a.dynamic then error "--dynamic is RISC-V only (Sable's own linker and ld-sable.so)"
-  end;
-  let toolchain = match a.toolchain with Some t -> t | None -> if riscv then Sable else Gnu in
+  if (not riscv) && a.dynamic then error "--dynamic is RISC-V only (ld-sable.so is RISC-V code)";
+  let toolchain = Option.value a.toolchain ~default:Sable in
   (* Path(a.source): messages name the source as pathlib prints it *)
   let src = match a.source with Some s -> pure_path s | None -> error "a source file is required" in
   if a.compile_only && (a.run || a.exe <> None || a.interp) then error "-c compiles to assembly only";
@@ -320,7 +314,9 @@ let main () =
     | None -> None in
   Option.iter (fun exe ->
       try
-        if not riscv then
+        if (not riscv) && toolchain = Sable then
+          write_file exe (Toolchain.link_units ~target (List.map (fun (o : Sable_back.Back.output) -> o.program) outs))
+        else if not riscv then
           Toolchain.link_target target (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
         else if a.dynamic then begin
           let units = List.filteri (fun i _ -> i > 0) (List.combine parts outs) in
