@@ -38,7 +38,7 @@ type reg = { num : int; w : bool }
 type operand =
   | Reg of reg
   | Imm of imm
-  | Mem of int * [ `Imm of imm | `Reg of reg ] * bool    (* base, offset, pre-index *)
+  | Mem of int * [ `Imm of imm | `Reg of reg * int ] * bool  (* base, offset (index, lsl #n), pre-index *)
   | Shift of int                                        (* lsl #n *)
   | Lo12 of string
   | Sym of string
@@ -100,9 +100,16 @@ and memory s =
   | None -> if pre then bad () else Mem (base, `Imm (parse_imm "0"), false)
   | Some "" -> bad ()
   | Some o ->
-      match operand o with
-      | Imm i -> Mem (base, `Imm i, pre)
-      | Reg r when (not r.w) && r.num <> sp && not pre -> Mem (base, `Reg r, false)
+      let o, sh = match String.index_opt o ',' with
+        | None -> (o, None)
+        | Some p ->
+            (strip (String.sub o 0 p),
+             match operand (strip (String.sub o (p + 1) (String.length o - p - 1))) with
+             | Shift n -> Some n
+             | _ -> bad ()) in
+      match operand o, sh with
+      | Imm i, None -> Mem (base, `Imm i, pre)
+      | Reg r, _ when (not r.w) && r.num <> sp && not pre -> Mem (base, `Reg (r, Option.value sh ~default:0), false)
       | _ -> bad ()
 
 (* ----------------------------------------------------------- encoding *)
@@ -282,7 +289,9 @@ let load_store name t ops =
        | [ Imm p ], `Imm o when is_zero o && not pre ->
            ldst_imm9 lor common lor (field (small "offset" 9 p) 9 true "offset" lsl 12) lor (1 lsl 10)
        | _ :: _, _ -> fail "bad post-index"
-       | [], `Reg m -> ldst_reg lor common lor (rd m lsl 16)
+       | [], `Reg (m, sh) ->                                  (* S (bit 12): index << size *)
+           if sh <> 0 && sh <> size then fail "%s scales its index by lsl #%d, not #%d" name size sh;
+           ldst_reg lor common lor (rd m lsl 16) lor (if sh = size && size > 0 then 1 lsl 12 else 0)
        | [], `Imm o ->
            let o = small "offset" 9 o in
            if pre then ldst_imm9 lor common lor (field o 9 true "offset" lsl 12) lor (3 lsl 10)
