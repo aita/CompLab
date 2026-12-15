@@ -7,7 +7,7 @@
 open Sable_ir
 
 val stages : string list
-(** The stages that can be dumped: quad, ssa, opt, dessa, asm, alloc. *)
+(** The stages that can be dumped: quad, ssa, opt, dessa, asm, alloc, peep, sched. *)
 
 type stat = Int of int | Pair of int * int
 

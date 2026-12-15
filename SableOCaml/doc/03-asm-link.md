@@ -182,7 +182,7 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 | `-O` / `-O0` | SSA の最適化あり（既定）／なし。同時には指定できない |
 | `--target riscv64\|aarch64\|x86_64` | 出力する機械（既定は `riscv64`） |
 | `--regalloc irc\|naive`, `--k N` | レジスタ割り付け。`N` は 9..25（riscv64）、9..27（aarch64）、9..14（x86_64）（外れると Python と同じ文で終了コード 2） |
-| `--dump quad,ssa,opt,dessa,asm,alloc`, `--stats` | 各段の出力、各パスの統計（標準エラー） |
+| `--dump quad,ssa,opt,dessa,asm,alloc,peep,sched`, `--stats` | 各段の出力、各パスの統計（標準エラー） |
 | `--interp` | Quad の解釈系で実行（ユニットは 1 つのモジュールにまとめてから） |
 | `--exe FILE`, `--run` | 実行形式を書く／書いて qemu で動かす |
 | `-c`, `-I DIR` | 1 ファイルだけをコンパイル、ユニットを探すディレクトリ |

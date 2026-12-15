@@ -66,6 +66,7 @@ class Result:
     events: list[Event] = field(default_factory=list)
     cert: dict[str, Any] = field(default_factory=dict)
     graphs: list[dict[str, Any]] = field(default_factory=list)     # one per round
+    rebuilt: dict[int, tuple[Oper, list[int]]] = field(default_factory=dict)   # rematerialised: see remat_json
 
 
 def loop_depth(code: list[Instr], recursion: bool = False) -> list[int]:
@@ -802,7 +803,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         spilled_all += irc.spilled
         code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap, rebuilt)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
-    res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
+    res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs, rebuilt=rebuilt)
     res.cert = certificate(code, colour, colours, target.name, rebuilt)
     return res
 

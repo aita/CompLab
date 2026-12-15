@@ -6,7 +6,7 @@
 置き換えるだけ）。sablec の `--skip` と同じ名前：
   inplace inline promote sccp copyprop dvnt loadvn divconst divchecks dce addrfold loops licm
   checkelim strength
-  ivpointers merge wrap rotate hoist near light
+  ivpointers merge wrap rotate hoist near light peephole sched
 ダンプは `python3 -m sable --dump` と同じ形で標準出力に出す。
 """
 
@@ -18,7 +18,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from sable import cfg, compiler, pipeline  # noqa: E402
+from sable import cfg, compiler, peephole, pipeline, sched  # noqa: E402
 from sable.compiler import STAGES, Options, compile_module  # noqa: E402
 from sable.driver import front_file  # noqa: E402
 from sable.loop import opts as loopopts  # noqa: E402
@@ -55,6 +55,10 @@ def skip(names: set[str]) -> None:
         cfg.hoist_homes = lambda f, saved: ({}, {})
     if "near" in names:
         compiler.near_routines = lambda m: frozenset()
+    if "peephole" in names:
+        peephole.peephole = lambda code, colour, tg, copies, spills: (code, 0)
+    if "sched" in names:
+        sched.schedule = lambda code, tg, colour: (code, 0)
     if "light" in names:
         em = compiler.emit_module
         compiler.emit_module = lambda *a, **k: em(*a, **{**k, "light": False})

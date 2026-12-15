@@ -165,8 +165,8 @@ kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px;
   </section>
 
   <section id="t-out">
-    <p class="lead">割付の結果：仮想 temp を色（レジスタ）に置き換え、両端が同じ色になった mv を消したもの。これが Lean の検査器に渡る証明書の <code>result</code> と同じになる。</p>
-    <div class="pane"><pre id="out"></pre></div>
+    <p class="lead">割付の結果：仮想 temp を色（レジスタ）に置き換え、両端が同じ色になった mv を消したもの。-O0 ではこれが Lean の検査器に渡る証明書の <code>result</code> と同じになる。-O では、その後の覗き穴の最適化と命令のスケジューリング（21 章 §17、§18）の結果を右に並べる。こちらが証明書の <code>result</code> と同じになる。</p>
+    <div class="cols"><div class="pane"><h3>割付の直後</h3><pre id="out"></pre></div><div class="pane" id="sched-pane"><h3>覗き穴とスケジューリングの後</h3><pre id="sched"></pre></div></div>
   </section>
 </main>
 
@@ -545,6 +545,8 @@ function showRA(f) {
     `<option value="${i}">${i + 1}${i === f.regalloc.rounds.length - 1 ? "（最後）" : "（スピルあり）"}</option>`).join("");
   setRound(0);
   $("out").textContent = f.regalloc.final.join("\n");
+  $("sched-pane").style.display = f.sched ? "" : "none";
+  $("sched").textContent = f.sched ? f.sched.join("\n") : "";
 }
 
 function load(i) {

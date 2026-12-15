@@ -30,7 +30,7 @@ ex=$here/examples
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ok=0; bad=0; n=0
-all=quad,ssa,opt,dessa,asm,alloc
+all=quad,ssa,opt,dessa,asm,alloc,peep,sched
 
 # check MODE DIR STDIN WHO ARGS...: WHO is sable or asm; MODE full, last or
 # code (standard error: whole, its last line, or not at all: a Python

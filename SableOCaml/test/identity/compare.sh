@@ -71,7 +71,7 @@ done
   "$sableas" --shared "$here/runtime/$rt" -o "$tmp/ml_$rt.so" --soname "py_$rt.so" && same "sableas --shared $rt" "$tmp/py_$rt.so" "$tmp/ml_$rt.so"
   cmp -s "$here/runtime/$rt" "$sable/sable/runtime/$rt" || echo "NOTE runtime/$rt differs from Sable's copy"
 done
-all=quad,ssa,opt,dessa,asm,alloc
+all=quad,ssa,opt,dessa,asm,alloc,peep,sched
 for target in $targets; do
   [ "$target" = riscv64 ] && continue
   for dir in "$here/examples" "$here/examples/units"; do
