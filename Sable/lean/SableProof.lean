@@ -8,3 +8,4 @@ import SableProof.SSAFast
 import SableProof.PCopy
 import SableProof.LL1
 import SableProof.Cert
+import SableProof.Check
