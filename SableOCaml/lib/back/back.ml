@@ -72,7 +72,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
   let dumps = Hashtbl.create 8 in
   let dump s text = Tbl.push dumps s text in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
-  (* in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §9) *)
+  (* in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8) *)
   let places = if optimize then Inplace.inplace_module m else [] in
   let calls =
     if optimize then begin

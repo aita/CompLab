@@ -1,6 +1,6 @@
 (** -O: the block order with loops rotated, where constants are built, and
     shrink-wrapping (Sable/sable/cfg.py's natural_loops, rotated_layout,
-    hoist_homes, peel_entry and shrink_wrap; doc/21-backopt.md §1-3, §12).
+    hoist_homes, peel_entry and shrink_wrap; doc/21-backopt.md §1-3, §9).
     A module of its own because it needs [Dom], which needs [Cfg]. *)
 
 open Sable_ir

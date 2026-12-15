@@ -1,5 +1,5 @@
 program Pointers;
-{ 番地を誘導変数に（doc/21-backopt.md §4）：配列をなめるループは番地そのものを
+{ 番地を帰納変数に（doc/21-backopt.md §4）：配列をなめるループは番地そのものを
   1 回の加算で進め、終了判定もその番地で行う。i は消える }
 type Row = array[1..20] of Integer;
 var a, b: array[1..20] of Row;
@@ -8,7 +8,7 @@ var a, b: array[1..20] of Row;
     i, j, k, n, t: Integer;
 
 function Sum(lo, hi: Integer): Integer;
-{ 下限も上限も実行時に決まる：終わりの番地は前置ブロックで計算する }
+{ 下限も上限も実行時に決まる：終わりの番地は前ヘッダで計算する }
 var i, t: Integer;
 begin
   t := 0;
