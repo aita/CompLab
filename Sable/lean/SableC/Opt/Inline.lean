@@ -49,12 +49,12 @@ def tailTarget (f : Fn) (blk : OBlock) : Option Nat := Id.run do
     if v != some (.temp d) then return none
   return some k.toNat
 
-/-- 自分自身への末尾呼出しをジャンプに。 -/
-def tailrec (f0 : Fn) : Fn := Id.run do
+/-- 自分自身への末尾呼出しをジャンプに。ジャンプにした数も返す（`--stats` の tail）。 -/
+def tailrec (f0 : Fn) : Fn × Nat := Id.run do
   if !f0.slots.isEmpty || f0.blockList.any (·.body.any fun q => match q with | .frameAddr _ _ none => true | _ => false) then
-    return f0
+    return (f0, 0)
   let sites := f0.order.filterMap fun b => (tailTarget f0 (f0.blk b)).map (b, ·)
-  if sites.isEmpty then return f0
+  if sites.isEmpty then return (f0, 0)
   let mut f := f0
   let entry := f.blk f.entry
   let (start, f') := f.newBlock
@@ -72,7 +72,7 @@ def tailrec (f0 : Fn) : Fn := Id.run do
     let cs := (fresh.toList.zip args).map (fun (t, a) => Quad.copy t a) ++
       (f.params.zip fresh.toList).map (fun (p, t) => Quad.copy p (.temp t))
     f := f.set { blk with body := blk.body.extract 0 k ++ cs.toArray, term := .jump start }
-  return f.tidy
+  return (f.tidy, sites.size)
 
 /-- 各手続きを呼ぶ命令の数。 -/
 def callSites (fns : Array Fn) : HashMap String Nat :=
@@ -281,9 +281,13 @@ def dropWrittenOnly (fns : Array Fn) (fi : Nat) : Fn × Nat := Id.run do
 end Inline
 
 open Inline in
-/-- 末尾再帰、そして展開（-O で、昇格の前）。Python の `inline_module`。 -/
-def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) : Array Fn := Id.run do
-  let mut fns := fns0.map tailrec
+/-- 末尾再帰、そして展開（-O で、昇格の前）。Python の `inline_module`。残った手続きの名前ごとに
+    （ジャンプにした末尾呼出し, 展開した呼出し）も返す（`--stats` の tail と inlined）。 -/
+def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) :
+    Array Fn × HashMap String (Nat × Nat) := Id.run do
+  let tails := fns0.map tailrec
+  let mut fns := tails.map (·.1)
+  let tailCount : HashMap String Nat := tails.foldl (fun m (f, n) => m.insert f.name n) {}
   let mut inlined : HashMap String Nat := {}
   for _ in [0:ROUNDS] do
     let small := inlinable fns exports main
@@ -334,6 +338,6 @@ def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) : Ar
       for i in [0:fns.size] do
         let (f, n) := dropWrittenOnly fns i
         if n > 0 then fns := fns.set! i f.tidy
-  return fns
+  return (fns, fns.foldl (fun m f => m.insert f.name (tailCount.getD f.name 0, inlined.getD f.name 0)) {})
 
 end SableC.Opt

@@ -425,8 +425,9 @@ def rewrite (refs : HashMap SlotId Nat) (aligned : HashSet String) (f : Fn) : Fn
 
 end Inplace
 
-/-- in-place の書き換えをモジュール全体に（-O で、展開の前）。Python の `inplace_module`。 -/
-def inplaceModule (fns0 : Array Fn) (data : Array Data) : Array Fn := Id.run do
+/-- in-place の書き換えをモジュール全体に（-O で、展開の前）。Python の `inplace_module`。
+    手続きの名前ごとの書き換えの数も返す（`--stats` の inplace）。 -/
+def inplaceModule (fns0 : Array Fn) (data : Array Data) : Array Fn × HashMap String Nat := Id.run do
   let mut refs : HashMap SlotId Nat := {}
   for f in fns0 do
     for x in f.blockList do
@@ -455,6 +456,6 @@ def inplaceModule (fns0 : Array Fn) (data : Array Data) : Array Fn := Id.run do
   for i in [0:fns.size] do
     if counts[i]! == 0 then continue
     fns := fns.modify i fun f => { f with slots := f.slots.filter (used.contains ·.id) }
-  return fns
+  return (fns, (fns.zip counts).foldl (fun m (f, n) => m.insert f.name n) {})
 
 end SableC.Opt

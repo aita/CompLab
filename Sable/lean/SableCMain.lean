@@ -6,8 +6,8 @@
          -O0 SableC.Back.compile ：tidy → 命令選択 → IRC（証明済みの検査器で確かめる）→ emit
   Python 版（`python3 -m sable`、--target riscv64・--regalloc irc）と同じ .s を書く。既定は Python と同じ -O。
 
-  使い方: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP] [--emit-quad JSON]
-                 [--skip PASSES] [source]
+  使い方: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP] [--stats] [--viz HTML]
+                 [--cert JSON] [--verify] [--emit-quad JSON] [--skip PASSES] [source]
   コマンド行は Python の argparse と同じに読む（`SableC.ArgParse`：頭だけの長いオプション、`--k=9`、
   `-cO`、値は Python の `int()`、誤りは使い方と `sablec: error: …` で終了コード 2）。
   -o を省くと prog.s（Python と同じく最後の拡張子を .s に替えた名前、`defaultOut`）に書く。
@@ -21,12 +21,22 @@
   （ユニット名の小文字 + .s、ランタイムなし）をプログラムの .s の隣に書く（Python の `__main__.py`）。
   `-c` はそのファイルだけ（ユニットでもプログラムでも）を、ランタイムなしの 1 つの .s にする。
   ユニットは、`uses` を書いたファイルのディレクトリ、次に `-I DIR` の順に探す。
+
+  Python と同じものを書く報告（doc/17-sablec.md §10）：
+    --stats       関数ごとのパスの数を標準エラーへ（`名前 inplace=… quads=(…, …) … coalesced=…`）
+    --cert JSON   検査器 sable-check の読む証明書（Python の `json.dumps` と同じバイト列）
+    --verify      その証明書を、sable-check と同じ検査（`Sable.Check.run`）でその場で確かめる
+    --viz HTML    アルゴリズムを再生するページ。型紙は Python 版と同じ `sable/viz/viewer.html` を、
+                  実行ファイルの場所（lean/.lake/build/bin）から辿って読む（環境変数 `SABLEC_VIEWER`
+                  があればそれ）。型紙は 1 つだけで、sablec に写しを持たない
+  --serve（HTTP サーバと Quad IR のインタプリタが要る）は Python 版だけ。
 -/
 import SableC.Front
 import SableC.Back
 import SableC.QuadJson
 import SableC.ArgParse
 import SableC.Opt.Pipeline
+import SableProof.Check
 
 /-- コマンド行の引数。 -/
 structure Args where
@@ -44,12 +54,21 @@ structure Args where
   compileOnly : Bool := false
   /-- `-I DIR`：ユニットを探すディレクトリ（書いた順）。 -/
   search : Array String := #[]
+  /-- `--stats`：関数ごとのパスの数を標準エラーへ。 -/
+  stats : Bool := false
+  /-- `--viz HTML`。 -/
+  viz : Option String := none
+  /-- `--cert JSON`。 -/
+  cert : Option String := none
+  /-- `--verify`：証明書を検査器で確かめる。 -/
+  verify : Bool := false
   /-- Python だけのオプション（最初のもの）。 -/
   unsupported : Option String := none
 
 /-- 使い方。 -/
 def usage : String :=
   "usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP]\n" ++
+  "              [--stats] [--viz HTML] [--cert JSON] [--verify]\n" ++
   "              [--emit-quad JSON] [--skip PASSES] [source]"
 
 /-- `-h`。 -/
@@ -66,6 +85,10 @@ def help : String :=
   "  -O0                   no SSA, no optimisation\n" ++
   "  --k K                 number of registers the allocator may use (9..25; default: all of them)\n" ++
   "  --dump DUMP           comma-separated stages to print: " ++ ",".intercalate SableC.Opt.stages ++ "\n" ++
+  "  --stats               print what the passes did\n" ++
+  "  --viz HTML            write a self-contained page that replays the algorithms\n" ++
+  "  --cert JSON           write the certificate for the Lean checker\n" ++
+  "  --verify              check the certificate with the Lean checker\n" ++
   "  --emit-quad JSON      write the Quad IR, as lowered, as JSON\n" ++
   "  --skip PASSES         leave these -O passes out (to compare with lean/tests/pyopt.py)\n"
 
@@ -113,6 +136,10 @@ def takeAction (a : Args) (i : Nat) (v : Option String) : Args :=
   | "--dump" => { a with dump := v' }
   | "--emit-quad" => { a with quad := v }
   | "--skip" => { a with skip := v' }
+  | "--stats" => { a with stats := true }
+  | "--viz" => { a with viz := v }
+  | "--cert" => { a with cert := v }
+  | "--verify" => { a with verify := true }
   -- Python の既定の値なら何もしない。--toolchain は --run がなければ効かない。--port は --serve がなければ
   | "--regalloc" => if v' == "irc" then a else unsup s!"--regalloc {v'}"
   | "--target" => if v' == "riscv64" then a else unsup s!"--target {v'}"
@@ -130,7 +157,8 @@ def parseArgs (argv : List String) : Except String (Option Args) := do
   if let some o := a.unsupported then throw s!"{o} is Python Sable's only (python3 -m sable)"
   -- Python は空の文字列を偽と見る：ファイルなし
   let nonempty (x : Option String) := x.filter (· != "")
-  return some { a with src := p.positional, out := nonempty a.out, quad := nonempty a.quad }
+  return some { a with src := p.positional, out := nonempty a.out, quad := nonempty a.quad,
+                       cert := nonempty a.cert }
 
 /-- 既定の出力の名前：Python の `Path(src).with_suffix(".s")` と同じく、ファイル名の最後の拡張子
     （先頭でも末尾でもない最後の `.` から）を `.s` に替える。拡張子がなければ足す。
@@ -149,12 +177,40 @@ def withoutRuntime (asm : String) : String :=
   if asm.endsWith SableC.runtimeSource then asm.dropRight SableC.runtimeSource.length else asm
 
 /-- 1 つのモジュールの .s（-O は `Opt.compile`、-O0 は `Opt.compileO0` = `Back.compile` の .s）と、
-    段ごとのダンプ（-O0 は quad・asm・alloc だけ、Python と同じ）。
+    段ごとのダンプ（-O0 は quad・asm・alloc だけ、Python と同じ）と、関数ごとの報告。
     `runtime` でなければランタイムを付けない（ユニットと `-c`）。 -/
 def compileModule (opt : Bool) (cfg : SableC.Opt.Config) (m : SableC.Module) (runtime : Bool) :
-    Except String (String × List (String × Array String)) := do
+    Except String (String × List (String × Array String) × Array SableC.Opt.FnReport) := do
   let out ← if opt then SableC.Opt.compile m cfg else SableC.Opt.compileO0 m cfg
-  return (if runtime then out.asm else withoutRuntime out.asm, out.dumps)
+  return (if runtime then out.asm else withoutRuntime out.asm, out.dumps, out.fns)
+
+/-- Python の `html.escape`（引用符も）。 -/
+def htmlEscape (s : String) : String :=
+  s.foldl (init := "") fun acc c => match c with
+    | '&' => acc ++ "&amp;"
+    | '<' => acc ++ "&lt;"
+    | '>' => acc ++ "&gt;"
+    | '"' => acc ++ "&quot;"
+    | '\'' => acc ++ "&#x27;"
+    | c => acc.push c
+
+/-- `--viz` の型紙 `sable/viz/viewer.html`（Python 版の `viz/page.py` が読むのと同じファイル）。
+    `SABLEC_VIEWER` があればそれ、なければ実行ファイル（Sable/lean/.lake/build/bin/sablec）から辿る。 -/
+def viewerPath : IO System.FilePath := do
+  if let some p ← IO.getEnv "SABLEC_VIEWER" then return p
+  let app ← IO.appPath
+  let bin := app.parent.getD "."
+  return bin / ".." / ".." / ".." / ".." / "sable" / "viz" / "viewer.html"
+
+/-- `--viz` のページ（Python の `viz/page.render`）：型紙の `@@TITLE@@` と `@@DATA@@` を埋める。 -/
+def vizPage (template title source : String) (functions : Array SableC.PyJson.Value) : String :=
+  let data := SableC.PyJson.Value.obj #[("title", .str title), ("source", .str source), ("functions", .arr functions)]
+  let data := (data.render (ascii := false)).replace "</" "<\\/"
+  (template.replace "@@TITLE@@" (htmlEscape title)).replace "@@DATA@@" data
+
+/-- Python の `Path(src).name`。 -/
+def baseName (src : String) : String :=
+  if src == "." || src == "/" then "" else (src.splitOn "/").getLast!
 
 /-- argparse の誤り：使い方と `sablec: error: …` を標準エラーへ、終了コード 2。 -/
 def argError (msg : String) : IO UInt32 := do
@@ -187,7 +243,9 @@ def main (argv : List String) : IO UInt32 := do
   let badp := skip.filter (!SableC.Opt.passNames.contains ·)
   if !badp.isEmpty then return ← argError s!"unknown pass(es) {", ".intercalate badp}"
   let debugFuelOut := (← IO.getEnv "SABLEC_DEBUG_FUEL_OUT").isSome
-  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps, debugFuelOut }
+  -- Python は --viz があれば（空でも）記録を取る。書くのは空でないときだけ
+  let cfg : SableC.Opt.Config := { k := k.toNat, skip, dumps, debugFuelOut,
+                                   cert := a.cert.isSome || a.verify, trace := a.viz.isSome }
   -- プログラム（かユニット）と、それが使うユニット。-c ならファイル自身のものだけ
   let parts ← match ← SableC.Front.frontFile src text a.search.toList (full := !a.compileOnly) with
     | .ok ps => pure ps
@@ -212,13 +270,37 @@ def main (argv : List String) : IO UInt32 := do
     | .ok out => outs := outs.push out
   -- ダンプは段ごとに、全てのモジュールの関数をまとめて（Python と同じ）
   for s in SableC.Opt.stages do
-    let fs := outs.foldl (fun acc (_, ds) => acc ++ ((ds.lookup s).getD #[])) #[]
-    if outs.any (fun (_, ds) => (ds.lookup s).isSome) then
+    let fs := outs.foldl (fun acc (_, ds, _) => acc ++ ((ds.lookup s).getD #[])) #[]
+    if outs.any (fun (_, ds, _) => (ds.lookup s).isSome) then
       IO.println s!"==== {s} ====\n{"\n\n".intercalate fs.toList}\n"
+  let reports := outs.foldl (fun acc (_, _, fs) => acc ++ fs) #[]
+  -- --stats：関数ごとに 1 行、標準エラーへ（Python と同じ）
+  if a.stats then
+    for r in reports do
+      IO.eprintln (" ".intercalate (r.name :: r.stats.toList.map fun (k, v) => s!"{k}={v}"))
   let asmPath := a.out.getD (defaultOut src)
   for (p, (asm, _)) in parts.zip outs.toList do
     -- 各ユニットの .s はプログラムの .s の隣に
     let path := if p.isUnit && !alone then
       SableC.Front.join (SableC.Front.parent asmPath) (p.name.toLower ++ ".s") else asmPath
     IO.FS.writeFile path asm
+  if let some viz := a.viz.filter (· != "") then
+    let tpl ← viewerPath
+    let template ← match ← (IO.FS.readFile tpl).toBaseIO with
+      | .ok t => pure t
+      | .error e => IO.eprintln s!"sablec: cannot read the viewer {tpl}: {e}"; return 1
+    IO.FS.writeFile viz (vizPage template (baseName src) text (reports.filterMap (·.trace)))
+  -- 証明書：Python の `json.dumps`（ensure_ascii）と同じ文字列
+  let cert := SableC.PyJson.Value.obj #[("version", .int 1), ("functions", .arr (reports.filterMap (·.cert)))]
+  let certText := if cfg.cert then cert.render (ascii := true) else ""
+  if let some path := a.cert then IO.FS.writeFile path certText
+  if a.verify then
+    -- Python は sable-check を走らせ、その標準出力と標準エラーをこちらの標準エラーへ書く。
+    -- sablec は同じ検査（`Sable.Check.run`）をその場で、書いた証明書の文字列に
+    let r := Sable.Check.run certText
+    for l in r.out ++ r.err do IO.eprintln l
+    if r.code != 0 then
+      IO.eprintln "certificate REJECTED"
+      return 3
+    IO.eprintln "certificate accepted"
   return 0

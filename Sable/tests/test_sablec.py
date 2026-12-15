@@ -3,6 +3,7 @@ assembler and linker, under qemu; its .s, dumps and command line against `python
 Skipped unless `lake build sablec` has been run."""
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -73,7 +74,8 @@ def test_sablec_fuel_out(tmp_path: Path) -> None:
 @pytest.mark.parametrize("args", [[], ["-O"], ["-O0"], ["-O", "-O0"], ["-O0", "-O"], ["--k=9"], ["--k", "+9"],
                                   ["--k", " 1_0 "], ["--k", "x"], ["--k", "30"], ["--du", "quad"],
                                   ["--d", "quad"], ["-O0", "--dump", "quad,asm,alloc"], ["--dump", "zz,aa"],
-                                  ["-cO"], ["-O0c"], ["--foo"], ["--regalloc", "irc"], ["--target", "riscv64"]])
+                                  ["-cO"], ["-O0c"], ["--foo"], ["--regalloc", "irc"], ["--target", "riscv64"],
+                                  ["--trace"], ["--sta"], ["--verify"], ["-O0", "--verif"]])
 def test_sablec_command_line(args: list[str], tmp_path: Path) -> None:
     """The command line as Python's argparse reads it: the default (-O), -O and -O0 exclusive,
     --k=9, int() values, unique prefixes, run-together flags, --dump at -O0, the same errors."""
@@ -218,3 +220,70 @@ def test_sablec_unit_cases(case: Path, opt: str, tmp_path: Path) -> None:
             # sablec's own messages begin "sablec:" where Python's begin "sable:"
             lerr = lr.stderr.replace(b"sablec: ", b"sable: ")
             assert (lr.returncode, lerr, ls) == (pr.returncode, pr.stderr, ps), (src, c)
+
+
+# ------------------------------------------------- --stats, --cert, --verify, --viz
+
+REPORTS = ["--stats", "--verify"]
+
+
+def _reports(src: Path, tmp_path: Path, *args: str) -> list[tuple[int, bytes, bytes, bytes, bytes, bytes]]:
+    """sablec and `python3 -m sable` with --stats, --verify, --cert and --viz: the exit code, stdout,
+    stderr (the --stats lines, then what the checker printed), the certificate, the page and the .s."""
+    out = []
+    for name, cmd in [("lean", [str(SABLEC)]), ("py", [sys.executable, "-m", "sable"])]:
+        d = tmp_path / name
+        d.mkdir()
+        r = subprocess.run([*cmd, str(src), *args, *REPORTS, "--cert", str(d / "c.json"), "--viz", str(d / "v.html"),
+                            "-o", str(d / "a.s")], capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL)
+        out.append((r.returncode, r.stdout, r.stderr, (d / "c.json").read_bytes(), (d / "v.html").read_bytes(),
+                    (d / "a.s").read_bytes()))
+    return out
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("k", [25, 9])
+@pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
+def test_sablec_reports(src: Path, k: int, opt: str, tmp_path: Path) -> None:
+    """--stats, --verify, --cert and --viz write what Python writes, byte for byte
+    (lean/tests/sablec_report.sh does the same, with units, -c and the long-branch retry)."""
+    lean, py = _reports(src, tmp_path, opt, "--k", str(k))
+    assert lean[0] == 0 and lean[2].endswith(b"certificate accepted\n")
+    assert lean == py
+
+
+@pytest.mark.parametrize("opt", ["-O", "-O0"])
+@pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
+def test_sablec_cert_python_checks(src: Path, opt: str, tmp_path: Path) -> None:
+    """sablec's certificate passes both checkers: Lean's sable-check, and the Python mirror of
+    its regalloc checks (tests/certcheck.py)."""
+    from sable.compiler import checker
+    from tests.certcheck import check_regalloc
+    cert = tmp_path / "c.json"
+    subprocess.run([str(SABLEC), str(src), opt, "--cert", str(cert), "-o", str(tmp_path / "a.s")], check=True,
+                   stdin=subprocess.DEVNULL)
+    fs = json.loads(cert.read_text())["functions"]
+    assert fs and all(f["regalloc"]["target"] == "riscv64" for f in fs)
+    assert all(("dom" in f and "ssa" in f and "pcopies" in f) == (opt == "-O") for f in fs)
+    for f in fs:
+        check_regalloc(f["regalloc"])
+    chk = checker()
+    if chk is not None:
+        p = subprocess.run([str(chk), str(cert)], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        assert p.returncode == 0 and " FAIL" not in p.stdout, p.stdout
+
+
+def test_sablec_viz_title(tmp_path: Path) -> None:
+    """--viz: the title (the file's name) escaped for HTML, the source with "</" broken up and its
+    non-ASCII characters kept, as Python's viz/page.py writes them; --cert '' writes nothing."""
+    src = tmp_path / "a<&'\">.pas"
+    src.write_text("program q;\nbegin\n  { コメント </script> \x01 \U0001F600 }\n  WriteLn(1)\nend.\n")
+    out = []
+    for name, cmd in [("lean", [str(SABLEC)]), ("py", [sys.executable, "-m", "sable"])]:
+        d = tmp_path / name
+        d.mkdir()
+        r = subprocess.run([*cmd, str(src), "--viz", str(d / "v.html"), "--cert", "", "-o", str(d / "a.s")],
+                           capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL)
+        out.append((r.returncode, r.stderr, sorted(p.name for p in d.iterdir()), (d / "v.html").read_bytes()))
+    assert out[0] == out[1] and out[0][0] == 0
+    assert "a&lt;&amp;&#x27;&quot;&gt;.pas".encode() in out[0][3]
