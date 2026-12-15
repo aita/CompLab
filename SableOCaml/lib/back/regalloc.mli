@@ -16,4 +16,4 @@ type result = {
 
 (** Colour the code with [k] registers of [target] (RISC-V by default),
     spilling and starting again until nothing spills.  Fails after 20 rounds. *)
-val allocate : ?target:Target.t -> Sable_ir.Quad.function_ -> Assem.instr list -> int -> result
+val allocate : ?target:Target.t -> ?tuned:bool -> Sable_ir.Quad.function_ -> Assem.instr list -> int -> result

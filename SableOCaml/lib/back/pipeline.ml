@@ -9,9 +9,12 @@ let scalar (f : Quad.function_) =
       let c1 = Sccp.sccp f in
       let c2 = Simple.copyprop f in
       let c3 = Simple.dvnt f in
+      let c6 = Loads.loadvn f in  (* doc/21-backopt.md §10 *)
+      let c7 = Arith.divconst f in  (* §11 *)
+      let c8 = Arith.divchecks f in  (* §12 *)
       let c4 = Simple.copyprop f in
       let c5 = Simple.dce f in
-      if c1 || c2 || c3 || c4 || c5 then go (n - 1)
+      if c1 || c2 || c3 || c6 || c7 || c8 || c4 || c5 then go (n - 1)
     end
   in
   go 10

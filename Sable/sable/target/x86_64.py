@@ -209,6 +209,10 @@ class Selector(BaseSelector):
             else:
                 self.li(d, 0)
             return
+        if isinstance(b, Imm) and self.tune is not None and b.value != -(1 << 63) \
+                and abs(b.value) & (abs(b.value) - 1) != 0:
+            self.reciprocal(d, op, a, b.value)
+            return
         if isinstance(b, Imm):
             rb = self.reg(b)
             self.to(RAX, a)
@@ -219,6 +223,41 @@ class Selector(BaseSelector):
             self.op("cqo", [RDX], [RAX])
             self.op(DIV if op == Op.DIV else REM, [RAX, RDX], [RAX, RDX, b])
         self.mv(d, out)
+
+
+    def reciprocal(self, d: int, op: Op, a: Operand, c: int) -> None:
+        """-O: x div c and x mod c by a multiplication by the reciprocal of c
+        (opt/arith.py ``magic``, doc/21-backopt.md §11): ``mov rax, M ; imul x``
+        leaves the high half of x * M in rdx, which a correction and two shifts
+        turn into the quotient; the remainder is x - q * c."""
+        from ..opt.arith import magic
+        m, sh, corr = magic(c)
+        x = self.reg(a)
+        self.li(RAX, m)
+        self.op("imul `s1", [RAX, RDX], [RAX, x])          # rdx:rax = rax * x
+        q = self.tmp()
+        self.mv(q, RDX)
+        if corr:
+            self.op(f"{'add' if corr > 0 else 'sub'} `d0, `s1", [q], [q, x])
+        if sh:
+            self.op(f"sar `d0, {sh}", [q], [q])
+        t = self.tmp()
+        self.mv(t, q)
+        self.op("shr `d0, 63", [t], [t])
+        self.op("add `d0, `s1", [q], [q, t])
+        if op == Op.DIV:
+            self.mv(d, q)
+            return
+        p = self.tmp()
+        if fits32(c):
+            self.op(f"imul `d0, `s0, {c}", [p], [q])
+        else:
+            self.li(p, c)
+            self.op("imul `d0, `s1", [p], [p, q])
+        r = self.tmp()
+        self.mv(r, x)
+        self.op("sub `d0, `s1", [r], [r, p])
+        self.mv(d, r)
 
 
 class X86_64(Target):

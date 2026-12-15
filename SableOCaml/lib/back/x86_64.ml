@@ -74,9 +74,43 @@ let branch s r a b target jumps =
   let text, src, r = cmp s r a b in
   C.op s ~jumps (Printf.sprintf "%s\n    j%s %s" text (cc r) target) [] src
 
+(* -O: x div c and x mod c by a multiplication by the reciprocal of c
+   (Arith.magic, doc/21-backopt.md §11): mov rax, M ; imul x leaves the high
+   half of x * M in rdx; a correction and two shifts make the quotient, and
+   the remainder is x - q * c. *)
+let reciprocal s d op_ a c =
+  let m, sh, corr = Arith.magic c in
+  let x = C.reg s a in
+  li s rax m;
+  C.op s "imul `s1" [ rax; rdx ] [ rax; x ];
+  let q = C.tmp s in
+  C.mv s q rdx;
+  if corr <> 0 then C.op s ((if corr > 0 then "add" else "sub") ^ " `d0, `s1") [ q ] [ q; x ];
+  if sh <> 0 then C.op s (Printf.sprintf "sar `d0, %d" sh) [ q ] [ q ];
+  let t = C.tmp s in
+  C.mv s t q;
+  C.op s "shr `d0, 63" [ t ] [ t ];
+  C.op s "add `d0, `s1" [ q ] [ q; t ];
+  if op_ = DIV then C.mv s d q
+  else begin
+    let p = C.tmp s in
+    if fits32 c then C.op s (Printf.sprintf "imul `d0, `s0, %Ld" c) [ p ] [ q ]
+    else begin
+      li s p c;
+      C.op s "imul `d0, `s1" [ p ] [ p; q ]
+    end;
+    let r = C.tmp s in
+    C.mv s r x;
+    C.op s "sub `d0, `s1" [ r ] [ r; p ];
+    C.mv s d r
+  end
+
 let divide s d op_ a b =
   let out = if op_ = DIV then rax else rdx in
   match b with
+  | Imm c when s.C.tune <> None && c <> Int64.min_int
+               && (let ac = Int64.abs c in Int64.logand ac (Int64.pred ac) <> 0L) ->
+    reciprocal s d op_ a c
   | Imm 0L -> if op_ = DIV then li s d (-1L) else C.to_ s d a  (* RV64: x div 0 = -1, x rem 0 = x *)
   | Imm (-1L) ->
     (* no idiv: INT_MIN / -1 traps *)

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from . import quad as Q
 from .opt.sccp import sccp
+from .opt.arith import divchecks, divconst
+from .opt.loads import loadvn
 from .opt.simple import addrfold, copyprop, dce, dvnt
 
-__all__ = ["sccp", "copyprop", "dvnt", "dce", "addrfold", "scalar"]
+__all__ = ["sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "addrfold", "scalar"]
 
 
 def scalar(f: Q.Function) -> None:
@@ -15,6 +17,9 @@ def scalar(f: Q.Function) -> None:
         changed = sccp(f)
         changed |= copyprop(f)
         changed |= dvnt(f)
+        changed |= loadvn(f)            # doc/21-backopt.md §10
+        changed |= divconst(f)          # §11
+        changed |= divchecks(f)         # §12
         changed |= copyprop(f)
         changed |= dce(f)
         if not changed:

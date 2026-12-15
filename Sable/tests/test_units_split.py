@@ -23,7 +23,7 @@ from sable.cfg import tidy
 from sable.compiler import Options, checker, compile_program, link_units, run_exe
 from sable.driver import front_file, merge
 from sable.parser import parse_comp_unit
-from sable.pipeline import addrfold, copyprop, dce, dvnt, loops, sccp
+from sable.pipeline import addrfold, copyprop, dce, divchecks, divconst, dvnt, loadvn, loops, sccp
 from sable.quadinterp import run
 from sable.source import CompileError
 from sable.ssa.build import build, check_ssa
@@ -72,7 +72,8 @@ def test_each_pass_keeps_meaning(name: str) -> None:
         tidy(f)
         build(f)
         check_ssa(f)
-    for p in [sccp, copyprop, dvnt, copyprop, dce, loops, sccp, copyprop, dvnt, copyprop, dce, addrfold, dce]:
+    for p in [sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, loops,
+              sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, addrfold, dce]:
         for f in m.functions:
             p(f)
             check_ssa(f)

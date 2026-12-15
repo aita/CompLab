@@ -157,7 +157,7 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                 from .regalloc import allocate
                 if trace is not None:
                     ftrace["select"] = [tg.format_instr(i) for i in instrs]
-                res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg)
+                res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg, tuned=opt.optimize)
                 code[f.name], colours[f.name] = res.code, res.colour
                 cert["regalloc"] = res.cert
                 st.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
