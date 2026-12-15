@@ -20,7 +20,6 @@ type item =
   | Kill of int  (** after a call that may write [s] (in a nested routine) *)
 
 type t = {
-  funcs : (string, unit) Hashtbl.t;
   promotable : IS.t;
   foreign : (int, unit) Hashtbl.t;  (** slots named by a routine other than the owner *)
   size : (int, int) Hashtbl.t;
@@ -32,33 +31,81 @@ type t = {
 
 let params_of (f : function_) = f.params @ (match f.link with Some l -> [ l ] | None -> [])
 
+(* Run [round] again while it reports a change. *)
+let rec until_stable round = if round () then until_stable round
+
+(* How many times each temp is defined: by the parameters, φs and instructions. *)
+let def_counts (f : function_) params =
+  let ndefs = Hashtbl.create 64 in
+  List.iter (Tbl.incr ndefs) params;
+  List.iter
+    (fun b -> List.iter (fun p -> Tbl.incr ndefs p.pdst) b.phis; List.iter (fun q -> List.iter (Tbl.incr ndefs) (defs q)) b.body)
+    (blocks f);
+  ndefs
+
+(* The loop of every back edge b -> h ([h] not after [b] in [order]): its
+   header and its blocks, those that reach [b] without passing [h]; in the
+   order of [order], then of the successors. *)
+let back_edge_loops (f : function_) order preds =
+  let num = Hashtbl.create 16 in
+  List.iteri (fun i b -> Hashtbl.replace num b i) order;
+  let rec grow set = function
+    | [] -> set
+    | x :: rest ->
+      let fresh = List.filter (fun q -> not (IS.mem q set)) (preds x) in
+      (* each new predecessor is pushed as it is found: the last one is walked first *)
+      grow (List.fold_left (fun set q -> IS.add q set) set fresh) (List.rev_append fresh rest)
+  in
+  List.concat_map
+    (fun b ->
+      List.filter_map
+        (fun h ->
+          if Hashtbl.find num h <= Hashtbl.find num b then
+            Some (h, grow (IS.of_list [ h; b ]) (if b <> h then [ b ] else []))
+          else None)
+        (successors (block f b).term))
+    order
+
+(* A forward dataflow over [order]: [transfer b st decide] is a block's effect,
+   which marks the items when [decide]; [meet] combines the predecessors'
+   out-states, starting from [start b].  Iterates to the fixpoint from
+   [init] everywhere, then runs [transfer] once more on every block with its
+   in-state, deciding; the out-states. *)
+let forward order preds ~init ~start ~meet transfer =
+  let out_s = Hashtbl.create 16 and in_s = Hashtbl.create 16 in
+  List.iter (fun b -> Hashtbl.replace out_s b init) order;
+  until_stable (fun () ->
+      List.fold_left
+        (fun changed b ->
+          let st = List.fold_left (fun st q -> meet st (Hashtbl.find out_s q)) (start b) (preds b) in
+          Hashtbl.replace in_s b st;
+          let nw = transfer b st false in
+          if IS.equal nw (Hashtbl.find out_s b) then changed else (Hashtbl.replace out_s b nw; true))
+        false order);
+  List.iter (fun b -> ignore (transfer b (Hashtbl.find in_s b) true)) order;
+  (in_s, out_s)
+
 (** The module-wide facts, computed once before any routine changes. *)
 let analyse (m : module_) : t =
   let funcs = Hashtbl.create 16 in
   List.iter (fun (f : function_) -> Hashtbl.replace funcs f.name ()) m.functions;
   let owner = Hashtbl.create 16 and size = Hashtbl.create 16 in
-  let all_slots = ref [] in
   List.iter
     (fun (f : function_) ->
       Ordered_table.iter
         (fun s (sl : slot) ->
           Hashtbl.replace owner s f.name;
-          Hashtbl.replace size s sl.size;
-          all_slots := s :: !all_slots)
+          Hashtbl.replace size s sl.size)
         f.slots)
     m.functions;
+  let all_slots = List.concat_map (fun (f : function_) -> Ordered_table.keys f.slots) m.functions in
   let bad = Hashtbl.create 16 in
-  List.iter (fun s -> if Hashtbl.find size s <> 1 && Hashtbl.find size s <> 8 then Hashtbl.replace bad s ()) !all_slots;
+  List.iter (fun s -> if Hashtbl.find size s <> 1 && Hashtbl.find size s <> 8 then Hashtbl.replace bad s ()) all_slots;
   let foreign = Hashtbl.create 16 in
   let direct_r = Hashtbl.create 16 and direct_w = Hashtbl.create 16 in
   List.iter
     (fun (f : function_) ->
-      let ndefs = Hashtbl.create 64 in
-      let count t = Hashtbl.replace ndefs t (1 + try Hashtbl.find ndefs t with Not_found -> 0) in
-      List.iter count (params_of f);
-      List.iter
-        (fun b -> List.iter (fun p -> count p.pdst) b.phis; List.iter (fun q -> List.iter count (defs q)) b.body)
-        (blocks f);
+      let ndefs = def_counts f (params_of f) in
       let addr = Hashtbl.create 16 in
       List.iter
         (fun b ->
@@ -73,32 +120,39 @@ let analyse (m : module_) : t =
               | _ -> ())
             b.body)
         (blocks f);
-      let rd = ref IS.empty and wr = ref IS.empty in
+      (* a load or store of a slot through its address: the slot if through a base *)
       let access t off width into =
         match Hashtbl.find_opt addr t with
         | Some (s, based) ->
           if off <> 0L || Some width <> Hashtbl.find_opt size s then Hashtbl.replace bad s ();
-          if based then into := IS.add s !into
-        | None -> ()
+          if based then IS.add s into else into
+        | None -> into
       in
+      (* any other use of an address makes its slot unpromotable *)
       let other t = match Hashtbl.find_opt addr t with Some (s, _) -> Hashtbl.replace bad s () | None -> () in
-      List.iter
-        (fun b ->
-          List.iter
-            (fun q ->
-              match q with
-              | Load { base; off; width; _ } -> access base off width rd
-              | Store { base; off; width; src } ->
-                access base off width wr;
-                (match src with Temp t -> other t | Imm _ -> ())
-              | q -> List.iter other (uses q))
-            (List.map (fun p -> Phi p) b.phis @ b.body);
-          List.iter other (term_uses b.term))
-        (blocks f);
-      Hashtbl.replace direct_r f.name !rd;
-      Hashtbl.replace direct_w f.name !wr)
+      let rd, wr =
+        List.fold_left
+          (fun (rd, wr) b ->
+            let acc =
+              List.fold_left
+                (fun (rd, wr) q ->
+                  match q with
+                  | Load { base; off; width; _ } -> (access base off width rd, wr)
+                  | Store { base; off; width; src } ->
+                    let wr = access base off width wr in
+                    (match src with Temp t -> other t | Imm _ -> ());
+                    (rd, wr)
+                  | q -> List.iter other (uses q); (rd, wr))
+                (rd, wr) (List.map (fun p -> Phi p) b.phis @ b.body)
+            in
+            List.iter other (term_uses b.term);
+            acc)
+          (IS.empty, IS.empty) (blocks f)
+      in
+      Hashtbl.replace direct_r f.name rd;
+      Hashtbl.replace direct_w f.name wr)
     m.functions;
-  let promotable = List.fold_left (fun acc s -> if Hashtbl.mem bad s then acc else IS.add s acc) IS.empty !all_slots in
+  let promotable = List.fold_left (fun acc s -> if Hashtbl.mem bad s then acc else IS.add s acc) IS.empty all_slots in
   let written = Hashtbl.fold (fun _ w acc -> IS.union w acc) direct_w IS.empty in
   let stable = IS.diff promotable written in
   let may_r = Hashtbl.create 16 and may_w = Hashtbl.create 16 in
@@ -107,35 +161,29 @@ let analyse (m : module_) : t =
       Hashtbl.replace may_r f.name (IS.inter (Hashtbl.find direct_r f.name) promotable);
       Hashtbl.replace may_w f.name (IS.inter (Hashtbl.find direct_w f.name) promotable))
     m.functions;
-  let changed = ref true in
-  while !changed do
-    changed := false;
-    List.iter
-      (fun (f : function_) ->
-        let r = ref (Hashtbl.find may_r f.name) and w = ref (Hashtbl.find may_w f.name) in
-        List.iter
-          (fun b ->
-            List.iter
-              (function
-                | Call { fn; _ } when Hashtbl.mem funcs fn ->
-                  let nr = IS.union !r (Hashtbl.find may_r fn) and nw = IS.union !w (Hashtbl.find may_w fn) in
-                  if not (IS.equal nr !r && IS.equal nw !w) then begin
-                    r := nr;
-                    w := nw;
-                    changed := true
-                  end
-                | _ -> ())
-              b.body)
-          (blocks f);
-        Hashtbl.replace may_r f.name !r;
-        Hashtbl.replace may_w f.name !w)
-      m.functions
-  done;
-  { funcs; promotable; foreign; size; owner; stable; may_r; may_w }
+  (* what a routine may read and write, with the routines it calls *)
+  until_stable (fun () ->
+      List.fold_left
+        (fun changed (f : function_) ->
+          let call (r, w, changed) = function
+            | Call { fn; _ } when Hashtbl.mem funcs fn ->
+              let nr = IS.union r (Hashtbl.find may_r fn) and nw = IS.union w (Hashtbl.find may_w fn) in
+              if IS.equal nr r && IS.equal nw w then (r, w, changed) else (nr, nw, true)
+            | _ -> (r, w, changed)
+          in
+          let r, w, changed =
+            List.fold_left
+              (fun acc b -> List.fold_left call acc b.body)
+              (Hashtbl.find may_r f.name, Hashtbl.find may_w f.name, changed)
+              (blocks f)
+          in
+          Hashtbl.replace may_r f.name r;
+          Hashtbl.replace may_w f.name w;
+          changed)
+        false m.functions);
+  { promotable; foreign; size; owner; stable; may_r; may_w }
 
-let touches p fn =
-  ( (try Hashtbl.find p.may_r fn with Not_found -> IS.empty),
-    try Hashtbl.find p.may_w fn with Not_found -> IS.empty )
+let touches p fn = (Tbl.find_or p.may_r fn ~default:IS.empty, Tbl.find_or p.may_w fn ~default:IS.empty)
 
 let width_of size = if size = 1 then 1 else 8
 
@@ -156,7 +204,7 @@ let in_range_of (f : function_) =
       List.iter
         (fun q ->
           List.iter
-            (fun t -> Hashtbl.replace in_range t ((try Hashtbl.find in_range t with Not_found -> true) && byte q))
+            (fun t -> Hashtbl.replace in_range t (Tbl.find_or in_range t ~default:true && byte q))
             (defs q))
         b.body)
     (blocks f);
@@ -165,7 +213,7 @@ let in_range_of (f : function_) =
 (** [v := src] for [store [s] := src]: a one-byte slot truncates. *)
 let assign_to p in_range v s src =
   let size = Hashtbl.find p.size s in
-  let in_r = match src with Temp t -> (try Hashtbl.find in_range t with Not_found -> false) | Imm _ -> false in
+  let in_r = match src with Temp t -> Tbl.find_or in_range t ~default:false | Imm _ -> false in
   match src with
   | Imm x when size = 1 -> Copy { dst = v; src = Imm (Int64.logand x 255L) }
   | _ when size = 1 && not in_r -> Bin { dst = v; op = AND; a = src; b = Imm 255L }
@@ -187,23 +235,7 @@ let decide_saves items order preds vslot =
             st (defs q))
       state (Hashtbl.find items b)
   in
-  let out_d = Hashtbl.create 16 and in_d = Hashtbl.create 16 in
-  List.iter (fun b -> Hashtbl.replace out_d b IS.empty) order;
-  let changed = ref true in
-  while !changed do
-    changed := false;
-    List.iter
-      (fun b ->
-        let st = List.fold_left (fun st q -> IS.union st (Hashtbl.find out_d q)) IS.empty (preds b) in
-        Hashtbl.replace in_d b st;
-        let nw = dirty b st false in
-        if not (IS.equal nw (Hashtbl.find out_d b)) then begin
-          Hashtbl.replace out_d b nw;
-          changed := true
-        end)
-      order
-  done;
-  List.iter (fun b -> ignore (dirty b (Hashtbl.find in_d b) true)) order
+  ignore (forward order preds ~init:IS.empty ~start:(fun _ -> IS.empty) ~meet:IS.union dirty)
 
 (** Promote the promotable slots of [f]'s own frame; returns how many. *)
 let rewrite_own (p : t) (f : function_) : int =
@@ -213,7 +245,7 @@ let rewrite_own (p : t) (f : function_) : int =
     ignore (Cfg.remove_unreachable f);
     let order = Cfg.reachable f in
     let predtbl = predecessors f in
-    let preds b = try Hashtbl.find predtbl b with Not_found -> [] in
+    let preds = Tbl.list predtbl in
     let own = Hashtbl.create 16 in
     List.iter
       (fun b ->
@@ -225,39 +257,26 @@ let rewrite_own (p : t) (f : function_) : int =
       (blocks f);
     (* 4. Assigned before read, on every path (a must analysis). *)
     let full = IS.of_list cand in
-    let assign b state (drop : IS.t ref option) =
+    (* the slots read where they may not be assigned yet: deciding, they are dropped *)
+    let dropped = ref IS.empty in
+    let assign b state decide =
       List.fold_left
         (fun st q ->
           match q with
           | Store { base; _ } when Hashtbl.mem own base -> IS.add (Hashtbl.find own base) st
-          | Load { base; _ } when drop <> None && Hashtbl.mem own base ->
+          | Load { base; _ } when decide && Hashtbl.mem own base ->
             let s = Hashtbl.find own base in
-            (match drop with Some d when not (IS.mem s st) -> d := IS.add s !d | _ -> ());
+            if not (IS.mem s st) then dropped := IS.add s !dropped;
             st
-          | Call { fn; _ } when drop <> None ->
-            (match drop with Some d -> d := IS.union !d (IS.diff (IS.inter (fst (touches p fn)) full) st) | None -> ());
+          | Call { fn; _ } when decide ->
+            dropped := IS.union !dropped (IS.diff (IS.inter (fst (touches p fn)) full) st);
             st
           | _ -> st)
         state (block f b).body
     in
-    let out_a = Hashtbl.create 16 and in_a = Hashtbl.create 16 in
-    List.iter (fun b -> Hashtbl.replace out_a b full) order;
-    let changed = ref true in
-    while !changed do
-      changed := false;
-      List.iter
-        (fun b ->
-          let st = List.fold_left (fun st q -> IS.inter st (Hashtbl.find out_a q)) (if b = f.entry then IS.empty else full) (preds b) in
-          Hashtbl.replace in_a b st;
-          let nw = assign b st None in
-          if not (IS.equal nw (Hashtbl.find out_a b)) then begin
-            Hashtbl.replace out_a b nw;
-            changed := true
-          end)
-        order
-    done;
-    let dropped = ref IS.empty in
-    List.iter (fun b -> ignore (assign b (Hashtbl.find in_a b) (Some dropped))) order;
+    let _, out_a =
+      forward order preds ~init:full ~start:(fun b -> if b = f.entry then IS.empty else full) ~meet:IS.inter assign
+    in
     let slots = List.filter (fun s -> not (IS.mem s !dropped)) cand in
     if slots = [] then 0
     else begin
@@ -271,96 +290,67 @@ let rewrite_own (p : t) (f : function_) : int =
       let items = Hashtbl.create 16 and writes = Hashtbl.create 16 in
       List.iter
         (fun blk ->
-          let its = ref [] and wr = ref IS.empty in
-          let add x = its := x :: !its in
-          List.iter
-            (fun q ->
-              match q with
-              | FrameAddr { dst; _ } when Hashtbl.mem addr dst -> ()
-              | Load { dst; base; _ } when Hashtbl.mem addr base -> add (Q (Copy { dst; src = Temp (vt (Hashtbl.find addr base)) }))
-              | Store { base; src; _ } when Hashtbl.mem addr base ->
-                let s = Hashtbl.find addr base in
-                wr := IS.add s !wr;
-                add (Q (assign_to p in_range (vt s) s src))
-              | Call { fn; _ } ->
-                let r, w = touches p fn in
-                List.iter (fun s -> if IS.mem s r || IS.mem s w then add (Save { slot = s; needed = true })) slots;
-                add (Q q);
-                List.iter (fun s -> if IS.mem s w then add (Reload s)) slots
-              | q -> add (Q q))
-            blk.body;
-          Hashtbl.replace items blk.id (List.rev !its);
-          Hashtbl.replace writes blk.id !wr)
+          let item q =
+            match q with
+            | FrameAddr { dst; _ } when Hashtbl.mem addr dst -> []
+            | Load { dst; base; _ } when Hashtbl.mem addr base -> [ Q (Copy { dst; src = Temp (vt (Hashtbl.find addr base)) }) ]
+            | Store { base; src; _ } when Hashtbl.mem addr base ->
+              let s = Hashtbl.find addr base in
+              [ Q (assign_to p in_range (vt s) s src) ]
+            | Call { fn; _ } ->
+              let r, w = touches p fn in
+              List.filter_map (fun s -> if IS.mem s r || IS.mem s w then Some (Save { slot = s; needed = true }) else None) slots
+              @ (Q q :: List.filter_map (fun s -> if IS.mem s w then Some (Reload s) else None) slots)
+            | q -> [ Q q ]
+          in
+          let written = function Store { base; _ } -> Hashtbl.find_opt addr base | _ -> None in
+          Hashtbl.replace items blk.id (List.concat_map item blk.body);
+          Hashtbl.replace writes blk.id (IS.of_list (List.filter_map written blk.body)))
         (blocks f);
       (* Stores on entry to the loops that call but do not assign. *)
-      let num = Hashtbl.create 16 in
-      List.iteri (fun i b -> Hashtbl.replace num b i) order;
       let entry_saves = Ordered_table.create () in
       List.iter
-        (fun b ->
+        (fun (h, loop) ->
+          let body = IS.elements loop in
           List.iter
-            (fun h ->
-              if Hashtbl.find num h <= Hashtbl.find num b then begin
-                let loop = Hashtbl.create 16 in
-                Hashtbl.replace loop h ();
-                Hashtbl.replace loop b ();
-                let stack = ref (if b <> h then [ b ] else []) in
-                while !stack <> [] do
-                  let x = List.hd !stack in
-                  stack := List.tl !stack;
-                  List.iter
-                    (fun q -> if not (Hashtbl.mem loop q) then (Hashtbl.replace loop q (); stack := q :: !stack))
-                    (preds x)
-                done;
-                let body = Hashtbl.fold (fun x () acc -> x :: acc) loop [] in
+            (fun s ->
+              let saves =
+                List.exists (fun x -> List.exists (function Save { slot; _ } -> slot = s | _ -> false) (Hashtbl.find items x)) body
+              and assigns = List.exists (fun x -> IS.mem s (Hashtbl.find writes x)) body in
+              if saves && not assigns then
                 List.iter
-                  (fun s ->
-                    let saves =
-                      List.exists
-                        (fun x -> List.exists (function Save { slot; _ } -> slot = s | _ -> false) (Hashtbl.find items x))
-                        body
-                    and assigns = List.exists (fun x -> IS.mem s (Hashtbl.find writes x)) body in
-                    if saves && not assigns then
-                      List.iter
-                        (fun q ->
-                          if (not (Hashtbl.mem loop q)) && IS.mem s (Hashtbl.find out_a q) then begin
-                            Ordered_table.replace entry_saves q
-                              (IS.add s (Option.value (Ordered_table.find_opt entry_saves q) ~default:IS.empty))
-                          end)
-                        (preds h))
-                  slots
-              end)
-            (successors (block f b).term))
-        order;
+                  (fun q ->
+                    if (not (IS.mem q loop)) && IS.mem s (Hashtbl.find out_a q) then
+                      Ordered_table.replace entry_saves q
+                        (IS.add s (Option.value (Ordered_table.find_opt entry_saves q) ~default:IS.empty)))
+                  (preds h))
+            slots)
+        (back_edge_loops f order preds);
       Ordered_table.iter
         (fun q saves ->
           Hashtbl.replace items q
             (Hashtbl.find items q @ List.map (fun s -> Save { slot = s; needed = true }) (IS.elements saves)))
         entry_saves;
       decide_saves items order preds vslot;
+      (* the slots still named: those saved or reloaded somewhere *)
       let named = Hashtbl.create 8 in
       List.iter
         (fun blk ->
-          let body = ref [] in
-          let add q = body := q :: !body in
-          List.iter
-            (function
-              | Save { slot = s; needed } ->
-                if needed then begin
-                  let a = new_temp f in
-                  add (FrameAddr { dst = a; slot = Some s; base = None });
-                  add (Store { base = a; off = 0L; src = Temp (vt s); width = width_of (size s) });
-                  Hashtbl.replace named s ()
-                end
-              | Reload s ->
-                let a = new_temp f in
-                add (FrameAddr { dst = a; slot = Some s; base = None });
-                add (Load { dst = vt s; base = a; off = 0L; width = width_of (size s) });
-                Hashtbl.replace named s ()
-              | Q q -> add q
-              | Fill _ | Kill _ -> ())
-            (Hashtbl.find items blk.id);
-          blk.body <- List.rev !body)
+          let code = function
+            | Save { slot = s; needed = true } ->
+              let a = new_temp f in
+              Hashtbl.replace named s ();
+              [ FrameAddr { dst = a; slot = Some s; base = None };
+                Store { base = a; off = 0L; src = Temp (vt s); width = width_of (size s) } ]
+            | Reload s ->
+              let a = new_temp f in
+              Hashtbl.replace named s ();
+              [ FrameAddr { dst = a; slot = Some s; base = None };
+                Load { dst = vt s; base = a; off = 0L; width = width_of (size s) } ]
+            | Q q -> [ q ]
+            | Save _ | Fill _ | Kill _ -> []
+          in
+          blk.body <- List.concat_map code (Hashtbl.find items blk.id))
         (blocks f);
       Ssa_build.ensure_entry_has_no_preds f;
       let e = block f f.entry in
@@ -377,13 +367,7 @@ let rewrite_outer (p : t) (f : function_) : int =
   match f.link with
   | None -> 0
   | Some link ->
-    let ndefs = Hashtbl.create 64 in
-    let count t = Hashtbl.replace ndefs t (1 + try Hashtbl.find ndefs t with Not_found -> 0) in
-    List.iter count (f.params @ [ link ]);
-    List.iter
-      (fun b -> List.iter (fun p -> count p.pdst) b.phis; List.iter (fun q -> List.iter count (defs q)) b.body)
-      (blocks f);
-    let ndef t = try Hashtbl.find ndefs t with Not_found -> 0 in
+    let ndef = Tbl.count (def_counts f (f.params @ [ link ])) in
     if ndef link <> 1 then 0
     else begin
       (* The frame each base temp holds, as the link slots followed from f's static link. *)
@@ -401,24 +385,18 @@ let rewrite_outer (p : t) (f : function_) : int =
         (blocks f);
       let key = Hashtbl.create 16 in
       Hashtbl.replace key link [];
-      let changed = ref true in
-      while !changed do
-        changed := false;
-        List.iter
-          (fun b ->
-            List.iter
-              (function
-                | Load { dst; base; off = 0L; width = 8 }
-                  when Hashtbl.mem bases dst && (not (Hashtbl.mem key dst)) && ndef dst = 1 && Hashtbl.mem fa base -> (
-                  match Hashtbl.find fa base with
-                  | Some ls, bt when IS.mem ls p.stable && Hashtbl.mem key bt ->
-                    Hashtbl.replace key dst (Hashtbl.find key bt @ [ ls ]);
-                    changed := true
-                  | _ -> ())
-                | _ -> ())
-              b.body)
-          (blocks f)
-      done;
+      until_stable (fun () ->
+          let follow changed = function
+            | Load { dst; base; off = 0L; width = 8 }
+              when Hashtbl.mem bases dst && (not (Hashtbl.mem key dst)) && ndef dst = 1 && Hashtbl.mem fa base -> (
+              match Hashtbl.find fa base with
+              | Some ls, bt when IS.mem ls p.stable && Hashtbl.mem key bt ->
+                Hashtbl.replace key dst (Hashtbl.find key bt @ [ ls ]);
+                true
+              | _ -> changed)
+            | _ -> changed
+          in
+          List.fold_left (fun changed b -> List.fold_left follow changed b.body) false (blocks f));
       let chains = Hashtbl.create 16 in
       Hashtbl.iter (fun t k -> if k <> [] then Hashtbl.replace chains t k) key;
       let steps = Hashtbl.fold (fun _ k acc -> List.fold_left (fun acc s -> IS.add s acc) acc k) chains IS.empty in
@@ -450,7 +428,7 @@ let rewrite_outer (p : t) (f : function_) : int =
         Ssa_build.ensure_entry_has_no_preds f;
         let order = Cfg.reachable f in
         let predtbl = predecessors f in
-        let preds b = try Hashtbl.find predtbl b with Not_found -> [] in
+        let preds = Tbl.list predtbl in
         let v = Hashtbl.create 8 and vslot = Hashtbl.create 8 in
         List.iter (fun s -> let t = new_temp f in Hashtbl.replace v s t; Hashtbl.replace vslot t s) slots;
         let vt s = Hashtbl.find v s in
@@ -497,93 +475,60 @@ let rewrite_outer (p : t) (f : function_) : int =
         let in_range = in_range_of f in
         let size s = Hashtbl.find p.size s in
         let items = Hashtbl.create 16 in
-        let written = ref IS.empty in
-        List.iter
-          (fun blk ->
-            let its = ref [] in
-            let add x = its := x :: !its in
-            List.iter
-              (fun q ->
-                match q with
-                | FrameAddr { dst; _ } when Hashtbl.mem addr dst -> ()
-                | Load { dst; base; _ } when Hashtbl.mem addr base ->
-                  let s = Hashtbl.find addr base in
-                  add (Fill { slot = s; needed = true });
-                  add (Q (Copy { dst; src = Temp (vt s) }))
-                | Store { base; src; _ } when Hashtbl.mem addr base ->
-                  let s = Hashtbl.find addr base in
-                  written := IS.add s !written;
-                  add (Q (assign_to p in_range (vt s) s src))
-                | Load { dst; _ } when Hashtbl.mem chains dst ->
-                  add (Q (Copy { dst; src = Temp (Hashtbl.find frame (Hashtbl.find chains dst)) }))
-                | Call { fn; _ } ->
-                  let r, w = touches p fn in
-                  List.iter (fun s -> if IS.mem s r || IS.mem s w then add (Save { slot = s; needed = true })) slots;
-                  add (Q q);
-                  List.iter (fun s -> if IS.mem s w then add (Kill s)) slots
-                | q -> add (Q q))
-              blk.body;
-            Hashtbl.replace items blk.id (List.rev !its))
-          (blocks f);
+        let item q =
+          match q with
+          | FrameAddr { dst; _ } when Hashtbl.mem addr dst -> []
+          | Load { dst; base; _ } when Hashtbl.mem addr base ->
+            let s = Hashtbl.find addr base in
+            [ Fill { slot = s; needed = true }; Q (Copy { dst; src = Temp (vt s) }) ]
+          | Store { base; src; _ } when Hashtbl.mem addr base ->
+            let s = Hashtbl.find addr base in
+            [ Q (assign_to p in_range (vt s) s src) ]
+          | Load { dst; _ } when Hashtbl.mem chains dst ->
+            [ Q (Copy { dst; src = Temp (Hashtbl.find frame (Hashtbl.find chains dst)) }) ]
+          | Call { fn; _ } ->
+            let r, w = touches p fn in
+            List.filter_map (fun s -> if IS.mem s r || IS.mem s w then Some (Save { slot = s; needed = true }) else None) slots
+            @ (Q q :: List.filter_map (fun s -> if IS.mem s w then Some (Kill s) else None) slots)
+          | q -> [ Q q ]
+        in
+        List.iter (fun blk -> Hashtbl.replace items blk.id (List.concat_map item blk.body)) (blocks f);
+        let written =
+          List.fold_left
+            (fun acc blk ->
+              List.fold_left
+                (fun acc q -> match q with Store { base; _ } when Hashtbl.mem addr base -> IS.add (Hashtbl.find addr base) acc | _ -> acc)
+                acc blk.body)
+            IS.empty (blocks f)
+        in
         List.iter
           (fun blk ->
             match blk.term with
             | Ret _ ->
               Hashtbl.replace items blk.id
                 (Hashtbl.find items blk.id
-                @ List.filter_map (fun s -> if IS.mem s !written then Some (Save { slot = s; needed = true }) else None) slots)
+                @ List.filter_map (fun s -> if IS.mem s written then Some (Save { slot = s; needed = true }) else None) slots)
             | _ -> ())
           (blocks f);
         (* Loads on entry to the loops that use or assign a slot and call nothing that may write it. *)
-        let num = Hashtbl.create 16 in
-        List.iteri (fun i b -> Hashtbl.replace num b i) order;
         let entry_fills = Ordered_table.create () in
         List.iter
-          (fun b ->
+          (fun (h, loop) ->
+            let body = IS.elements loop in
+            let any p = List.exists (fun x -> List.exists p (Hashtbl.find items x)) body in
             List.iter
-              (fun h ->
-                if Hashtbl.find num h <= Hashtbl.find num b then begin
-                  let loop = Hashtbl.create 16 in
-                  Hashtbl.replace loop h ();
-                  Hashtbl.replace loop b ();
-                  let stack = ref (if b <> h then [ b ] else []) in
-                  while !stack <> [] do
-                    let x = List.hd !stack in
-                    stack := List.tl !stack;
-                    List.iter
-                      (fun q -> if not (Hashtbl.mem loop q) then (Hashtbl.replace loop q (); stack := q :: !stack))
-                      (preds x)
-                  done;
-                  let body = Hashtbl.fold (fun x () acc -> x :: acc) loop [] in
+              (fun s ->
+                let uses = any (function Fill { slot; _ } -> slot = s | Q q -> List.mem (vt s) (defs q) | _ -> false)
+                and kills = any (function Kill k -> k = s | _ -> false) in
+                if uses && not kills then
                   List.iter
-                    (fun s ->
-                      let uses =
-                        List.exists
-                          (fun x ->
-                            List.exists
-                              (function
-                                | Fill { slot; _ } -> slot = s
-                                | Q q -> List.mem (vt s) (defs q)
-                                | _ -> false)
-                              (Hashtbl.find items x))
-                          body
-                      and kills =
-                        List.exists
-                          (fun x -> List.exists (function Kill k -> k = s | _ -> false) (Hashtbl.find items x))
-                          body
-                      in
-                      if uses && not kills then
-                        List.iter
-                          (fun q ->
-                            if not (Hashtbl.mem loop q) then begin
-                              Ordered_table.replace entry_fills q
-                                (IS.add s (Option.value (Ordered_table.find_opt entry_fills q) ~default:IS.empty))
-                            end)
-                          (preds h))
-                    slots
-                end)
-              (successors (block f b).term))
-          order;
+                    (fun q ->
+                      if not (IS.mem q loop) then
+                        Ordered_table.replace entry_fills q
+                          (IS.add s (Option.value (Ordered_table.find_opt entry_fills q) ~default:IS.empty)))
+                    (preds h))
+              slots)
+          (back_edge_loops f order preds);
         Ordered_table.iter
           (fun q fills ->
             Hashtbl.replace items q
@@ -606,26 +551,9 @@ let rewrite_outer (p : t) (f : function_) : int =
                   st (defs q))
             state (Hashtbl.find items b)
         in
-        let out_v = Hashtbl.create 16 and in_v = Hashtbl.create 16 in
-        List.iter (fun b -> Hashtbl.replace out_v b full) order;
-        let changed = ref true in
-        while !changed do
-          changed := false;
-          List.iter
-            (fun b ->
-              let st =
-                List.fold_left (fun st q -> IS.inter st (Hashtbl.find out_v q))
-                  (if b = f.entry then IS.empty else full) (preds b)
-              in
-              Hashtbl.replace in_v b st;
-              let nw = valid b st false in
-              if not (IS.equal nw (Hashtbl.find out_v b)) then begin
-                Hashtbl.replace out_v b nw;
-                changed := true
-              end)
-            order
-        done;
-        List.iter (fun b -> ignore (valid b (Hashtbl.find in_v b) true)) order;
+        let in_v, out_v =
+          forward order preds ~init:full ~start:(fun b -> if b = f.entry then IS.empty else full) ~meet:IS.inter valid
+        in
         (* Where v stops holding the value along an edge, memory must hold it. *)
         List.iter
           (fun b ->
@@ -639,29 +567,19 @@ let rewrite_outer (p : t) (f : function_) : int =
               (Hashtbl.find items b @ List.map (fun s -> Save { slot = s; needed = true }) (IS.elements lost)))
           order;
         decide_saves items order preds vslot;
-        List.iter
-          (fun blk ->
-            let body = ref [] in
-            let add q = body := q :: !body in
-            List.iter
-              (function
-                | Save { slot = s; needed } ->
-                  if needed then begin
-                    let a = new_temp f in
-                    add (FrameAddr { dst = a; slot = Some s; base = Some (base s) });
-                    add (Store { base = a; off = 0L; src = Temp (vt s); width = width_of (size s) })
-                  end
-                | Fill { slot = s; needed } ->
-                  if needed then begin
-                    let a = new_temp f in
-                    add (FrameAddr { dst = a; slot = Some s; base = Some (base s) });
-                    add (Load { dst = vt s; base = a; off = 0L; width = width_of (size s) })
-                  end
-                | Kill _ | Reload _ -> ()
-                | Q q -> add q)
-              (Hashtbl.find items blk.id);
-            blk.body <- List.rev !body)
-          (blocks f);
+        let code = function
+          | Save { slot = s; needed = true } ->
+            let a = new_temp f in
+            [ FrameAddr { dst = a; slot = Some s; base = Some (base s) };
+              Store { base = a; off = 0L; src = Temp (vt s); width = width_of (size s) } ]
+          | Fill { slot = s; needed = true } ->
+            let a = new_temp f in
+            [ FrameAddr { dst = a; slot = Some s; base = Some (base s) };
+              Load { dst = vt s; base = a; off = 0L; width = width_of (size s) } ]
+          | Q q -> [ q ]
+          | Save _ | Fill _ | Kill _ | Reload _ -> []
+        in
+        List.iter (fun blk -> blk.body <- List.concat_map code (Hashtbl.find items blk.id)) (blocks f);
         let e = block f f.entry in
         e.body <- hoist @ e.body;
         List.length slots
