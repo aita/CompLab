@@ -359,8 +359,20 @@ let inline_module (m : module_) : (string * (int * int)) list =
     in
     if changed then begin
       let sites = call_sites m in
-      let dead g = g.link <> None && (not (List.mem g.name m.exports)) && not (Hashtbl.mem sites g.name) in
-      if List.exists dead m.functions then begin
+      (* An uncalled nested routine goes with the routines nested in it:
+         P.A.B runs only in a frame of P.A and addresses P.A's slots. *)
+      let roots =
+        List.filter_map
+          (fun g ->
+            if g.link <> None && (not (List.mem g.name m.exports)) && not (Hashtbl.mem sites g.name)
+            then Some (g.name ^ ".")
+            else None)
+          m.functions
+      in
+      let dead g =
+        List.exists (fun r -> g.name ^ "." = r || String.starts_with ~prefix:r g.name) roots
+      in
+      if roots <> [] then begin
         m.functions <- List.filter (fun g -> not (dead g)) m.functions;
         List.iter (fun f -> if drop_written_only m f > 0 then Cfg.tidy f) m.functions
       end

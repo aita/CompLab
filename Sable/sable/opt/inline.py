@@ -340,11 +340,15 @@ def inline_module(m: Q.Module) -> dict[str, tuple[int, int]]:
                 tidy(f)
         if not changed:
             break
-        # Nested routines no call names any more are gone; their parents may
-        # then have slots only stored to (the link slot).
+        # Nested routines no call names any more are gone, and with them the
+        # routines nested in them (P.A.B lives inside P.A: it can run only in a
+        # frame of P.A, and it addresses P.A's slots). Their parents may then
+        # have slots only stored to (the link slot).
         sites = call_sites(m)
+        roots = [g.name + "." for g in m.functions
+                 if g.link is not None and g.name not in m.exports and not sites.get(g.name)]
         dead = [g for g in m.functions
-                if g.link is not None and g.name not in m.exports and not sites.get(g.name)]
+                if any(g.name + "." == r or g.name.startswith(r) for r in roots)]
         if dead:
             m.functions[:] = [g for g in m.functions if all(g is not x for x in dead)]
             for f in m.functions:

@@ -323,11 +323,14 @@ def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) : Ar
           | _ => true }
         fns := fns.set! i f.tidy
     if !changed then break
-    -- どの呼出しも名指さなくなった入れ子の手続きは消える。親には書かれるだけのスロットが残りうる
+    -- どの呼出しも名指さなくなった入れ子の手続きは、その中に入れ子になった手続きごと消える
+    -- （P.A.B は P.A のフレームでしか動かず、P.A のスロットを指す）。親には書かれるだけのスロットが残りうる
     let sites := callSites fns
-    let dead := fns.filter fun g => g.link.isSome && !exports.contains g.name && sites.getD g.name 0 == 0
-    if !dead.isEmpty then
-      fns := fns.filter fun g => !(g.link.isSome && !exports.contains g.name && sites.getD g.name 0 == 0)
+    let roots := (fns.filter fun g => g.link.isSome && !exports.contains g.name && sites.getD g.name 0 == 0).map
+      (·.name ++ ".")
+    let isDead (g : Fn) : Bool := roots.any fun r => g.name ++ "." == r || g.name.startsWith r
+    if !roots.isEmpty then
+      fns := fns.filter fun g => !isDead g
       for i in [0:fns.size] do
         let (f, n) := dropWrittenOnly fns i
         if n > 0 then fns := fns.set! i f.tidy
