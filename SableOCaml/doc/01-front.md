@@ -87,8 +87,10 @@ type stmt = { sid : int; spos : pos; s : sdesc }
 ```
 
 演算子は文字列ではなくヴァリアント（`unop = Neg | Pos | Not`、`binop = Eq | Ne | ... | Shl | Shr`）で、
-綴りは `Ast.unop_text`・`binop_text` にだけあります。意味解析の定数畳み込み（`Semant.fold`）、Quad への
-変換（`Lower.rel`・`arith`）、`Ast_print` の優先順位はどれも構成子の網羅的な照合です。
+綴りは `Ast.unop_text`・`binop_text` にだけあります。意味解析の定数畳み込み（`Semant.fold`）と
+`Ast_print` の優先順位は構成子の網羅的な照合です。Quad への変換の `Lower.rel`（比較）と `Lower.arith`
+（算術）は、それぞれが扱わない演算子を最後のワイルドカード（`| op -> invalid_arg ...`、
+`| op -> failwith ...`）で断るので、構成子を足しても型では漏れが分かりません。
 
 Python の意味解析は、構文木の節を**同一性**（`id()`）で引く辞書（`info.types[e]` など）に結果を書きます。
 OCaml の構造的な等しさでは同じ形の 2 つの式を区別できないので、式と文には構文解析のときに一意な番号

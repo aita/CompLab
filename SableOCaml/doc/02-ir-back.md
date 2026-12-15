@@ -7,14 +7,14 @@
 |---|---|---|
 | Quad IR | [03-quad](../../Sable/doc/03-quad.md) | `lib/ir/quad.ml`, `quadjson.ml`, `quadinterp.ml` |
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
-| ラッチの写しの融合 | [21-backopt §10](../../Sable/doc/21-backopt.md) | `ssa_destruct.ml` `merge_latch_copies` |
+| ラッチの写しの融合 | [21-backopt §7](../../Sable/doc/21-backopt.md) | `ssa_destruct.ml` `merge_latch_copies` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
-| 文字列と集合のその場の更新 | [21-backopt §9](../../Sable/doc/21-backopt.md) | `inplace.ml` |
-| 末尾再帰とインライン展開（入れ子の手続きは §11） | [21-backopt §5, §11](../../Sable/doc/21-backopt.md) | `inline.ml` |
+| 文字列と集合のその場の更新 | [21-backopt §6](../../Sable/doc/21-backopt.md) | `inplace.ml` |
+| 末尾再帰とインライン展開（入れ子の手続きは §8） | [21-backopt §5, §8](../../Sable/doc/21-backopt.md) | `inline.ml` |
 | ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
-| ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3, §12](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
+| ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3, §9](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
 | レジスタ割り付け | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 

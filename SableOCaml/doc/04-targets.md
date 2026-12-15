@@ -89,18 +89,24 @@ Sable 18 章 §7 の直しも写しました。`Back.compile` は関数ごとに
 
 ```ocaml
 let saved = Ordered_table.bindings f.slots in
-let rec attempt long =
-  let instrs = target.select f callee long in
+let restore () =                                (* 1 回目のスピルの枠を捨てる *)
+  Ordered_table.clear f.slots;
+  List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved
+in
+let rec attempt ~long ~wrap =
+  let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = Option.map fst wrap }) tune in
+  let instrs = target.select f callee long ftune in
   ... naive または IRC ...
-  if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
-  else begin
-    Ordered_table.clear f.slots;
-    List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved;   (* 1 回目のスピルの枠を捨てる *)
-    attempt true
-  end
+  match wrap with
+  | Some (_, unwrapped) when not (wrap_ok f final target.fp) ->
+    restore (); Layout.restore f unwrapped; attempt ~long ~wrap:None
+  | _ when long || not (target.out_of_reach f final colour) -> (instrs, final, colour, irc)
+  | _ -> restore (); attempt ~long:true ~wrap
 ```
 
-とします。RISC-V の `out_of_reach` は、割り付けた命令列に短い条件分岐（`jumps` が空でない、
+とします。やり直しは 2 種類あります。shrink-wrap した手続き（`-O`、Sable 21 章 §3・§9）の、フレームを
+作らないはずの部分が割り付けでスピルしたら（`wrap_ok` が偽）、`shrink_wrap`（と `peel_entry`）の前に
+取っておいた手続きに戻して選び直します。分岐が届かなければ、長い分岐で選び直します。RISC-V の `out_of_reach` は、割り付けた命令列に短い条件分岐（`jumps` が空でない、
 `b` で始まる 1 行の `Oper`）が残り、しかも `Riscv64.max_size` が 1024 を超えるときに真です。
 `max_size` は Python と同じ数え方です（プロローグ 7、`ret` 5、`li` は値で 1/2/8、`call`・`la` は 2、
 `1:` のような行は 0、12 ビットに入らない枠のオフセットは +3、同じ色の move は 0）。AArch64 と
@@ -131,7 +137,7 @@ x86-64 では常に偽です。
 **Python との比較**（`test/identity/compare.sh`）。AArch64 と x86-64 のそれぞれで、`examples/` と
 `examples/units/` の全てのプログラムを `-O`・`-O0` × IRC の K 最大・K 最小（`--k 9`）・naive の
 6 構成でコンパイルし、アセンブリ（ランタイム込みの本体と各ユニットの `.s`）、全ての `--dump` の
-出力、`--stats`、GNU as と ld が作る実行形式を `cmp` で比べます。RISC-V の比較（静的・動的な実行形式と共有ライブラリを含む）と合わせて、3 つの機械で 2966 個の
+出力、`--stats`、GNU as と ld が作る実行形式を `cmp` で比べます。RISC-V の比較（静的・動的な実行形式と共有ライブラリを含む）と合わせて、3 つの機械で 3746 個の
 ファイルが全て一致しました。残っていた farbranch の違いもなくなりました。`IDENTITY_TARGETS="aarch64 x86_64"` で
 機械を選べます。
 

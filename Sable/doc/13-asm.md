@@ -494,7 +494,7 @@ Sable では `addi t0, t0, -1732`、GNU では `addi t0, t0, -1740` でした。
 `.text` の大きさが 8 の倍数の例（`hanoi` の `0xae8` など）では距離が一致し、`la` も含めて `.text` 全体が一致しました。
 
 最後に `test_runs_with_own_toolchain` が、`words.pas` を `link_own` で作って qemu で動かし、期待出力と
-比べます。全体で 50 個のテストが通りました（`pytest tests/test_asm.py`）。
+比べます。全体で 80 個のテストが通りました（`pytest tests/test_asm.py`）。
 
 ---
 
