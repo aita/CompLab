@@ -157,7 +157,7 @@ class Target:
             return False
         op = i.asm.split()[0]
         if not i.src:
-            return op in self.remat_ops and "ptr" not in i.asm
+            return op in self.remat_ops and " ptr [" not in i.asm      # x86-64: not a load
         return i.src == [self.fp] and op in self.frame_ops
 
     def remat_size(self, i: Oper) -> int:

@@ -116,6 +116,16 @@ for cfg in -O0 -O; do
     check full "$cases" /dev/null sable hugeoffset.pas $cfg --target "$t" -o h.s
   done
 done
+# rematerialisation at -O (Sable/doc/08-regalloc.md §12): constants of every width and
+# addresses live across calls, at K max and K = 9, on the three machines
+for k in 25 9; do
+  check full "$cases" /dev/null sable remat.pas --k $k --dump alloc --stats -o r.s
+  check full "$cases" /dev/null sable remat.pas --k $k --run
+done
+for t in aarch64 x86_64; do
+  check full "$cases" /dev/null sable remat.pas --target "$t" --dump alloc --stats -o r.s
+  check full "$cases" /dev/null sable remat.pas --target "$t" --k 9 --dump alloc --stats -o r.s
+done
 # out of fuel: the output so far, then the message, exit 124
 check full "$cases" /dev/null sable forever.pas --interp
 # out of time under --run (60 s each side): IDENTITY_SLOW=1

@@ -12,6 +12,9 @@
   * AssignColors：スタックから降ろして色を塗る。色が残らなければ実際の spill。プログラムを
     使用の前の load と定義の後の store に書き換える（新しい temp は寿命が短く、二度と spill しない）。
 
+  -O（`tuned`）では、定数や番地の temp を spill するとき枠に置かず使う所で作り直し（再実体化）、
+  色は move の相手の色に寄せる（doc/08-regalloc.md §12）。
+
   機械レジスタは次数無限の彩色済み節点。状態は ST の参照に持ち、配列を破壊的に更新する。
 -/
 import SableC.Assem
@@ -99,6 +102,52 @@ def callsItself (i : Instr) (me : Option String) : Bool :=
     | [w0, w1] => (w0 == "jal" || w0 == "call" || w0 == "bl") && w1 == me
     | _ => false
   | _, _ => false
+
+/-- 空白で区切った語（Python の `str.split()`）。 -/
+private def words (s : String) : List String := (s.split Char.isWhitespace).filter (!·.isEmpty)
+
+/-- -O の再実体化（doc/08-regalloc.md §12、Python の `Target.remat`）：仮想 temp を 1 つだけ書き、
+    変わらないものだけから値を作る命令。定数（`li`）、記号の番地（`la`）、フレームの番地
+    （fp だけを読む `addi`）。どこでもう一度やっても同じ値で、ほかに何もしない。 -/
+def isRemat : Instr → Bool
+  | .oper asm [d] src none _ =>
+    d ≥ 32 && match words asm, src with
+      | w0 :: _, [] => w0 == "li" || w0 == "la"
+      | w0 :: _, [s] => s == FP && w0 == "addi"
+      | _, _ => false
+  | _ => false
+
+/-- その命令が機械の命令でいくつか：`la` は auipc と addi、`li` は 1〜8（`Back.maxSize` と同じ数え方）。 -/
+def rematSize (i : Instr) : Nat :=
+  match words (match i with | .oper a .. => a | _ => "") with
+  | "la" :: _ => 2
+  | "li" :: w =>
+    let v := w.getLast!.toInt!
+    if -2048 ≤ v && v < 2048 then 1 else if -(2 ^ 31 : Int) ≤ v && v < 2 ^ 31 then 2 else 8
+  | _ => 1
+
+/-- もう一度作れる仮想 temp → その命令（Python の `remat_values`）：定義が 1 つでそれが `isRemat`
+    の temp と、そうした temp からの move で定義が 1 つの temp（同じ値を持つ）。 -/
+def rematValues (code : Array Instr) : HashMap Nat Instr := Id.run do
+  let mut count : HashMap Nat Nat := {}
+  let mut wh : HashMap Nat Instr := {}
+  for i in code do
+    for t in i.defs do
+      count := count.insert t (count.getD t 0 + 1)
+      wh := wh.insert t i
+  let mut v : HashMap Nat Instr := {}
+  for (t, i) in wh.toList do
+    if count.getD t 0 == 1 && isRemat i then v := v.insert t i
+  let mut changed := true
+  while changed do
+    changed := false
+    for i in code do
+      if let .move _ d s := i then
+        if d ≥ 32 && count.getD d 0 == 1 && !v.contains d then
+          if let some x := v[s]? then
+            v := v.insert d x
+            changed := true
+  return v
 
 /-- 各命令のループの深さ：命令のグラフの自然ループから（Appel 18.1）。
     後退する辺 `k → h`（h はラベル）は、`h` が `k` を支配するときだけループ
@@ -193,12 +242,19 @@ structure G (σ : Type) where
   /-- 事象を記録するか（`--viz`）。 -/
   trace : Bool
   events : ST.Ref σ (Array Event)
+  /-- -O か（彩色の好み、doc/08-regalloc.md §12）。 -/
+  tuned : Bool
+  /-- -O：もう一度作れる temp → その命令の大きさ（§12）。 -/
+  remat : HashMap Nat Nat
+  /-- そのうち、spill するとき作り直す方が枠より安いもの。 -/
+  cheap : ST.Ref σ (Array Nat)
 
 variable {σ : Type}
 
 /-- 節点 `n` 個分の空の状態。 -/
 def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) (order : List Temp := colours)
-    (keeps : HashMap Nat Temp := {}) (trace : Bool := false) : ST σ (G σ) := do
+    (keeps : HashMap Nat Temp := {}) (trace : Bool := false) (tuned : Bool := false)
+    (remat : HashMap Nat Nat := {}) : ST σ (G σ) := do
   return {
     K := colours.length
     colours := colours
@@ -228,7 +284,10 @@ def G.new (n : Nat) (colours : List Temp) (noSpill : Array Bool) (order : List T
     cost := ← ST.mkRef (Array.mkArray n 0.0)
     noSpill := ← ST.mkRef (noSpill ++ Array.mkArray (n - noSpill.size) false)
     trace := trace
-    events := ← ST.mkRef #[] }
+    events := ← ST.mkRef #[]
+    tuned := tuned
+    remat := remat
+    cheap := ← ST.mkRef #[] }
 
 namespace G
 variable (g : G σ)
@@ -292,10 +351,52 @@ private def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ U
       node g y
       addEdge g x y
 
+/-- 作り直す temp の費用（Python の `IRC.build` の後半、doc/08-regalloc.md §12）：spill したら、
+    使う所ごとにその命令、store はなく、定義が消える。それが store と load より安いか同じなら、
+    それを費用にして `cheap` に入れる。消える定義は、move ならその元が他で使われていないとき
+    その元の定義も（`deadDefs`）。 -/
+private def rematCosts (code : Array Instr) (depth : Array Nat) : ST σ Unit := do
+  if g.remat.isEmpty then return
+  let mut used : HashMap Nat Float := {}
+  let mut count : HashMap Nat Nat := {}
+  let mut made : HashMap Nat (Instr × Float) := {}
+  for k in [0:code.size] do
+    let i := code[k]!
+    let w := Float.pow 10.0 (min depth[k]! 300).toFloat
+    for n in i.uses do
+      count := count.insert n (count.getD n 0 + 1)
+      if g.remat.contains n then used := used.insert n (used.getD n 0.0 + w)
+    for n in i.defs do
+      if g.remat.contains n then made := made.insert n (i, w)
+  for (n, size) in g.remat.toList do
+    -- 消える定義の重み（鎖をたどる。鎖は定義が 1 つの temp の move なので有限）
+    -- Python は w₁ + (w₂ + (… + w·大きさ)) と右から足す：同じ順に足す
+    let mut terms : Array Float := #[]
+    let mut t := n
+    for _ in [0:code.size + 1] do
+      match made[t]? with
+      | some (.move _ _ s, w) =>
+        terms := terms.push w
+        if count.getD s 0 == 1 && made.contains s then t := s
+        else
+          terms := terms.push 0.0
+          break
+      | some (_, w) =>
+        terms := terms.push (w * (g.remat.getD t 1).toFloat)
+        break
+      | none => break
+    let saved := if terms.isEmpty then 0.0 else terms.pop.foldr (· + ·) terms.back!
+    let x := used.getD n 0.0 * size.toFloat - saved
+    let again := if 0.0 > x then 0.0 else x
+    if again ≤ (← at! g.cost n) then
+      setAt g.cost n again
+      g.cheap.modify (·.push n)
+
 private def build (code : Array Instr) (liveOut : Array (Array Nat)) (recursion : Bool) : ST σ Unit := do
   let depth := loopDepth code recursion
   for k in [0:code.size] do
     buildInstr g code[k]! liveOut[k]! depth[k]!
+  rematCosts g code depth
 
 /-! ### 作業リスト -/
 
@@ -472,6 +573,35 @@ private def selectSpill : ST σ Unit := do
 
 /-! ### 彩色 -/
 
+/-- -O：n の move（融合しなかったもの）のどれかが消える色（Python の `IRC.biased`、Briggs の
+    偏りのある彩色に 1 歩の先読み）：相手が塗ってあればその色、まだなら相手の move の相手の色。
+    退避の要る呼ばれ側保存レジスタ（`keeps` の行き先）は選ばない。なければ最初の色。 -/
+private def biased (n : Nat) (ok : List Temp) (c0 : Temp) : ST σ Temp := do
+  let saved := g.keeps.toList.map (·.2)
+  let usable (c : Temp) := ok.contains c && !saved.contains c
+  let mvs ← g.moves.get
+  let ml ← g.moveList.get
+  let sorted (a : Array Nat) := a.qsort (· < ·)
+  let mut later : Array Nat := #[]
+  for m in sorted ml[n]! do
+    let (d, s) := mvs[m]!
+    for x in [d, s] do
+      let a ← getAlias g x
+      if a == n then continue
+      if (← at! g.colored a) || a < 32 then
+        if let some c ← at! g.color a then
+          if usable c then return c
+      else if !later.contains a then later := later.push a
+  for a in later do
+    for m in sorted ml[a]! do
+      let (d, s) := mvs[m]!
+      for x in [d, s] do
+        let b ← getAlias g x
+        if b != a && b != n && ((← at! g.colored b) || b < 32) then
+          if let some c ← at! g.color b then
+            if usable c then return c
+  return c0
+
 private def assignOne (n : Nat) : ST σ Unit := do
   setAt g.onStack n false
   let mut ok := g.order
@@ -486,9 +616,9 @@ private def assignOne (n : Nat) : ST σ Unit := do
     ev g "actual-spill" n
   | c0 :: _ =>
     -- 呼ばれ側保存レジスタの値を持つ temp は、空いていればそのレジスタを取る
-    let c := match g.keeps[n]? with
-      | some r => if ok.contains r then r else c0
-      | none => c0
+    let c ← match g.keeps[n]? with
+      | some r => if ok.contains r then pure r else if g.tuned then biased g n ok c0 else pure c0
+      | none => if g.tuned then biased g n ok c0 else pure c0
     setAt g.colored n true
     setAt g.color n (some c)
     ev g "select" n c
@@ -564,17 +694,19 @@ structure Round where
   /-- `trace` のとき：この回の事象と、Build の直後のグラフ。 -/
   events : Array Event := #[]
   graph : Option Snapshot := none
+  /-- -O：spill するなら作り直す temp（doc/08-regalloc.md §12）。 -/
+  cheap : Array Nat := #[]
 
 /-- 1 回の IRC。`n` は temp の番号の上限。 -/
 def ircRound (code : Array Instr) (n : Nat) (colours : List Temp) (noSpill : Array Bool)
     (saves : Array (Temp × Nat) := #[]) (opened : List Temp := []) (tuned : Bool := false)
-    (trace : Bool := false) : Round :=
+    (trace : Bool := false) (remat : HashMap Nat Nat := {}) : Round :=
   runST fun _ => do
     let inSaves (c : Temp) := saves.any (·.1 == c)
     let order := colours.filter (fun c => !inSaves c && !opened.contains c)
       ++ colours.filter opened.contains ++ colours.filter (fun c => inSaves c && !opened.contains c)
     let keeps : HashMap Nat Temp := saves.foldl (fun m (r, t) => m.insert t r) {}
-    let g ← G.new n colours noSpill order keeps trace
+    let g ← G.new n colours noSpill order keeps trace tuned remat
     g.build code (Liveness.liveness code) tuned
     let graph ← if trace then some <$> g.snapshot else pure none
     g.makeWorklist
@@ -582,29 +714,63 @@ def ircRound (code : Array Instr) (n : Nat) (colours : List Temp) (noSpill : Arr
     g.assignColors
     g.weighCalleeSaved saves
     return { spilled := ← g.spilled.get, color := ← g.color.get, coalesced := ← g.nCoalescedMoves.get,
-             events := ← g.events.get, graph }
+             events := ← g.events.get, graph, cheap := ← g.cheap.get }
 
-/-- 書き換え：spill した temp の使用の前に load、定義の後に store。新しい temp は二度と spill しない。 -/
+/-- 作り直す spill が消す定義の位置（Python の `dead_defs`）：spill した temp の唯一の定義と、
+    それが move なら、元の temp がほかで使われていなければその定義も（鎖をたどる）。 -/
+def deadDefs (code : Array Instr) (spilled : Array Nat) (remat : HashMap Nat Instr) : HashSet Nat := Id.run do
+  let mut uses : HashMap Nat Nat := {}
+  let mut wh : HashMap Nat Nat := {}
+  for k in [0:code.size] do
+    for t in code[k]!.uses do uses := uses.insert t (uses.getD t 0 + 1)
+    for t in code[k]!.defs do wh := wh.insert t k
+  let mut gone : HashSet Nat := {}
+  let mut todo := (spilled.filter remat.contains).toList
+  for _ in [0:code.size + spilled.size + 1] do
+    match todo with
+    | [] => break
+    | t :: rest =>
+      todo := rest
+      let k := wh.getD t 0
+      if gone.contains k then continue
+      gone := gone.insert k
+      if let .move _ _ s := code[k]! then
+        if remat.contains s then
+          let u := uses.getD s 0 - 1
+          uses := uses.insert s u
+          if u == 0 then todo := s :: todo
+  return gone
+
+/-- 書き換え：spill した temp の使用の前に load、定義の後に store。新しい temp は二度と spill しない。
+    -O で `cheap` の temp（命令は `remat`）は枠を持たない：定義を消し、使う所ごとに命令をやり直す
+    （doc/08-regalloc.md §12）。 -/
 def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
-    (fresh : Array Nat) : Array Instr × Nat × Nat × Array Slot × Array Nat := Id.run do
+    (fresh : Array Nat) (remat : HashMap Nat Instr := {}) (cheap : Array Nat := #[]) :
+    Array Instr × Nat × Nat × Array Slot × Array Nat := Id.run do
+  let again : HashMap Nat Instr := spilled.foldl (init := {}) fun m t =>
+    if cheap.contains t then match remat[t]? with | some i => m.insert t i | none => m else m
+  let gone := if again.isEmpty then {} else deadDefs code (spilled.filter again.contains) remat
   let mut slotOf : HashMap Nat SlotId := {}
   let mut slots : Array Slot := #[]
   let mut ns := nextSlot
   for t in spilled do
+    if again.contains t then continue
     slotOf := slotOf.insert t ns
     slots := slots.push { id := ns, size := 8, align := 8, name := "spill" }
     ns := ns + 1
   let mut out : Array Instr := #[]
   let mut nt := nextTemp
   let mut fresh := fresh
-  for i in code do
+  for k in [0:code.size] do
+    let i := code[k]!
     if let .label .. := i then
       out := out.push i
       continue
+    if gone.contains k then continue
     let mut ren : HashMap Nat Nat := {}
     let mut src : List Temp := []
     for t in i.uses do
-      if slotOf.contains t then
+      if slotOf.contains t || again.contains t then
         if !ren.contains t then
           ren := ren.insert t nt; fresh := fresh.push nt; nt := nt + 1
         src := src ++ [ren[t]!]
@@ -612,6 +778,8 @@ def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
     for t in i.uses do
       if let some s := slotOf[t]? then
         out := out.push (.oper "ld `d0, {off}(`s0)" [ren[t]!] [FP] none (some s))
+      else if let some (.oper a _ s' _ sl) := again[t]? then
+        out := out.push (.oper a [ren[t]!] s' none sl)
     let mut dst : List Temp := []
     for t in i.defs do
       if slotOf.contains t then
@@ -675,7 +843,9 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
                 | some j => saves.set! j (s, d)
                 | none => saves.push (s, d)
             else if fresh.contains d && !opened.contains s then opened := opened ++ [s]
-    let r := ircRound code n colours noSpill saves opened tuned trace
+    let remat := if tuned then rematValues code else {}
+    let sizes : HashMap Nat Nat := remat.fold (init := {}) fun m t i => m.insert t (rematSize i)
+    let r := ircRound code n colours noSpill saves opened tuned trace sizes
     if trace then traced := traced.push (r.events, r.graph)
     if r.spilled.isEmpty then
       let colour := (List.range n).filterMap fun t =>
@@ -684,7 +854,7 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
                nextTemp := nt, nextSlot := ns, newSlots := slots, traceRounds := traced }
     if rounds > 20 then throw (.noConvergence fname)
     spilledAll := spilledAll ++ r.spilled
-    let (c, nt', ns', sl, fr) := rewrite code r.spilled nt ns fresh
+    let (c, nt', ns', sl, fr) := rewrite code r.spilled nt ns fresh remat r.cheap
     code := c; nt := nt'; ns := ns'; slots := slots ++ sl; fresh := fr
   throw (.unreachable fname)
 

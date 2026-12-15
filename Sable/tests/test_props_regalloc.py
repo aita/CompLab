@@ -13,6 +13,11 @@ one counted loop. Properties, at K = 25, 16 and 9:
   registers) and after (registers, and spill slots in memory) and sees the
   same calls with the same arguments and the same result;
 * it terminates, also at K = 9 with far more live temps than registers.
+
+Each is also run as -O allocates (``tuned``): there a spilled temp that holds a
+constant or a symbol's address (``li``, ``la``, or a move from such a temp) is
+built again before each use instead of going to a slot (doc/08-regalloc.md
+§12), and colours are biased towards the other ends of moves.
 """
 
 from __future__ import annotations
@@ -51,10 +56,13 @@ def programs(draw: st.DrawFn) -> list[Instr]:
     for p, a in zip(params, R.ARGS):
         code.append(MoveI("mv `d0, `s0", p, a))
     for t in temps:                    # every temp defined before any branch: no use is undefined
-        if draw(st.booleans()):
+        c = draw(st.integers(0, 3))
+        if c == 0:
             code.append(Oper(f"li `d0, {draw(st.integers(-9, 9))}", [t], []))
+        elif c == 1:
+            code.append(Oper(f"la `d0, G.{draw(st.sampled_from('xyz'))}", [t], []))
         else:
-            code.append(MoveI("mv `d0, `s0", t, draw(st.sampled_from(params))))
+            code.append(MoveI("mv `d0, `s0", t, draw(st.sampled_from(params + temps[:temps.index(t)]))))
     pool = temps + params
     labels = 0
     pending: list[tuple[int, str]] = []          # (instructions to go, label) of forward branches
@@ -133,6 +141,8 @@ def interpret(code: list[Instr], colour: dict[int, int] | None) -> tuple[list[tu
             reg[i.dst[0]] = s64(s[0] + int(i.asm.split()[-1]))
         elif op == "li":
             reg[i.dst[0]] = int(i.asm.split()[-1])
+        elif op == "la":
+            reg[i.dst[0]] = 1 << 20 | ord(i.asm.split()[-1][-1])      # a symbol's address
         elif op == "ld":
             assert i.slot is not None
             reg[i.dst[0]] = mem[i.slot]
@@ -156,17 +166,17 @@ def dummy() -> Q.Function:
     return Q.Function("f", [], None, 0, {}, {}, 1000, 0)
 
 
-def run_allocator(code: list[Instr], k: int) -> Any:
-    res = allocate(dummy(), list(code), k, snapshots=False)
+def run_allocator(code: list[Instr], k: int, tuned: bool = False) -> Any:
+    res = allocate(dummy(), list(code), k, snapshots=False, tuned=tuned)
     check_regalloc(res.cert)
     return res
 
 
 @settings(max_examples=examples(150))
-@given(programs(), st.sampled_from([25, 16, 9]))
-def test_colouring_is_valid_and_keeps_meaning(code: list[Instr], k: int) -> None:
+@given(programs(), st.sampled_from([25, 16, 9]), st.booleans())
+def test_colouring_is_valid_and_keeps_meaning(code: list[Instr], k: int, tuned: bool) -> None:
     want = interpret(code, None)
-    res = run_allocator(code, k)
+    res = run_allocator(code, k, tuned)
     assert all(r in R.colours(k) for r in res.colour.values())
     assert interpret(res.code, res.colour) == want, "\n".join(R.format_instr(i, res.colour) for i in res.code)
 
@@ -174,8 +184,8 @@ def test_colouring_is_valid_and_keeps_meaning(code: list[Instr], k: int) -> None
 @settings(max_examples=examples(20))
 @given(programs())
 def test_lean_accepts_the_colouring(code: list[Instr]) -> None:
-    for k in (25, 9):
-        res = run_allocator(code, k)
+    for k, tuned in ((25, False), (9, False), (25, True), (9, True)):
+        res = run_allocator(code, k, tuned)
         failed = check_lean({"version": 1, "functions": [{"name": "f", "regalloc": res.cert}]})
         assert failed is None, failed
 
@@ -197,6 +207,7 @@ def test_k9_terminates_under_pressure(n: int, rnd: Any) -> None:
             code.append(Oper("call g", list(R.CALLER), []))
     code.append(MoveI("mv `d0, `s0", R.ARGS[0], acc))
     code.append(Oper("ret", [], [R.ARGS[0]], []))
-    res = run_allocator(code, 9)
-    assert res.rounds <= 20
-    assert interpret(res.code, res.colour)[1] == n * (n - 1) // 2
+    for tuned in (False, True):          # tuned: the constants are built again, not spilled
+        res = run_allocator(code, 9, tuned)
+        assert res.rounds <= 20
+        assert interpret(res.code, res.colour)[1] == n * (n - 1) // 2

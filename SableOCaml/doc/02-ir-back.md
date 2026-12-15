@@ -17,7 +17,7 @@
 | ループ最適化（番地の帰納変数と LFTR は [21-backopt §4](../../Sable/doc/21-backopt.md)） | [06-loops](../../Sable/doc/06-loops.md) | `forest.ml`, `loopopts.ml` |
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
 | ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3, §9](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
-| レジスタ割り付け（callee-saved の費用は [21-backopt §13](../../Sable/doc/21-backopt.md)） | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
+| レジスタ割り付け（callee-saved の費用は [21-backopt §13](../../Sable/doc/21-backopt.md)、再実体化と偏りのある彩色は [08-regalloc §12](../../Sable/doc/08-regalloc.md)） | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 
 目標は「Python 版と**バイト単位で同じ**アセンブリを出す」ことです。
@@ -160,6 +160,12 @@ Python のタプルの比較と同じ順です。
 - レジスタ割り付けの `-O` の変更（`weigh_callee_saved`、色の順番、保存用の temp の好み、自分を呼ぶループ）は
   `Regalloc.allocate ~tuned` で、`-O0` では使いません。スピルした temp の並びと費用の和の順は Python と同じ
   にしています（費用は浮動小数点なので、足す順で値が変わりえます）。
+- 再実体化（[08-regalloc §12](../../Sable/doc/08-regalloc.md)）は、作り直せる命令かを機械の記述の
+  `Target.remat`（`Target.remat_with` に、何も読まない命令の名前と fp だけを読む命令の名前を渡す）で、
+  命令の大きさを `Target.remat_size`（RISC-V は `max_size` と同じ数え方、他は行の数）で決めます。
+  `Regalloc.remat_values`・`dead_defs`・`rewrite ~remat ~cheap` と、`build` の後半の費用、
+  `biased`（偏りのある彩色）が Python の同名の関数に対応します。`biased` は move の番号を `IS`（昇順）で
+  回り、Python の `sorted(move_list[n])` と同じ順に見ます。
 
 `naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは
 出力に現れず、`f.slots` に入る順序だけが現れるので、OCaml でも一つのカウンタにしています。

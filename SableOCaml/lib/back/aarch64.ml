@@ -253,6 +253,8 @@ let rec target : Target.t =
                 pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
+    remat = Target.remat_with ~fp:fp ~remat_ops:[ "mov"; "movz"; "movn"; "adrp" ] ~frame_ops:[ "add" ];
+    remat_size = Target.lines_size;
     spill_load = (fun r slot -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);
     spill_store = (fun r slot -> oper ~slot "str `s0, [`s1, {off}]" [] [ r; fp ]);
     emit_function =
