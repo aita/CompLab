@@ -16,43 +16,72 @@ let defsite (f : function_) : (temp, block_id * quad) Hashtbl.t =
 
 let sorted_blocks l = List.sort compare (Probe_set.elements l.blocks)
 
+(* The temps defined in the loop (φs included). *)
+let defined_inside (f : function_) l =
+  let inside = Hashtbl.create 64 in
+  Probe_set.iter
+    (fun b ->
+      let blk = block f b in
+      List.iter (fun p -> Hashtbl.replace inside p.pdst ()) blk.phis;
+      List.iter (fun q -> List.iter (fun t -> Hashtbl.replace inside t ()) (defs q)) blk.body)
+    l.blocks;
+  inside
+
+(* Python's [for k, q in enumerate(blk.body)] while the loop changes the
+   list: index by index over the current body, until the index passes its
+   end.  [visit k q] returns the next index.  The body is read into an array
+   again only when [visit] changed it. *)
+let enumerate (blk : block) (visit : int -> quad -> int) =
+  let rec go k body arr =
+    if k < Array.length arr then begin
+      let next = visit k arr.(k) in
+      if blk.body == body then go next body arr else go next blk.body (Array.of_list blk.body)
+    end
+  in
+  go 0 blk.body (Array.of_list blk.body)
+
+(* [x] followed by [ins] where the index is [at] *)
+let insert_after at ins body = List.concat (List.mapi (fun j x -> if j = at then [ x; ins ] else [ x ]) body)
+
+(* The index of the instruction that defines [t]. *)
+let index_of_def what t body =
+  let rec index j = function
+    | [] -> failwith (what ^ ": no increment")
+    | x :: r -> if List.mem t (defs x) then j else index (j + 1) r
+  in
+  index 0 body
+
 (* -------------------------------------------------------------- LICM *)
 
 let licm (f : function_) (loops : loop list) : int =
-  let moved = ref 0 in
-  List.iter
-    (fun l ->
-      let pre = block f (Option.get l.preheader) in
-      let inside = Hashtbl.create 64 in
-      Probe_set.iter
-        (fun b ->
-          let blk = block f b in
-          List.iter (fun p -> Hashtbl.replace inside p.pdst ()) blk.phis;
-          List.iter (fun q -> List.iter (fun t -> Hashtbl.replace inside t ()) (defs q)) blk.body)
-        l.blocks;
-      let invariant = function Imm _ -> true | Temp t -> not (Hashtbl.mem inside t) in
-      let changed = ref true in
-      while !changed do
-        changed := false;
-        List.iter
-          (fun b ->
-            let blk = block f b in
-            blk.body <-
-              List.filter
-                (fun q ->
-                  match q with
-                  | (Bin _ | Addr _ | FrameAddr _) when List.for_all invariant (operands q) ->
-                    pre.body <- pre.body @ [ q ];
-                    Hashtbl.remove inside (List.hd (defs q));
-                    incr moved;
-                    changed := true;
-                    false
-                  | _ -> true)
-                blk.body)
-          (sorted_blocks l)
-      done)
-    loops;
-  !moved
+  let hoist_loop l =
+    let pre = block f (Option.get l.preheader) in
+    let inside = defined_inside f l in
+    let invariant = function Imm _ -> true | Temp t -> not (Hashtbl.mem inside t) in
+    (* move the invariant instructions of [b], in order, to the end of the
+       preheader (one moved makes those that use it invariant); how many *)
+    let hoist b =
+      let blk = block f b in
+      let keep, moved =
+        List.fold_left
+          (fun (keep, moved) q ->
+            match q with
+            | (Bin _ | Addr _ | FrameAddr _) when List.for_all invariant (operands q) ->
+              pre.body <- pre.body @ [ q ];
+              Hashtbl.remove inside (List.hd (defs q));
+              (keep, moved + 1)
+            | _ -> (q :: keep, moved))
+          ([], 0) blk.body
+      in
+      blk.body <- List.rev keep;
+      moved
+    in
+    let rec fixpoint total =
+      match List.fold_left (fun n b -> n + hoist b) 0 (sorted_blocks l) with 0 -> total | n -> fixpoint (total + n)
+    in
+    fixpoint 0
+  in
+  List.fold_left (fun n l -> n + hoist_loop l) 0 loops
 
 (* ----------------------------------------------- induction variables *)
 
@@ -73,26 +102,29 @@ let bound_iv (f : function_) (iv : basic_iv) (d : Dom.t) =
   match iv.init with
   | Imm c0 when iv.step = 1L || iv.step = -1L ->
     let i = iv.phi.pdst in
-    let exception Done in
-    (try
-       Probe_set.iter
-         (fun b ->
-           match (block f b).term with
-           | Branch { rel; a = Temp a; b = Imm n; then_; else_ } when a = i ->
-             List.iter
-               (fun (rel, stay) ->
-                 if Probe_set.mem iv.loop.blocks stay && List.length (Dom.preds d stay) = 1
-                    && Dom.dominates d stay iv.inc_block then begin
-                   let set w a = iv.whole <- Some w; iv.after <- Some a; iv.test_ok <- Some stay; raise Done in
-                   if iv.step = 1L && rel = NE && c0 <= n then set (c0, n) (c0, Int64.pred n)
-                   else if iv.step = 1L && rel = LT && c0 <= n then set (c0, n) (c0, Int64.pred n)
-                   else if iv.step = -1L && rel = NE && c0 >= n then set (n, c0) (Int64.succ n, c0)
-                   else if iv.step = -1L && rel = GT && c0 >= n then set (n, c0) (Int64.succ n, c0)
-                 end)
-               [ (rel, then_); (negate rel, else_) ]
-           | _ -> ())
-         iv.loop.blocks
-     with Done -> ())
+    (* the ranges of the variable in the loop and after the test, from an
+       exit test of [b], and the side of the test that stays in the loop *)
+    let test b =
+      match (block f b).term with
+      | Branch { rel; a = Temp a; b = Imm n; then_; else_ } when a = i ->
+        List.find_map
+          (fun (rel, stay) ->
+            if Probe_set.mem iv.loop.blocks stay && List.length (Dom.preds d stay) = 1
+               && Dom.dominates d stay iv.inc_block then
+              if iv.step = 1L && (rel = NE || rel = LT) && c0 <= n then Some ((c0, n), (c0, Int64.pred n), stay)
+              else if iv.step = -1L && (rel = NE || rel = GT) && c0 >= n then Some ((n, c0), (Int64.succ n, c0), stay)
+              else None
+            else None)
+          [ (rel, then_); (negate rel, else_) ]
+      | _ -> None
+    in
+    (* the first such test, in the order Python iterates over the loop's blocks *)
+    (match List.find_map test (Probe_set.elements iv.loop.blocks) with
+     | Some (whole, after, stay) ->
+       iv.whole <- Some whole;
+       iv.after <- Some after;
+       iv.test_ok <- Some stay
+     | None -> ())
   | _ -> ()
 
 let basic_ivs (f : function_) (l : loop) (d : Dom.t) : basic_iv list =
@@ -159,16 +191,14 @@ let checkelim (f : function_) (loops : loop list) (d : Dom.t) : int =
         Probe_set.iter
           (fun b ->
             let blk = block f b in
-            blk.body <-
-              List.filter
-                (fun q ->
-                  match q with
-                  | Check { rel = LEU; a; b = Imm hi; _ } -> (
-                    match rng a b with
-                    | Some (lo, top) when 0L <= lo && top <= hi -> incr removed; false
-                    | _ -> true)
-                  | _ -> true)
-                blk.body)
+            let redundant = function
+              | Check { rel = LEU; a; b = Imm hi; _ } -> (
+                match rng a b with Some (lo, top) -> 0L <= lo && top <= hi | None -> false)
+              | _ -> false
+            in
+            let gone, kept = List.partition redundant blk.body in
+            removed := !removed + List.length gone;
+            blk.body <- kept)
           l.blocks
       end)
     loops;
@@ -189,40 +219,32 @@ let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
         List.iter
           (fun b ->
             let blk = block f b in
-            (* Python enumerates the live list while inserting into it: index by index *)
-            let k = ref 0 in
-            while !k < List.length blk.body do
-              let q = List.nth blk.body !k in
-              (match q with
-               | Bin { dst; op = (MUL | SHL) as op; a = Temp a; b = Imm v } when Hashtbl.mem ivs a ->
-                 let c = if op = MUL then v else Int64.shift_left 1L (Int64.to_int v land 63) in
-                 let iv = Hashtbl.find ivs a in
-                 let start =
-                   match iv.init with
-                   | Imm v -> Imm (Int64.mul v c)
-                   | init ->
-                     let start = new_temp f in
-                     pre.body <- pre.body @ [ Bin { dst = start; op = MUL; a = init; b = Imm c } ];
-                     Temp start
-                 in
-                 let p = new_temp f in
-                 let nxt = new_temp f in
-                 let hb = block f l.header in
-                 hb.phis <- hb.phis @ [ { pdst = p; pargs = [ (preid, start); (latch, Temp nxt) ] } ];
-                 let ib = block f iv.inc_block in
-                 let rec index j = function
-                   | [] -> failwith "strength_reduce: no increment"
-                   | x :: r -> if List.mem iv.inc (defs x) then j else index (j + 1) r
-                 in
-                 let at = index 0 ib.body in
-                 let ins = Bin { dst = nxt; op = ADD; a = Temp p; b = Imm (Int64.mul c iv.step) } in
-                 (* replace q first: an earlier increment in the same block would shift it *)
-                 blk.body <- List.mapi (fun j x -> if j = !k then Copy { dst; src = Temp p } else x) blk.body;
-                 ib.body <- List.concat (List.mapi (fun j x -> if j = at then [ x; ins ] else [ x ]) ib.body);
-                 incr count
-               | _ -> ());
-              incr k
-            done)
+            enumerate blk (fun k q ->
+                (match q with
+                 | Bin { dst; op = (MUL | SHL) as op; a = Temp a; b = Imm v } when Hashtbl.mem ivs a ->
+                   let c = if op = MUL then v else Int64.shift_left 1L (Int64.to_int v land 63) in
+                   let iv = Hashtbl.find ivs a in
+                   let start =
+                     match iv.init with
+                     | Imm v -> Imm (Int64.mul v c)
+                     | init ->
+                       let start = new_temp f in
+                       pre.body <- pre.body @ [ Bin { dst = start; op = MUL; a = init; b = Imm c } ];
+                       Temp start
+                   in
+                   let p = new_temp f in
+                   let nxt = new_temp f in
+                   let hb = block f l.header in
+                   hb.phis <- hb.phis @ [ { pdst = p; pargs = [ (preid, start); (latch, Temp nxt) ] } ];
+                   (* replace q first: an earlier increment in the same block would shift it *)
+                   blk.body <- List.mapi (fun j x -> if j = k then Copy { dst; src = Temp p } else x) blk.body;
+                   let ib = block f iv.inc_block in
+                   let at = index_of_def "strength_reduce" iv.inc ib.body in
+                   ib.body <- insert_after at (Bin { dst = nxt; op = ADD; a = Temp p; b = Imm (Int64.mul c iv.step) }) ib.body;
+                   incr count
+                 | _ -> ());
+                (* the index goes on: an increment inserted before it makes it visit q's copy again, as Python *)
+                k + 1))
           (sorted_blocks l)
       end)
     loops;
@@ -256,13 +278,7 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
         let preid = Option.get l.preheader in
         let latch = List.hd l.latches in
         let pre = block f preid and header = block f l.header in
-        let inside = Hashtbl.create 64 in
-        Probe_set.iter
-          (fun b ->
-            let blk = block f b in
-            List.iter (fun p -> Hashtbl.replace inside p.pdst ()) blk.phis;
-            List.iter (fun q -> List.iter (fun t -> Hashtbl.replace inside t ()) (defs q)) blk.body)
-          l.blocks;
+        let inside = defined_inside f l in
         (* φ -> (start, step, the increment, its block) *)
         let ivs = Hashtbl.create 8 in
         List.iter (fun iv -> Hashtbl.replace ivs iv.phi.pdst (iv.init, iv.step, iv.inc, iv.inc_block)) basics;
@@ -273,82 +289,72 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
           (fun b ->
             if Dom.dominates d b latch then begin
               let blk = block f b in
-              let k = ref 0 in
-              while !k < List.length blk.body do
-                let q = List.nth blk.body !k in
-                incr k;
-                match q with
-                | Bin { dst; op = ADD; a = Temp a; b = Temp c } -> (
-                  let a = resolve a and c = resolve c in
-                  let pick =
-                    if Hashtbl.mem ivs a && not (Hashtbl.mem inside c) then Some (a, c)
-                    else if Hashtbl.mem ivs c && not (Hashtbl.mem inside a) then Some (c, a)
-                    else None
-                  in
-                  match pick with
-                  | None -> ()
-                  | Some (p, inv) ->
-                    let init, step, inc, ib = Hashtbl.find ivs p in
-                    let us = readers f dst in
-                    let offs =
-                      List.sort_uniq compare
-                        (List.filter_map
-                           (function
-                             | RQ (Load { base; off; _ }) | RQ (Store { base; off; _ }) when base = dst -> Some off
-                             | _ -> None)
-                           us)
+              enumerate blk (fun k q ->
+                  (* the next index *)
+                  let k = k + 1 in
+                  match q with
+                  | Bin { dst; op = ADD; a = Temp a; b = Temp c } -> (
+                    let a = resolve a and c = resolve c in
+                    let pick =
+                      if Hashtbl.mem ivs a && not (Hashtbl.mem inside c) then Some (a, c)
+                      else if Hashtbl.mem ivs c && not (Hashtbl.mem inside a) then Some (c, a)
+                      else None
                     in
-                    let fold =
-                      (match offs with [ o ] -> o <> 0L | _ -> false)
-                      && List.for_all
-                           (function
-                             | RQ (Load { base; _ }) -> base = dst
-                             | RQ (Store { base; src; _ }) -> base = dst && src <> Temp dst
-                             | _ -> false)
-                           us
-                    in
-                    let start =
-                      if init = Imm 0L then inv
-                      else begin
-                        let start = new_temp f in
-                        pre.body <- pre.body @ [ Bin { dst = start; op = ADD; a = Temp inv; b = init } ];
-                        start
-                      end
-                    in
-                    let start =
-                      if fold then begin
-                        let moved = new_temp f in
-                        pre.body <- pre.body @ [ Bin { dst = moved; op = ADD; a = Temp start;
-                                                       b = Imm (List.hd offs) } ];
-                        List.iter
-                          (function RQ (Load r) -> r.off <- 0L | RQ (Store r) -> r.off <- 0L | _ -> ())
-                          us;
-                        moved
-                      end
-                      else start
-                    in
-                    let ptr = new_temp f in
-                    let nxt = new_temp f in
-                    header.phis <- header.phis @ [ { pdst = ptr; pargs = [ (preid, Temp start); (latch, Temp nxt) ] } ];
-                    let at0 = !k - 1 in
-                    blk.body <- List.mapi (fun j x -> if j = at0 then Copy { dst; src = Temp ptr } else x) blk.body;
-                    let ibb = block f ib in
-                    let rec index j = function
-                      | [] -> failwith "ivpointers: no increment"
-                      | x :: r -> if List.mem inc (defs x) then j else index (j + 1) r
-                    in
-                    let at = index 0 ibb.body in
-                    let ins = Bin { dst = nxt; op = ADD; a = Temp ptr; b = Imm step } in
-                    ibb.body <- List.concat (List.mapi (fun j x -> if j = at then [ x; ins ] else [ x ]) ibb.body);
-                    if ib = b && at + 1 < !k then incr k;
-                    Hashtbl.replace inside ptr ();
-                    Hashtbl.replace inside nxt ();
-                    Hashtbl.replace ivs ptr (Temp start, step, nxt, ib);
-                    Hashtbl.replace alias dst ptr;
-                    made_here := (ptr, dst) :: !made_here;
-                    incr made)
-                | _ -> ()
-              done
+                    match pick with
+                    | None -> k
+                    | Some (p, inv) ->
+                      let init, step, inc, ib = Hashtbl.find ivs p in
+                      let us = readers f dst in
+                      let offs =
+                        List.sort_uniq compare
+                          (List.filter_map
+                             (function
+                               | RQ (Load { base; off; _ }) | RQ (Store { base; off; _ }) when base = dst -> Some off
+                               | _ -> None)
+                             us)
+                      in
+                      let fold =
+                        (match offs with [ o ] -> o <> 0L | _ -> false)
+                        && List.for_all
+                             (function
+                               | RQ (Load { base; _ }) -> base = dst
+                               | RQ (Store { base; src; _ }) -> base = dst && src <> Temp dst
+                               | _ -> false)
+                             us
+                      in
+                      let start =
+                        if init = Imm 0L then inv
+                        else begin
+                          let start = new_temp f in
+                          pre.body <- pre.body @ [ Bin { dst = start; op = ADD; a = Temp inv; b = init } ];
+                          start
+                        end
+                      in
+                      let start =
+                        if fold then begin
+                          let moved = new_temp f in
+                          pre.body <- pre.body @ [ Bin { dst = moved; op = ADD; a = Temp start; b = Imm (List.hd offs) } ];
+                          List.iter (function RQ (Load r) -> r.off <- 0L | RQ (Store r) -> r.off <- 0L | _ -> ()) us;
+                          moved
+                        end
+                        else start
+                      in
+                      let ptr = new_temp f in
+                      let nxt = new_temp f in
+                      header.phis <- header.phis @ [ { pdst = ptr; pargs = [ (preid, Temp start); (latch, Temp nxt) ] } ];
+                      blk.body <- List.mapi (fun j x -> if j = k - 1 then Copy { dst; src = Temp ptr } else x) blk.body;
+                      let ibb = block f ib in
+                      let at = index_of_def "ivpointers" inc ibb.body in
+                      ibb.body <- insert_after at (Bin { dst = nxt; op = ADD; a = Temp ptr; b = Imm step }) ibb.body;
+                      Hashtbl.replace inside ptr ();
+                      Hashtbl.replace inside nxt ();
+                      Hashtbl.replace ivs ptr (Temp start, step, nxt, ib);
+                      Hashtbl.replace alias dst ptr;
+                      made_here := (ptr, dst) :: !made_here;
+                      incr made;
+                      (* an increment inserted before the next instruction shifts it *)
+                      if ib = b && at + 1 < k then k + 1 else k)
+                  | _ -> k)
             end)
           (sorted_blocks l);
         (* the pointers something still reads, besides a longer sum *)
