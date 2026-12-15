@@ -93,7 +93,7 @@ def test_machine_code_agrees_with_interpreter(p: Program) -> None:
 def test_reals_agree_on_every_machine(p: Program) -> None:
     """Programs with reals: the interpreter, and -O, -O0/naive and -O at the
     smallest K on RISC-V (Sable's linker), AArch64 and x86-64 (GNU as and ld)
-    where the tools are there, print the same bytes (doc/22-real.md §1)."""
+    where the tools are there, print the same bytes (doc/23-real.md §1)."""
     src = p.pascal()
     _, m = front(src)
     want = reference(m)

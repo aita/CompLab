@@ -1,6 +1,6 @@
 unit SysReal;
 
-{ Sable's real-number library (doc/22-real.md).
+{ Sable's real-number library (doc/23-real.md).
 
   Every module that uses Real uses this unit without saying so: the compiler
   calls its routines by their labels (SysReal$Sin, ...), and compiles it, like

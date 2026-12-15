@@ -21,7 +21,7 @@ is the next block, the fall-through gets a label of its own (``.f``), as in
 ``select.py``.
 
 Reals are in the floating-point registers, temps 32..63, with their own
-argument registers, as in ``select.py`` (doc/22-real.md §4): ``fclass`` says
+argument registers, as in ``select.py`` (doc/23-real.md §4): ``fclass`` says
 which temps hold them, ``arg_places`` where each argument goes, and a temp
 used in the other class is moved across (``cross``). A real constant is read
 from the module's literal pool (``literal``), which ``pool`` writes after the

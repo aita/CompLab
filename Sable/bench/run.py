@@ -48,7 +48,7 @@ OCAML = ROOT.parent / "SableOCaml" / "_build" / "default" / "bin" / "sablec.exe"
 LEAN = ROOT / "lean" / ".lake" / "build" / "bin" / "sablec"
 
 NAMES = ["sieve", "matmul", "sort", "fib", "queens", "nbody", "words", "sets", "nested", "calls", "aobench"]
-# Programs with reals (doc/22-real.md), and the compilers that do not compile them yet
+# Programs with reals (doc/23-real.md), and the compilers that do not compile them yet
 REALS = {"aobench"}
 NO_REALS: set[str] = {"ocaml", "lean"}
 SABLE = {"O": [], "O0": ["-O0"], "k9": ["--k", "9"], "naive": ["--regalloc", "naive"]}
@@ -91,7 +91,7 @@ def build_gcc(src: Path, cfg: str, target: str, out: Path) -> Path:
     exe = out / f"{src.stem}.{cfg}.{target}"
     cc = CROSS_GCC[target]
     # no fused multiply-add (GNU C contracts a*b+c by default where the machine has one):
-    # every real operation rounded once, as Sable's, so that both print the same (doc/22-real.md)
+    # every real operation rounded once, as Sable's, so that both print the same (doc/23-real.md)
     fp = ["-ffp-contract=off"]
     check(sh([cc, *GCC[cfg], *fp, "-static", "-w", "-o", str(exe), str(src), "-lm"]), f"{cc} {cfg} {src.name}")
     check(sh([cc, *GCC[cfg], *fp, "-w", "-S", "-o", str(exe) + ".s", str(src)]), f"{cc} -S {cfg} {src.name}")

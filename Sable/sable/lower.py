@@ -190,7 +190,7 @@ class FnLower:
         self.ms = ms
         self.info = ms.info
         self.r = r
-        # with reals, temps 32..63 are the floating-point registers (doc/22-real.md)
+        # with reals, temps 32..63 are the floating-point registers (doc/23-real.md)
         self.f = Q.Function(r.label, [], None, 0, {}, {}, 64 if ms.info.reals else 32, 0, fregs=ms.info.reals)
         self.cur = self.f.new_block()
         self.f.entry = self.cur.id

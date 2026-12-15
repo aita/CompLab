@@ -519,7 +519,7 @@ cf.pas:8:10: division by zero in a constant expression      （x := 1 div 0）
 cf.pas:9:7: constant index out of range                     （a[N + 1]、a は array[1..N]）
 ```
 
-**実数の定数**（[22 章](22-real.md)）も畳みます。`+ - * /` は Python の `float` で計算します。IEEE 754 が
+**実数の定数**（[23 章](23-real.md)）も畳みます。`+ - * /` は Python の `float` で計算します。IEEE 754 が
 結果を 1 つに決めている演算なので、実行時の機械と同じビットです。`Abs`・`Sqr`・`Int`・`Frac`・`Trunc`・
 `Round`・`Pi` も畳みますが、`Sin` や `Sqrt` は畳みません（`SysReal` の Pascal の実装と同じビットを出す
 保証を、コンパイラの中にもう 1 つ持たないため）。結果が ∞ か NaN になる定数式は誤りです。

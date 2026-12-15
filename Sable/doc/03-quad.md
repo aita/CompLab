@@ -167,7 +167,7 @@ def evaluate(op: Op, a: int, b: int) -> int:
 
 ### 実数の演算 — `evaluate_real`
 
-実数（[22 章](22-real.md)）も temp には 64 ビットのビット列として入ります。`f+`・`f*`・`fsqrt`・`i2f`
+実数（[23 章](23-real.md)）も temp には 64 ビットのビット列として入ります。`f+`・`f*`・`fsqrt`・`i2f`
 などの演算子が、そのビット列を IEEE 754 の double として読み、`evaluate_real` が Python の `float` で
 意味を決めます。ここでの基準は RV64 ではなく IEEE 754 そのものです（3 つの機械が同じ答えを出す演算
 だけを選んだので、どれかに合わせる必要がありません）。NaN だけはビットを `0x7FF8000000000000` に

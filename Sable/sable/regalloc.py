@@ -214,7 +214,7 @@ class IRC:
         # tuned, saves and opened are -O's (doc/08-regalloc.md §6, §9); without them
         # the allocation is the book's, as Lean's sablec does it at -O0
         self.tuned = tuned
-        # several register classes (doc/22-real.md §5): this graph has only the temps
+        # several register classes (doc/23-real.md §5): this graph has only the temps
         # in ``member`` (None: all of them); temps below ``phys`` are registers
         self.member = member
         self.phys = phys
@@ -817,7 +817,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
             ircs = [IRC(code, colours, set(fresh), events, snapshots, saves, opened, tuned, sizes, None, phys)]
             ircs[0].run()
         else:
-            # one graph per register class, each coloured on its own (doc/22-real.md §5)
+            # one graph per register class, each coloured on its own (doc/23-real.md §5)
             temps = {t for i in code for t in (*R.defs(i), *R.uses(i))}
             freg = {t for t in temps if 32 <= t < 64 or t in f.freal}
             live = liveness(code)
@@ -906,7 +906,7 @@ def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
                 rebuilt: dict[int, tuple[Oper, list[int]]] | None = None,
                 classes: list[list[int]] | None = None, phys: int = 32) -> dict[str, Any]:
     """``classes``: the colours of each register class, when there is more than
-    one (doc/22-real.md §5); ``phys``: the temps below it are registers."""
+    one (doc/23-real.md §5); ``phys``: the temps below it are registers."""
     live = liveness(code)
     assert len(successors(code)) == len(code)
     slots = slot_numbers(code)

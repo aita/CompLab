@@ -154,7 +154,7 @@ def test_byte_in_register_wraps() -> None:
 
 
 def test_slash_after_operand() -> None:
-    # '/' divides reals (doc/22-real.md): its result does not go into an Integer
+    # '/' divides reals (doc/23-real.md): its result does not go into an Integer
     assert "use Trunc or Round" in _errors("program a; var x: Integer; begin x := 1 / 2 end.")
 
 

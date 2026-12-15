@@ -15,7 +15,7 @@ allocator decides whether to keep them or save them), and a call is one
 instruction that reads the argument registers and writes every caller-saved
 register.
 
-Reals (doc/22-real.md §4) are in the D extension's registers, temps 32..63:
+Reals (doc/23-real.md §4) are in the D extension's registers, temps 32..63:
 ``fclass`` says which temps hold them. Each register class has its own eight
 argument registers (a0..a7, fa0..fa7), taken in the order of the arguments
 of that class; an argument that finds its class's eight taken goes on the
@@ -45,7 +45,7 @@ FUN = {Op.FNEG: "fneg.d", Op.FABS: "fabs.d", Op.FSQRT: "fsqrt.d"}
 
 def arg_places(reals: Sequence[bool]) -> list[tuple[bool, int]]:
     """Where each argument goes, on every target: (False, k) the k-th argument
-    register of its class, (True, k) the stack at sp + 8k (doc/22-real.md §4)."""
+    register of its class, (True, k) the stack at sp + 8k (doc/23-real.md §4)."""
     n = [0, 0]
     out: list[tuple[bool, int]] = []
     stack = 0
