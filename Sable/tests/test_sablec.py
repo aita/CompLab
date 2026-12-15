@@ -2,6 +2,7 @@
 assembler and linker, under qemu.  Skipped unless `lake build sablec` has been run."""
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import sys
@@ -87,3 +88,72 @@ def test_sablec_opt_stages(src: Path, k: int, tmp_path: Path) -> None:
     assert ld == pd
     if not skip:
         assert lean.read_bytes() == py.read_bytes()
+
+
+# -------------------------------------------------------------------- units
+
+UNITS = ROOT / "examples" / "units"
+UNIT_PROGRAMS = sorted(p for p in UNITS.glob("*.pas") if re.search(r"^\s*program\b", p.read_text(), re.M | re.I))
+UNIT_FILES = sorted(UNITS.glob("*.pas"))
+UNIT_CASES = sorted(d for d in (ROOT / "lean" / "tests" / "units").iterdir() if d.is_dir())
+
+
+def _both(src: Path, tmp_path: Path, *args: str) -> tuple[subprocess.CompletedProcess[bytes], dict[str, bytes],
+                                                          subprocess.CompletedProcess[bytes], dict[str, bytes]]:
+    """sablec and `python3 -m sable -O0` on the same source and options, each writing into a directory
+    of its own: what each exits with, prints, and the .s files it writes."""
+    out = []
+    for name, cmd in [("lean", [str(SABLEC)]), ("py", [sys.executable, "-m", "sable", "-O0"])]:
+        d = tmp_path / name
+        d.mkdir()
+        r = subprocess.run([*cmd, str(src.relative_to(ROOT)), "-o", str(d / "out.s"), *args], capture_output=True,
+                           cwd=ROOT, stdin=subprocess.DEVNULL)
+        out += [r, {f.name: f.read_bytes() for f in sorted(d.glob("*.s"))}]
+    return out[0], out[1], out[2], out[3]
+
+
+@pytest.mark.parametrize("k", [25, 9])
+@pytest.mark.parametrize("src", UNIT_PROGRAMS, ids=lambda p: p.stem)
+def test_sablec_units(src: Path, k: int, tmp_path: Path) -> None:
+    """A program with its units: one .s per module, each byte-identical to Python's -O0; linked
+    statically with Sable's own assembler and linker, it prints the expected output."""
+    lr, ls, pr, ps = _both(src, tmp_path, "--k", str(k))
+    assert lr.returncode == pr.returncode == 0, lr.stderr
+    assert sorted(ls) == sorted(ps) and len(ls) > 1
+    assert ls == ps
+    exe = tmp_path / "a.out"
+    exe.write_bytes(link([assemble(s.decode()) for s in ls.values()]))
+    exe.chmod(0o755)
+    inp = src.with_suffix(".in")
+    r = subprocess.run(["qemu-riscv64", str(exe)], input=inp.read_bytes() if inp.exists() else b"",
+                       capture_output=True, timeout=60)
+    code = int(src.with_suffix(".code").read_text()) if src.with_suffix(".code").exists() else 0
+    assert (r.stdout, r.returncode) == (src.with_suffix(".out").read_bytes(), code)
+
+
+@pytest.mark.parametrize("src", UNIT_FILES, ids=lambda p: p.stem)
+def test_sablec_compile_only(src: Path, tmp_path: Path) -> None:
+    """-c: the file alone, a unit or a program, to one .s without the runtime, as Python writes it."""
+    lr, ls, pr, ps = _both(src, tmp_path, "-c")
+    assert lr.returncode == pr.returncode == 0, lr.stderr
+    assert list(ls) == ["out.s"] and ls == ps
+
+
+@pytest.mark.parametrize("case", UNIT_CASES, ids=lambda p: p.name)
+def test_sablec_unit_cases(case: Path, tmp_path: Path) -> None:
+    """lean/tests/units: the same exit code, the same diagnostics (message, order, file) and the
+    same .s files as Python, for each file of the case as the one compiled, with and without -c."""
+    args: list[str] = []
+    if (case / "inc").is_dir():
+        args += ["-I", str((case / "inc").relative_to(ROOT))]
+    if (case / "args").exists():
+        words = (case / "args").read_text().split()
+        args += [w if w == "-I" else str((case / w).relative_to(ROOT)) for w in words]
+    for src in sorted(p for p in case.glob("*.pas") if p.is_file()):
+        for c in ([], ["-c"]):
+            d = tmp_path / f"{src.stem}{''.join(c)}"
+            d.mkdir()
+            lr, ls, pr, ps = _both(src, d, *c, *args)
+            # sablec's own messages begin "sablec:" where Python's begin "sable:"
+            lerr = lr.stderr.replace(b"sablec: ", b"sable: ")
+            assert (lr.returncode, lerr, ls) == (pr.returncode, pr.stderr, ps), (src, c)

@@ -66,6 +66,12 @@ structure RoutineSym where
   pos : Pos := ⟨0, 0⟩
   /-- 宣言したときの見出し（引数と結果）：forward の後の本体と比べる。 -/
   head : List A.Param × Option A.TypeExpr := ([], none)
+  /-- 書いたとおりの名前（`name` は小文字）。 -/
+  text : String := ""
+  /-- 属するユニットの名前（宣言の綴り）。主プログラムでは ""。 -/
+  unit : String := ""
+  /-- ユニットの interface に見出しがある（`head` がその見出し）。 -/
+  iface : Bool := false
   deriving Inhabited
 
 /-- 定数記号の値。集合の定数はその構成子（式）のまま持つ。 -/
@@ -118,6 +124,17 @@ inductive Sym where
   | builtin (b : Builtin)
   /-- `with` で見えるようになった欄：レコードのアドレスは temp にある。 -/
   | withField (withId : Nat) (index : Nat) (offset : Int) (type : Ty)
+  /-- `uses` に書いたユニット（`Info.units` の添字）。修飾名 `U.x` の `U`。 -/
+  | unit (u : Nat)
+  deriving Inhabited
+
+/-- `uses` に書いたユニット：その interface が宣言した名前（Python の `UnitSym`）。 -/
+structure UnitSym where
+  /-- `unit` の見出しに書いた名前。 -/
+  name : String
+  names : HashMap String Sym
+  /-- 初期化のラベル `U$.init`。 -/
+  init : String
   deriving Inhabited
 
 /-- 呼び出しの行き先。`cast` は順序型どうしの型変換 `T(x)`。 -/
@@ -138,12 +155,41 @@ structure Info where
   calls : HashMap Nat CallTarget := {}
   setCtx : HashMap Nat Ty := {}
   forVars : HashMap Nat VId := {}
+  /-- 修飾名 `U.x` の `Field` の番号 → `x` の名前（Python の `alias`）。名前の節には `Field` と
+      同じ番号を使うので、型・定数・呼出しの表は両方に効く。 -/
+  alias : HashMap Nat A.Name := {}
+  /-- 修飾名の番号 → ユニット `U`（`units` の添字）。 -/
+  qual : HashMap Nat Nat := {}
+  /-- 1 回のコンパイルで読んだユニット。 -/
+  units : Array UnitSym := #[]
+  -- ここから下はモジュールごと（`fresh`・`withOwn`）。上の表と記号は全てのモジュールで分け合う
   routines : Array RId := #[]
   main : RId := 0
   globals : Array VId := #[]          -- .bss か .data に置くもの（型つき定数）
+  /-- ユニットの名前（宣言の綴り）。主プログラムでは ""。 -/
+  unit : String := ""
+  /-- `uses` に書いた各ユニットの `U$.init`（書いた順）。 -/
+  inits : Array String := #[]
+  /-- ユニットの interface の変数と手続き：`.globl` にする。 -/
+  exports : Array Sym := #[]
   deriving Inhabited
 
 namespace Info
+/-- 同じコンパイルの別のモジュールのための Info：節をキーにした表と記号は分け合い、
+    モジュールが定義するものの並びは空から（Python の `Info.share`）。 -/
+def fresh (I : Info) : Info :=
+  { I with routines := #[], main := 0, globals := #[], unit := "", inits := #[], exports := #[] }
+/-- 分け合う表は `shared` のもの、モジュールのものは `own` のもの。 -/
+def withOwn (shared own : Info) : Info :=
+  { shared with routines := own.routines, main := own.main, globals := own.globals, unit := own.unit,
+                inits := own.inits, exports := own.exports }
+/-- `U.x` を `x` の名前として読む（Python の `info.alias.get(e, e)`）。 -/
+def unalias (I : Info) (e : A.Expr) : A.Expr :=
+  match e with
+  | .field n .. => match I.alias[n]? with
+    | some nm => .name n nm.pos nm
+    | none => e
+  | _ => e
 /-- 変数の記号。 -/
 def var (I : Info) (v : VId) : VarSym := I.vars[v]!
 /-- 手続きの記号。 -/
@@ -310,25 +356,43 @@ private def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
   else ts.isOrdinal p && ts.isOrdinal a && ts.sameOrdinalFamily p a
     && ts.bounds p == ts.bounds a && ts.sizeOf p == ts.sizeOf a
 
+/-- 番号 `n` の `Field` が修飾名 `U.x` なら、その `x` の名前の節（`Info.unalias`）。 -/
+private def aliasOf? (n : Nat) : CheckM (Option Expr) := do
+  return (← get).info.alias[n]?.map fun nm => .name n nm.pos nm
+
+/-- 名前の節が変数（か with の欄）を指すか。 -/
+private def nameIsVar (e : Expr) : CheckM Bool := do
+  match ← refOf? e with
+  | some (.var _) | some (.withField ..) => return true
+  | _ => return false
+
 private def isDesignator (e : Expr) : CheckM Bool := do
   match e with
-  | .name .. =>
-    match ← refOf? e with
-    | some (.var _) | some (.withField ..) => return true
-    | _ => return false
-  | .field _ _ b _ | .index _ _ b _ _ => isDesignator b
+  | .name .. => nameIsVar e
+  | .field n _ b .. =>
+    match ← aliasOf? n with
+    | some a => nameIsVar a
+    | none => isDesignator b
+  | .index _ _ b _ _ => isDesignator b
   | .deref .. => return true
   | _ => return false
+
+/-- 名前の節が const 引数を指すなら、その名前。 -/
+private def constParam? (e : Expr) (nm : Name) : CheckM (Option Name) := do
+  if let some (.var v) ← refOf? e then
+    let s ← getVar v
+    if s.kind == .param && s.mode == .const then return some nm
+  return none
 
 /-- 指示子が含まれる const 引数（cs[1]、cr.f）。ポインタの先（cp^.f）なら引数は変わらない。 -/
 private def constRoot (e : Expr) : CheckM (Option Name) := do
   match e with
-  | .name _ _ nm =>
-    if let some (.var v) ← refOf? e then
-      let s ← getVar v
-      if s.kind == .param && s.mode == .const then return some nm
-    return none
-  | .field _ _ b _ | .index _ _ b _ _ => constRoot b
+  | .name _ _ nm => constParam? e nm
+  | .field n _ b .. =>
+    match ← aliasOf? n with
+    | some a@(.name _ _ nm) => constParam? a nm
+    | _ => constRoot b
+  | .index _ _ b _ _ => constRoot b
   | _ => return none
 
 /-- e を変える（Inc、Read、var 引数など）：const 引数ではいけない。 -/
@@ -336,16 +400,25 @@ private def noConst (e : Expr) : CheckM Unit := do
   if let some c ← constRoot e then
     err_ c.pos s!"cannot modify the const parameter '{c.text}'"
 
+/-- 名前の節の変数のアドレスが要る。 -/
+private def nameAddressTaken (e : Expr) : CheckM Unit := do
+  if let some (.var v) ← refOf? e then
+    unless ← isRef v do modVar v fun s => { s with escapes := true }
+
 /-- 指示子の根の変数のアドレスが要る。 -/
 private def addressTaken (e : Expr) : CheckM Unit := do
   match e with
-  | .name .. =>
-    if let some (.var v) ← refOf? e then
-      unless ← isRef v do modVar v fun s => { s with escapes := true }
-  | .field _ _ b _ | .index _ _ b _ _ =>
-    let ts ← tys
+  | .name .. => nameAddressTaken e
+  | .field n _ b .. =>
+    match ← aliasOf? n with
+    | some a => nameAddressTaken a
+    | none =>
+      if let some bt ← typeOf? b then
+        if (← tys).isPointer bt then return
+      addressTaken b
+  | .index _ _ b _ _ =>
     if let some bt ← typeOf? b then
-      if ts.isPointer bt then return
+      if (← tys).isPointer bt then return
     addressTaken b
   | _ => pure ()
 
@@ -358,11 +431,40 @@ private def inside (r : RId) : CheckM Bool := do
     | none => return false
   return false
 
-/-- 式が型の名前ならその型。 -/
+-- ------------------------------------------------------------------ 修飾名
+
+/-- `U.x` の `U` がその場所でユニットを指す（ほかの名前に隠されていない）なら、`x` の名前として読む
+    （Python の `unalias`）。名前の節は `Field` と同じ番号で作り、`alias` と `qual` に覚える。 -/
+private def unalias (e : Expr) : CheckM Expr := do
+  let .field n _ (.name _ bp bn) f ft := e | return e
+  if let some nm := (← get).info.alias[n]? then return .name n nm.pos nm
+  let some (.unit u) ← lookup bn.id | return e
+  let nm : Name := ⟨bp, f, s!"{bn.text}.{ft}"⟩
+  modInfo fun I => { I with alias := I.alias.insert n nm, qual := I.qual.insert n u }
+  return .name n bp nm
+
+/-- 名前を引く：修飾名ならそのユニットの interface で、ほかは有効範囲で（Python の `lookup_name`）。 -/
+private def lookupName (e : Expr) (nm : Name) : CheckM (Option Sym) := do
+  let I := (← get).info
+  match I.qual[e.nid]? with
+  | some u => return I.units[u]!.names[nm.id]?
+  | none => lookup nm.id
+
+/-- 型の名前（修飾名 `U.T` も）を引く（Python の `lookup_in`）。 -/
+private def lookupIn (unit : Option String) (name : String) : CheckM (Option Sym) := do
+  match unit with
+  | none => lookup name
+  | some u =>
+    match ← lookup u with
+    | some (.unit i) => return (← get).info.units[i]!.names[name]?
+    | _ => return none
+
+/-- 式が型の名前ならその型（`U.T` も）。 -/
 private def typeSymOf (a : Expr) : CheckM (Option Ty) := do
+  let a ← unalias a
   match a with
   | .name _ _ nm =>
-    match ← lookup nm.id with
+    match ← lookupName a nm with
     | some (.type_ _ t) => return some t
     | _ => return none
   | _ => return none
@@ -372,7 +474,7 @@ private def typeSymOf (a : Expr) : CheckM (Option Ty) := do
 mutual
 
 private partial def expr (e : Expr) (want : Option Ty := none) (stmt : Bool := false) : CheckM Ty := do
-  let t ← expr_ e want stmt
+  let t ← expr_ (← unalias e) want stmt
   modInfo fun I => { I with types := I.types.insert e.nid t }
   return t
 
@@ -389,7 +491,7 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
     newTy (.string (max s.length 1))
   | .nilLit .. => return NIL
   | .name _ _ nm => name e nm stmt
-  | .field _ p b f =>
+  | .field _ p b f _ =>
     let bt ← expr b
     let ts ← tys
     if ts.isError bt then return bt
@@ -554,9 +656,10 @@ private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr)
   err p s!"operator '{op.spelling}' on {sh lt} and {sh rt}"
 
 private partial def name (e : Expr) (nm : Name) (stmt : Bool) : CheckM Ty := do
-  let some sym ← lookup nm.id | err nm.pos s!"'{nm.text}' is not declared"
+  let some sym ← lookupName e nm | err nm.pos s!"'{nm.text}' is not declared"
   setRef e sym
   match sym with
+  | .unit _ => err nm.pos s!"unit '{nm.text}' used as a value"
   | .var v => touch v; return (← getVar v).type
   | .const _ t v =>
     if let .val c := v then setConst e c
@@ -571,8 +674,9 @@ private partial def name (e : Expr) (nm : Name) (stmt : Bool) : CheckM Ty := do
     builtin e b [] stmt
 
 private partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stmt : Bool) : CheckM Ty := do
+  let fn ← unalias fn
   let .name _ _ nm := fn | err p "only a routine can be called"
-  let some sym ← lookup nm.id | err p s!"'{nm.text}' is not declared"
+  let some sym ← lookupName fn nm | err p s!"'{nm.text}' is not declared"
   setRef fn sym
   match sym with
   | .routine r =>
@@ -784,13 +888,10 @@ end
 /-- Python の `type_expr`。前方参照のポインタは `pending` に入れる。 -/
 private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
   match te with
-  -- 修飾名 U.T：sablec にユニットはないので（`uses` は Front が断る）、U が UnitSym であることはなく、
-  -- Python の `lookup_in` はいつも None
-  | .tname p n (some u) => err p s!"'{u}.{n}' is not a type"
-  | .tname p n none =>
-    match ← lookup n with
+  | .tname p n u =>
+    match ← lookupIn u n with
     | some (.type_ _ t) => return t
-    | _ => err p s!"'{n}' is not a type"
+    | _ => err p s!"'{match u with | some u => u ++ "." ++ n | none => n}' is not a type"
   | .tstring _ none => return STRING
   | .tstring p (some e) =>
     discard <| expr e
@@ -852,7 +953,10 @@ private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
     let (lo, hi) := ts.bounds bt
     if lo < 0 || hi > 255 then return ← err p "set elements must have ordinal values in 0..255"
     newTy (.set bt name)
-  | .tpointer p tn (some u) => err p s!"type '{u}.{tn}' in '^{u}.{tn}' is not declared"
+  | .tpointer p tn (some u) =>
+    match ← lookupIn (some u) tn with
+    | some (.type_ _ t) => newTy (.pointer (some t) name)
+    | _ => err p s!"type '{u}.{tn}' in '^{u}.{tn}' is not declared"
   | .tpointer p tn none =>
     match ← lookup tn with
     | some (.type_ _ t) => newTy (.pointer (some t) name)
@@ -903,8 +1007,8 @@ private def condition (e : Expr) : CheckM Unit := do
   unless ts.isBool b || ts.isError b do err_ e.pos s!"Boolean expected, {ts.showTy t} found"
 
 private def lvalue (e : Expr) : CheckM Ty := do
-  if let .name _ _ nm := e then
-    let sym ← lookup nm.id
+  if let n@(.name _ _ nm) ← unalias e then
+    let sym ← lookupName n nm
     -- 関数の名前への代入は結果を決める（入れ子の手続きの中からでも）
     if let some (.routine r) := sym then
       if let some rv := (← getR r).resultVar then
@@ -915,11 +1019,11 @@ private def lvalue (e : Expr) : CheckM Ty := do
           modInfo fun I => { I with types := I.types.insert e.nid t }
           return t
     match sym with
-    | some (.const ..) | some (.routine _) => return ← err e.pos s!"cannot assign to '{nm.text}'"
+    | some (.const ..) | some (.routine _) | some (.unit _) => return ← err nm.pos s!"cannot assign to '{nm.text}'"
     | some (.var v) =>
       let s ← getVar v
       if s.kind == .param && s.mode == .const then
-        return ← err e.pos s!"cannot assign to the const parameter '{nm.text}'"
+        return ← err nm.pos s!"cannot assign to the const parameter '{nm.text}'"
     | _ => pure ()
   let t ← expr e
   if !(← isDesignator e) then return ← err e.pos "cannot assign to this expression"
@@ -1087,9 +1191,12 @@ private def sameHeading (a b : List Param × Option TypeExpr) : Bool :=
 /-- 新しい手続きの記号を作り、引数と結果の変数を宣言する。 -/
 private def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params : List Param)
     (result : Option TypeExpr) : CheckM RId := do
-  let label := if P.level == 0 then "P." ++ nm.text else s!"{P.label}.{nm.text}"
+  -- ラベル：主プログラムは P.R、ユニット U は U$R、入れ子は親のラベル + .Q（付録 B §1.5）
+  let label := if P.level > 0 then s!"{P.label}.{nm.text}"
+    else if P.unit != "" then s!"{P.unit}${nm.text}"
+    else "P." ++ nm.text
   let r ← newR { name := nm.id, label, level := P.level + 1, parent := some parent, pos := dpos,
-                 head := (params, result) }
+                 head := (params, result), text := nm.text, unit := P.unit }
   declare nm (.routine r)
   modR parent fun R => { R with nested := R.nested.push r }
   modInfo fun I => { I with routines := I.routines.push r }
@@ -1115,12 +1222,15 @@ private def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) 
 
 mutual
 
-private partial def block (b : Block) (r : RId) : CheckM Unit := do
-  let .mk _ decls body := b
+/-- 宣言部（Python の `decls`）。 -/
+private partial def decls (ds : List Decl) (r : RId) : CheckM Unit := do
   let saved := (← get).pending
   modify fun st => { st with pending := #[] }
-  let lvl := (← getR r).level
-  for d in decls do
+  let R ← getR r
+  let lvl := R.level
+  -- ユニットの最上位の変数はいつもメモリに置く：他のオブジェクトが読むかもしれない
+  let inUnit := lvl == 0 && R.unit != ""
+  for d in ds do
     match d with
     | .const .. => constDecl d r
     | .type _ nm te =>
@@ -1131,14 +1241,20 @@ private partial def block (b : Block) (r : RId) : CheckM Unit := do
       let sc := (← tys).isScalar t
       for n in names do
         let v ← newVar { name := n.id, type := t, level := lvl, kind := .local_, owner := some r,
-                         escapes := !sc }
+                         escapes := !sc || inUnit }
         declare n (.var v)
         modR r fun R => { R with locals := R.locals.push v }
     | .routine .. =>
       resolvePointers
       routineDecl d r
   resolvePointers
-  modify fun st => { st with routine := some r, pending := saved }
+  modify fun st => { st with pending := saved }
+
+/-- ブロック：宣言部と本体。 -/
+private partial def block (b : Block) (r : RId) : CheckM Unit := do
+  let .mk _ ds body := b
+  decls ds r
+  modify fun st => { st with routine := some r }
   for s in body do stmt s
 
 private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
@@ -1148,9 +1264,13 @@ private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
   let r ← match prev with
     | some (.routine pr) =>
       let PR ← getR pr
-      if !PR.defined && PR.level == P.level + 1 then   -- forward 宣言の本体
+      if !PR.defined && PR.level == P.level + 1 then   -- forward 宣言か interface の見出しの本体
+        if body.isSome && PR.iface then
+          -- interface の見出しは字句まで同じに繰り返す（付録 B §1.1）
+          if !sameHeading PR.head (params, result) then
+            err_ dpos s!"'{nm.text}' does not match its heading in the interface"
         -- Turbo Pascal と同じく、本体は引数の並びを省いてよい
-        if body.isSome && !(sameHeading PR.head (params, result) ||
+        else if body.isSome && !(sameHeading PR.head (params, result) ||
             params.isEmpty && sameHeading ([], PR.head.2) (params, result)) then
           err_ dpos s!"'{nm.text}' does not match its forward declaration"
         pure pr
@@ -1171,26 +1291,87 @@ private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
 
 end
 
+/-- 定義のない手続き：forward の本体がない、interface の見出しの本体がない。 -/
+private def checkDefined (main : RId) : CheckM Unit := do
+  for r in (← get).info.routines do
+    let R ← getR r
+    if !R.defined && r != main then
+      if R.iface then err_ R.pos s!"'{R.text}' is declared in the interface but not implemented"
+      else err_ R.pos s!"forward routine '{R.name}' is never defined"
+
+/-- `uses A, B`：ユニットごとに 1 層、書いた順に、組み込みの内側・自分の宣言の外側に積む
+    （後のユニットが前のものを隠す）。層にはユニット自身の名前も入る（修飾子として）。
+    `loaded` は読み終えたユニット（小文字の名前 → `Info.units` の添字）：探して読むのは呼ぶ側
+    （`Front`）で、ここに来る前に済んでいる。2 度目の名前は誤りで、読みもしない。 -/
+private def useUnits (names : List Name) (loaded : HashMap String Nat) : CheckM Unit := do
+  let mut seen : List String := []
+  for n in names do
+    if seen.contains n.id then
+      err_ n.pos s!"'{n.text}' is already declared in this scope"
+      continue
+    seen := n.id :: seen
+    let some u := loaded[n.id]? | err_ n.pos s!"unit '{n.text}' not found"; continue
+    let U := (← get).info.units[u]!
+    let layer := U.names.fold (init := ({} : HashMap String Sym).insert n.id (.unit u)) fun m k v => m.insert k v
+    modify fun st => { st with scope := layer :: st.scope }
+    modInfo fun I => { I with inits := I.inits.push U.init }
+
 /-- プログラム全体を調べる。 -/
-def program (prog : A.Program) : CheckM Unit := do
+def program (prog : A.Program) (loaded : HashMap String Nat := {}) : CheckM Unit := do
   modify fun st => { st with scope := [topScope] }
   let main ← newR { name := "main", label := "sable_main", level := 0, parent := none, pos := prog.pos }
   modInfo fun I => { I with main, routines := I.routines.push main }
   modify fun st => { st with routine := some main }
+  useUnits prog.uses loaded
   pushScope
   block prog.block main
   let .mk _ _ stmts := prog.block
   modR main fun R => { R with body := some stmts }
-  for r in (← get).info.routines do
-    let R ← getR r
-    if !R.defined && r != main then
-      err_ R.pos s!"forward routine '{R.name}' is never defined"
+  checkDefined main
+
+/-- ユニットの前半：uses と interface（Python の `unit_interface`）。interface が宣言した名前が、
+    使う側に見える名前。返すのは `Info.units` に足した `UnitSym` の添字。 -/
+def unitInterface (u : A.UnitDef) (loaded : HashMap String Nat) : CheckM Nat := do
+  modify fun st => { st with scope := [topScope] }
+  let name := u.name.text
+  let init ← newR { name := "init", label := s!"{name}$.init", level := 0, parent := none, pos := u.pos,
+                    unit := name, defined := true }
+  modInfo fun I => { I with unit := name, main := init, routines := I.routines.push init }
+  modify fun st => { st with routine := some init }
+  useUnits u.uses loaded
+  pushScope
+  decls u.iface init
+  let names := (← get).scope.head!
+  for (_, sym) in names.toList do
+    match sym with
+    | .var _ => modInfo fun I => { I with exports := I.exports.push sym }
+    | .routine r =>
+      modR r fun R => { R with iface := true }
+      modInfo fun I => { I with exports := I.exports.push sym }
+    | _ => pure ()
+  modifyGet fun st =>
+    (st.info.units.size,
+     { st with info := { st.info with units := st.info.units.push { name, names, init := s!"{name}$.init" } } })
+
+/-- ユニットの後半：interface が残した有効範囲で、implementation の宣言と初期化部
+    （Python の `unit_implementation`）。 -/
+def unitImplementation (u : A.UnitDef) : CheckM Unit := do
+  let init := (← get).info.main
+  decls (u.impl.getD []) init
+  modify fun st => { st with routine := some init }
+  let body := u.init.getD []
+  modR init fun R => { R with body := some body }
+  for s in body do stmt s
+  checkDefined init
 
 end Checker
 
-/-- 意味解析。誤りがあれば位置順に並べた診断を返す。 -/
+/-- 誤りがあれば位置順に並べた診断。 -/
+def CState.result (st : CState) : Except FrontError CState :=
+  if st.errors.isEmpty then .ok st else .error (sortDiags st.errors.toList)
+
+/-- 意味解析（ユニットなし）。誤りがあれば位置順に並べた診断を返す。 -/
 def check (prog : A.Program) : Except FrontError Info :=
-  let ((), st) := (Checker.program prog).run {}
-  if st.errors.isEmpty then .ok st.info else .error (sortDiags st.errors.toList)
+  (·.info) <$> ((Checker.program prog).run {}).2.result
 
 end SableC

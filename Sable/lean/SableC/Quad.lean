@@ -121,6 +121,8 @@ structure Module where
   functions : Array Function
   data : Array Data
   main : String := "sable_main"
+  /-- 他のオブジェクトに見せるラベル（`.globl`）：ユニットの `U$.init` と interface の手続き・変数。 -/
+  exports : Array String := #[]
 
 /-- 後半（tidy・命令選択・割付け・emit）の誤り。`toString` が表示する文（Python 版と同じ）。 -/
 inductive BackError where
