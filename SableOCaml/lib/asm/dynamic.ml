@@ -47,8 +47,10 @@ let plt_header = 32
 let stt_section = 3
 let t1 = 6 and t3 = 28            (* the stub's registers; t2 is the static link *)
 
+module Sset = Set.Make (String)
+
 (* What linking against a shared library needs from it: its name and what it defines. *)
-type shared_lib = { soname : string; defines : (string, unit) Hashtbl.t }
+type shared_lib = { soname : string; defines : Sset.t }
 
 type dynamic = {
   shared : bool;                  (* a shared library (ET_DYN), else an executable *)
@@ -65,51 +67,61 @@ let shared_library ?(runpath = [ "$ORIGIN" ]) ?(needed = []) soname =
   { shared = true; needed; interp = default_interp; runpath; dsoname = Some soname }
 
 (* The SysV ELF hash (the same function is in ldsable.s), in 32-bit arithmetic. *)
-let elf_hash (name : string) =
-  let h = ref 0 in
-  String.iter (fun c ->
-      h := ((!h lsl 4) + Char.code c) land 0xFFFF_FFFF;
-      let g = !h land 0xF000_0000 in
-      if g <> 0 then h := !h lxor (g lsr 24);
-      h := !h land (lnot g) land 0xFFFF_FFFF) name;
-  !h
+let elf_hash name =
+  String.fold_left (fun h c ->
+      let h = ((h lsl 4) + Char.code c) land 0xFFFF_FFFF in
+      let g = h land 0xF000_0000 in
+      let h = if g <> 0 then h lxor (g lsr 24) else h in
+      h land lnot g land 0xFFFF_FFFF)
+    0 name
 
 (* The smallest prime that is at least n. *)
 let nbucket_for n =
   let is_prime k =
     let rec go d = d * d > k || (k mod d <> 0 && go (d + 1)) in
     go 2 in
-  let k = ref (max n 2) in
-  while not (is_prime !k) do incr k done;
-  !k
+  let rec from k = if is_prime k then k else from (k + 1) in
+  from (max n 2)
+
+(* f k acc for k = lo .. hi *)
+let fold_range lo hi f acc =
+  let rec go k acc = if k > hi then acc else go (k + 1) (f k acc) in
+  go lo acc
 
 (* ------------------------------------------------------------ reading a .so *)
 
-let basename f = match String.rindex_opt f '/' with Some i -> String.sub f (i + 1) (String.length f - i - 1) | None -> f
+let basename f =
+  match String.rindex_opt f '/' with Some i -> String.sub f (i + 1) (String.length f - i - 1) | None -> f
 
-(* The SONAME (or else the file's name) and the defined dynamic symbols of a shared library. *)
-let read_shared (data : string) (filename : string) : shared_lib =
+(* The SONAME (or else the file's name) and the defined dynamic symbols of a
+   shared library. A file whose headers cannot be read is a Link_error; what
+   lies beyond them is read as it comes (a bad offset is an Invalid_argument). *)
+let read_shared data filename =
   let bad () = fail "%s: not a RISC-V shared object" filename in
   if String.length data < 64 || String.sub data 0 4 <> "\x7fELF" || data.[4] <> '\002' then bad ();
-  if String.get_uint16_le data 16 <> et_dyn || String.get_uint16_le data 18 <> 243 then bad ();
-  let e = try Elfread.parse data with _ -> bad () in
-  let defines = Hashtbl.create 64 in
-  let soname = ref (basename filename) in
-  let shdrs = Array.of_list e.Elfread.shdrs in
-  let cstr sec off = Elfread.cstring data (shdrs.(sec).Elfread.sh_offset + off) in
-  Array.iter (fun (sh : Elfread.shdr) ->
-      if sh.sh_type = sht_dynsym then
-        for k = 1 to sh.sh_size / 24 - 1 do
-          let o = sh.sh_offset + 24 * k in
-          if String.get_uint16_le data (o + 6) <> 0 then
-            Hashtbl.replace defines (cstr sh.sh_link (Elfread.u32 data o)) ()
-        done
-      else if sh.sh_type = sht_dynamic then
-        for k = 0 to sh.sh_size / 16 - 1 do
-          let o = sh.sh_offset + 16 * k in
-          if Elfread.u64 data o = dt_soname then soname := cstr sh.sh_link (Elfread.u64 data (o + 8))
-        done) shdrs;
-  { soname = !soname; defines }
+  if String.get_uint16_le data 16 <> et_dyn || String.get_uint16_le data 18 <> Elfbuf.em_riscv then bad ();
+  let e = match Elfread.of_string data with Ok e -> e | Error _ -> bad () in
+  let shdrs = Array.of_list e.shdrs in
+  let cstr sec off = Elfread.cstring data (shdrs.(sec).sh_offset + off) in
+  let read (soname, defines) (sh : Elfread.shdr) =
+    if sh.sh_type = sht_dynsym then
+      (soname, fold_range 1 (sh.sh_size / 24 - 1) (fun k defines ->
+           let o = sh.sh_offset + (24 * k) in
+           if String.get_uint16_le data (o + 6) = 0 then defines
+           else
+             let name = Elfread.u32 data o in
+             Sset.add (cstr sh.sh_link name) defines) defines)
+    else if sh.sh_type = sht_dynamic then
+      (fold_range 0 (sh.sh_size / 16 - 1) (fun k soname ->
+           let o = sh.sh_offset + (16 * k) in
+           if Elfread.u64 data o <> dt_soname then soname
+           else
+             let name = Elfread.u64 data (o + 8) in
+             cstr sh.sh_link name) soname, defines)
+    else (soname, defines)
+  in
+  let soname, defines = Array.fold_left read (basename filename, Sset.empty) shdrs in
+  { soname; defines }
 
 (* ------------------------------------------------------------------ linking *)
 
@@ -120,46 +132,41 @@ let writable r place =
     fail "%s: a dynamic relocation at 0x%x would be in %s, which is not writable (put the .dword in .data)"
       r.sym place section_names.(r.rsec)
 
+(* the sections in the file's order, from 1 (0 is the null header) *)
 let section_indices shared =
-  let names = (if shared then [] else [ ".interp" ])
-              @ [ ".dynsym"; ".dynstr"; ".hash"; ".rela.dyn"; ".rela.plt"; ".plt"; ".text"; ".rodata";
-                  ".dynamic"; ".got"; ".data"; ".bss"; ".symtab"; ".strtab"; ".shstrtab" ] in
-  List.mapi (fun k n -> (n, k + 1)) names
+  let sections =
+    Section.((if shared then [] else [ Interp ])
+             @ [ Dynsym; Dynstr; Hash; Rela_dyn; Rela_plt; Plt; Text; Rodata;
+                 Dynamic; Got; Data; Bss; Symtab; Strtab; Shstrtab ])
+  in
+  List.mapi (fun k s -> (s, k + 1)) sections
 
 (* The section a label at address a is in (for .symtab), as the static linker finds it. *)
 let section_at lay a =
-  if a >= addr_of lay ".bss" then ".bss" else if a >= addr_of lay ".data" then ".data"
-  else if a >= addr_of lay ".rodata" then ".rodata" else ".text"
+  Section.(if a >= addr_of lay Bss then Bss else if a >= addr_of lay Data then Data
+           else if a >= addr_of lay Rodata then Rodata else Text)
 
-(* An ordered list without duplicates. *)
-module Olist = struct
-  type t = { h : (string, int) Hashtbl.t; mutable l : string list; mutable n : int }
-  let create () = { h = Hashtbl.create 16; l = []; n = 0 }
-  let add t s = if not (Hashtbl.mem t.h s) then (Hashtbl.replace t.h s t.n; t.n <- t.n + 1; t.l <- s :: t.l)
-  let mem t s = Hashtbl.mem t.h s
-  let index t s = Hashtbl.find t.h s
-  let to_list t = List.rev t.l
-end
+type header = { typ : int; flags : int; link : Section.t option; info : int; align : int; entsize : int }
 
-let write_dynamic_elf ~shared ~base ~lay ~(content : (string * string) list) ~table ~entry ~phnum =
+let write_dynamic_elf ~shared ~base ~lay ~content ~table ~entry ~phnum =
   let ad = addr_of lay and sz = size_of lay in
   let off s = ad s - base in
-  let end_data = off ".data" + sz ".data" in
+  let end_data = off Data + sz Data in
   let blob = Bytes.make end_data '\000' in
   List.iter (fun (s, b) -> Elfbuf.blit_string blob (off s) b) content;
   let idx = section_indices shared in
-  let ix n = List.assoc n idx in
+  let ix s = List.assoc s idx in
   let strtab = Elfbuf.strtab () and symtab = Elfbuf.create () in
   Elfbuf.zeros symtab 24;
   (* first, a section symbol for .plt (STB_LOCAL, STT_SECTION), so that objdump
      calls the unused header <.plt> *)
-  if sz ".plt" > 0 then
-    Elfbuf.sym symtab ~name:0 ~info:stt_section ~other:0 ~shndx:(ix ".plt") ~value:(ad ".plt") ~size:0;
+  if sz Plt > 0 then
+    Elfbuf.sym symtab ~name:0 ~info:stt_section ~other:0 ~shndx:(ix Plt) ~value:(ad Plt) ~size:0;
   let nlocal = Elfbuf.length symtab / 24 in
   List.iter (fun (name, a) ->
       let n = Elfbuf.add_str strtab name in
       Elfbuf.sym symtab ~name:n ~info:(stb_global lsl 4) ~other:0 ~shndx:(ix (section_at lay a)) ~value:a ~size:0)
-    (List.stable_sort (fun (_, a) (_, b) -> compare a b) table);
+    (by_address table);
   let b = Elfbuf.create () in
   Buffer.add_bytes b blob;
   Elfbuf.align b 8;
@@ -169,167 +176,172 @@ let write_dynamic_elf ~shared ~base ~lay ~(content : (string * string) list) ~ta
   let strtab_s = Elfbuf.contents strtab in
   Elfbuf.bytes b strtab_s;
   let shstr = Elfbuf.strtab () in
-  let sname = List.map (fun (n, _) -> (n, Elfbuf.add_str shstr n)) idx in
+  let sname = List.map (fun (s, _) -> (s, Elfbuf.add_str shstr (Section.name s))) idx in
   let shstr_s = Elfbuf.contents shstr in
   let shstr_off = Elfbuf.length b in
   Elfbuf.bytes b shstr_s;
   Elfbuf.align b 8;
   let shoff = Elfbuf.length b in
   let a_ = shf_alloc and w_ = shf_write and x_ = shf_execinstr in
-  (* name -> type, flags, link, info, align, entsize *)
-  let kinds = [
-    ".interp", (sht_progbits, a_, "", 0, 1, 0);
-    ".dynsym", (sht_dynsym, a_, ".dynstr", 1, 8, 24);
-    ".dynstr", (sht_strtab, a_, "", 0, 1, 0);
-    ".hash", (sht_hash, a_, ".dynsym", 0, 8, 4);
-    ".rela.dyn", (sht_rela, a_, ".dynsym", 0, 8, 24);
-    ".rela.plt", (sht_rela, a_ lor shf_info_link, ".dynsym", ix ".got", 8, 24);
-    ".plt", (sht_progbits, a_ lor x_, "", 0, 16, 16);
-    ".text", (sht_progbits, a_ lor x_, "", 0, 4, 0);
-    ".rodata", (sht_progbits, a_, "", 0, 8, 0);
-    ".dynamic", (sht_dynamic, a_ lor w_, ".dynstr", 0, 8, 16);
-    ".got", (sht_progbits, a_ lor w_, "", 0, 8, 8);
-    ".data", (sht_progbits, a_ lor w_, "", 0, 8, 0);
-    ".bss", (sht_nobits, a_ lor w_, "", 0, 8, 0);
-  ] in
+  let header typ flags ?link ?(info = 0) align entsize = Some { typ; flags; link; info; align; entsize } in
+  let header_of : Section.t -> header option = function
+    | Interp -> header sht_progbits a_ 1 0
+    | Dynsym -> header sht_dynsym a_ ~link:Dynstr ~info:1 8 24
+    | Dynstr -> header sht_strtab a_ 1 0
+    | Hash -> header sht_hash a_ ~link:Dynsym 8 4
+    | Rela_dyn -> header sht_rela a_ ~link:Dynsym 8 24
+    | Rela_plt -> header sht_rela (a_ lor shf_info_link) ~link:Dynsym ~info:(ix Got) 8 24
+    | Plt -> header sht_progbits (a_ lor x_) 16 16
+    | Text -> header sht_progbits (a_ lor x_) 4 0
+    | Rodata -> header sht_progbits a_ 8 0
+    | Dynamic -> header sht_dynamic (a_ lor w_) ~link:Dynstr 8 16
+    | Got -> header sht_progbits (a_ lor w_) 8 8
+    | Data -> header sht_progbits (a_ lor w_) 8 0
+    | Bss -> header sht_nobits (a_ lor w_) 8 0
+    | Symtab | Strtab | Shstrtab -> None
+  in
   Elfbuf.zeros b 64;
-  let nsh = ref 1 in
-  List.iter (fun (n, _) ->
-      match List.assoc_opt n kinds with
-      | None -> ()
-      | Some (typ, flags, link, info, align, entsize) ->
-          let o = if n <> ".bss" then off n else end_data in
-          Elfbuf.shdr b ~name:(List.assoc n sname) ~typ ~flags ~addr:(ad n) ~offset:o ~size:(sz n)
-            ~link:(if link = "" then 0 else ix link) ~info ~align ~entsize ();
-          incr nsh) idx;
-  Elfbuf.shdr b ~name:(List.assoc ".symtab" sname) ~typ:sht_symtab ~flags:0 ~addr:0 ~offset:symtab_off
-    ~size:(Elfbuf.length symtab) ~link:(ix ".strtab") ~info:nlocal ~align:8 ~entsize:24 ();
-  Elfbuf.shdr b ~name:(List.assoc ".strtab" sname) ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:strtab_off
+  List.iter (fun (s, _) ->
+      Option.iter (fun h ->
+          Elfbuf.shdr b ~name:(List.assoc s sname) ~typ:h.typ ~flags:h.flags ~addr:(ad s)
+            ~offset:(if s <> Bss then off s else end_data) ~size:(sz s)
+            ~link:(Option.fold ~none:0 ~some:ix h.link) ~info:h.info ~align:h.align ~entsize:h.entsize ())
+        (header_of s))
+    idx;
+  Elfbuf.shdr b ~name:(List.assoc Section.Symtab sname) ~typ:sht_symtab ~flags:0 ~addr:0 ~offset:symtab_off
+    ~size:(Elfbuf.length symtab) ~link:(ix Strtab) ~info:nlocal ~align:8 ~entsize:24 ();
+  Elfbuf.shdr b ~name:(List.assoc Section.Strtab sname) ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:strtab_off
     ~size:(String.length strtab_s) ~align:1 ();
-  Elfbuf.shdr b ~name:(List.assoc ".shstrtab" sname) ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:shstr_off
+  Elfbuf.shdr b ~name:(List.assoc Section.Shstrtab sname) ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:shstr_off
     ~size:(String.length shstr_s) ~align:1 ();
-  let nsh = !nsh + 3 in
   let h = Elfbuf.create () in
-  Elfbuf.ehdr h ~typ:(if shared then et_dyn else et_exec) ~entry ~phoff:64 ~shoff ~phnum ~shnum:nsh
-    ~shstrndx:(ix ".shstrtab");
-  let rx_end = off ".rodata" + sz ".rodata" in
-  let rw_file = end_data - off ".dynamic" in
-  let rw_mem = ad ".bss" + sz ".bss" - ad ".dynamic" in
+  Elfbuf.ehdr h ~typ:(if shared then et_dyn else et_exec) ~entry ~phoff:64 ~shoff ~phnum
+    ~shnum:(List.length idx + 1) ~shstrndx:(ix Shstrtab);
+  let rx_end = off Rodata + sz Rodata in
+  let rw_file = end_data - off Dynamic in
+  let rw_mem = ad Bss + sz Bss - ad Dynamic in
   if not shared then begin
     Elfbuf.phdr h ~typ:pt_phdr ~flags:pf_r ~offset:64 ~vaddr:(base + 64) ~filesz:(56 * phnum)
       ~memsz:(56 * phnum) ~align:8;
-    Elfbuf.phdr h ~typ:pt_interp ~flags:pf_r ~offset:(off ".interp") ~vaddr:(ad ".interp")
-      ~filesz:(sz ".interp") ~memsz:(sz ".interp") ~align:1
+    Elfbuf.phdr h ~typ:pt_interp ~flags:pf_r ~offset:(off Interp) ~vaddr:(ad Interp)
+      ~filesz:(sz Interp) ~memsz:(sz Interp) ~align:1
   end;
   Elfbuf.phdr h ~typ:pt_load ~flags:(pf_r lor pf_x) ~offset:0 ~vaddr:base ~filesz:rx_end ~memsz:rx_end ~align:page;
-  Elfbuf.phdr h ~typ:pt_load ~flags:(pf_r lor pf_w) ~offset:(off ".dynamic") ~vaddr:(ad ".dynamic")
+  Elfbuf.phdr h ~typ:pt_load ~flags:(pf_r lor pf_w) ~offset:(off Dynamic) ~vaddr:(ad Dynamic)
     ~filesz:rw_file ~memsz:rw_mem ~align:page;
-  Elfbuf.phdr h ~typ:pt_dynamic ~flags:(pf_r lor pf_w) ~offset:(off ".dynamic") ~vaddr:(ad ".dynamic")
-    ~filesz:(sz ".dynamic") ~memsz:(sz ".dynamic") ~align:8;
+  Elfbuf.phdr h ~typ:pt_dynamic ~flags:(pf_r lor pf_w) ~offset:(off Dynamic) ~vaddr:(ad Dynamic)
+    ~filesz:(sz Dynamic) ~memsz:(sz Dynamic) ~align:8;
   let res = Buffer.to_bytes b in
   Elfbuf.blit_string res 0 (Buffer.contents h);
   Bytes.to_string res
 
-let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) : string =
+(* every relocation of every object, with the object's number *)
+let iter_relocs f objs = Array.iteri (fun i o -> Array.iter (f i o) o.relocs) objs
+
+let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
   let objs = Array.of_list objs in
   let base = if dyn.shared then 0 else Linker.base in
   (* 1. which references go to another file, and what each needs *)
-  let probe = place objs 0 [ ".text"; ".rodata"; ".data"; ".bss" ] [] in
-  let exported, _ = symbols objs probe.part in
-  let provided s = List.exists (fun l -> Hashtbl.mem l.defines s) dyn.needed in
-  let plt = Olist.create () and got = Olist.create () and undefined = Olist.create () in
-  Array.iteri (fun i o ->
-      Array.iter (fun r ->
-          if lookup objs probe.part exported i r.sym = None then begin
-            if (not dyn.shared) && not (provided r.sym) then fail "undefined symbol %s" r.sym;
-            if r.kind = BRANCH then fail "branch to symbol in another object: %s" r.sym;
-            if r.kind = PCREL then begin
-              let w2 = Elfbuf.get_u32 o.sections.(r.rsec) (r.roff + 4) in
-              if w2 land 0x707F <> 0x0013 then
-                fail "%s is in another object: only la (auipc+addi) can refer to it" r.sym
-            end;
-            (match r.kind with
-             | CALL | JAL -> Olist.add plt r.sym
-             | PCREL -> Olist.add got r.sym
-             | _ -> ());
-            Olist.add undefined r.sym
-          end) o.relocs) objs;
-  let plt_l = Olist.to_list plt and got_l = Olist.to_list got in
+  let probe = place objs ~start:0 [ Place Text; Place Rodata; Place Data; Place Bss ] in
+  let exported, _ = symbols objs (part probe) in
+  let elsewhere i r = lookup objs (part probe) exported i r.sym = None in
+  let provided s = List.exists (fun l -> Sset.mem s l.defines) dyn.needed in
+  (* the symbols in the order of their first reference; the values are their indices *)
+  let plt = Ordered.create () and got = Ordered.create () and undefined = Ordered.create () in
+  let add t s = if not (Ordered.mem t s) then Ordered.replace t s (Ordered.length t) in
+  iter_relocs (fun i o r ->
+      if elsewhere i r then begin
+        if (not dyn.shared) && not (provided r.sym) then fail "undefined symbol %s" r.sym;
+        if r.kind = Branch then fail "branch to symbol in another object: %s" r.sym;
+        if r.kind = Pcrel then begin
+          let w2 = Elfbuf.get_u32 o.sections.(r.rsec) (r.roff + 4) in
+          if w2 land 0x707F <> 0x0013 then
+            fail "%s is in another object: only la (auipc+addi) can refer to it" r.sym
+        end;
+        (match r.kind with
+         | Call | Jal -> add plt r.sym
+         | Pcrel -> add got r.sym
+         | Branch | Abs64 -> ());
+        add undefined r.sym
+      end) objs;
+  let plt_l = Ordered.keys plt and got_l = Ordered.keys got in
   let nplt = List.length plt_l and ngot = List.length got_l in
   let defined =
     if dyn.shared then
-      List.map fst (List.sort (fun (n1, a1) (n2, a2) -> compare (a1, n1) (a2, n2))
-                      (Hashtbl.fold (fun n a acc -> (n, a) :: acc) exported []))
+      Hashtbl.fold (fun n a acc -> (n, a) :: acc) exported []
+      |> List.sort (fun (n1, a1) (n2, a2) -> compare (a1, n1) (a2, n2))
+      |> List.map fst
     else [] in
   (* 2. the dynamic symbol table, its strings, the hash table *)
-  let dynsyms = Olist.to_list undefined @ defined in
+  let dynsyms = Ordered.keys undefined @ defined in
   let dynstr = Elfbuf.strtab () in
   List.iter (fun s -> ignore (Elfbuf.intern dynstr s)) dynsyms;
-  let tags = ref (List.map (fun l -> (dt_needed, Elfbuf.intern dynstr l.soname)) dyn.needed) in
-  if dyn.runpath <> [] then tags := !tags @ [ (dt_runpath, Elfbuf.intern dynstr (String.concat ":" dyn.runpath)) ];
-  if dyn.shared then
-    tags := !tags @ [ (dt_soname, Elfbuf.intern dynstr (Option.value dyn.dsoname ~default:"a.so")) ];
+  let needed = List.map (fun l -> (dt_needed, Elfbuf.intern dynstr l.soname)) dyn.needed in
+  let runpath =
+    if dyn.runpath = [] then [] else [ (dt_runpath, Elfbuf.intern dynstr (String.concat ":" dyn.runpath)) ] in
+  let soname =
+    if dyn.shared then [ (dt_soname, Elfbuf.intern dynstr (Option.value dyn.dsoname ~default:"a.so")) ] else [] in
+  let names = needed @ runpath @ soname in
   let dynstr_s = Elfbuf.contents dynstr in
   let nchain = 1 + List.length dynsyms in
   let nbucket = nbucket_for nchain in
-  let abs_dyn = ref [] in
-  Array.iteri (fun i o ->
-      Array.iter (fun r ->
-          if r.kind = ABS64 && (dyn.shared || lookup objs probe.part exported i r.sym = None) then
-            abs_dyn := (i, r) :: !abs_dyn) o.relocs) objs;
-  let n_rela = ngot + List.length !abs_dyn in
-  let n_dynamic = List.length !tags + 14 in
+  let n_abs = ref 0 in
+  iter_relocs (fun i _ r -> if r.kind = Abs64 && (dyn.shared || elsewhere i r) then incr n_abs) objs;
+  let n_rela = ngot + !n_abs in
+  let n_dynamic = List.length names + 14 in
   let interp = dyn.interp ^ "\000" in
-  let synth = [
-    ".interp", (String.length interp, 1);
-    ".dynsym", (24 * nchain, 8);
-    ".dynstr", (String.length dynstr_s, 1);
-    ".hash", (4 * (2 + nbucket + nchain), 8);
-    ".rela.dyn", (24 * n_rela, 8);
-    ".rela.plt", (24 * nplt, 8);
-    ".plt", ((if nplt > 0 then plt_header + plt_stub * nplt else 0), 16);
-    ".dynamic", (16 * n_dynamic, 8);
-    ".got", (8 * (nplt + ngot), 8);
+  let synth = Section.[
+    Interp, (String.length interp, 1);
+    Dynsym, (24 * nchain, 8);
+    Dynstr, (String.length dynstr_s, 1);
+    Hash, (4 * (2 + nbucket + nchain), 8);
+    Rela_dyn, (24 * n_rela, 8);
+    Rela_plt, (24 * nplt, 8);
+    Plt, ((if nplt > 0 then plt_header + (plt_stub * nplt) else 0), 16);
+    Dynamic, (16 * n_dynamic, 8);
+    Got, (8 * (nplt + ngot), 8);
   ] in
-  let order = (if dyn.shared then [] else [ ".interp" ])
-              @ [ ".dynsym"; ".dynstr"; ".hash"; ".rela.dyn"; ".rela.plt"; ".plt"; ".text"; ".rodata";
-                  new_page; ".dynamic"; ".got"; ".data"; ".bss" ] in
+  let order =
+    (if dyn.shared then [] else [ Place Interp ])
+    @ List.map (fun s -> Place s) Section.[ Dynsym; Dynstr; Hash; Rela_dyn; Rela_plt; Plt; Text; Rodata ]
+    @ New_page :: List.map (fun s -> Place s) Section.[ Dynamic; Got; Data; Bss ] in
   let phnum = if dyn.shared then 3 else 5 in
-  let lay = place objs (base + 64 + 56 * phnum) order synth in
+  let lay = place objs ~start:(base + 64 + (56 * phnum)) ~synth order in
   let ad = addr_of lay in
-  let exported, table = symbols objs lay.part in
-  let slot s = ad ".got" + 8 * Olist.index plt s in
-  let gslot s = ad ".got" + 8 * (nplt + Olist.index got s) in
-  let stub s = ad ".plt" + plt_header + plt_stub * Olist.index plt s in
+  let exported, table = symbols objs (part lay) in
+  let slot s = ad Got + (8 * Ordered.find plt s) in
+  let gslot s = ad Got + (8 * (nplt + Ordered.find got s)) in
+  let stub s = ad Plt + plt_header + (plt_stub * Ordered.find plt s) in
   (* 3. relocation *)
   let rela = ref [] in
-  Array.iteri (fun i o ->
-      Array.iter (fun r ->
-          if r.rsec = bss then fail "relocation in .bss";
-          let p = lay.part.(i).(r.rsec) + r.roff in
-          let buf = lay.out.(r.rsec) and at = p - ad section_names.(r.rsec) in
-          match lookup objs lay.part exported i r.sym with
-          | Some target ->
-              patch buf at r.kind p (target + r.addend) r.sym;
-              if r.kind = ABS64 && dyn.shared then begin
-                rela := { dplace = p; dkind = r_riscv_relative; dsym = ""; daddend = target + r.addend } :: !rela;
-                writable r p
-              end
-          | None ->
-              match r.kind with
-              | CALL | JAL -> patch buf at r.kind p (stub r.sym) r.sym
-              | PCREL ->
-                  let w2 = Elfbuf.get_u32 buf (at + 4) in
-                  Elfbuf.put_u32 buf (at + 4) ((w2 land (lnot 0x707F)) lor 0x3003);
-                  patch buf at r.kind p (gslot r.sym) r.sym
-              | _ ->
-                  writable r p;
-                  rela := { dplace = p; dkind = r_riscv_64; dsym = r.sym; daddend = r.addend } :: !rela)
-        o.relocs) objs;
-  let rela = List.map (fun s -> { dplace = gslot s; dkind = r_riscv_64; dsym = s; daddend = 0 }) got_l
-             @ List.rev !rela in
-  let rela = List.stable_sort (fun a b ->
-      compare (a.dkind <> r_riscv_relative, a.dplace) (b.dkind <> r_riscv_relative, b.dplace)) rela in
+  iter_relocs (fun i _ r ->
+      if r.rsec = bss then fail "relocation in .bss";
+      let place, at = place_of lay i r in
+      let buf = out lay r.rsec in
+      match lookup objs (part lay) exported i r.sym with
+      | Some target ->
+          let target = target + r.addend in
+          patch buf ~at r.kind ~place ~target r.sym;
+          if r.kind = Abs64 && dyn.shared then begin
+            rela := { dplace = place; dkind = r_riscv_relative; dsym = ""; daddend = target } :: !rela;
+            writable r place
+          end
+      | None ->
+          match r.kind with
+          | Call | Jal -> patch buf ~at r.kind ~place ~target:(stub r.sym) r.sym
+          | Pcrel ->
+              (* addi rd, rd, lo becomes ld rd, lo(rd) *)
+              let w2 = Elfbuf.get_u32 buf (at + 4) in
+              Elfbuf.put_u32 buf (at + 4) ((w2 land lnot 0x707F) lor 0x3003);
+              patch buf ~at r.kind ~place ~target:(gslot r.sym) r.sym
+          | Branch | Abs64 ->
+              writable r place;
+              rela := { dplace = place; dkind = r_riscv_64; dsym = r.sym; daddend = r.addend } :: !rela)
+    objs;
+  let rela =
+    List.map (fun s -> { dplace = gslot s; dkind = r_riscv_64; dsym = s; daddend = 0 }) got_l @ List.rev !rela
+    |> List.stable_sort (fun a b ->
+        compare (a.dkind <> r_riscv_relative, a.dplace) (b.dkind <> r_riscv_relative, b.dplace)) in
   assert (List.length rela = n_rela);
   let jmprel = List.map (fun s -> { dplace = slot s; dkind = r_riscv_jump_slot; dsym = s; daddend = 0 }) plt_l in
   (* 4. the linker's own sections *)
@@ -342,12 +354,11 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) : string 
       let name = Elfbuf.intern dynstr s in
       match Hashtbl.find_opt exported s with
       | Some a ->
-          let sec =
-            let o = List.find (fun o -> is_global o s) (Array.to_list objs) in
-            (Option.get (find_symbol o s)).ssec in
+          let o = Option.get (Array.find_opt (fun o -> is_global o s) objs) in
+          let sec = (Option.get (find_symbol o s)).ssec in
           let typ = if sec = text then stt_func else stt_object in
           Elfbuf.sym dsb ~name ~info:((stb_global lsl 4) lor typ) ~other:0
-            ~shndx:(List.assoc section_names.(sec) sec_index) ~value:a ~size:0
+            ~shndx:(List.assoc (Section.of_obj sec) sec_index) ~value:a ~size:0
       | None ->
           Elfbuf.sym dsb ~name ~info:((stb_global lsl 4) lor stt_notype) ~other:0 ~shndx:0 ~value:0 ~size:0)
     dynsyms;
@@ -368,28 +379,29 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) : string 
         Elfbuf.u64 b d.daddend) rs;
     Buffer.contents b in
   let stubs = Elfbuf.create () in
-  if nplt > 0 then for _ = 1 to plt_header / 4 do Elfbuf.u32 stubs 0x00100073 done;
+  if nplt > 0 then for _ = 1 to plt_header / 4 do Elfbuf.u32 stubs Isa.ebreak done;
   List.iter (fun s ->
       let hi, lo = Isa.hi_lo (slot s - stub s) in
       List.iter (Elfbuf.u32 stubs)
-        [ Isa.u_type 0x17 t3 hi; Isa.i_type 0x03 3 t3 t3 lo; Isa.i_type 0x67 0 t1 t3 0; Isa.i_type 0x13 0 0 0 0 ])
+        [ Isa.u_type ~op:Isa.op_auipc ~rd:t3 hi; Isa.i_type ~op:Isa.op_load ~f3:3 ~rd:t3 ~rs1:t3 lo;
+          Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:t1 ~rs1:t3 0; Isa.nop ])
     plt_l;
-  let tags = !tags @ [
-      (dt_hash, ad ".hash"); (dt_strtab, ad ".dynstr"); (dt_symtab, ad ".dynsym");
+  let tags = names @ [
+      (dt_hash, ad Hash); (dt_strtab, ad Dynstr); (dt_symtab, ad Dynsym);
       (dt_strsz, String.length dynstr_s); (dt_syment, 24);
-      (dt_rela, ad ".rela.dyn"); (dt_relasz, 24 * n_rela); (dt_relaent, 24);
-      (dt_jmprel, ad ".rela.plt"); (dt_pltrelsz, 24 * nplt); (dt_pltrel, dt_rela);
+      (dt_rela, ad Rela_dyn); (dt_relasz, 24 * n_rela); (dt_relaent, 24);
+      (dt_jmprel, ad Rela_plt); (dt_pltrelsz, 24 * nplt); (dt_pltrel, dt_rela);
       (dt_flags, df_bind_now); (dt_flags_1, df_1_now); (dt_null, 0) ] in
   assert (List.length tags = n_dynamic);
   let db = Elfbuf.create () in
   List.iter (fun (t, v) -> Elfbuf.u64 db t; Elfbuf.u64 db v) tags;
   let content =
-    (if dyn.shared then [] else [ ".interp", interp ])
-    @ [ ".dynstr", dynstr_s; ".dynsym", Buffer.contents dsb; ".hash", Buffer.contents hb;
-        ".rela.dyn", rela_bytes rela; ".rela.plt", rela_bytes jmprel; ".plt", Buffer.contents stubs;
-        ".got", String.make (8 * (nplt + ngot)) '\000'; ".dynamic", Buffer.contents db;
-        ".text", Bytes.to_string lay.out.(text); ".rodata", Bytes.to_string lay.out.(rodata);
-        ".data", Bytes.to_string lay.out.(data) ] in
+    (if dyn.shared then [] else [ Section.Interp, interp ])
+    @ Section.[ Dynstr, dynstr_s; Dynsym, Buffer.contents dsb; Hash, Buffer.contents hb;
+                Rela_dyn, rela_bytes rela; Rela_plt, rela_bytes jmprel; Plt, Buffer.contents stubs;
+                Got, String.make (8 * (nplt + ngot)) '\000'; Dynamic, Buffer.contents db;
+                Text, Bytes.to_string (out lay text); Rodata, Bytes.to_string (out lay rodata);
+                Data, Bytes.to_string (out lay data) ] in
   List.iter (fun (s, b) -> assert (String.length b = size_of lay s)) content;
   let e_entry =
     match Hashtbl.find_opt exported entry with

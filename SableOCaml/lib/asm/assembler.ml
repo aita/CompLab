@@ -8,13 +8,17 @@
 
    Nothing that refers to a symbol is resolved here, not even a branch to the
    next line: each such reference becomes a relocation that the linker fills
-   in once it has placed the sections. *)
+   in once it has placed the sections.
+
+   Operands are evaluated left to right except where noted, as the error
+   messages (Python's) depend on which bad operand is found first. *)
 
 exception Asm_error of int * string
 
-let error_message = function
-  | Asm_error (line, msg) -> Printf.sprintf "line %d: %s" line msg
-  | e -> Printexc.to_string e
+(* An error in the current line: [Asm_error] once the line number is known. *)
+exception Bad_line of string
+
+let fail fmt = Printf.ksprintf (fun m -> raise (Bad_line m)) fmt
 
 (* The four sections, by index. *)
 let text = 0
@@ -24,12 +28,9 @@ let bss = 3
 let section_names = [| ".text"; ".rodata"; ".data"; ".bss" |]
 
 let section_index = function
-  | ".text" -> Some 0 | ".rodata" -> Some 1 | ".data" -> Some 2 | ".bss" -> Some 3 | _ -> None
+  | ".text" -> Some text | ".rodata" -> Some rodata | ".data" -> Some data | ".bss" -> Some bss | _ -> None
 
-type kind = BRANCH | JAL | CALL | PCREL | ABS64
-
-let kind_name = function
-  | BRANCH -> "BRANCH" | JAL -> "JAL" | CALL -> "CALL" | PCREL -> "PCREL" | ABS64 -> "ABS64"
+type kind = Branch | Jal | Call | Pcrel | Abs64
 
 type reloc = {
   rsec : int;
@@ -37,19 +38,19 @@ type reloc = {
   kind : kind;
   sym : string;
   addend : int;
-  rd : int;          (* for CALL and PCREL: the register of the pair *)
+  rd : int;
 }
 
 type symbol = { sname : string; ssec : int; soff : int }
 
 type obj = {
-  sections : Bytes.t array;          (* .bss is always empty *)
+  sections : Bytes.t array;
   bss_size : int;
   align : int array;
-  symbols : symbol array;            (* in definition order *)
+  symbols : symbol array;
   symtab : (string, symbol) Hashtbl.t;
-  globals : string list;             (* in .globl order, without duplicates *)
-  relocs : reloc array;              (* in the order they were made *)
+  globals : string list;
+  relocs : reloc array;
 }
 
 let size o sec = if sec = bss then o.bss_size else Bytes.length o.sections.(sec)
@@ -59,130 +60,126 @@ let find_symbol o name = Hashtbl.find_opt o.symtab name
 (* ------------------------------------------------------------------ lexing *)
 
 let is_space c = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\011' || c = '\012'
+let is_digit c = c >= '0' && c <= '9'
+let is_hex c = is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+let is_letter c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+
+(* the first index from [i] where [p] fails (or the length) *)
+let rec skip p s i = if i < String.length s && p s.[i] then skip p s (i + 1) else i
 
 let strip s =
-  let n = String.length s in
-  let i = ref 0 and j = ref (n - 1) in
-  while !i < n && is_space s.[!i] do incr i done;
-  while !j >= !i && is_space s.[!j] do decr j done;
-  String.sub s !i (!j - !i + 1)
+  let i = skip is_space s 0 in
+  let rec last j = if j >= i && is_space s.[j] then last (j - 1) else j in
+  String.sub s i (last (String.length s - 1) - i + 1)
+
+(* a double quote not escaped by a backslash *)
+let is_quote s i = s.[i] = '"' && (i = 0 || s.[i - 1] <> '\\')
 
 let strip_comment s =
-  let b = Buffer.create (String.length s) in
-  let q = ref false in
-  (try
-     String.iteri (fun i c ->
-         if c = '"' && (i = 0 || s.[i - 1] <> '\\') then q := not !q;
-         if c = '#' && not !q then raise Exit;
-         Buffer.add_char b c) s
-   with Exit -> ());
-  Buffer.contents b
+  let rec go i quoted =
+    if i = String.length s then s
+    else
+      let quoted = if is_quote s i then not quoted else quoted in
+      if s.[i] = '#' && not quoted then String.sub s 0 i else go (i + 1) quoted
+  in
+  go 0 false
 
+(* split at commas outside quotes; an empty last operand is dropped *)
 let split_operands s =
-  let parts = ref [] and cur = Buffer.create 16 and q = ref false in
-  String.iteri (fun i c ->
-      if c = '"' && (i = 0 || s.[i - 1] <> '\\') then q := not !q;
-      if c = ',' && not !q then begin
-        parts := strip (Buffer.contents cur) :: !parts;
-        Buffer.clear cur
-      end else Buffer.add_char cur c) s;
-  let last = strip (Buffer.contents cur) in
-  List.rev (if last <> "" then last :: !parts else !parts)
+  let n = String.length s in
+  let piece a b = strip (String.sub s a (b - a)) in
+  let rec go i start quoted acc =
+    if i = n then
+      let last = piece start n in
+      List.rev (if last <> "" then last :: acc else acc)
+    else
+      let quoted = if is_quote s i then not quoted else quoted in
+      if s.[i] = ',' && not quoted then go (i + 1) (i + 1) quoted (piece start i :: acc)
+      else go (i + 1) start quoted acc
+  in
+  go 0 0 false []
 
 let parse_string s =
   let n = String.length s in
-  if not (n >= 2 && s.[0] = '"' && s.[n - 1] = '"') then
-    invalid_arg ("string expected: " ^ s);
-  let body = String.sub s 1 (n - 2) in
+  if not (n >= 2 && s.[0] = '"' && s.[n - 1] = '"') then fail "string expected: %s" s;
   let out = Buffer.create n in
-  let m = String.length body in
-  let i = ref 0 in
-  while !i < m do
-    let c = body.[!i] in
-    if c = '\\' && !i + 1 < m then begin
-      (match body.[!i + 1] with
-       | 'n' -> Buffer.add_char out '\n'
-       | 't' -> Buffer.add_char out '\t'
-       | 'r' -> Buffer.add_char out '\r'
-       | '0' -> Buffer.add_char out '\000'
-       | c -> Buffer.add_char out c);
-      i := !i + 2
-    end else begin
-      Buffer.add_char out c;
-      incr i
-    end
-  done;
+  let rec go i =
+    if i < n - 1 then
+      if s.[i] = '\\' && i + 1 < n - 1 then begin
+        Buffer.add_char out
+          (match s.[i + 1] with 'n' -> '\n' | 't' -> '\t' | 'r' -> '\r' | '0' -> '\000' | c -> c);
+        go (i + 2)
+      end else begin
+        Buffer.add_char out s.[i];
+        go (i + 1)
+      end
+  in
+  go 1;
   Buffer.contents out
-
-let is_digit c = c >= '0' && c <= '9'
-let is_hex c = is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
 (* a decimal or 0x number, with an optional sign *)
 let is_num s =
   let n = String.length s in
   let i = if n > 0 && (s.[0] = '+' || s.[0] = '-') then 1 else 0 in
-  if n - i > 2 && s.[i] = '0' && s.[i + 1] = 'x' then begin
-    let ok = ref true in
-    for k = i + 2 to n - 1 do if not (is_hex s.[k]) then ok := false done;
-    !ok
-  end else if n - i >= 1 then begin
-    let ok = ref true in
-    for k = i to n - 1 do if not (is_digit s.[k]) then ok := false done;
-    !ok
-  end else false
+  if n - i > 2 && s.[i] = '0' && s.[i + 1] = 'x' then skip is_hex s (i + 2) = n
+  else n - i >= 1 && skip is_digit s i = n
+
+let digit_value c = if is_digit c then Char.code c - 48 else Char.code (Char.lowercase_ascii c) - 87
+
+(* the parts of a number literal (is_num): negative, base, digits *)
+let literal s =
+  let i = if s.[0] = '+' || s.[0] = '-' then 1 else 0 in
+  let hex = String.length s - i > 2 && s.[i + 1] = 'x' in
+  let start = if hex then i + 2 else i in
+  (s.[0] = '-', (if hex then 16 else 10), String.sub s start (String.length s - start))
 
 (* A number as Python's int(s, 0) reads it, wrapped to 64 bits; [exact] says
    whether it fits an OCaml int. *)
-let number64 s : int64 * bool =
+let number64 s =
   let s = strip s in
-  if not (is_num s) then invalid_arg ("number expected: " ^ s);
-  let neg = s.[0] = '-' in
-  let i = if s.[0] = '+' || s.[0] = '-' then 1 else 0 in
-  let hex = String.length s - i > 2 && s.[i + 1] = 'x' in
-  let digits = String.sub s (if hex then i + 2 else i) (String.length s - (if hex then i + 2 else i)) in
-  if (not hex) && String.length digits > 1 && digits.[0] = '0'
-     && String.exists (fun c -> c <> '0') digits then
-    invalid_arg (Printf.sprintf "invalid literal for int() with base 0: '%s'" s);
-  let base = if hex then 16L else 10L in
-  let v = ref 0L and exact = ref true in
-  String.iter (fun c ->
-      let d = if is_digit c then Char.code c - 48
-        else (Char.code (Char.lowercase_ascii c) - 87) in
-      let nv = Int64.add (Int64.mul !v base) (Int64.of_int d) in
-      (* OCaml ints hold 63 bits: stay below 2^61 to be safe *)
-      if Int64.compare !v 0x0FFF_FFFF_FFFF_FFFFL > 0 then exact := false;
-      v := nv) digits;
-  if Int64.compare !v 0L < 0 || Int64.compare !v 0x1FFF_FFFF_FFFF_FFFFL > 0 then exact := false;
-  ((if neg then Int64.neg !v else !v), !exact)
+  if not (is_num s) then fail "number expected: %s" s;
+  let neg, base, digits = literal s in
+  if base = 10 && String.length digits > 1 && digits.[0] = '0' && String.exists (fun c -> c <> '0') digits then
+    fail "invalid literal for int() with base 0: '%s'" s;
+  let v, exact =
+    String.fold_left (fun (v, exact) c ->
+        (* OCaml ints hold 63 bits: stay below 2^61 to be safe *)
+        (Int64.add (Int64.mul v (Int64.of_int base)) (Int64.of_int (digit_value c)),
+         exact && Int64.compare v 0x0FFF_FFFF_FFFF_FFFFL <= 0))
+      (0L, true) digits
+  in
+  let exact = exact && Int64.compare v 0L >= 0 && Int64.compare v 0x1FFF_FFFF_FFFF_FFFFL <= 0 in
+  ((if neg then Int64.neg v else v), exact)
 
 (* Python's str(int(s, 0)) of a number literal of any size *)
 let big_decimal s =
-  let s = strip s in
-  let neg = s.[0] = '-' in
-  let i = if s.[0] = '+' || s.[0] = '-' then 1 else 0 in
-  let hex = String.length s - i > 2 && s.[i + 1] = 'x' in
-  let base = if hex then 16 else 10 in
-  let limbs = ref [] in          (* little-endian, base 10^4 *)
-  String.iteri (fun k c ->
-      if k >= (if hex then i + 2 else i) then begin
-        let d = if is_digit c then Char.code c - 48 else Char.code (Char.lowercase_ascii c) - 87 in
-        let carry = ref d in
-        limbs := List.map (fun l -> let x = l * base + !carry in carry := x / 10000; x mod 10000) !limbs;
-        while !carry > 0 do limbs := !limbs @ [ !carry mod 10000 ]; carry := !carry / 10000 done
-      end) s;
-  match List.rev !limbs with
+  let neg, base, digits = literal (strip s) in
+  (* little-endian limbs in base 10^4: limbs * base + d *)
+  let mul_add limbs d =
+    let rec go carry = function
+      | [] -> if carry = 0 then [] else (carry mod 10000) :: go (carry / 10000) []
+      | l :: rest -> let x = (l * base) + carry in (x mod 10000) :: go (x / 10000) rest
+    in
+    go d limbs
+  in
+  match List.rev (String.fold_left (fun limbs c -> mul_add limbs (digit_value c)) [] digits) with
   | [] -> "0"
-  | top :: rest -> (if neg then "-" else "") ^ string_of_int top ^ String.concat "" (List.map (Printf.sprintf "%04d") rest)
+  | top :: rest ->
+      let b = Buffer.create 32 in
+      if neg then Buffer.add_char b '-';
+      Buffer.add_string b (string_of_int top);
+      List.iter (Printf.bprintf b "%04d") rest;
+      Buffer.contents b
 
 (* A number that does not fit is clamped; Isa's messages print it as Python would. *)
-let number s : int =
-  let v, exact = number64 s in
-  if exact then Int64.to_int v
-  else begin
-    let c = if String.length (strip s) > 0 && (strip s).[0] = '-' then min_int else max_int in
-    Isa.big_shown := Some (c, big_decimal s);
-    c
-  end
+let number s =
+  match number64 s with
+  | v, true -> Int64.to_int v
+  | _, false ->
+      let s' = strip s in
+      let c = if String.length s' > 0 && s'.[0] = '-' then min_int else max_int in
+      Isa.big_shown := Some (c, big_decimal s);
+      c
 
 (* Limits that keep absurd directives from exhausting memory (as Python's
    assembler.py): .p2align up to 2^16, .zero up to 1 TiB in .bss (only a
@@ -191,276 +188,408 @@ let max_p2align = 16
 let max_bss = 1 lsl 40
 let max_zero = 1 lsl 28
 
-type line = { no : int; lsec : int; loff : int; op : string; args : string array }
-
-(* ------------------------------------------------------------- the passes *)
-
-let instr_words op args =
-  match op with
-  | "li" -> List.length (Isa.li_sequence 0 (fst (number64 args.(1))))
-  | "la" | "call" | "tail" | "lla" -> 2
-  | _ -> 1
-
-let reg s =
-  match Isa.reg_of_name s with Some r -> r | None -> invalid_arg ("not a register: " ^ s)
-
-(* the operand without spaces must be OFF(REG) *)
-let mem s =
-  let s = String.concat "" (String.split_on_char ' ' s) in
-  let n = String.length s in
-  let fail () = invalid_arg ("memory operand expected: " ^ s) in
-  if n < 3 || s.[n - 1] <> ')' then fail ();
-  match String.rindex_opt s '(' with
-  | None -> fail ()
-  | Some p ->
-      let r = String.sub s (p + 1) (n - p - 2) in
-      if r = "" || not (String.for_all (fun c -> is_digit c || c = '_' ||
-                                                 (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) r)
-      then fail ();
-      let off = String.sub s 0 p in
-      ((if off = "" then 0 else number off), reg r)
-
-let swapped = [ "bgt", "blt"; "ble", "bge"; "bgtu", "bltu"; "bleu", "bgeu" ]
-let zero_branch = [ "beqz", ("beq", false); "bnez", ("bne", false); "bltz", ("blt", false);
-                    "bgez", ("bge", false); "blez", ("bge", true); "bgtz", ("blt", true) ]
-
-let encode (ln : line) (relocs : reloc list ref) : int list =
-  let op = ln.op and a = ln.args in
-  let reloc kind sym rd =
-    relocs := { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: !relocs in
-  match List.assoc_opt op Isa.r_ops with
-  | Some (o, f3, f7) -> let r0 = reg a.(0) in let r1 = reg a.(1) in [ Isa.r_type o f3 f7 r0 r1 (reg a.(2)) ]
-  | None ->
-  match List.assoc_opt op Isa.i_ops with
-  | Some (o, f3) -> let r0 = reg a.(0) in let r1 = reg a.(1) in [ Isa.i_type o f3 r0 r1 (number a.(2)) ]
-  | None ->
-  if List.mem_assoc op Isa.shifts then
-    let r0 = reg a.(0) in let r1 = reg a.(1) in [ Isa.shift op r0 r1 (number a.(2)) ]
-  else match List.assoc_opt op Isa.loads with
-  | Some f3 -> let off, base = mem a.(1) in [ Isa.i_type 0x03 f3 (reg a.(0)) base off ]
-  | None ->
-  match List.assoc_opt op Isa.stores with
-  | Some f3 -> let off, base = mem a.(1) in [ Isa.s_type 0x23 f3 base (reg a.(0)) off ]
-  | None ->
-  if List.mem_assoc op Isa.branches || List.mem_assoc op swapped || List.mem_assoc op zero_branch
-  then begin
-    let op, r1, r2, target =
-      match List.assoc_opt op swapped, List.assoc_opt op zero_branch with
-      | Some op', _ -> let r1 = reg a.(1) in let r2 = reg a.(0) in (op', r1, r2, a.(2))
-      | None, Some (op', swap) ->
-          let r1, r2 = if swap then (0, reg a.(0)) else (reg a.(0), 0) in
-          (op', r1, r2, a.(1))
-      | None, None -> let r1 = reg a.(0) in let r2 = reg a.(1) in (op, r1, r2, a.(2))
-    in
-    reloc BRANCH target 0;
-    [ Isa.b_type 0x63 (List.assoc op Isa.branches) r1 r2 0 ]
-  end else
-    match op with
-    | "lui" -> let r0 = reg a.(0) in [ Isa.u_type 0x37 r0 (number a.(1)) ]
-    | "auipc" -> let r0 = reg a.(0) in [ Isa.u_type 0x17 r0 (number a.(1)) ]
-    | "jal" ->
-        let rd, target = if Array.length a = 1 then (1, a.(0)) else let r = reg a.(0) in (r, a.(1)) in
-        reloc JAL target 0;
-        [ Isa.j_type 0x6F rd 0 ]
-    | "jalr" ->
-        if Array.length a = 1 then [ Isa.i_type 0x67 0 1 (reg a.(0)) 0 ]
-        else let off, base = mem a.(1) in [ Isa.i_type 0x67 0 (reg a.(0)) base off ]
-    | "ecall" -> [ 0x00000073 ]
-    | "ebreak" -> [ 0x00100073 ]
-    | "nop" -> [ Isa.i_type 0x13 0 0 0 0 ]
-    | "li" -> let r0 = reg a.(0) in Isa.li_sequence r0 (fst (number64 a.(1)))
-    | "mv" -> let r0 = reg a.(0) in [ Isa.i_type 0x13 0 r0 (reg a.(1)) 0 ]
-    | "not" -> let r0 = reg a.(0) in [ Isa.i_type 0x13 4 r0 (reg a.(1)) (-1) ]
-    | "neg" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 0 0x20 r0 0 (reg a.(1)) ]
-    | "seqz" -> let r0 = reg a.(0) in [ Isa.i_type 0x13 3 r0 (reg a.(1)) 1 ]
-    | "snez" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 3 0 r0 0 (reg a.(1)) ]
-    | "sltz" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 2 0 r0 (reg a.(1)) 0 ]
-    | "sgtz" -> let r0 = reg a.(0) in [ Isa.r_type 0x33 2 0 r0 0 (reg a.(1)) ]
-    | "j" -> reloc JAL a.(0) 0; [ Isa.j_type 0x6F 0 0 ]
-    | "ret" -> [ Isa.i_type 0x67 0 0 1 0 ]
-    | "la" | "lla" ->
-        let rd = reg a.(0) in
-        reloc PCREL a.(1) rd;
-        [ Isa.u_type 0x17 rd 0; Isa.i_type 0x13 0 rd rd 0 ]
-    | "call" -> reloc CALL a.(0) 1; [ Isa.u_type 0x17 1 0; Isa.i_type 0x67 0 1 1 0 ]
-    | "tail" -> reloc CALL a.(0) 6; [ Isa.u_type 0x17 6 0; Isa.i_type 0x67 0 0 6 0 ]
-    | _ -> invalid_arg ("unknown instruction " ^ op)
+(* the operand [k], as Python's IndexError has it *)
+let operand args k =
+  if k < Array.length args then args.(k) else fail "list index out of range"
 
 (* a label (identifier or digits, then a colon) at the start of s, and where the rest begins *)
 let match_label s =
+  let st = skip is_space s 0 in
   let n = String.length s in
-  let i = ref 0 in
-  while !i < n && is_space s.[!i] do incr i done;
-  let st = !i in
-  let word c = is_digit c || c = '_' || c = '.' || c = '$'
-               || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') in
-  if st < n && (s.[st] = '_' || s.[st] = '.' || s.[st] = '$'
-                || (s.[st] >= 'a' && s.[st] <= 'z') || (s.[st] >= 'A' && s.[st] <= 'Z')) then begin
-    let j = ref (st + 1) in
-    while !j < n && word s.[!j] do incr j done;
-    if !j < n && s.[!j] = ':' then Some (String.sub s st (!j - st), !j + 1) else None
-  end else if st < n && is_digit s.[st] then begin
-    let j = ref (st + 1) in
-    while !j < n && is_digit s.[!j] do incr j done;
-    if !j < n && s.[!j] = ':' then Some (String.sub s st (!j - st), !j + 1) else None
-  end else None
+  let word c = is_digit c || is_letter c || c = '_' || c = '.' || c = '$' in
+  let ending =
+    if st < n && (is_letter s.[st] || s.[st] = '_' || s.[st] = '.' || s.[st] = '$') then Some (skip word s (st + 1))
+    else if st < n && is_digit s.[st] then Some (skip is_digit s (st + 1))
+    else None
+  in
+  match ending with
+  | Some j when j < n && s.[j] = ':' -> Some (String.sub s st (j - st), j + 1)
+  | _ -> None
 
 let is_numeric_ref a =
   let n = String.length a in
-  n >= 2 && (a.[n - 1] = 'f' || a.[n - 1] = 'b')
-  && String.for_all is_digit (String.sub a 0 (n - 1))
+  n >= 2 && (a.[n - 1] = 'f' || a.[n - 1] = 'b') && String.for_all is_digit (String.sub a 0 (n - 1))
 
 (* Python's str.splitlines: lines end at \n, \r, \r\n, \v, \f, \x1c-\x1e,
    U+0085, U+2028 and U+2029 (UTF-8); no empty line after the last end. *)
 let split_lines text =
   let n = String.length text in
-  let lines = ref [] and start = ref 0 and i = ref 0 in
-  let cut len = lines := String.sub text !start (!i - !start) :: !lines; i := !i + len; start := !i in
-  while !i < n do
-    match text.[!i] with
-    | '\r' when !i + 1 < n && text.[!i + 1] = '\n' -> cut 2
-    | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' -> cut 1
-    | '\xc2' when !i + 1 < n && text.[!i + 1] = '\x85' -> cut 2
-    | '\xe2' when !i + 2 < n && text.[!i + 1] = '\x80' && (text.[!i + 2] = '\xa8' || text.[!i + 2] = '\xa9') -> cut 3
-    | _ -> incr i
-  done;
-  if !start < n then lines := String.sub text !start (n - !start) :: !lines;
-  List.rev !lines
-
-let assemble (src : string) : obj =
-  let bufs = Array.init 4 (fun _ -> Buffer.create 256) in
-  let bss_size = ref 0 in
-  let align = Array.make 4 1 in
-  let symtab = Hashtbl.create 64 in
-  let symbols = ref [] in
-  let globals = ref [] in
-  let relocs = ref [] in
-  let sec = ref text in
-  let lines = ref [] and nlines = ref 0 in
-  let numeric : (string, (int * string) list) Hashtbl.t = Hashtbl.create 16 in
-  let counter = ref 0 in
-  let pending = ref [] in
-  let here () = if !sec = bss then !bss_size else Buffer.length bufs.(!sec) in
-  List.iteri (fun idx raw ->
-      let no = idx + 1 in
-      let s = ref (strip (strip_comment raw)) in
-      let continue = ref true in
-      while !continue do
-        match match_label !s with
-        | None -> continue := false
-        | Some (name, e) ->
-            let name =
-              if String.for_all is_digit name then begin
-                incr counter;
-                let uniq = Printf.sprintf ".L%s.%d" name !counter in
-                let prev = Option.value ~default:[] (Hashtbl.find_opt numeric name) in
-                Hashtbl.replace numeric name (prev @ [ (!nlines, uniq) ]);
-                uniq
-              end else name in
-            if Hashtbl.mem symtab name then
-              raise (Asm_error (no, Printf.sprintf "label %s defined twice" name));
-            let sy = { sname = name; ssec = !sec; soff = here () } in
-            Hashtbl.replace symtab name sy;
-            symbols := sy :: !symbols;
-            s := strip (String.sub !s e (String.length !s - e))
-      done;
-      let s = !s in
-      if s <> "" then begin
-        let op, rest = match String.index_opt s ' ' with
-          | Some p -> (String.sub s 0 p, String.sub s (p + 1) (String.length s - p - 1))
-          | None -> (s, "") in
-        let args = split_operands (strip rest) in
-        let arg k = match List.nth_opt args k with Some a -> a | None -> invalid_arg "list index out of range" in
-        try
-          match op with
-          | ".text" -> sec := text
-          | ".data" -> sec := data
-          | ".bss" -> sec := bss
-          | ".section" ->
-              let name = List.hd (String.split_on_char ',' (arg 0)) in
-              (match section_index name with
-               | Some i -> sec := i
-               | None -> raise (Asm_error (no, "unknown section " ^ name)))
-          | ".globl" | ".global" ->
-              List.iter (fun g -> if not (List.mem g !globals) then globals := !globals @ [ g ]) args
-          | ".p2align" | ".align" | ".balign" ->
-              let a = number (arg 0) in
-              if not (if op = ".balign" then a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
-                      else a >= 0 && a <= max_p2align) then
-                invalid_arg (Printf.sprintf "bad alignment: %s (a power of two up to %d)" (arg 0) (1 lsl max_p2align));
-              let n = if op = ".balign" then a else 1 lsl a in
-              align.(!sec) <- max align.(!sec) n;
-              let pad = ((- here ()) mod n + n) mod n in
-              if !sec = bss then bss_size := !bss_size + pad
-              else if !sec = text && pad mod 4 = 0 then
-                for _ = 1 to pad / 4 do Buffer.add_string bufs.(!sec) "\x13\x00\x00\x00" done
-              else Buffer.add_string bufs.(!sec) (String.make pad '\000')
-          | ".zero" | ".space" ->
-              let n = number (arg 0) in
-              if n < 0 || n > (if !sec = bss then max_bss else max_zero) then
-                invalid_arg (Printf.sprintf "bad size: %s (0 to %d in .bss, to %d elsewhere)" (arg 0) max_bss max_zero);
-              if !sec = bss then bss_size := !bss_size + n
-              else Buffer.add_string bufs.(!sec) (String.make n '\000')
-          | ".byte" | ".half" | ".word" | ".dword" | ".quad" ->
-              if !sec = bss then raise (Asm_error (no, "data in .bss"));
-              let width = match op with ".byte" -> 1 | ".half" -> 2 | ".word" -> 4 | _ -> 8 in
-              List.iter (fun a ->
-                  if is_num a then begin
-                    let v, _ = number64 a in
-                    for k = 0 to width - 1 do
-                      Buffer.add_char bufs.(!sec)
-                        (Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xFFL)))
-                    done
-                  end else if width = 8 then begin
-                    relocs := { rsec = !sec; roff = here (); kind = ABS64; sym = a; addend = 0; rd = 0 } :: !relocs;
-                    Buffer.add_string bufs.(!sec) (String.make 8 '\000')
-                  end else raise (Asm_error (no, "a symbol needs 8 bytes: " ^ a))) args
-          | ".ascii" | ".asciz" | ".string" ->
-              List.iter (fun a ->
-                  Buffer.add_string bufs.(!sec) (parse_string a);
-                  if op <> ".ascii" then Buffer.add_char bufs.(!sec) '\000') args
-          | _ when String.length op > 0 && op.[0] = '.' ->
-              raise (Asm_error (no, "unknown directive " ^ op))
-          | _ ->
-              if !sec <> text then raise (Asm_error (no, "instruction outside .text"));
-              let args = Array.of_list args in
-              let sz = 4 * instr_words op args in
-              Array.iteri (fun k a -> if is_numeric_ref a then pending := (!nlines, k, a) :: !pending) args;
-              lines := { no; lsec = !sec; loff = here (); op; args } :: !lines;
-              incr nlines;
-              Buffer.add_string bufs.(!sec) (String.make sz '\000')
-        with
-        | Invalid_argument m | Failure m ->
-            raise (Asm_error (no, if m = "index out of bounds" then "list index out of range" else m))
-        | Isa.Encode_error m -> raise (Asm_error (no, m))
-      end) (split_lines src);
-  let lines = Array.of_list (List.rev !lines) in
-  (* numeric labels: 1f is the next definition after the reference, 1b the last one before *)
-  List.iter (fun (li, k, r) ->
-      let name = String.sub r 0 (String.length r - 1) and d = r.[String.length r - 1] in
-      let defs = Option.value ~default:[] (Hashtbl.find_opt numeric name) in
-      let cand = List.filter_map (fun (at, u) ->
-          if (d = 'f' && at > li) || (d = 'b' && at <= li) then Some u else None) defs in
-      match cand with
-      | [] -> raise (Asm_error (lines.(li).no, "no label " ^ r))
-      | c :: _ ->
-          lines.(li).args.(k) <- (if d = 'f' then c else List.nth cand (List.length cand - 1)))
-    (List.rev !pending);
-  (* pass 2: encode *)
-  let secs = Array.map Buffer.to_bytes bufs in
-  Array.iter (fun ln ->
-      let words =
-        try encode ln relocs with
-        | Invalid_argument m | Failure m | Isa.Encode_error m ->
-            let m = if m = "index out of bounds" then "list index out of range" else m in
-            raise (Asm_error (ln.no, Printf.sprintf "%s %s: %s" ln.op
-                                 (String.concat ", " (Array.to_list ln.args)) m))
-        | Not_found ->
-            raise (Asm_error (ln.no, Printf.sprintf "%s %s: not found" ln.op
-                                 (String.concat ", " (Array.to_list ln.args))))
+  let at i c = i < n && text.[i] = c in
+  let rec go start i acc =
+    if i >= n then List.rev (if start < n then String.sub text start (n - start) :: acc else acc)
+    else
+      let eol =
+        match text.[i] with
+        | '\r' when at (i + 1) '\n' -> 2
+        | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' -> 1
+        | '\xc2' when at (i + 1) '\x85' -> 2
+        | '\xe2' when i + 2 < n && at (i + 1) '\x80' && (at (i + 2) '\xa8' || at (i + 2) '\xa9') -> 3
+        | _ -> 0
       in
-      List.iteri (fun k w -> Bytes.set_int32_le secs.(ln.lsec) (ln.loff + 4 * k) (Int32.of_int w)) words)
-    lines;
-  { sections = secs; bss_size = !bss_size; align;
-    symbols = Array.of_list (List.rev !symbols); symtab;
-    globals = !globals; relocs = Array.of_list (List.rev !relocs) }
+      if eol = 0 then go start (i + 1) acc else go (i + eol) (i + eol) (String.sub text start (i - start) :: acc)
+  in
+  go 0 0 []
+
+(* -------------------------------------------------------- directives *)
+
+type directive =
+  | Switch of int                       (* .text .data .bss *)
+  | Section                             (* .section NAME[, ...] *)
+  | Globl                               (* .globl .global *)
+  | Align of [ `Power | `Bytes ]        (* .p2align .align / .balign *)
+  | Zero                                (* .zero .space *)
+  | Int of int                          (* .byte .half .word .dword .quad: the width *)
+  | Ascii of { nul : bool }             (* .ascii / .asciz .string *)
+
+let directive_of_string = function
+  | ".text" -> Some (Switch text)
+  | ".data" -> Some (Switch data)
+  | ".bss" -> Some (Switch bss)
+  | ".section" -> Some Section
+  | ".globl" | ".global" -> Some Globl
+  | ".p2align" | ".align" -> Some (Align `Power)
+  | ".balign" -> Some (Align `Bytes)
+  | ".zero" | ".space" -> Some Zero
+  | ".byte" -> Some (Int 1)
+  | ".half" -> Some (Int 2)
+  | ".word" -> Some (Int 4)
+  | ".dword" | ".quad" -> Some (Int 8)
+  | ".ascii" -> Some (Ascii { nul = false })
+  | ".asciz" | ".string" -> Some (Ascii { nul = true })
+  | _ -> None
+
+(* ------------------------------------------------------- instructions *)
+
+(* An instruction's mnemonic. The base instructions carry their name, a key
+   of Isa's tables; the pseudo-instructions that turn into a branch carry
+   their own name and the branch's. *)
+type mnemonic =
+  | Op of string                        (* Isa.r_ops *)
+  | Op_imm of string                    (* Isa.i_ops *)
+  | Shift of string                     (* Isa.shifts *)
+  | Load of string                      (* Isa.loads *)
+  | Store of string                     (* Isa.stores *)
+  | Br of string                        (* Isa.branches *)
+  | Br_swapped of string * string       (* bgt a, b = blt b, a *)
+  | Br_zero of string * string * bool   (* beqz a = beq a, zero; true: zero first (blez a = bge zero, a) *)
+  | Lui | Auipc | Jal_ | Jalr | Ecall | Ebreak | Nop | Li | Mv | Not | Neg
+  | Seqz | Snez | Sltz | Sgtz | J | Ret | La | Lla | Call_ | Tail
+  | Unknown of string
+
+let mnemonic_name = function
+  | Op n | Op_imm n | Shift n | Load n | Store n | Br n | Br_swapped (n, _) | Br_zero (n, _, _) | Unknown n -> n
+  | Lui -> "lui" | Auipc -> "auipc" | Jal_ -> "jal" | Jalr -> "jalr" | Ecall -> "ecall" | Ebreak -> "ebreak"
+  | Nop -> "nop" | Li -> "li" | Mv -> "mv" | Not -> "not" | Neg -> "neg" | Seqz -> "seqz" | Snez -> "snez"
+  | Sltz -> "sltz" | Sgtz -> "sgtz" | J -> "j" | Ret -> "ret" | La -> "la" | Lla -> "lla" | Call_ -> "call"
+  | Tail -> "tail"
+
+let others = [ Lui; Auipc; Jal_; Jalr; Ecall; Ebreak; Nop; Li; Mv; Not; Neg;
+               Seqz; Snez; Sltz; Sgtz; J; Ret; La; Lla; Call_; Tail ]
+
+let swapped = [ "bgt", "blt"; "ble", "bge"; "bgtu", "bltu"; "bleu", "bgeu" ]
+let zero_branch = [ "beqz", ("beq", false); "bnez", ("bne", false); "bltz", ("blt", false);
+                    "bgez", ("bge", false); "blez", ("bge", true); "bgtz", ("blt", true) ]
+
+let mnemonic_of_string s =
+  let in_table t = List.mem_assoc s t in
+  if in_table Isa.r_ops then Op s
+  else if in_table Isa.i_ops then Op_imm s
+  else if in_table Isa.shifts then Shift s
+  else if in_table Isa.loads then Load s
+  else if in_table Isa.stores then Store s
+  else if in_table Isa.branches then Br s
+  else
+    match List.assoc_opt s swapped, List.assoc_opt s zero_branch with
+    | Some b, _ -> Br_swapped (s, b)
+    | None, Some (b, zero_first) -> Br_zero (s, b, zero_first)
+    | None, None ->
+        Option.value ~default:(Unknown s) (List.find_opt (fun m -> mnemonic_name m = s) others)
+
+(* the words of an instruction (pass 1) *)
+let words mn args =
+  match mn with
+  | Li -> List.length (Isa.li_sequence 0 (fst (number64 (operand args 1))))
+  | La | Lla | Call_ | Tail -> 2
+  | _ -> 1
+
+type line = { no : int; lsec : int; loff : int; mn : mnemonic; args : string array }
+
+let reg s = match Isa.reg_of_name s with Some r -> r | None -> fail "not a register: %s" s
+
+(* the operand without spaces must be OFF(REG); the register is read first *)
+let mem s =
+  let s = String.concat "" (String.split_on_char ' ' s) in
+  let n = String.length s in
+  let bad () = fail "memory operand expected: %s" s in
+  if n < 3 || s.[n - 1] <> ')' then bad ();
+  match String.rindex_opt s '(' with
+  | None -> bad ()
+  | Some p ->
+      let r = String.sub s (p + 1) (n - p - 2) in
+      if r = "" || not (String.for_all (fun c -> is_digit c || is_letter c || c = '_') r) then bad ();
+      let base = reg r in
+      let off = String.sub s 0 p in
+      ((if off = "" then 0 else number off), base)
+
+(* The words of one instruction, and the reference it makes: (kind, symbol,
+   the register of a CALL or PCREL pair). *)
+let encode mn args =
+  let arg = operand args in
+  let reg k = reg (arg k) in
+  let none words = (words, None) in
+  let branch name ~rs1 ~rs2 target =
+    ([ Isa.b_type ~op:Isa.op_branch ~f3:(List.assoc name Isa.branches) ~rs1 ~rs2 0 ], Some (Branch, target, 0)) in
+  match mn with
+  | Op name ->
+      let op, f3, f7 = List.assoc name Isa.r_ops in
+      let rd = reg 0 in
+      let rs1 = reg 1 in
+      none [ Isa.r_type ~op ~f3 ~f7 ~rd ~rs1 ~rs2:(reg 2) ]
+  | Op_imm name ->
+      let op, f3 = List.assoc name Isa.i_ops in
+      let rd = reg 0 in
+      let rs1 = reg 1 in
+      none [ Isa.i_type ~op ~f3 ~rd ~rs1 (number (arg 2)) ]
+  | Shift name ->
+      let rd = reg 0 in
+      let rs1 = reg 1 in
+      none [ Isa.shift name ~rd ~rs1 (number (arg 2)) ]
+  (* loads and stores: the memory operand, then the register *)
+  | Load name ->
+      let off, rs1 = mem (arg 1) in
+      none [ Isa.i_type ~op:Isa.op_load ~f3:(List.assoc name Isa.loads) ~rd:(reg 0) ~rs1 off ]
+  | Store name ->
+      let off, rs1 = mem (arg 1) in
+      none [ Isa.s_type ~op:Isa.op_store ~f3:(List.assoc name Isa.stores) ~rs1 ~rs2:(reg 0) off ]
+  | Br name ->
+      let rs1 = reg 0 in
+      let rs2 = reg 1 in
+      branch name ~rs1 ~rs2 (arg 2)
+  | Br_swapped (_, name) ->
+      let rs1 = reg 1 in
+      let rs2 = reg 0 in
+      branch name ~rs1 ~rs2 (arg 2)
+  | Br_zero (_, name, zero_first) ->
+      let r = reg 0 in
+      if zero_first then branch name ~rs1:0 ~rs2:r (arg 1) else branch name ~rs1:r ~rs2:0 (arg 1)
+  | Lui ->
+      let rd = reg 0 in
+      none [ Isa.u_type ~op:Isa.op_lui ~rd (number (arg 1)) ]
+  | Auipc ->
+      let rd = reg 0 in
+      none [ Isa.u_type ~op:Isa.op_auipc ~rd (number (arg 1)) ]
+  | Jal_ ->
+      let rd, target = if Array.length args = 1 then (1, arg 0) else let rd = reg 0 in (rd, arg 1) in
+      ([ Isa.j_type ~op:Isa.op_jal ~rd 0 ], Some (Jal, target, 0))
+  | Jalr ->
+      if Array.length args = 1 then none [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:1 ~rs1:(reg 0) 0 ]
+      else
+        let off, rs1 = mem (arg 1) in
+        none [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:(reg 0) ~rs1 off ]
+  | Ecall -> none [ Isa.ecall ]
+  | Ebreak -> none [ Isa.ebreak ]
+  | Nop -> none [ Isa.nop ]
+  | Li ->
+      let rd = reg 0 in
+      none (Isa.li_sequence rd (fst (number64 (arg 1))))
+  | Mv ->
+      let rd = reg 0 in
+      none [ Isa.addi ~rd ~rs1:(reg 1) 0 ]
+  | Not ->
+      let rd = reg 0 in
+      none [ Isa.i_type ~op:Isa.op_imm ~f3:4 ~rd ~rs1:(reg 1) (-1) ]
+  | Neg ->
+      let rd = reg 0 in
+      none [ Isa.r_type ~op:Isa.op_reg ~f3:0 ~f7:0x20 ~rd ~rs1:0 ~rs2:(reg 1) ]
+  | Seqz ->
+      let rd = reg 0 in
+      none [ Isa.i_type ~op:Isa.op_imm ~f3:3 ~rd ~rs1:(reg 1) 1 ]
+  | Snez ->
+      let rd = reg 0 in
+      none [ Isa.r_type ~op:Isa.op_reg ~f3:3 ~f7:0 ~rd ~rs1:0 ~rs2:(reg 1) ]
+  | Sltz ->
+      let rd = reg 0 in
+      none [ Isa.r_type ~op:Isa.op_reg ~f3:2 ~f7:0 ~rd ~rs1:(reg 1) ~rs2:0 ]
+  | Sgtz ->
+      let rd = reg 0 in
+      none [ Isa.r_type ~op:Isa.op_reg ~f3:2 ~f7:0 ~rd ~rs1:0 ~rs2:(reg 1) ]
+  | J -> ([ Isa.j_type ~op:Isa.op_jal ~rd:0 0 ], Some (Jal, arg 0, 0))
+  | Ret -> none [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:0 ~rs1:1 0 ]
+  | La | Lla ->
+      let rd = reg 0 in
+      ([ Isa.u_type ~op:Isa.op_auipc ~rd 0; Isa.addi ~rd ~rs1:rd 0 ], Some (Pcrel, arg 1, rd))
+  | Call_ ->
+      ([ Isa.u_type ~op:Isa.op_auipc ~rd:1 0; Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:1 ~rs1:1 0 ],
+       Some (Call, arg 0, 1))
+  | Tail ->
+      ([ Isa.u_type ~op:Isa.op_auipc ~rd:6 0; Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:0 ~rs1:6 0 ],
+       Some (Call, arg 0, 6))
+  | Unknown name -> fail "unknown instruction %s" name
+
+(* --------------------------------------------------------------- pass 1 *)
+
+module Sset = Set.Make (String)
+
+(* What pass 1 builds up. The lists are newest first. *)
+type state = {
+  bufs : Buffer.t array;
+  align : int array;
+  symtab : (string, symbol) Hashtbl.t;
+  numeric : (string, (int * string) list) Hashtbl.t;   (* 1: -> (instruction index, unique name), newest first *)
+  mutable sec : int;
+  mutable bss_size : int;
+  mutable symbols : symbol list;
+  mutable globals : string list;
+  mutable global_set : Sset.t;
+  mutable relocs : reloc list;
+  mutable lines : line list;
+  mutable nlines : int;
+  mutable counter : int;
+}
+
+let here st = if st.sec = bss then st.bss_size else Buffer.length st.bufs.(st.sec)
+
+let define_label st no name =
+  let name =
+    if String.for_all is_digit name then begin
+      st.counter <- st.counter + 1;
+      let uniq = Printf.sprintf ".L%s.%d" name st.counter in
+      let prev = Option.value ~default:[] (Hashtbl.find_opt st.numeric name) in
+      Hashtbl.replace st.numeric name ((st.nlines, uniq) :: prev);
+      uniq
+    end else name
+  in
+  if Hashtbl.mem st.symtab name then raise (Asm_error (no, Printf.sprintf "label %s defined twice" name));
+  let sy = { sname = name; ssec = st.sec; soff = here st } in
+  Hashtbl.replace st.symtab name sy;
+  st.symbols <- sy :: st.symbols
+
+let directive st d args =
+  let arg = operand (Array.of_list args) in
+  let buf = st.bufs.(st.sec) in
+  match d with
+  | Switch sec -> st.sec <- sec
+  | Section ->
+      let name = List.hd (String.split_on_char ',' (arg 0)) in
+      (match section_index name with Some i -> st.sec <- i | None -> fail "unknown section %s" name)
+  | Globl ->
+      List.iter (fun g ->
+          if not (Sset.mem g st.global_set) then begin
+            st.global_set <- Sset.add g st.global_set;
+            st.globals <- g :: st.globals
+          end) args
+  | Align unit ->
+      let a = number (arg 0) in
+      let ok =
+        match unit with
+        | `Bytes -> a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
+        | `Power -> a >= 0 && a <= max_p2align
+      in
+      if not ok then fail "bad alignment: %s (a power of two up to %d)" (arg 0) (1 lsl max_p2align);
+      let n = if unit = `Bytes then a else 1 lsl a in
+      st.align.(st.sec) <- max st.align.(st.sec) n;
+      let pad = (((- here st) mod n) + n) mod n in
+      if st.sec = bss then st.bss_size <- st.bss_size + pad
+      else if st.sec = text && pad mod 4 = 0 then
+        for _ = 1 to pad / 4 do Buffer.add_int32_le buf (Int32.of_int Isa.nop) done
+      else Buffer.add_string buf (String.make pad '\000')
+  | Zero ->
+      let n = number (arg 0) in
+      if n < 0 || n > (if st.sec = bss then max_bss else max_zero) then
+        fail "bad size: %s (0 to %d in .bss, to %d elsewhere)" (arg 0) max_bss max_zero;
+      if st.sec = bss then st.bss_size <- st.bss_size + n else Buffer.add_string buf (String.make n '\000')
+  | Int width ->
+      if st.sec = bss then fail "data in .bss";
+      let le = Bytes.create 8 in
+      List.iter (fun a ->
+          if is_num a then begin
+            Bytes.set_int64_le le 0 (fst (number64 a));
+            Buffer.add_subbytes buf le 0 width
+          end else if width = 8 then begin
+            st.relocs <- { rsec = st.sec; roff = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } :: st.relocs;
+            Buffer.add_string buf (String.make 8 '\000')
+          end else fail "a symbol needs 8 bytes: %s" a) args
+  | Ascii { nul } ->
+      List.iter (fun a ->
+          Buffer.add_string buf (parse_string a);
+          if nul then Buffer.add_char buf '\000') args
+
+let instruction st no op args =
+  if st.sec <> text then fail "instruction outside .text";
+  let args = Array.of_list args in
+  let mn = mnemonic_of_string op in
+  let size = 4 * words mn args in
+  st.lines <- { no; lsec = st.sec; loff = here st; mn; args } :: st.lines;
+  st.nlines <- st.nlines + 1;
+  Buffer.add_string st.bufs.(st.sec) (String.make size '\000')
+
+let pass1_line st no raw =
+  let rec labels s =
+    match match_label s with
+    | None -> s
+    | Some (name, e) ->
+        define_label st no name;
+        labels (strip (String.sub s e (String.length s - e)))
+  in
+  let s = labels (strip (strip_comment raw)) in
+  if s <> "" then begin
+    let op, rest =
+      match String.index_opt s ' ' with
+      | Some p -> (String.sub s 0 p, String.sub s (p + 1) (String.length s - p - 1))
+      | None -> (s, "")
+    in
+    let args = split_operands (strip rest) in
+    match directive_of_string op with
+    | Some d -> directive st d args
+    | None when String.length op > 0 && op.[0] = '.' -> fail "unknown directive %s" op
+    | None -> instruction st no op args
+  end
+
+(* numeric labels: 1f is the next definition after the reference, 1b the last one before *)
+let resolve_numeric st ln li a =
+  if not (is_numeric_ref a) then a
+  else
+    let n = String.length a in
+    let name = String.sub a 0 (n - 1) in
+    let defs = Option.value ~default:[] (Hashtbl.find_opt st.numeric name) in   (* newest first *)
+    let found =
+      if a.[n - 1] = 'f' then List.fold_left (fun acc (at, u) -> if at > li then Some u else acc) None defs
+      else List.find_map (fun (at, u) -> if at <= li then Some u else None) defs
+    in
+    match found with Some u -> u | None -> raise (Asm_error (ln.no, "no label " ^ a))
+
+let assemble src =
+  let st = {
+    bufs = Array.init 4 (fun _ -> Buffer.create 256); align = Array.make 4 1;
+    symtab = Hashtbl.create 64; numeric = Hashtbl.create 16;
+    sec = text; bss_size = 0; symbols = []; globals = []; global_set = Sset.empty;
+    relocs = []; lines = []; nlines = 0; counter = 0;
+  } in
+  List.iteri (fun i raw ->
+      let no = i + 1 in
+      try pass1_line st no raw with
+      | Bad_line m | Isa.Encode_error m -> raise (Asm_error (no, m)))
+    (split_lines src);
+  let lines =
+    Array.mapi (fun li ln -> { ln with args = Array.map (resolve_numeric st ln li) ln.args })
+      (Array.of_list (List.rev st.lines))
+  in
+  (* pass 2: encode *)
+  let secs = Array.map Buffer.to_bytes st.bufs in
+  let relocs =
+    Array.fold_left (fun relocs ln ->
+        let words, reference =
+          try encode ln.mn ln.args with
+          | Bad_line m | Isa.Encode_error m ->
+              raise (Asm_error (ln.no, Printf.sprintf "%s %s: %s" (mnemonic_name ln.mn)
+                                  (String.concat ", " (Array.to_list ln.args)) m))
+        in
+        List.iteri (fun k w -> Elfbuf.put_u32 secs.(ln.lsec) (ln.loff + (4 * k)) w) words;
+        match reference with
+        | None -> relocs
+        | Some (kind, sym, rd) -> { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: relocs)
+      st.relocs lines
+  in
+  { sections = secs; bss_size = st.bss_size; align = st.align;
+    symbols = Array.of_list (List.rev st.symbols); symtab = st.symtab;
+    globals = List.rev st.globals; relocs = Array.of_list (List.rev relocs) }

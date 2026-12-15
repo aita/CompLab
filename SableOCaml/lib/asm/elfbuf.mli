@@ -25,6 +25,9 @@ val blit_string : Bytes.t -> int -> string -> unit
 
 (** {1 ELF records} *)
 
+(** EM_RISCV, the machine of every file written here *)
+val em_riscv : int
+
 (** A symbol (Elf64_Sym, 24 bytes). *)
 val sym : t -> name:int -> info:int -> other:int -> shndx:int -> value:int -> size:int -> unit
 

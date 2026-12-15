@@ -18,18 +18,22 @@ type instr =
   | Ebreak
 
 let encode = function
-  | R (op, rd, rs1, rs2) -> let o, f3, f7 = List.assoc op Isa.r_ops in Isa.r_type o f3 f7 rd rs1 rs2
-  | I (op, rd, rs1, imm) -> let o, f3 = List.assoc op Isa.i_ops in Isa.i_type o f3 rd rs1 imm
-  | Shift (op, rd, rs1, sh) -> Isa.shift op rd rs1 sh
-  | Load (op, rd, rs1, off) -> Isa.i_type 0x03 (List.assoc op Isa.loads) rd rs1 off
-  | Store (op, rs2, rs1, off) -> Isa.s_type 0x23 (List.assoc op Isa.stores) rs1 rs2 off
-  | Branch (op, rs1, rs2, off) -> Isa.b_type 0x63 (List.assoc op Isa.branches) rs1 rs2 off
-  | Lui (rd, imm) -> Isa.u_type 0x37 rd imm
-  | Auipc (rd, imm) -> Isa.u_type 0x17 rd imm
-  | Jal (rd, off) -> Isa.j_type 0x6F rd off
-  | Jalr (rd, rs1, off) -> Isa.i_type 0x67 0 rd rs1 off
-  | Ecall -> 0x00000073
-  | Ebreak -> 0x00100073
+  | R (name, rd, rs1, rs2) ->
+      let op, f3, f7 = List.assoc name Isa.r_ops in
+      Isa.r_type ~op ~f3 ~f7 ~rd ~rs1 ~rs2
+  | I (name, rd, rs1, imm) ->
+      let op, f3 = List.assoc name Isa.i_ops in
+      Isa.i_type ~op ~f3 ~rd ~rs1 imm
+  | Shift (name, rd, rs1, sh) -> Isa.shift name ~rd ~rs1 sh
+  | Load (name, rd, rs1, off) -> Isa.i_type ~op:Isa.op_load ~f3:(List.assoc name Isa.loads) ~rd ~rs1 off
+  | Store (name, rs2, rs1, off) -> Isa.s_type ~op:Isa.op_store ~f3:(List.assoc name Isa.stores) ~rs1 ~rs2 off
+  | Branch (name, rs1, rs2, off) -> Isa.b_type ~op:Isa.op_branch ~f3:(List.assoc name Isa.branches) ~rs1 ~rs2 off
+  | Lui (rd, imm) -> Isa.u_type ~op:Isa.op_lui ~rd imm
+  | Auipc (rd, imm) -> Isa.u_type ~op:Isa.op_auipc ~rd imm
+  | Jal (rd, off) -> Isa.j_type ~op:Isa.op_jal ~rd off
+  | Jalr (rd, rs1, off) -> Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd ~rs1 off
+  | Ecall -> Isa.ecall
+  | Ebreak -> Isa.ebreak
 
 let find_rev tbl v = List.find_map (fun (k, x) -> if x = v then Some k else None) tbl
 
@@ -59,8 +63,8 @@ let decode (w : int) : instr option =
   | 0x17 -> Some (Auipc (rd, w lsr 12))
   | 0x6F -> Some (Jal (rd, imm_j))
   | 0x67 when f3 = 0 -> Some (Jalr (rd, rs1, imm_i))
-  | 0x73 when w = 0x73 -> Some Ecall
-  | 0x73 when w = 0x00100073 -> Some Ebreak
+  | 0x73 when w = Isa.ecall -> Some Ecall
+  | 0x73 when w = Isa.ebreak -> Some Ebreak
   | _ -> None
 
 let r n = Isa.regs.(n)
@@ -108,5 +112,6 @@ let run_words words rd =
   List.iter (fun w ->
       match decode w with
       | Some i -> step regs i
-      | None -> invalid_arg (Printf.sprintf "Decode.run_words: bad word %08x" w)) words;
+      | None -> invalid_arg (Printf.sprintf "Decode.run_words: bad word %08x" w))
+    words;
   regs.(rd)

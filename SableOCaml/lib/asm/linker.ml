@@ -24,120 +24,139 @@ let fail fmt = Printf.ksprintf (fun s -> raise (Link_error s)) fmt
 
 let round_up v a = (v + a - 1) / a * a
 
-(* in a section order: the writable segment starts here, on the next page *)
-let new_page = "|"
+module Section = struct
+  type t =
+    | Interp | Dynsym | Dynstr | Hash | Rela_dyn | Rela_plt | Plt | Text | Rodata
+    | Dynamic | Got | Data | Bss | Symtab | Strtab | Shstrtab
+
+  let name = function
+    | Interp -> ".interp" | Dynsym -> ".dynsym" | Dynstr -> ".dynstr" | Hash -> ".hash"
+    | Rela_dyn -> ".rela.dyn" | Rela_plt -> ".rela.plt" | Plt -> ".plt" | Text -> ".text"
+    | Rodata -> ".rodata" | Dynamic -> ".dynamic" | Got -> ".got" | Data -> ".data" | Bss -> ".bss"
+    | Symtab -> ".symtab" | Strtab -> ".strtab" | Shstrtab -> ".shstrtab"
+
+  (* the objects' sections, by Assembler's numbers *)
+  let of_obj = function 0 -> Text | 1 -> Rodata | 2 -> Data | _ -> Bss
+
+  let obj_index = function
+    | Text -> Some Assembler.text | Rodata -> Some Assembler.rodata | Data -> Some Assembler.data
+    | Bss -> Some Assembler.bss | _ -> None
+end
+
+module Smap = Map.Make (struct type t = Section.t let compare = compare end)
+
+type slot = Place of Section.t | New_page
 
 type layout = {
-  addr : (string, int) Hashtbl.t;         (* every section -> start address *)
-  size : (string, int) Hashtbl.t;         (* every section -> size *)
-  out : Bytes.t array;                    (* the objects' sections, concatenated (no .bss) *)
-  part : int array array;                 (* object i's part of section s starts at part.(i).(s) *)
+  addr : int Smap.t;
+  size : int Smap.t;
+  out : Bytes.t array;
+  part : int array array;
 }
 
-let addr_of lay s = Hashtbl.find lay.addr s
-let size_of lay s = Hashtbl.find lay.size s
+let out lay sec = lay.out.(sec)
+let part lay = lay.part
+let addr_of lay s = Smap.find s lay.addr
+let size_of lay s = Smap.find s lay.size
 
-(* Lay the sections out from [start] in [order]. A section in [synth] is one
-   the linker makes itself (size, alignment); the others are the objects'
-   parts, end to end. *)
-let place (objs : obj array) start (order : string list) (synth : (string * (int * int)) list) : layout =
+let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
+
+let place (objs : obj array) ~start ?(synth = []) order =
   let part = Array.map (fun _ -> Array.make 4 0) objs in
   let out = Array.init 4 (fun _ -> Buffer.create 1024) in
-  let addr = Hashtbl.create 16 and sizes = Hashtbl.create 16 in
-  let cur = ref start in
-  List.iter (fun name ->
-      if name = new_page then cur := round_up !cur page + (!cur mod page)
-      else begin
-        match List.assoc_opt name synth with
-        | Some (sz, al) ->
-            cur := round_up !cur al;
-            Hashtbl.replace addr name !cur;
-            Hashtbl.replace sizes name sz;
-            cur := !cur + sz
-        | None ->
-            let sec = Option.get (section_index name) in
-            let al = Array.fold_left (fun m o -> max m o.align.(sec)) (if sec <> text then 8 else 4) objs in
-            cur := round_up !cur al;
-            Hashtbl.replace addr name !cur;
-            let size = ref 0 in
-            Array.iteri (fun i o ->
-                let a = o.align.(sec) in
-                let pad = ((- !size) mod a + a) mod a in
-                size := !size + pad;
-                if sec <> bss then begin
-                  if sec <> text then Elfbuf.zeros out.(sec) pad
-                  else for _ = 1 to pad / 4 do Buffer.add_string out.(sec) "\x13\x00\x00\x00" done;
-                  Buffer.add_bytes out.(sec) o.sections.(sec)
-                end;
-                part.(i).(sec) <- !cur + !size;
-                size := !size + Assembler.size o sec) objs;
-            Hashtbl.replace sizes name !size;
-            cur := !cur + !size
-      end) order;
-  { addr; size = sizes; out = Array.map Buffer.to_bytes out; part }
+  (* object i's part of [sec], after [size] bytes of it, from [start] *)
+  let add_part sec start size (i, o) =
+    let size' = round_up size o.align.(sec) in
+    let pad = size' - size in
+    if sec <> bss then begin
+      (* .text is padded with nops, whole ones only *)
+      if sec = text then for _ = 1 to pad / 4 do Buffer.add_string out.(sec) nop_bytes done
+      else Elfbuf.zeros out.(sec) pad;
+      Buffer.add_bytes out.(sec) o.sections.(sec)
+    end;
+    part.(i).(sec) <- start + size';
+    size' + Assembler.size o sec
+  in
+  let step (cur, addr, size) = function
+    | New_page -> (round_up cur page + (cur mod page), addr, size)
+    | Place s ->
+        let start, sz =
+          match List.assoc_opt s synth with
+          | Some (sz, al) -> (round_up cur al, sz)
+          | None ->
+              let sec = Option.get (Section.obj_index s) in
+              let al = Array.fold_left (fun m o -> max m o.align.(sec)) (if sec <> text then 8 else 4) objs in
+              let start = round_up cur al in
+              (start, Seq.fold_left (add_part sec start) 0 (Array.to_seqi objs))
+        in
+        (start + sz, Smap.add s start addr, Smap.add s sz size)
+  in
+  let _, addr, size = List.fold_left step (start, Smap.empty, Smap.empty) order in
+  { addr; size; out = Array.map Buffer.to_bytes out; part }
 
-(* An insertion-ordered table: a name keeps its first position. *)
-module Otable = struct
-  type t = { pos : (string, int) Hashtbl.t; mutable items : (string * int) array; mutable n : int }
-  let create () = { pos = Hashtbl.create 64; items = Array.make 64 ("", 0); n = 0 }
-  let mem t k = Hashtbl.mem t.pos k
-  let set t k v =
-    match Hashtbl.find_opt t.pos k with
-    | Some i -> t.items.(i) <- (k, v)
-    | None ->
-        if t.n = Array.length t.items then begin
-          let a = Array.make (2 * t.n) ("", 0) in
-          Array.blit t.items 0 a 0 t.n; t.items <- a
-        end;
-        t.items.(t.n) <- (k, v); Hashtbl.replace t.pos k t.n; t.n <- t.n + 1
-  let to_list t = Array.to_list (Array.sub t.items 0 t.n)
+module Ordered = struct
+  type 'a t = { values : (string, 'a) Hashtbl.t; mutable keys : string list (* newest first *) }
+
+  let create () = { values = Hashtbl.create 64; keys = [] }
+  let mem t k = Hashtbl.mem t.values k
+  let find t k = Hashtbl.find t.values k
+  let length t = Hashtbl.length t.values
+
+  let replace t k v =
+    if not (mem t k) then t.keys <- k :: t.keys;
+    Hashtbl.replace t.values k v
+
+  let keys t = List.rev t.keys
+  let to_list t = List.rev_map (fun k -> (k, find t k)) t.keys
 end
 
 let is_local_label name = String.length name >= 2 && String.sub name 0 2 = ".L"
 
-(* The exported symbols, and every symbol for the symbol table (locals made
-   unique), in the order the Python linker's dict has them. *)
 let symbols (objs : obj array) (part : int array array) =
   let exported = Hashtbl.create 64 in
-  let table = Otable.create () in
+  let table = Ordered.create () in
   Array.iteri (fun i o ->
       Array.iter (fun s ->
           let a = part.(i).(s.ssec) + s.soff in
           if is_global o s.sname then begin
             if Hashtbl.mem exported s.sname then fail "symbol %s is defined in two objects" s.sname;
             Hashtbl.replace exported s.sname a;
-            Otable.set table s.sname a
+            Ordered.replace table s.sname a
           end else if not (is_local_label s.sname) then
-            Otable.set table (if Otable.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname) a)
+            let name = if Ordered.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname in
+            Ordered.replace table name a)
         o.symbols;
       List.iter (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g) o.globals)
     objs;
-  (exported, Otable.to_list table)
+  (exported, Ordered.to_list table)
 
-(* Where [name], referred to from object i, is: its own label, or another object's export. *)
 let lookup (objs : obj array) part exported i name =
   match find_symbol objs.(i) name with
   | Some s -> Some (part.(i).(s.ssec) + s.soff)
   | None -> Hashtbl.find_opt exported name
 
-(* Fill in one reference at buf[at] (address [place]) to the address [target]. *)
-let patch (buf : Bytes.t) at kind place target sym =
+let patch buf ~at kind ~place ~target sym =
   let off = target - place in
   try
     match kind with
-    | BRANCH ->
+    | Branch ->
         let w = Elfbuf.get_u32 buf at in
-        Elfbuf.put_u32 buf at ((w land 0x01FFF07F) lor Isa.b_type 0 0 0 0 off)
-    | JAL ->
+        Elfbuf.put_u32 buf at ((w land 0x01FFF07F) lor Isa.b_type ~op:0 ~f3:0 ~rs1:0 ~rs2:0 off)
+    | Jal ->
         let w = Elfbuf.get_u32 buf at in
-        Elfbuf.put_u32 buf at ((w land 0xFFF) lor Isa.j_type 0 0 off)
-    | CALL | PCREL ->
+        Elfbuf.put_u32 buf at ((w land 0xFFF) lor Isa.j_type ~op:0 ~rd:0 off)
+    | Call | Pcrel ->
         let hi, lo = Isa.hi_lo off in
         let w1 = Elfbuf.get_u32 buf at and w2 = Elfbuf.get_u32 buf (at + 4) in
         Elfbuf.put_u32 buf at ((w1 land 0xFFF) lor (hi lsl 12));
         Elfbuf.put_u32 buf (at + 4) ((w2 land 0xFFFFF) lor ((lo land 0xFFF) lsl 20))
-    | ABS64 -> Elfbuf.put_u64 buf at target
+    | Abs64 -> Elfbuf.put_u64 buf at target
   with Isa.Encode_error e -> fail "%s is out of reach from 0x%x: %s" sym place e
+
+(* the address of an object's reference, and where it is in [lay.out] *)
+let place_of lay i r =
+  let p = lay.part.(i).(r.rsec) + r.roff in
+  (p, p - addr_of lay (Section.of_obj r.rsec))
 
 type image = {
   entry : int;
@@ -145,10 +164,10 @@ type image = {
   table : (string * int) list;       (* every symbol for the symbol table *)
 }
 
-let layout_and_relocate ?(entry = "_start") (objs : obj list) : image =
+let layout_and_relocate ?(entry = "_start") objs =
   let objs = Array.of_list objs in
-  let text_off = (64 + 2 * 56 + 15) land (lnot 15) in
-  let lay = place objs (base + text_off) [ ".text"; ".rodata"; new_page; ".data"; ".bss" ] [] in
+  let text_off = (64 + (2 * 56) + 15) land lnot 15 in
+  let lay = place objs ~start:(base + text_off) [ Place Text; Place Rodata; New_page; Place Data; Place Bss ] in
   let exported, table = symbols objs lay.part in
   Array.iteri (fun i o ->
       Array.iter (fun r ->
@@ -156,38 +175,45 @@ let layout_and_relocate ?(entry = "_start") (objs : obj list) : image =
           match lookup objs lay.part exported i r.sym with
           | None -> fail "undefined symbol %s" r.sym
           | Some target ->
-              let p = lay.part.(i).(r.rsec) + r.roff in
-              patch lay.out.(r.rsec) (p - addr_of lay section_names.(r.rsec)) r.kind p (target + r.addend) r.sym)
-        o.relocs) objs;
+              let place, at = place_of lay i r in
+              patch lay.out.(r.rsec) ~at r.kind ~place ~target:(target + r.addend) r.sym)
+        o.relocs)
+    objs;
   match Hashtbl.find_opt exported entry with
   | None -> fail "no entry point: %s is not exported" entry
   | Some e -> { entry = e; lay; table }
 
 (* ---------------------------------------------------------------- ELF *)
 
-let write_elf (im : image) : string =
+let sht_progbits = 1 and sht_symtab = 2 and sht_strtab = 3 and sht_nobits = 8
+let shf_write = 1 and shf_alloc = 2 and shf_execinstr = 4
+
+let by_address table = List.stable_sort (fun (_, a) (_, b) -> compare a b) table
+
+let write_elf im =
   let lay = im.lay in
-  let ad s = addr_of lay s in
-  let text_b = lay.out.(text) and ro = lay.out.(rodata) and dat = lay.out.(data) in
-  let bss_total = size_of lay ".bss" in
+  let ad = addr_of lay in
   let off s = ad s - base in
-  let end_data = off ".data" + Bytes.length dat in
-  let body = Bytes.make (max end_data (off ".rodata" + Bytes.length ro)) '\000' in
-  Bytes.blit text_b 0 body (off ".text") (Bytes.length text_b);
-  Bytes.blit ro 0 body (off ".rodata") (Bytes.length ro);
-  Bytes.blit dat 0 body (off ".data") (Bytes.length dat);
-  let shstr = Elfbuf.strtab () in
+  let text_b = lay.out.(text) and ro = lay.out.(rodata) and dat = lay.out.(data) in
+  let bss_total = size_of lay Bss in
+  let body = Bytes.make (max (off Data + Bytes.length dat) (off Rodata + Bytes.length ro)) '\000' in
+  List.iter (fun (s, b) -> Bytes.blit b 0 body (off s) (Bytes.length b)) [ Text, text_b; Rodata, ro; Data, dat ];
+  (* the section headers' order: 0 is the null header *)
+  let sections = Section.[ Text; Rodata; Data; Bss; Symtab; Strtab; Shstrtab ] in
+  let index s =
+    let rec go k = function x :: r -> if x = s then k else go (k + 1) r | [] -> raise Not_found in
+    go 1 sections
+  in
+  let section_of a =
+    Section.(index (if a >= ad Bss then Bss else if a >= ad Data then Data else if a >= ad Rodata then Rodata else Text))
+  in
   let strtab = Elfbuf.strtab () in
   let symtab = Elfbuf.create () in
   Elfbuf.zeros symtab 24;
-  let section_of a =
-    if a >= ad ".bss" then 4 else if a >= ad ".data" then 3
-    else if a >= ad ".rodata" then 2 else 1 in
-  let sorted = List.stable_sort (fun (_, a) (_, b) -> compare a b) im.table in
   List.iter (fun (name, a) ->
       let n = Elfbuf.add_str strtab name in
       Elfbuf.sym symtab ~name:n ~info:(1 lsl 4) ~other:0 ~shndx:(section_of a) ~value:a ~size:0)
-    sorted;
+    (by_address im.table);
   let blob = Elfbuf.create () in
   Buffer.add_bytes blob body;
   Elfbuf.align blob 8;
@@ -195,38 +221,35 @@ let write_elf (im : image) : string =
   Buffer.add_buffer blob symtab;
   let strtab_off = Elfbuf.length blob in
   Elfbuf.bytes blob (Elfbuf.contents strtab);
-  let names = List.map (fun s -> (s, Elfbuf.add_str shstr s))
-      [ ".text"; ".rodata"; ".data"; ".bss"; ".symtab"; ".strtab"; ".shstrtab" ] in
-  let nm s = List.assoc s names in
+  let shstr = Elfbuf.strtab () in
+  let names = List.map (fun s -> (s, Elfbuf.add_str shstr (Section.name s))) sections in
   let shstr_off = Elfbuf.length blob in
   Elfbuf.bytes blob (Elfbuf.contents shstr);
   Elfbuf.align blob 8;
   let shoff = Elfbuf.length blob in
-  let a_, w_, x_ = 2, 1, 4 in
   Elfbuf.zeros blob 64;
-  Elfbuf.shdr blob ~name:(nm ".text") ~typ:1 ~flags:(a_ lor x_) ~addr:(ad ".text") ~offset:(off ".text")
+  let shdr s = Elfbuf.shdr blob ~name:(List.assoc s names) in
+  let a_ = shf_alloc and w_ = shf_write and x_ = shf_execinstr in
+  shdr Text ~typ:sht_progbits ~flags:(a_ lor x_) ~addr:(ad Text) ~offset:(off Text)
     ~size:(Bytes.length text_b) ~align:4 ();
-  Elfbuf.shdr blob ~name:(nm ".rodata") ~typ:1 ~flags:a_ ~addr:(ad ".rodata") ~offset:(off ".rodata")
-    ~size:(Bytes.length ro) ~align:8 ();
-  Elfbuf.shdr blob ~name:(nm ".data") ~typ:1 ~flags:(a_ lor w_) ~addr:(ad ".data") ~offset:(off ".data")
-    ~size:(Bytes.length dat) ~align:8 ();
-  Elfbuf.shdr blob ~name:(nm ".bss") ~typ:8 ~flags:(a_ lor w_) ~addr:(ad ".bss")
-    ~offset:(off ".data" + Bytes.length dat) ~size:bss_total ~align:8 ();
-  Elfbuf.shdr blob ~name:(nm ".symtab") ~typ:2 ~flags:0 ~addr:0 ~offset:symtab_off
-    ~size:(Elfbuf.length symtab) ~link:6 ~info:1 ~align:8 ~entsize:24 ();
-  Elfbuf.shdr blob ~name:(nm ".strtab") ~typ:3 ~flags:0 ~addr:0 ~offset:strtab_off
-    ~size:(String.length (Elfbuf.contents strtab)) ();
-  Elfbuf.shdr blob ~name:(nm ".shstrtab") ~typ:3 ~flags:0 ~addr:0 ~offset:shstr_off
-    ~size:(String.length (Elfbuf.contents shstr)) ();
+  shdr Rodata ~typ:sht_progbits ~flags:a_ ~addr:(ad Rodata) ~offset:(off Rodata) ~size:(Bytes.length ro) ~align:8 ();
+  shdr Data ~typ:sht_progbits ~flags:(a_ lor w_) ~addr:(ad Data) ~offset:(off Data) ~size:(Bytes.length dat) ~align:8 ();
+  shdr Bss ~typ:sht_nobits ~flags:(a_ lor w_) ~addr:(ad Bss) ~offset:(off Data + Bytes.length dat)
+    ~size:bss_total ~align:8 ();
+  shdr Symtab ~typ:sht_symtab ~flags:0 ~addr:0 ~offset:symtab_off ~size:(Elfbuf.length symtab)
+    ~link:(index Strtab) ~info:1 ~align:8 ~entsize:24 ();
+  shdr Strtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:strtab_off ~size:(String.length (Elfbuf.contents strtab)) ();
+  shdr Shstrtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:shstr_off ~size:(String.length (Elfbuf.contents shstr)) ();
   let hdr = Elfbuf.create () in
-  Elfbuf.ehdr hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2 ~shnum:8 ~shstrndx:7;
-  let rx_size = off ".rodata" + Bytes.length ro in
-  let rw_mem = ad ".bss" + bss_total - ad ".data" in
+  Elfbuf.ehdr hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2 ~shnum:(List.length sections + 1)
+    ~shstrndx:(index Shstrtab);
+  let rx_size = off Rodata + Bytes.length ro in
+  let rw_mem = ad Bss + bss_total - ad Data in
   Elfbuf.phdr hdr ~typ:1 ~flags:5 ~offset:0 ~vaddr:base ~filesz:rx_size ~memsz:rx_size ~align:page;
-  Elfbuf.phdr hdr ~typ:1 ~flags:6 ~offset:(off ".data") ~vaddr:(ad ".data") ~filesz:(Bytes.length dat)
+  Elfbuf.phdr hdr ~typ:1 ~flags:6 ~offset:(off Data) ~vaddr:(ad Data) ~filesz:(Bytes.length dat)
     ~memsz:rw_mem ~align:page;
   let res = Buffer.to_bytes blob in
-  Bytes.blit_string (Buffer.contents hdr) 0 res 0 (Elfbuf.length hdr);
+  Elfbuf.blit_string res 0 (Buffer.contents hdr);
   Bytes.to_string res
 
 let link_static ?entry objs = write_elf (layout_and_relocate ?entry objs)
