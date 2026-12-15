@@ -718,16 +718,20 @@ def dead_defs(code: list[Instr], spilled: list[int], remat: dict[int, Oper]) -> 
 def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int],
             target: Target | None = None, remat: dict[int, Oper] | None = None,
             cheap: set[int] | None = None,
-            rebuilt: dict[int, tuple[Oper, list[int]]] | None = None) -> list[Instr]:
+            rebuilt: dict[int, tuple[Oper, list[int]]] | None = None,
+            removed: set[int] | None = None) -> list[Instr]:
     """Spill code: a load before each use and a store after each definition, in
     fresh temps. A spilled temp in ``cheap`` (-O; ``remat`` gives its instruction)
     has no slot: its definition goes, and the instruction that computes it is done
     again before each use. ``rebuilt`` collects, for the certificate, each such
-    temp's instruction and the temps of its copies."""
+    temp's instruction and the temps of its copies, and ``removed`` the temps
+    (not fresh ones) whose definitions go."""
     t_ = target or default_target()
     remat = remat or {}
     again = {t: remat[t] for t in spilled if cheap and t in cheap}
     gone = dead_defs(code, list(again), remat) if again else set()
+    if removed is not None:
+        removed.update(t for k in gone for t in R.defs(code[k]) if t not in fresh)
     remat = again
     slot = {t: new_spill_slot(f) for t in spilled if t not in remat}
     out: list[Instr] = []
@@ -777,11 +781,13 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
     (doc/08-regalloc.md §6, §9, §12)."""
     target = target or default_target()
     colours = target.colours(k)
+    given = code
     fresh: set[int] = set()
     events: list[Event] = []
     spilled_all: list[int] = []
     graphs: list[dict[str, Any]] = []
     rebuilt: dict[int, tuple[Oper, list[int]]] = {}
+    removed: set[int] = set()
     rounds = 0
     while True:
         rounds += 1
@@ -800,10 +806,10 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         if rounds > 20:
             raise RuntimeError(f"{f.name}: register allocation does not converge")
         spilled_all += irc.spilled
-        code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap, rebuilt)
+        code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap, rebuilt, removed)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
     res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
-    res.cert = certificate(code, colour, colours, target.name, rebuilt)
+    res.cert = certificate(code, colour, colours, target.name, rebuilt, given, removed)
     return res
 
 
@@ -822,9 +828,10 @@ def instr_json(i: Instr, slots: dict[int, int] | None = None) -> dict[str, Any]:
 
 def slot_numbers(code: list[Instr]) -> dict[int, int]:
     """The certificate numbers the frame slots of a routine 0, 1, ... in the order
-    in which ``code`` first names them: only which instructions share a slot
-    matters to the checker, and the slots' own numbers run on across the modules
-    of a program (Lean's sablec starts them again in each)."""
+    in which ``code`` (the final code, then the input) first names them: only
+    which instructions share a slot matters to the checker, and the slots' own
+    numbers run on across the modules of a program (Lean's sablec starts them
+    again in each)."""
     slots: dict[int, int] = {}
     for i in code:
         if isinstance(i, Oper) and i.slot is not None:
@@ -852,23 +859,30 @@ def remat_json(code: list[Instr], rebuilt: dict[int, tuple[Oper, list[int]]],
     """The rematerialised temps (doc/08-regalloc.md §12), in the order of their
     numbers: each one's instruction (``def``) and the copies of it that are still
     in ``code`` (a later round removes a copy whose one use was a move it
-    rematerialised in turn)."""
+    rematerialised in turn). Every rematerialised temp is listed, also one that
+    has no copy left: the checker lets the allocator remove a definition of the
+    input only for a temp of a listed one's chain."""
     defined = {t for i in code for t in R.defs(i)}
     out: list[dict[str, Any]] = []
     for t in sorted(rebuilt):
         c, copies = rebuilt[t]
         left = sorted({x for x in copies if x in defined})
-        if left:
-            out.append({"temp": t, "def": instr_json(c, slots), "copies": left})
+        out.append({"temp": t, "def": instr_json(c, slots), "copies": left})
     return out
 
 
 def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
                 target: str = "riscv64",
-                rebuilt: dict[int, tuple[Oper, list[int]]] | None = None) -> dict[str, Any]:
+                rebuilt: dict[int, tuple[Oper, list[int]]] | None = None,
+                given: list[Instr] | None = None, removed: set[int] | None = None) -> dict[str, Any]:
+    """The regalloc certificate (doc/08-regalloc.md §10, §12). ``given`` is the
+    code the allocator was given (IRC's; the naive allocator's certificate has
+    none): with it the checker sees that ``code`` is that code with the
+    rematerialisation of ``remat`` (copies put in, the definitions of the temps
+    ``removed`` taken out) and spill code, and nothing else."""
     live = liveness(code)
     assert len(successors(code)) == len(code)
-    slots = slot_numbers(code)
+    slots = slot_numbers(code + (given or []))
     remat = remat_json(code, rebuilt or {}, slots)
     return {
         "allocatable": colours,
@@ -879,4 +893,5 @@ def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
         # the Lean checker matches each instruction's asm against its defs, uses and
         # jumps with this machine's move, call and caller-saved registers
         "target": target,
-    } | ({"remat": remat} if remat else {})
+    } | ({"remat": remat} if remat else {}) | ({"removed": sorted(removed)} if removed else {}) \
+      | ({"input": [instr_json(i, slots) for i in given]} if given is not None else {})

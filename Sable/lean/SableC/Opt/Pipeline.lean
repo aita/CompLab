@@ -190,7 +190,7 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
     let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true) (trace := c.trace))
     let r := if c.debugBadColour then { r with colour := r.colour.map fun (t, _) => (t, colours.headD t) } else r
     let result := Regalloc.applyColour r.code r.colour
-    let cert := Regalloc.certificate r.code r.colour colours result r.remat
+    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed
     if !c.verify && !Sable.checkRegalloc cert then
       throw (toString (BackError.rejected fn.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
     let f' := { fn with slots := fn.slots ++ r.newSlots, nextTemp := r.nextTemp }

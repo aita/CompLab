@@ -57,6 +57,10 @@ structure RegallocCert where
   target : String := "riscv64"
   /-- 作り直した temp（-O の再実体化）：元の命令とコピー。検査は `Remat.lean`。 -/
   remat : List RematEntry := []
+  /-- 割付けに渡された命令列（IRC の証明書にある。素朴な割付けにはない）。検査は `Remat.lean`。 -/
+  input : Option Prog := none
+  /-- 作り直しで定義を消した temp（`input` の命令を除いてよいのは、定義がこれらだけのもの）。 -/
+  removed : List Temp := []
   deriving Repr
 
 /-! ## 命令のメタデータの検査
@@ -162,7 +166,7 @@ def regallocChecks (c : RegallocCert) : List (String × Bool) :=
     ("allocatable contains zero or a non-physical register",
       c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
     ("result differs from colored program", decide (c.result = allocate (colorOf c.color) c.instrs)) ]
-    ++ metaChecks c ++ rematChecks c.target c.instrs c.remat
+    ++ metaChecks c ++ rematChecks c.target c.instrs c.input c.removed c.remat
 
 /-- 割付けの検査器：`regallocChecks` が全て通るか。定理 `regalloc_sound` の前提。 -/
 def checkRegalloc (c : RegallocCert) : Bool := (regallocChecks c).all (·.2)
@@ -555,8 +559,8 @@ theorem remat_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
         ∀ m, args[k]? = some (rematValue sem r.orig e0 m) := by
   have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
     unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
-  have hrm : (rematChecks cert.target cert.instrs cert.remat).all (·.2) = true := by
-    rw [List.all_eq_true]; intro q hq; exact hall q (by simp [regallocChecks, hq])
+  have hrm : (copyChecks cert.target cert.instrs cert.remat).all (·.2) = true := by
+    rw [List.all_eq_true]; intro q hq; exact hall q (by simp [regallocChecks, rematChecks, hq])
   obtain ⟨q, e1, m1, ds, us, js, hreach, hq, rfl⟩ := run_reach sem cert.instrs e0 m0 fuel 0 e0 m0 .start a args hev
   refine ⟨ds, us, js, ⟨q, hq⟩, by simp, fun r hr c hcp k hk m => ?_⟩
   have hcu : c ∈ (Instr.oper a ds us js).uses := by simpa [Instr.uses] using List.mem_of_getElem? hk
@@ -575,6 +579,51 @@ theorem remat_sound_result {V M : Type} [Inhabited V] (cert : RegallocCert)
         ∀ m, args[k]? = some (rematValue sem r.orig e m) := by
   rw [regalloc_sound_regs cert hc sem fuel e e' m0 hentry] at hev
   exact remat_sound cert hc sem hpure fuel e m0 hev
+
+/-! ## 再実体化：元の命令は `input` での定義で、作り直しは全て書かれている
+
+  `remat_sound` は、コピーが証明書の書く元の命令の値を運ぶことを言う。証明書に `input`（割付けに
+  渡された命令列）があれば、検査器は元の命令が `input` での作り直した temp の定義（move の鎖を
+  たどって）であることと、`instrs` が `input` から作り直し（`remat` のコピーを入れ、`removed` の定義を
+  除く）と spill のコードだけでできていることも確かめる。`remat_origin` は前者の意味：`input` を
+  実行したとき、鎖の temp を読む所で読む値は、元の命令の値（コピーが運ぶ値と同じ）か、まだ定義して
+  いない鎖の temp の入口の値。`remat_aligned` は後者を `Aligned` の形で言う。 -/
+
+/-- `input` を実行した全ての一般命令の出来事で、作り直した temp の鎖の temp から読んだ引数は、
+    元の命令を入口の環境で実行した値か、鎖の temp の入口の値。 -/
+theorem remat_origin {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M)
+    (hpure : ∀ ra, rematArchOf cert.target = some ra → RematPure sem ra)
+    {q : Prog} (hq : cert.input = some q)
+    (fuel : Nat) (e0 : Temp → V) (m0 : M) {a : String} {args : List V}
+    (hev : Event.op a args ∈ run sem q fuel 0 e0 m0) :
+    ∃ (ds us : List Temp) (js : Option (List String)), (∃ i : Nat, q[i]? = some (Instr.oper a ds us js)) ∧
+      args.length = us.length ∧
+      ∀ r ∈ cert.remat, r.temp ∈ rematChain q r.temp ∧
+        ∀ x ∈ rematChain q r.temp, ∀ k : Nat, us[k]? = some x → ∀ m,
+          args[k]? = some (rematValue sem r.orig e0 m) ∨ ∃ z ∈ rematChain q r.temp, args[k]? = some (e0 z) := by
+  have hall : ∀ c ∈ regallocChecks cert, c.2 = true := by
+    unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
+  have hrm : (rematChecks cert.target cert.instrs (some q) cert.removed cert.remat).all (·.2) = true := by
+    rw [List.all_eq_true]; intro c hc'; rw [← hq] at hc'; exact hall c (by simp [regallocChecks, hc'])
+  obtain ⟨i, e1, m1, ds, us, js, hreach, hi, rfl⟩ := run_reach sem q e0 m0 fuel 0 e0 m0 .start a args hev
+  refine ⟨ds, us, js, ⟨i, hi⟩, by simp, fun r hr => ?_⟩
+  obtain ⟨hmem, hval⟩ := origin_value hrm hpure hr hreach
+  refine ⟨hmem, fun x hx k hk m => ?_⟩
+  rw [List.getElem?_map, hk]
+  simp only [Option.map_some', Option.some.injEq]
+  exact hval x hx m
+
+/-- `instrs` は `input` から、`remat` のコピーと spill のコードを入れ、`removed` の temp だけを定義する
+    命令を除き、定義を spill の新しい temp に、使用をそれか、その temp を鎖に持つコピーに付け替えて
+    できている。 -/
+theorem remat_aligned (cert : RegallocCert) (hc : checkRegalloc cert = true) {q : Prog}
+    (hq : cert.input = some q) : Aligned (mkEnv q cert.instrs cert.remat cert.removed) q cert.instrs := by
+  have hall : ∀ c ∈ regallocChecks cert, c.2 = true := by
+    unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
+  have hrm : (rematChecks cert.target cert.instrs (some q) cert.removed cert.remat).all (·.2) = true := by
+    rw [List.all_eq_true]; intro c hc'; rw [← hq] at hc'; exact hall c (by simp [regallocChecks, hc'])
+  exact aligned_of_checks hrm
 
 /-! ## 速い実装
 
@@ -637,7 +686,7 @@ def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
     ("allocatable contains zero or a non-physical register",
       c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
     ("result differs from colored program", decide (c.result = allocate (colorFast cm) c.instrs)) ]
-    ++ metaChecks c ++ rematChecks c.target c.instrs c.remat
+    ++ metaChecks c ++ rematChecks c.target c.instrs c.input c.removed c.remat
 
 /-- `checkRegalloc` の速い実装。`@[csimp]` でこちらが実行される。 -/
 def checkRegallocF (c : RegallocCert) : Bool := (regallocChecksF c).all (·.2)
