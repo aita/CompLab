@@ -1,1 +1,1 @@
-bad/b169.pas:1:48: 'U' is not declared
+bad/b169.pas:2:44: cannot assign to the const parameter 'r'

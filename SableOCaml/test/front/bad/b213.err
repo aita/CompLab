@@ -1,3 +1,0 @@
-bad/b213.pas:3:11: 'Q' does not match its forward declaration
-bad/b213.pas:5:11: 'F' does not match its forward declaration
-bad/b213.pas:7:10: 'G' does not match its forward declaration

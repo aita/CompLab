@@ -1,1 +1,1 @@
-program p; begin WriteLn('ab') end.
+program T; begin while True do end.

@@ -1,7 +1,1 @@
-bad/b204.pas:4:11: cannot modify the const parameter 'k'
-bad/b204.pas:4:19: cannot modify the const parameter 'k'
-bad/b204.pas:4:30: cannot modify the const parameter 'k'
-bad/b204.pas:4:46: cannot assign to the const parameter 'cs'
-bad/b204.pas:4:62: cannot modify the const parameter 'k'
-bad/b204.pas:4:71: cannot modify the const parameter 'k'
-bad/b204.pas:4:82: cannot modify the const parameter 'cs'
+bad/b204.pas:1:34: cannot assign Char to Integer

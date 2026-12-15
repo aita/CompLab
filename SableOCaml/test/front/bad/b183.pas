@@ -1,1 +1,1 @@
-unit Y; interface uses X; const w = X.v; implementation end.
+program p; begin WriteLn(1) 'a	b cé' end.

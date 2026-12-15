@@ -40,8 +40,6 @@ diag_same() {   # name src [args...]
 }
 
 for src in "$sable"/examples/*.pas "$sable"/lean/tests/front/*.pas; do
-  # Real を使う例題は飛ばす：OCaml 版はまだ Real を移植していない
-  grep -qx "$(basename "$src" .pas)" "$sable/examples/reals.list" && continue
   quad_same "$(basename "$src" .pas)" "$src"
 done
 if [ -d "$sable/examples/units" ]; then
@@ -51,10 +49,7 @@ if [ -d "$sable/examples/units" ]; then
 fi
 # bad programs: one per file in bad/*.pas (made by collect_bad.py)
 if [ -d "$here/bad" ]; then
-  for src in "$here"/bad/*.pas; do
-    case $(basename "$src" .pas) in b020|b021|b022|b160) continue ;; esac   # '/' と Real：まだ移植していない
-    diag_same "bad-$(basename "$src" .pas)" "$src"
-  done
+  for src in "$here"/bad/*.pas; do diag_same "bad-$(basename "$src" .pas)" "$src"; done
 fi
 # units with errors: each directory of units/ holds main.pas and its units
 # (and inc/, a directory for -I)

@@ -1,1 +1,1 @@
-program M; uses Stack; begin Push(1) end.
+program p; var x: Real; begin x := 1e400 end.

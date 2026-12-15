@@ -1,1 +1,1 @@
-unit U; interface implementation var secret: Integer; end.
+program p; var x: Real; begin Read(x) end.

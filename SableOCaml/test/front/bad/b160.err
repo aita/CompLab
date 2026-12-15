@@ -1,1 +1,1 @@
-bad/b160.pas:1:41: '/' is real division, and Sable has no Real; use 'div'
+bad/b160.pas:1:58: '@' needs a variable

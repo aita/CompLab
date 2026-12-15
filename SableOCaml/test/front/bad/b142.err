@@ -1,4 +1,4 @@
-bad/b142.pas:3:11: Str converts an integer
+bad/b142.pas:3:11: Str converts an integer or a real
 bad/b142.pas:3:14: Str needs a string variable
 bad/b142.pas:3:29: Length needs a string
 bad/b142.pas:3:42: Chr needs an integer

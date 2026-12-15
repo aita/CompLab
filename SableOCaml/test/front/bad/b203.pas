@@ -1,1 +1,3 @@
-program p; const Msg = 'hello'; begin Msg[1] := 'j' end.
+program P;
+type TS = set of 0..255;
+     Short = string[

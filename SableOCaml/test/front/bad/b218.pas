@@ -1,1 +1,1 @@
-program p; begin WriteLn(1) 'a	b cé' end.
+program n; var p: ^Integer; begin writeln(1); p := nil; writeln(p^) end.

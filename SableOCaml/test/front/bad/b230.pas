@@ -1,3 +1,12 @@
-program p; var a: string[3]; b: string[200]; c: string;
-procedure P(var s: string); begin s := 'overflow' end;
-begin P(a); P(b); P(c) end.
+unit U;
+interface
+var x: Integer;
+function F(n: Integer): Integer;
+implementation
+const j: Integer = 3;
+var y: Integer;
+function F(n: Integer): Integer;
+  const k: Integer = 4;
+  function G: Integer; begin G := n * k end;
+begin F := G + j end;
+begin x := 1; y := 2 end.

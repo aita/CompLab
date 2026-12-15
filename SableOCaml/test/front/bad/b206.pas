@@ -1,3 +1,6 @@
-program p; const Msg = 'hello';
-procedure Q(var c: Char); begin end;
-begin Q(Msg[1]); Read(Msg[2]); Inc(Msg[1]) end.
+program T;
+var i, s: Integer;
+begin
+  for i := 1 to 10 do s := s + i * i;
+  WriteLn(s)
+end.

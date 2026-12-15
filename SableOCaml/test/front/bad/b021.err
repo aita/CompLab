@@ -1,1 +1,1 @@
-bad/b021.pas:1:41: '/' is real division, and Sable has no Real; use 'div'
+bad/b021.pas:1:34: cannot assign Real to Integer: use Trunc or Round

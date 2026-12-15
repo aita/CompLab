@@ -1,1 +1,1 @@
-program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end.
+program p; const Msg = 'hello'; begin Msg[1] := 'j' end.

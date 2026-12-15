@@ -1,1 +1,1 @@
-bad/b221.pas:1:41: case label of type string[2] for a Char selector
+bad/b221.pas:1:26: hexadecimal digits expected after '#$'

@@ -75,12 +75,13 @@ module Bits = struct
     | EQ -> bool (ucmp a b = 0) | NE -> bool (ucmp a b <> 0)
     | LT -> bool (scmp a b < 0) | LE -> bool (scmp a b <= 0) | GT -> bool (scmp a b > 0) | GE -> bool (scmp a b >= 0)
     | LTU -> bool (ucmp a b < 0) | LEU -> bool (ucmp a b <= 0) | GTU -> bool (ucmp a b > 0) | GEU -> bool (ucmp a b >= 0)
+    | _ -> invalid_arg "Bits.eval: a real operator"
 end
 
 let test_evaluate =
   QCheck.Test.make ~name:"evaluate agrees with a bit-level model of RV64" ~count:(count * 10)
     QCheck.(make ~print:(fun (o, a, b) -> Printf.sprintf "%s %Ld %Ld" (spelling o) a b)
-              G.(triple (oneofl all_ops) Quadgen.imm_gen Quadgen.imm_gen))
+              G.(triple (oneofl (List.filter (fun o -> not (real_result o || real_operands o)) all_ops)) Quadgen.imm_gen Quadgen.imm_gen))
     (fun (op, a, b) -> evaluate op a b = Bits.to_int64 (Bits.eval op (Bits.of_int64 a) (Bits.of_int64 b)))
 
 (* ------------------------------------------- dominators, brute force *)
@@ -336,7 +337,7 @@ let test_targets =
            (fun f ->
              Cfg.tidy f;
              let allowed = Target.colours t k in
-             let instrs = t.select f (List.filter (fun r -> List.mem r allowed) t.callee) false None in
+             let instrs = t.select [] f (List.filter (fun r -> List.mem r allowed) t.callee) false None in
              let r = Regalloc.allocate ~target:t f instrs k in
              let code = Array.of_list r.code in
              let live = Liveness.liveness code in

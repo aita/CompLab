@@ -1,1 +1,2 @@
-bad/b190.pas:1:17: unit 'Stack' not found
+bad/b190.pas:1:52: sqrt needs a real
+bad/b190.pas:1:67: sin needs a real

@@ -51,7 +51,7 @@ args = sys.argv[2:]
 if args[:1] == ["--random"]:
     from tests.props.gen import programs
     warnings.filterwarnings("ignore")
-    strat = programs(reals=False)      # OCaml 版はまだ Real を移植していない
+    strat = programs()
     for n in range(int(args[1])):
         src = strat.example().pascal(hoist=n % 2 == 1)
         name = f"rand{n:03d}"
@@ -70,8 +70,6 @@ elif args[:1] == ["--json"]:
     for p in args[1:]:
         compile_all(out, Path(p).stem, Path(p).read_text())
 else:
-    # Real を使う例題は飛ばす：OCaml 版はまだ Real を移植していない（examples/reals.list）
-    reals = {l for l in (SABLE / "examples" / "reals.list").read_text().splitlines() if l and not l.startswith("#")}
-    for name in args or sorted(p.stem for p in (SABLE / "examples").glob("*.pas") if p.stem not in reals):
+    for name in args or sorted(p.stem for p in (SABLE / "examples").glob("*.pas")):
         _, m = front((SABLE / "examples" / f"{name}.pas").read_text())
         compile_all(out, name, json.dumps(module_json(m)))

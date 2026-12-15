@@ -1,2 +1,1 @@
-program p;var x: Integer;
-begin  x := 'a'end.
+program T; begin x := 1 end.

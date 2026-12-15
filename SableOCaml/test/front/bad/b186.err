@@ -1,1 +1,2 @@
-bad/b186.pas:1:17: unit 'U' not found
+bad/b186.pas:1:50: 'div' is integer division; '/' divides reals
+bad/b186.pas:1:66: 'mod' is integer division; '/' divides reals

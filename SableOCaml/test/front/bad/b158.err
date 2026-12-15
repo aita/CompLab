@@ -1,1 +1,2 @@
-bad/b158.pas:1:26: hexadecimal digits expected after '#$'
+bad/b158.pas:1:48: constant index out of range
+bad/b158.pas:1:90: constant index out of range

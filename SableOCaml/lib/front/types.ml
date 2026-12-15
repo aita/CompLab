@@ -13,6 +13,7 @@ type ty =
   | TInt
   | TBool
   | TChar
+  | TReal                 (* IEEE 754 binary64 *)
   | TNil
   | TError                (* the type of an expression that already had an error *)
   | TEnum of { ename : string; members : string list }
@@ -49,12 +50,12 @@ let is_small_set = function
 let is_scalar t =
   match t with
   | TSet _ -> is_small_set t
-  | TPointer _ | TNil | TError -> true
+  | TReal | TPointer _ | TNil | TError -> true
   | _ -> is_ordinal t
 
 let rec size_of t =
   match t with
-  | TInt | TPointer _ | TNil | TError -> 8
+  | TInt | TReal | TPointer _ | TNil | TError -> 8
   | TBool | TChar -> 1
   | TEnum { members; _ } -> if List.length members <= 256 then 1 else 8
   | TSub { lo; hi; _ } -> if Int64.compare lo 0L >= 0 && Int64.compare hi 255L <= 0 then 1 else 8
@@ -78,6 +79,7 @@ let rec show t =
   | TInt -> "Integer"
   | TBool -> "Boolean"
   | TChar -> "Char"
+  | TReal -> "Real"
   | TEnum { ename = n; _ } when n <> "" -> n
   | TSub { sname = n; _ } when n <> "" -> n
   | TArray { aname = n; _ } when n <> "" -> n
@@ -97,7 +99,11 @@ let rec show t =
 (* Python's [type(t)]. *)
 let kind = function
   | TInt -> 0 | TBool -> 1 | TChar -> 2 | TNil -> 3 | TError -> 4 | TEnum _ -> 5 | TSub _ -> 6
-  | TArray _ -> 7 | TRecord _ -> 8 | TSet _ -> 9 | TPointer _ -> 10 | TString _ -> 11
+  | TArray _ -> 7 | TRecord _ -> 8 | TSet _ -> 9 | TPointer _ -> 10 | TString _ -> 11 | TReal -> 12
+
+let is_real = function TReal -> true | _ -> false
+(* an integer (or a subrange of one) or a real: an operand of + - * / *)
+let is_numeric t = match base_of t with TInt | TReal -> true | _ -> false
 
 let is_enum = function TEnum _ -> true | _ -> false
 let is_error = function TError -> true | _ -> false
@@ -113,6 +119,7 @@ let assignable dst src =
   else if is_ordinal dst && is_ordinal src then same_ordinal_family dst src
   else
     match dst, src with
+    | TReal, _ -> (match base_of src with TReal | TInt -> true | _ -> false)
     | TString _, (TString _ | TChar) -> true
     | TString _, TSub _ -> (match base_of src with TChar -> true | _ -> false)
     | TString _, _ -> false
