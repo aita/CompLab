@@ -1,4 +1,1 @@
-program d; var i, s: Integer;
-begin
-  i := 0; s := 0;
-  while i < 10 do begin
+program a; procedure p; forward; procedure p; begin end; begin p end.

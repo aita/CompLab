@@ -1,1 +1,1 @@
-program M; uses A, B; const n = 3; begin WriteLn(n, A.n) end.
+program M; uses B, A; var x: T; begin x := n; WriteLn(x) end.

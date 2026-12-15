@@ -1,1 +1,1 @@
-program p; uses Nowhere, nowhere; begin end.
+program p; procedure implementation; begin end; begin end.

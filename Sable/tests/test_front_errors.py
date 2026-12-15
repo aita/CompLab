@@ -76,6 +76,11 @@ CASES = {
      '1:26: unterminated string'),
  "reprbackslash": ("program p; begin WriteLn(1) 'a\\b' end.",
      '1:29: \'end\' expected but "\'a\\\\b\'" found'),
+ "bigrecord": ("program p; type A = array[1..8000000] of Integer;\n  R1 = record a, b, c, d, e, f, g, h, i: A end;\n"
+              "  R2 = record a: array[1..60000000] of Byte; b: array[1..7108865] of Byte end;\n"
+              "  R3 = record a: array[1..60000000] of Byte; b: array[1..7108864] of Byte end;\n"
+              "  R4 = record r: R1; s: R3 end;\nbegin end.",
+     '2:8: record is too large\n3:8: record is too large'),
  "reprctl": ("program p; begin WriteLn(1) 'a\tb\xa0cé' end.",
      '1:29: \'end\' expected but "\'a\\tb\\xa0cé\'" found'),
  'realtoint': ('program p; var i: Integer; x: Real; begin x := 1; i := x; i := 2.5 end.',

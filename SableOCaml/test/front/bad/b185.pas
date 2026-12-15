@@ -1,5 +1,1 @@
-program p; var x: Real;
-procedure Q(n: Integer); begin end;
-procedure V(var r: Real); begin end;
-var i: Integer;
-begin Q(x); V(i) end.
+program p; var i: Integer; x: Real; begin x := 1; i := x; i := 2.5 end.

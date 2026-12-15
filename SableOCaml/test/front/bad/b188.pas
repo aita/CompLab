@@ -1,1 +1,1 @@
-program p; var x: Real; begin x := 1e400 end.
+program p; const A = 1e308 * 10; B = 1 / 0.0; begin end.

@@ -1,2 +1,2 @@
-bad/b185.pas:5:9: argument of type Real for Integer: use Trunc or Round
-bad/b185.pas:5:15: var argument of type Integer for Real
+bad/b185.pas:1:51: cannot assign Real to Integer: use Trunc or Round
+bad/b185.pas:1:59: cannot assign Real to Integer: use Trunc or Round

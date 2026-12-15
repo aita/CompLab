@@ -1,1 +1,1 @@
-unit Stack; interface procedure Push(x: Integer); implementation end.
+program M; uses U; begin WriteLn(v) end.

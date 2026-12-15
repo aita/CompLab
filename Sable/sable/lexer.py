@@ -32,6 +32,10 @@ implementation in interface mod nil not of or packed procedure program record
 repeat set shl shr string then to type unit until uses var while with xor
 """.split())
 
+# The blanks between tokens; a directive's text is trimmed of these alone
+# (not of all of Unicode's white space, which str.strip would take).
+BLANKS = " \t\r\n\f"
+
 # Longest first, so that maximal munch is a plain scan of this list.
 SYMBOLS = (":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
            "(", ")", "[", "]", ",", ";", ":", ".", "^", "@")
@@ -145,7 +149,7 @@ class Lexer:
         raise self.fail(p, f"unexpected character {show_char(c)}")
 
     def skip_space(self) -> None:
-        while self.peek() and self.peek() in " \t\r\n\f":
+        while self.peek() and self.peek() in BLANKS:
             self.advance()
 
     def comment(self) -> str | None:
@@ -165,7 +169,7 @@ class Lexer:
         text = self.s[body:self.i]
         self.advance(len(close))
         if text.startswith("$"):
-            return text[1:].strip()
+            return text[1:].strip(BLANKS)
         return None
 
     def string(self, p: Pos) -> str:

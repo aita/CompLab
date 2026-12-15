@@ -18,6 +18,7 @@
 | 命令選択 | [07-select](../../Sable/doc/07-select.md) | `assem.ml`, `select.ml` |
 | ループの回転・定数の前出し・shrink-wrapping | [21-backopt §1〜3, §9](../../Sable/doc/21-backopt.md) | `layout.ml`, `common.ml`, `select.ml`, `emit.ml` |
 | レジスタ割り付け（callee-saved の費用は [21-backopt §13](../../Sable/doc/21-backopt.md)、再実体化と偏りのある彩色は [08-regalloc §12](../../Sable/doc/08-regalloc.md)） | [08-regalloc](../../Sable/doc/08-regalloc.md) | `liveness.ml`, `regalloc.ml`, `naive.ml` |
+| 覗き穴の最適化・命令のスケジューリング（`-O`） | [21-backopt §17, §18](../../Sable/doc/21-backopt.md) | `peephole.ml`, `sched.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 
 目標は「Python 版と**バイト単位で同じ**アセンブリを出す」ことです。
@@ -170,6 +171,14 @@ Python のタプルの比較と同じ順です。
   スタックを深くしないよう、鎖を集めてから `List.fold_left` で足します）。
   偏りのある彩色で実スピルが出たら最初の色の規則で塗り直してスピルの費用を比べる所は、`assign_colors` と
   `paint` が Python の `IRC.assign_colors`・`IRC.paint` に対応します（`color` は `Hashtbl.copy` で取っておきます）。
+- 覗き穴の最適化（`peephole.ml`）と命令のスケジューリング（`sched.ml`）は、`back.ml` が割り付けの
+  後（分岐の届く範囲と shrink-wrap の選び直しが済んだ後）に、この順で呼びます。ダンプの段は `peep` と
+  `sched` です。規則が同じレジスタかを問うときは temp の番号ではなく色を見るので、同じ色の move で
+  結ばれた temp をどれの名前にするか（Python は、作り直した temp のコピーを名前にしないよう選びます。
+  証明書だけに出る違いで、OCaml 版は証明書を作らないので最小の番号にします）は出力に出ません。
+  AArch64 の `index` と `scaled` が見る生存は `Liveness.liveness` です。スケジューリングの依存グラフは
+  直線の部分ごとに配列で作り、辺は Python と同じ順（後の命令ごとに前の命令を順に）に足し、準備のできた
+  命令から優先度が最大で番号の最小のものを取ります。
 
 `naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは
 出力に現れず、`f.slots` に入る順序だけが現れるので、OCaml でも一つのカウンタにしています。

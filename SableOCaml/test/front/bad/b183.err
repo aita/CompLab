@@ -1,1 +1,2 @@
-bad/b183.pas:1:29: 'end' expected but "'a\tb\xa0cé'" found
+bad/b183.pas:2:8: record is too large
+bad/b183.pas:3:8: record is too large

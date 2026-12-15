@@ -20,9 +20,11 @@ python3 -m sable examples/queens.pas --target x86_64 --k 9 --verify
 | `sable/runtime/aarch64/`, `x86_64/` | `crt0.s` と `rt.s` を、それぞれの機械に 1 ルーチンずつ移したもの |
 | `tests/test_targets.py` | 全ての例を両方の機械の 6 つの構成で走らせる試験と、ランダムなプログラムの性質 |
 
-アセンブルとリンクは GNU の道具です。AArch64 は `aarch64-linux-gnu-as` と `aarch64-linux-gnu-ld` で
-作って `qemu-aarch64` で動かし、x86-64 はホストの `as` と `ld` で作ってそのまま動かします。Sable 自身の
-アセンブラとリンカ（[13 章](13-asm.md)）と動的リンク（[15 章](15-dynlink.md)）は RISC-V 専用のままです。
+アセンブルとリンクは、RISC-V と同じく既定で Sable 自身のアセンブラとリンカです（[13 章 §8](13-asm.md)。
+`a64.py`、`x64.py`、`twopass.py`）。`--toolchain gnu` にすると GNU の道具を使い、AArch64 は
+`aarch64-linux-gnu-as` と `aarch64-linux-gnu-ld`、x86-64 はホストの `as` と `ld` です。できた実行ファイルは、
+AArch64 は `qemu-aarch64` で、x86-64 はそのまま動かします。動的リンク（[15 章](15-dynlink.md)）は
+RISC-V 専用のままです（ローダ `ld-sable.so` が RISC-V のコードなので）。
 
 ---
 
@@ -492,11 +494,13 @@ x86-64 は歴史的な番号です。`__rt_digits` の符号なし除算は、AA
 |---|---|
 | `--target riscv64\|aarch64\|x86_64` | 既定は `riscv64`。`--run`・`--exe`・`-c`・`--dump asm,alloc`・`--verify`・`--viz` が従う |
 | `--k N` | 既定は機械のレジスタ全部（25 / 27 / 14）。範囲は機械ごと |
-| `--toolchain` | RISC-V だけ。ほかの機械は GNU の `as`/`ld` に決まっているので、`--toolchain sable` はエラー |
+| `--toolchain sable\|gnu` | 既定は `sable`（3 つの機械のどれでも）。`gnu` は GNU の `as`/`ld` |
 | `--dynamic`, `--serve` | RISC-V だけ |
 
-ユニットを使うプログラムも、ユニットごとの `.s` を GNU `as` で別々にアセンブルし、`ld` でまとめます
-（最初のファイルがランタイムを持ちます）。
+ユニットを使うプログラムは、`--toolchain sable` ならプログラムとユニットごとの `.s` を別々のオブジェクトに
+アセンブルし、`crt0.s`・`rt.s` と一緒にリンクします（`compiler.link_units(..., target)`）。`--toolchain gnu`
+なら、ユニットごとの `.s` を GNU `as` で別々にアセンブルし、`ld` でまとめます（最初のファイルがランタイムを
+持ちます）。
 
 ---
 
@@ -616,8 +620,9 @@ x86-64（±2 GiB）では常に偽です。
 `tests/test_targets.py` は次のことを確かめます。
 
 - `examples/*.pas` と `examples/units/` のプログラム（ユニットごと）の全てを、AArch64 と x86-64 で、
-  `-O`/`-O0` × {K 最大, K 最小, naive} の 6 構成でコンパイルし、GNU の道具で作って動かし、
-  期待する出力（`.out`）と終了コード（`.code`）になること。証明書は Python の検査に通し、Lean の
+  `-O`/`-O0` × {K 最大, K 最小, naive} の 6 構成でコンパイルし、Sable のアセンブラとリンカで作って
+  （`-O` では GNU の道具でも作って）動かし、期待する出力（`.out`）と終了コード（`.code`）になること。
+  符号化そのものを GNU as と比べる試験は [13 章 §8.5](13-asm.md) にあります。証明書は Python の検査に通し、Lean の
   検査器があれば `-O` の K 最大と、`-O`・`-O0` の K 最小の 3 構成で通す。
 - `Target` の記述が整合していること（色が 1..31、callee-saved と caller-saved が交わらない、
   `colours(k)` が k 本で引数を全部含む）と、RISC-V の記述が `assem.py` と同じであること。

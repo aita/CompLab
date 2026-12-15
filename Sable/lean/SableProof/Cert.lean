@@ -94,7 +94,11 @@ def regalloc (j : Json) : P RegallocCert := do
       | none => pure 32
     classes := ← match optField j "classes" with
       | some v => do (← arr v).mapM nats
-      | none => pure [] }
+      | none => pure []
+    removed := ← natsD j "removed"
+    input := ← match optField j "input" with
+      | some v => do pure (some (← (← arr v).mapM instr))
+      | none => pure none }
 
 def succEntry (j : Json) : P (Nat × List Nat) := do
   let (a, b) ← pair j

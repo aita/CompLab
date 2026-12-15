@@ -1,1 +1,1 @@
-program M; uses A, B; begin WriteLn(n, A.n, B.n) end.
+unit B; interface const n = 2; implementation end.

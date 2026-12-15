@@ -2,7 +2,7 @@
 
     source ─ parse ─ check ─ lower ─► Quad IR
         ─ tidy ─ SSA ─ scalar opts ─ loops ─ scalar opts ─ out of SSA   (-O)
-        ─ select ─ IRC (or naive) ─ emit ─► RISC-V assembly
+        ─ select ─ IRC (or naive) ─ peephole ─ scheduling (-O) ─ emit ─► RISC-V assembly
 
 Each stage can be dumped (``--dump``), the decisions of the stages that make
 them can be recorded for the visualiser (``--viz``), and the stages that
@@ -31,7 +31,7 @@ from .select import select
 if TYPE_CHECKING:
     from .asm import Object
 
-STAGES = ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
+STAGES = ["quad", "ssa", "opt", "dessa", "asm", "alloc", "peep", "sched"]
 
 
 @dataclass(slots=True)
@@ -156,7 +156,8 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
                 real = f.fregs and any(32 <= t < 64 or t in f.freal for i in code[f.name]
                                        for t in (*R.defs(i), *R.uses(i)))
                 cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax), tg.name, None,
-                                               [tg.colours(tg.kmax), tg.fallocatable] if real else None, f.phys)
+                                               classes=[tg.colours(tg.kmax), tg.fallocatable] if real else None,
+                                               phys=f.phys)
             else:
                 from .regalloc import allocate
                 if trace is not None:
@@ -180,6 +181,20 @@ def compile_module(m: Q.Module, opt: Options) -> Output:
             f.slots.update(slots)
         dumps["asm"].append("\n".join(tg.format_instr(i, None, f.phys) for i in instrs))
         dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
+        if opt.optimize and opt.regalloc == "irc":
+            # the peephole optimiser, then scheduling, over the allocated code. The
+            # certificate stays the allocator's: these two are not in it (doc/21-backopt.md §19)
+            from .peephole import peephole
+            from .sched import schedule
+            copies = {t for _, cs in res.rebuilt.values() for t in cs}
+            spills = set(f.slots) - set(slots)
+            code[f.name], st["peephole"] = peephole(code[f.name], colours[f.name], tg, copies, spills)
+            dumps["peep"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
+            code[f.name], st["scheduled"] = schedule(code[f.name], tg, colours[f.name])
+            dumps["sched"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
+            if trace is not None:
+                from .regalloc import apply_colour
+                ftrace["sched"] = [tg.format_instr(i, None, f.phys) for i in apply_colour(code[f.name], colours[f.name])]
         stats[f.name] = st
         certs.append(cert)
         if trace is not None:
@@ -198,23 +213,23 @@ def toolchain() -> tuple[str, str, str]:
     return prefix + "as", prefix + "ld", run
 
 
-_runtime_objects: "dict[str, Object]" = {}
+_runtime_objects: "dict[tuple[str, str], Object]" = {}
 _runtime_libs: dict[str, bytes] = {}
 
 
-def runtime_object(name: str) -> "Object":
-    """``runtime/<name>`` (crt0.s, rt.s, ldsable.s), assembled once per process."""
+def runtime_object(name: str, target: str = "riscv64") -> "Object":
+    """``runtime/<name>`` (crt0.s, rt.s, ldsable.s; ``runtime/<target>/`` for AArch64
+    and x86-64), assembled once per process."""
     from .asm import assemble
-    from .emit import runtime_source
-    if name not in _runtime_objects:
-        _runtime_objects[name] = assemble(runtime_source(name))
-    return _runtime_objects[name]
+    if (target, name) not in _runtime_objects:
+        from .target import get
+        _runtime_objects[target, name] = assemble(get(target).runtime_source(name), target)
+    return _runtime_objects[target, name]
 
 
-def link_own(program: str) -> bytes:
+def link_own(program: str, target: str = "riscv64") -> bytes:
     """Our assembler and linker: the program, crt0.s and rt.s as three objects."""
-    from .asm import assemble, link as link_objects
-    return link_objects([assemble(program), runtime_object("crt0.s"), runtime_object("rt.s")])
+    return link_units([program], target)
 
 
 def shared_runtime(name: str) -> bytes:
@@ -273,11 +288,12 @@ def link_dynamic(program: str, exe: Path, uses: Sequence[str] = (),
     return written
 
 
-def link_units(programs: list[str]) -> bytes:
+def link_units(programs: list[str], target: str = "riscv64") -> bytes:
     """Our assembler and linker, statically: each module (the program and its
     units, without the runtime) assembled on its own, then crt0.s and rt.s."""
     from .asm import assemble, link as link_objects
-    return link_objects([assemble(p) for p in programs] + [runtime_object("crt0.s"), runtime_object("rt.s")])
+    return link_objects([assemble(p, target) for p in programs]
+                        + [runtime_object("crt0.s", target), runtime_object("rt.s", target)])
 
 
 def link_many(asms: list[str], exe: Path) -> None:

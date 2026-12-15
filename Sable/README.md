@@ -42,7 +42,10 @@ for byte the same as the Python's output at `-O0` and at `-O`, whose SSA (at
 `-O`) and register allocation go through the proved checkers on every run
 ([chapter 17](doc/17-sablec.md)). And **property tests**
 (`tests/props/`, Hypothesis) generate random programs and require every
-configuration to agree with the interpreter ([chapter 16](doc/16-props.md)).
+configuration to agree with the interpreter ([chapter 16](doc/16-props.md)). A **fuzzer**
+(`tests/fuzz/`) feeds broken input — bytes, mutated programs, ill-typed
+programs, trees of units — to the front ends of all three compilers and
+requires a clean diagnostic, the same in each ([chapter 22](doc/22-fuzz.md)).
 
 The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
 
@@ -63,6 +66,7 @@ python3 -m bench.big                                # timings (doc/12-speed.md)
 python3 -m bench.run --quick                        # generated code against gcc (doc/20-bench.md)
 
 python3 -m pytest                                   # every example, every configuration
+python3 -m tests.fuzz.cross --n 2000                # the fuzzer, against the OCaml and Lean sablec
 mypy                                                # --strict, see pyproject.toml
 (cd lean && lake build && sh tests/run.sh)          # the proofs, and the checker's own tests
 ```
@@ -71,11 +75,13 @@ mypy                                                # --strict, see pyproject.to
 with Sable's own tools; `--toolchain gnu` uses `riscv64-linux-gnu-as` and
 `riscv64-linux-gnu-ld` instead. Without qemu, `--interp` runs the
 intermediate code in Python. `--verify` needs the checker built with
-`lake build` in `lean/` (Lean 4.15, no Mathlib). `--target aarch64` needs
-`aarch64-linux-gnu-as`/`-ld` (`apt install binutils-aarch64-linux-gnu`) and
-`qemu-aarch64`; `--target x86_64` uses the host's `as` and `ld`. `--k`
-ranges over 9..25 on RISC-V, 9..27 on AArch64 and 9..14 on x86-64; `--dynamic`,
-`--toolchain sable` and `--serve` are RISC-V only.
+`lake build` in `lean/` (Lean 4.15, no Mathlib). `--target aarch64` and
+`--target x86_64` are assembled and linked with Sable's own tools too
+(`--toolchain gnu`: `aarch64-linux-gnu-as`/`-ld` from
+`apt install binutils-aarch64-linux-gnu`, or the host's `as` and `ld`);
+AArch64 programs run under `qemu-aarch64`, x86-64 ones natively. `--k`
+ranges over 9..25 on RISC-V, 9..27 on AArch64 and 9..14 on x86-64; `--dynamic`
+and `--serve` are RISC-V only.
 
 ## The language
 

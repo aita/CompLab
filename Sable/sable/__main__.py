@@ -33,8 +33,7 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("-O0", dest="optimize", action="store_false", help="no SSA, no optimisation")
     ap.add_argument("--regalloc", choices=["irc", "naive"], default="irc")
     ap.add_argument("--target", choices=["riscv64", "aarch64", "x86_64"], default="riscv64",
-                    help="the machine to compile for (default riscv64); aarch64 and x86_64 are assembled "
-                         "and linked with GNU as and ld")
+                    help="the machine to compile for (default riscv64)")
     ap.add_argument("--k", type=int, default=None,
                     help="number of registers the allocator may use (9..25 on riscv64, 9..27 on aarch64, "
                          "9..14 on x86_64; default: all of them)")
@@ -46,9 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run", action="store_true",
                     help="assemble, link and run (under qemu-riscv64, qemu-aarch64, or directly on an x86-64 host)")
     ap.add_argument("--exe", metavar="FILE", help="write an executable (with Sable's own assembler and linker)")
-    ap.add_argument("--toolchain", choices=["sable", "gnu"], default=None,
-                    help="assembler and linker for --run: Sable's own (default) or GNU as/ld; "
-                         "riscv64 only (the other targets always use GNU as/ld)")
+    ap.add_argument("--toolchain", choices=["sable", "gnu"], default="sable",
+                    help="assembler and linker for --exe and --run: Sable's own (default) or GNU as/ld")
     ap.add_argument("--dynamic", action="store_true",
                     help="link dynamically: lib<unit>.so per unit, libsablert.so and ld-sable.so beside the executable")
     ap.add_argument("--dynamic-linker", metavar="PATH",
@@ -67,14 +65,10 @@ def main(argv: list[str] | None = None) -> int:
     if not tg.kmin <= a.k <= tg.kmax:
         ap.error(tg.k_error())
     if a.target != "riscv64":
-        if a.toolchain == "sable":
-            ap.error(f"--toolchain sable assembles RISC-V only; {a.target} uses GNU as and ld")
         if a.dynamic:
-            ap.error("--dynamic is RISC-V only (Sable's own linker and ld-sable.so)")
+            ap.error("--dynamic is RISC-V only (ld-sable.so is RISC-V code)")
         if a.serve:
             ap.error("--serve is RISC-V only")
-    if a.toolchain is None:
-        a.toolchain = "sable" if a.target == "riscv64" else "gnu"
 
     if a.serve:
         from .viz.server import serve
@@ -174,8 +168,10 @@ def main(argv: list[str] | None = None) -> int:
     if exe_path is not None:
         from .asm import AsmError, LinkError
         try:
-            if a.target != "riscv64":
-                tg.link_exe([out.asm] + [o.program for o in outs[1:]], exe_path)
+            if a.target != "riscv64" and a.toolchain == "gnu":
+                tg.link_exe([out.asm] + [o.program for o in outs[1:]], exe_path, "gnu")
+            elif a.target != "riscv64":
+                exe_path.write_bytes(link_units([o.program for o in outs], a.target))
             elif a.dynamic:
                 link_dynamic(out.program, exe_path, parts[0].uses if parts else [],
                              [(p.name, o.program, p.uses) for p, o in zip(parts[1:], outs[1:])],

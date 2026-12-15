@@ -1,6 +1,6 @@
 #!/bin/bash
 # sablec -O（Lean の -O の道筋）を、Python の -O と段ごとに比べる。全例題、K = 25 と K = 9。
-#   各段のダンプ（quad, ssa, opt, dessa, asm, alloc）と、最後の .s を cmp で比べる。
+#   各段のダンプ（quad, ssa, opt, dessa, asm, alloc, peep, sched）と、最後の .s を cmp で比べる。
 # あわせて bench/big.py の gen(140) を K = 9 で：割り付けた手続きが短い条件分岐の届く範囲を超え、
 # 長い条件分岐で選び直す道（Pipeline.lean、compiler.py）を通る。
 # パスを外して比べたいときは、sablec の --skip と lean/tests/pyopt.py --skip に同じ名前を書く。
@@ -9,7 +9,7 @@ set -u
 cd "$(dirname "$0")/../.."
 BIN=lean/.lake/build/bin/sablec
 [ -x "$BIN" ] || { echo "build it first: (cd lean && lake build sablec)"; exit 2; }
-DUMPS=quad,ssa,opt,dessa,asm,alloc
+DUMPS=quad,ssa,opt,dessa,asm,alloc,peep,sched
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 pass=0; fail=0

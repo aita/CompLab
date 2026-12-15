@@ -1,2 +1,2 @@
-bad/b191.pas:1:44: integer constant out of range
-bad/b191.pas:1:62: integer constant out of range
+bad/b191.pas:1:52: sqrt needs a real
+bad/b191.pas:1:67: sin needs a real

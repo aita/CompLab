@@ -1,2 +1,1 @@
-bad/b184.pas:1:51: cannot assign Real to Integer: use Trunc or Round
-bad/b184.pas:1:59: cannot assign Real to Integer: use Trunc or Round
+bad/b184.pas:1:29: 'end' expected but "'a\tb\xa0cé'" found

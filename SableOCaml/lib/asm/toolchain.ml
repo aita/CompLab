@@ -1,20 +1,34 @@
 (* From assembly text to files that run: the runtime objects, static and
-   dynamic linking of a program with its units, and running under qemu.
+   dynamic linking of a program with its units (dynamic: RISC-V only), and
+   running under qemu.
    The same steps as Sable/sable/compiler.py (link_own, link_units,
    shared_runtime, link_dynamic, run_exe). *)
+
+(* Our assembler for a target: RISC-V's (Assembler) or AArch64's and x86-64's (Twopass) *)
+let assemble ?(target = "riscv64") text =
+  if target = "riscv64" then Assembler.assemble text else Twopass.assemble text target
 
 (* runtime/*.s, assembled once per process (the linker does not change objects) *)
 let crt0 = lazy (Assembler.assemble Runtime_files.crt0)
 let rt = lazy (Assembler.assemble Runtime_files.rt)
 let ldsable = lazy (Assembler.assemble Runtime_files.ldsable)
+let a64_crt0 = lazy (Twopass.assemble Runtime_files.aarch64_crt0 "aarch64")
+let a64_rt = lazy (Twopass.assemble Runtime_files.aarch64_rt "aarch64")
+let x64_crt0 = lazy (Twopass.assemble Runtime_files.x86_64_crt0 "x86_64")
+let x64_rt = lazy (Twopass.assemble Runtime_files.x86_64_rt "x86_64")
 
-(* Our assembler and linker: the program, crt0.s and rt.s as three objects. *)
-let link_own program =
-  Dynamic.link [ Assembler.assemble program; Lazy.force crt0; Lazy.force rt ]
+let runtime_objects = function
+  | "riscv64" -> [ Lazy.force crt0; Lazy.force rt ]
+  | "aarch64" -> [ Lazy.force a64_crt0; Lazy.force a64_rt ]
+  | "x86_64" -> [ Lazy.force x64_crt0; Lazy.force x64_rt ]
+  | n -> invalid_arg ("Toolchain.runtime_objects: " ^ n)
 
 (* Statically: each module (the program and its units) on its own, then crt0.s and rt.s. *)
-let link_units programs =
-  Dynamic.link (List.map Assembler.assemble programs @ [ Lazy.force crt0; Lazy.force rt ])
+let link_units ?(target = "riscv64") programs =
+  Dynamic.link (List.map (assemble ~target) programs @ runtime_objects target)
+
+(* Our assembler and linker: the program, crt0.s and rt.s as three objects. *)
+let link_own ?target program = link_units ?target [ program ]
 
 (* libsablert.so (from rt.s) and ld-sable.so (from ldsable.s), linked once per process *)
 let libsablert = lazy (Dynamic.link ~dyn:(Dynamic.shared_library "libsablert.so") [ Lazy.force rt ])

@@ -1,1 +1,1 @@
-program p; const A = 1e308 * 10; B = 1 / 0.0; begin end.
+program p; var x: Real; i: Integer; begin i := 7 div 2.0; i := x mod 2 end.

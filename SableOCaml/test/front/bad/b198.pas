@@ -1,1 +1,1 @@
-program p; const A = '
+program p; begin WriteLn('

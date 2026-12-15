@@ -1,1 +1,1 @@
-program M; uses B, D, A; begin WriteLn('M') end.
+unit D; interface uses C, B; implementation begin Write('D') end.

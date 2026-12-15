@@ -13,8 +13,9 @@
 # have): there only its last line. "sablec:" and "sableas:" are read as
 # "sable:" and "sable.asm:".
 #
-# Covered: a unit as the source (without -c), -c, --emit-quad bytes, --interp
-# (output, exit code, faults, deep recursion), --toolchain gnu executables,
+# Covered: the fuzzer's regression cases, a unit as the source (without
+# -c), -c, --emit-quad bytes, --interp (output, exit code, faults, deep
+# recursion), --toolchain gnu executables,
 # RISC-V --dump with --stats, running the programs (--run) on the three
 # targets (exit codes, a signal, input), bad command lines and files, Quad
 # JSON written by hand (cases/json), and
@@ -30,7 +31,7 @@ ex=$here/examples
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 ok=0; bad=0; n=0
-all=quad,ssa,opt,dessa,asm,alloc
+all=quad,ssa,opt,dessa,asm,alloc,peep,sched
 
 # check MODE DIR STDIN WHO ARGS...: WHO is sable or asm; MODE full, last or
 # code (standard error: whole, its last line, or not at all: a Python
@@ -154,6 +155,13 @@ for j in no_main undefined; do
   check code "$cases/json" /dev/null sable "$j.json" --interp
 done
 
+# --- the fuzzer's regression cases (Sable/tests/fuzz/cases, doc/22-fuzz.md):
+# diagnostics, or the assembly and the run
+for f in "$sable"/tests/fuzz/cases/*.pas; do
+  [ -e "$f" ] || continue
+  check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" -o out.s
+  check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" -O0 --interp
+done
 # --- RISC-V --dump with --stats
 for name in gcd queens quicksort sieve words list; do
   for cfg in -O -O0 "-O --regalloc naive" "-O --k 9"; do
@@ -351,6 +359,40 @@ printf '    .text\n    .globl _start\n_start:\n    nop\n' > "$d/ok.s"
 for f in "$d"/*.s; do
   check last "$d" /dev/null asm "$(basename "$f")" -o out
 done
+# AArch64 and x86-64 (--target): bad instructions, operands out of range,
+# macros, branches that do not reach
+start='    .text\n    .globl _start\n_start:\n'
+printf "$start"'    add x0, x1, #4096\n' > "$d/a1.s"
+printf "$start"'    and x0, x1, #5\n' > "$d/a2.s"
+printf "$start"'    ldr x0, [x1, #3]\n    b nowhere\n' > "$d/a3.s"
+printf "$start"'    .macro m a\n    mov x0, \\a\n' > "$d/a4.s"
+printf "$start"'    cbz x0, 1f\n    .zero 1048576\n1:  ret\n' > "$d/a5.s"
+printf "$start"'    mov x0, #0x12340000\n    movk x0, #1, lsl 48\n    orr x1, x2, #0xff00ff00ff00ff00\n    ret\n' > "$d/aok.s"
+printf "$start"'    mov rax, [rbx+rsp*2]\n' > "$d/x1.s"
+printf "$start"'    add eax, 4294967296\n' > "$d/x2.s"
+printf "$start"'    jmp 1f\n    .zero 200\n1:  frob rax\n' > "$d/x3.s"
+printf "$start"'    mov al, 300\n' > "$d/x4.s"
+printf "$start"'    .p2align 3\n    lea rax, [rip+msg]\n' > "$d/x5.s"
+printf "$start"'    imul rax, rbx, 5\n    call foo\n' > "$d/x6.s"
+printf "$start"'    jmp 1f\n    .zero 100\n1:  mov rax, 60\n    xor edi, edi\n    syscall\n' > "$d/xok.s"
+# the reproducers of a review: a tab and a space after the mnemonic, a .bss of
+# 1 TiB, jumps across alignments, padding after data and of 88 bytes or more,
+# byte moves, an AArch64 object of an odd size, what AArch64 must refuse
+printf "$start"'    add\t rax, 1\n    .byte\t 1\n    ret\n' > "$d/x7.s"
+printf "$start"'    ret\n    .bss\n    .zero 0x10000000000\n' > "$d/x8.s"
+printf "$start"'    jne L1\n    .p2align 3\n    jb L1\n    je L1\n    jmp L0\nL0: je L1\n    .zero 115\n    jg L1\n    .p2align 4\nL1: ret\n' > "$d/x9.s"
+printf "$start"'L1: .zero 127\n    jg L1\n    .zero 122\n    jmp L6\n    .p2align 3\n    je L1\n    .zero 105\n    jne L1\nL6: ret\n' > "$d/x10.s"
+printf "$start"'    push rcx\n    .zero 0\n    .p2align 2\n    .ascii ""\n    .p2align 3\n    .byte\n    .p2align 9\n    nop\n    .p2align 8\n    mov al, 5\n    mov sil, 1\n    ret\n' > "$d/x11.s"
+printf '    .text\n    .byte 1\n' > "$d/a6.s"
+printf "$start"'    mov x0, #7\n    mov x8, #93\n    svc #0\n' > "$d/a7.s"
+k=0
+for insn in 'mov x0, #0x1ffffffffffffffff' 'and x0, x1, #0x10000000000000001' 'br' 'tst x0' \
+           'add x0, x0, :lo12:foo, lsl #12' 'sub x0, x0, :lo12:foo' 'cset x0, al' 'ldur x0, [x1, x2]' \
+           'ldur x0, [x1], #8' 'ldr x0, [x1, x2, lsl #03]' 'str xzr, [x10, #,]'; do
+  k=$((k+1)); printf "$start"'    %s\n' "$insn" > "$d/ab$k.s"
+done
+printf "$start"'    ldrb w0, [x1, x2, lsl #0]\n    ret\n    .byte 1\n    .p2align 4\n    ret\n' > "$d/a8.s"
+printf "$start"'    ret\n    .globl b, a\n' > "$d/a9.s"
 while IFS= read -r args; do
   case "$args" in "#"*) continue ;; esac
   eval "set -- $args"
@@ -375,6 +417,43 @@ ok.s -o nodir/x
 -- -x
 -r d --dynamic ok.s
 --dynamic-linker=/x --dynamic ok.s
+--target arm ok.s
+--target x86_64 --dynamic ok.s
+--target aarch64 --shared ok.s
+--tar aarch64 a1.s -o out
+--target aarch64 a2.s -o out
+--target aarch64 a3.s -o out
+--target aarch64 a4.s -o out
+--target aarch64 a5.s -o out
+--target x86_64 x1.s -o out
+--target x86_64 x2.s -o out
+--target x86_64 x3.s -o out
+--target x86_64 x4.s -o out
+--target x86_64 x5.s -o out
+--target x86_64 x6.s -o out
+--target x86_64 ok.s -o out
+--target x86_64 x1.s xok.s -o out
+--target aarch64 aok.s -o out
+--target x86_64 x7.s -o out
+--target x86_64 x8.s -o out
+--target aarch64 x8.s -o out
+--target x86_64 x9.s -o out
+--target x86_64 x10.s -o out
+--target x86_64 x11.s -o out
+--target aarch64 a6.s a7.s -o out
+--target aarch64 a8.s -o out
+--target aarch64 a9.s -o out
+--target aarch64 ab1.s -o out
+--target aarch64 ab2.s -o out
+--target aarch64 ab3.s -o out
+--target aarch64 ab4.s -o out
+--target aarch64 ab5.s -o out
+--target aarch64 ab6.s -o out
+--target aarch64 ab7.s -o out
+--target aarch64 ab8.s -o out
+--target aarch64 ab9.s -o out
+--target aarch64 ab10.s -o out
+--target aarch64 ab11.s -o out
 EOF
 
 echo "driver identity: $ok identical, $bad different"

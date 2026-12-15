@@ -36,6 +36,10 @@ def test_run_sh() -> None:
                                      ("bad_interference", False), ("bad_liveness", False),
                                      ("remat_ok", True), ("bad_remat_load", False), ("bad_remat_copy", False),
                                      ("bad_remat_slot", False), ("bad_remat_label", False), ("bad_remat_fp", False),
+                                     ("bad_remat_value", False), ("bad_remat_notremat", False),
+                                     ("bad_remat_missing", False), ("bad_remat_copies", False),
+                                     ("bad_remat_entry", False), ("bad_spill_write", False),
+                                     ("bad_spill_jump", False), ("bad_no_input", False),
                                      ("real_ok", True), ("bad_real_move", False), ("bad_real_classes", False)])
 def test_python_mirror(name: str, ok: bool) -> None:
     cert = json.loads((LEAN / "tests" / f"{name}.json").read_text())
@@ -136,18 +140,50 @@ def test_bad_remat_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     assert lean_check(good.cert, tmp_path).returncode == 0
 
 
+def recolour(r: dict[str, Any]) -> None:
+    """``result`` again from ``instrs`` and ``color`` (as regalloc.apply_colour), so
+    that a forged ``instrs`` fails only the rematerialisation checks."""
+    col = dict((t, c) for t, c in r["color"])
+    out = []
+    for i in r["instrs"]:
+        if i["kind"] == "label":
+            out.append(i)
+            continue
+        j = dict(i, defs=[col.get(t, t) for t in i["defs"]], uses=[col.get(t, t) for t in i["uses"]])
+        if i["kind"] != "move" or j["defs"] != j["uses"]:
+            out.append(j)
+    r["result"] = out
+
+
 def forge(cert: dict[str, Any], how: str) -> dict[str, Any]:
     """One rematerialised copy of ``cert`` (the first function that has one), forged."""
     c = copy.deepcopy(cert)
     for f in c["functions"]:
         r = f["regalloc"]
-        if not r.get("remat"):
+        if not r.get("remat") or not r["remat"][0]["copies"]:
             continue
         e = r["remat"][0]
         x = e["copies"][0]
         ins = r["instrs"]
         k = next(k for k, i in enumerate(ins) if i["kind"] != "label" and x in i["defs"])
-        if how == "asm":
+        if how == "value":
+            # the copies and their original agree with each other, not with the input
+            for i in [e["def"]] + [i for i in ins if i["kind"] != "label" and set(i["defs"]) & set(e["copies"])]:
+                i.update(asm="li `d0, 12345", uses=[])
+                i.pop("slot", None)
+            recolour(r)
+        elif how == "notremat":
+            # a temp the input computes (an add or a load) said to be a constant built again
+            t = next(i["defs"][0] for i in r["input"] if i["kind"] == "oper" and len(i["defs"]) == 1
+                     and i["defs"][0] >= 32 and i["asm"].split()[0] in ("add", "ld", "lea", "ldr"))
+            r["remat"].append({"temp": t, "def": dict(e["def"], defs=[t]), "copies": []})
+        elif how == "missing":
+            del r["remat"][0]
+        elif how == "copies":
+            e["copies"] = e["copies"][1:]
+        elif how == "removed":
+            r.pop("removed", None)
+        elif how == "asm":
             ins[k]["asm"] = "li `d0, 12345"
         elif how == "orig":
             e["def"]["asm"] = "ld `d0, 0(`s0)"
@@ -165,11 +201,19 @@ def forge(cert: dict[str, Any], how: str) -> dict[str, Any]:
 @pytest.mark.skipif(checker() is None, reason="sable-check is not built")
 @pytest.mark.parametrize("how,why", [("asm", "copy differs"), ("orig", "not a pure shape"),
                                      ("occurs", "rematerialised temp still occurs"),
-                                     ("twice", "copy differs")])
+                                     ("twice", "copy differs"),
+                                     ("value", "regalloc FAIL: rematerialised temp is not defined in input by its original"),
+                                     ("notremat", "rematerialised temp is not defined in input by its original"),
+                                     ("missing", "instrs is not input with rematerialisation and spill code"),
+                                     ("copies", "instrs is not input with rematerialisation and spill code"),
+                                     ("removed", "instrs is not input with rematerialisation and spill code")])
 def test_forged_remat(how: str, why: str, tmp_path: Path) -> None:
     """Forged rematerialisation in a real certificate (examples/remat.pas at K=9):
     a copy whose asm differs, an original that loads, an original temp that still
-    occurs, a copy used twice. Both checkers reject it."""
+    occurs, a copy used twice; against the input (doc/08-regalloc.md §12): copies
+    and original that agree but build another value than the input's definition,
+    a temp the input computes listed as rebuilt, an entry or a copy or the removed
+    definitions left out. Both checkers reject it."""
     from sable.compiler import Options, compile_source
     src = (Path(__file__).resolve().parent.parent / "examples" / "remat.pas").read_text()
     cert = compile_source(src, Options(k=9)).cert
@@ -177,3 +221,47 @@ def test_forged_remat(how: str, why: str, tmp_path: Path) -> None:
     assert mirror_rejects(bad)
     p = lean_check(bad, tmp_path)
     assert p.returncode == 1 and why in p.stdout, p.stdout
+    if how == "value":      # only the check against the input sees it
+        assert "FAIL: rematerialised temp is not defined in input by its original\n" in p.stdout + "\n", p.stdout
+
+
+@pytest.mark.skipif(checker() is None, reason="sable-check is not built")
+@pytest.mark.parametrize("target", ["riscv64", "aarch64", "x86_64"])
+def test_every_remat_is_recorded(target: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every temp that ``rewrite`` rebuilds at -O, in every example at the largest
+    and the smallest K, has its entry in the certificate's ``remat``, and every
+    temp of the allocator's input whose definition ``dead_defs`` removes is in
+    ``removed``; the certificates carry ``input`` and both checkers accept them
+    (the alignment would reject a copy or a removed definition left out)."""
+    import sable.regalloc as RA
+    from sable.assem import defs
+    from sable.compiler import Options, compile_source
+    from sable.target import get
+    orig_rewrite, orig_dead = RA.rewrite, RA.dead_defs
+    rounds: list[tuple[set[int], set[int]]] = []
+
+    def rewrite(f: Any, code: Any, spilled: Any, fresh: Any, *a: Any) -> Any:
+        before = set(fresh)
+        out = orig_rewrite(f, code, spilled, fresh, *a)
+        cheap, remat = (a[2] or set()), (a[1] or {})
+        gone = orig_dead(code, [t for t in spilled if t in cheap and t in remat], remat)
+        rounds.append(({t for t in spilled if t in cheap and t in remat},
+                       {d for k in gone for d in defs(code[k]) if d not in before}))
+        return out
+    monkeypatch.setattr(RA, "rewrite", rewrite)
+    tg = get(target)
+    n = 0
+    for src in sorted((Path(__file__).resolve().parent.parent / "examples").glob("*.pas")):
+        for k in (tg.kmax, tg.kmin):
+            rounds.clear()
+            cert = compile_source(src.read_text(), Options(k=k, target=target)).cert
+            rebuilt = {t for r, _ in rounds for t in r}
+            removed = {t for _, g in rounds for t in g}
+            listed = {e["temp"] for f in cert["functions"] for e in f["regalloc"].get("remat", [])}
+            gone = {t for f in cert["functions"] for t in f["regalloc"].get("removed", [])}
+            assert rebuilt == listed, src.name
+            assert removed == gone, src.name
+            assert all("input" in f["regalloc"] for f in cert["functions"])
+            assert mirror_rejects(cert) == [], src.name
+            n += len(listed)
+    assert n > 50

@@ -328,4 +328,4 @@ OCaml 版と Lean の `sablec` は、まだ Real を移植していません（�
 
 ---
 
-[← 21. 順位表の後で](21-backopt.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)
+[← 22. 前半のファジング](22-fuzz.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)

@@ -1,1 +1,1 @@
-program p; procedure q(a: Integer.Foo); begin end; begin end.
+program p; uses a, b; var x: Integer; begin x := 1 end.

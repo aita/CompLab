@@ -1,1 +1,1 @@
-unit A; interface const n = 1; type T = Integer; implementation end.
+program M; uses B, D, A; begin WriteLn('M') end.

@@ -783,10 +783,13 @@ def deadDefs (code : Array Instr) (spilled : Array Nat) (remat : HashMap Nat Ins
     （doc/08-regalloc.md §12）。 -/
 def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
     (fresh : Array Nat) (remat : HashMap Nat Instr := {}) (cheap : Array Nat := #[]) :
-    Array Instr × Nat × Nat × Array Slot × Array Nat × Array (Nat × Instr × Nat) := Id.run do
+    Array Instr × Nat × Nat × Array Slot × Array Nat × Array (Nat × Instr × Nat) × Array Nat := Id.run do
   let again : HashMap Nat Instr := spilled.foldl (init := {}) fun m t =>
     if cheap.contains t then match remat[t]? with | some i => m.insert t i | none => m else m
   let gone := if again.isEmpty then {} else deadDefs code (spilled.filter again.contains) remat
+  -- 証明書の `removed`：消す定義の temp（spill で作った temp でないもの）
+  let removed := (List.range code.size).foldl (init := #[]) fun acc k =>
+    if gone.contains k then acc ++ (code[k]!.defs.filter (!fresh.contains ·)).toArray else acc
   let mut slotOf : HashMap Nat SlotId := {}
   let mut slots : Array Slot := #[]
   let mut ns := nextSlot
@@ -834,7 +837,7 @@ def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
     for t in i.defs do
       if let some s := slotOf[t]? then
         out := out.push (.oper "sd `s0, {off}(`s1)" [] [ren[t]!, FP] none (some s))
-  return (out, nt, ns, slots, fresh, made)
+  return (out, nt, ns, slots, fresh, made, removed)
 
 /-- 割付けの結果：書き換えた命令列、色、足したスロット、次の temp とスロットの番号。 -/
 structure Result where
@@ -851,13 +854,18 @@ structure Result where
   /-- 作り直した temp（証明書の `remat`、Python の `remat_json`）：temp の番号の順に、その命令と、
       `code` に残っているコピーの temp（昇順）。 -/
   remat : Array (Nat × Instr × Array Nat) := #[]
+  /-- 割付けに渡された命令列（証明書の `input`、Python の `allocate` の `given`）。 -/
+  input : Array Instr := #[]
+  /-- 定義を消した temp（証明書の `removed`、昇順）。 -/
+  removed : Array Nat := #[]
 
 /-- 命令列に現れる最大の temp。 -/
 def maxTemp (code : Array Instr) : Nat :=
   code.foldl (fun m i => (i.defs ++ i.uses).foldl max m) 0
 
 /-- 作り直した temp ごとに、その命令と、最終の `code` で定義されているコピー（Python の `remat_json`）。
-    後の回で、コピーの唯一の使用が作り直した move なら、コピーも消える。 -/
+    後の回で、コピーの唯一の使用が作り直した move なら、コピーも消える。コピーが残っていない temp も
+    書く（検査器は、書かれた temp の鎖の定義だけを `input` から消してよいとする）。 -/
 def rematOf (code : Array Instr) (made : Array (Nat × Instr × Nat)) : Array (Nat × Instr × Array Nat) := Id.run do
   let defined : HashSet Nat := code.foldl (fun s i => i.defs.foldl (·.insert ·) s) {}
   let temps := ((made.map (·.1)).qsort (· < ·)).toList.eraseDups
@@ -866,7 +874,7 @@ def rematOf (code : Array Instr) (made : Array (Nat × Instr × Nat)) : Array (N
     let recs := made.filter (·.1 == t)
     let copies := ((recs.map (·.2.2)).filter defined.contains).qsort (· < ·) |>.toList.eraseDups
     if let some (_, o, _) := recs[0]? then
-      if !copies.isEmpty then out := out.push (t, o, copies.toArray)
+      out := out.push (t, o, copies.toArray)
   return out
 
 /-- IRC を spill がなくなるまで繰り返す（20 回で諦める）。 -/
@@ -882,6 +890,7 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
   let mut rounds := 0
   let mut traced : Array (Array Event × Option Snapshot) := #[]
   let mut made : Array (Nat × Instr × Nat) := #[]
+  let mut removed : Array Nat := #[]
   repeat
     rounds := rounds + 1
     let n := max nt (maxTemp code + 1)
@@ -909,11 +918,13 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
         if t ≥ 32 then (r.color[t]!).map (t, ·) else none
       return { code, colour := colour.toArray, rounds, spilled := spilledAll, coalesced := r.coalesced,
                nextTemp := nt, nextSlot := ns, newSlots := slots, traceRounds := traced,
-               remat := rematOf code made }
+               remat := rematOf code made, input := code0,
+               removed := (removed.qsort (· < ·)).toList.eraseDups.toArray }
     if rounds > 20 then throw (.noConvergence fname)
     spilledAll := spilledAll ++ r.spilled
-    let (c, nt', ns', sl, fr, md) := rewrite code r.spilled nt ns fresh remat r.cheap
+    let (c, nt', ns', sl, fr, md, rm) := rewrite code r.spilled nt ns fresh remat r.cheap
     code := c; nt := nt'; ns := ns'; slots := slots ++ sl; fresh := fr; made := made ++ md
+    removed := removed ++ rm
   throw (.unreachable fname)
 
 /-! ## 証明書：割付の結果を検査器（SableProof）の形にする -/
@@ -926,7 +937,7 @@ def applyColour (code : Array Instr) (colour : Array (Temp × Temp)) : Array Ins
     | .oper a d s js sl => some (.oper a (d.map c) (s.map c) js sl)
     | .label .. => some i
 
-/-- 証明書のスロットの番号（Python の `slot_numbers`）：`code` が最初に名指す順に 0, 1, …。
+/-- 証明書のスロットの番号（Python の `slot_numbers`）：`code`（最終の命令列、続けて `input`）が最初に名指す順に 0, 1, …。
     検査器に要るのはどの命令が同じスロットかだけで、スロットそのものの番号はプログラムのモジュールを
     またいで続く（Python）か、モジュールごとに始まる（sablec）かで違うため。 -/
 def slotNumbers (code : Array Instr) : HashMap Nat Nat :=
@@ -941,14 +952,17 @@ def numberSlot (m : HashMap Nat Nat) : Instr → Instr
 
 /-- 検査器 `Sable.checkRegalloc` に渡す割付けの証明書。 -/
 def certificate (code : Array Instr) (colour : Array (Temp × Temp)) (colours : List Temp)
-    (result : Array Instr) (remat : Array (Nat × Instr × Array Nat) := #[]) : Sable.RegallocCert :=
-  let sm := slotNumbers code
+    (result : Array Instr) (remat : Array (Nat × Instr × Array Nat) := #[]) (input : Array Instr := #[])
+    (removed : Array Nat := #[]) : Sable.RegallocCert :=
+  let sm := slotNumbers (code ++ input)
   let mach (i : Instr) := (numberSlot sm i).toMach
   { allocatable := colours
     instrs := code.toList.map mach
     liveOut := (Liveness.liveness code).toList.map (·.toList)
     color := colour.toList
     result := result.toList.map mach
-    remat := remat.toList.map fun (t, o, cs) => { temp := t, orig := mach o, copies := cs.toList } }
+    remat := remat.toList.map fun (t, o, cs) => { temp := t, orig := mach o, copies := cs.toList }
+    removed := removed.toList
+    input := some (input.toList.map mach) }
 
 end SableC.Regalloc

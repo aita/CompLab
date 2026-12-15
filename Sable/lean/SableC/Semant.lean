@@ -924,7 +924,7 @@ private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
     let (lo, hi) := ts.bounds it
     if (hi - lo + 1) * ts.sizeOf et > 2 ^ 26 then return ← err p "array is too large"
     newTy (.array it et name)
-  | .trecord _ groups =>
+  | .trecord p groups =>
     let mut fields : Array (String × Int × Ty) := #[]
     let mut off : Int := 0
     for ⟨(names, fte), _hmem⟩ in groups.attach do
@@ -940,10 +940,13 @@ private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
           fields := fields.set! i (n.id, off, ft)
         | none => fields := fields.push (n.id, off, ft)
         off := off + ts.sizeOf ft
-    let rec0 ← newTy (.record fields 0 name)
+    let rec0 ← newTy (.record fields 0 name 1)
     let ts ← tys
-    let a := ts.alignOf rec0
-    setTy rec0 (.record fields (max 1 ((off + a - 1) / a * a)).toNat name)
+    let a := fields.foldl (fun m (_, _, ft) => max m (ts.alignOf ft)) 1
+    let size := (max 1 ((off + a - 1) / a * a)).toNat
+    -- 配列と同じく 64 MiB まで（大きさが 2^63 から遠いように）
+    if size > 2 ^ 26 then return ← err p "record is too large"
+    setTy rec0 (.record fields size name a)
     return rec0
   | .tset p b =>
     let bt ← typeExpr b ""

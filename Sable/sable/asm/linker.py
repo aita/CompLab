@@ -1,4 +1,4 @@
-"""The linker: relocatable objects to a static ELF64 RISC-V executable.
+"""The linker: relocatable objects to a static ELF64 executable, for RISC-V, AArch64 or x86-64.
 
 1. **Layout.** The sections of the same name from every object are laid end to
    end, each object's part aligned as that object asked. ``.text`` and
@@ -11,7 +11,12 @@
    instruction to the symbol (all references here are PC-relative, which is
    why the program would also run at another address), and its range is
    checked: ±4 KiB for a branch, ±1 MiB for ``jal``, ±2 GiB for an
-   ``auipc`` pair.
+   ``auipc`` pair. AArch64's and x86-64's references are filled in by
+   a64.py's and x64.py's ``patch``; they are PC-relative too, except for the
+   low 12 bits of ``add ... :lo12:sym``, which make sense with ``adrp``'s page.
+
+What depends on the machine is in ``Machine``: the ELF machine number, where
+the executable is loaded, the page size, and how code is padded.
 
 The executable has no dynamic section and no interpreter; the kernel (or
 qemu) maps the two segments and jumps to ``_start``. It also has section
@@ -26,10 +31,11 @@ becomes.
 from __future__ import annotations
 
 import struct
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from . import isa
+from . import a64, isa, x64
 from .assembler import SECTIONS, Object
 
 if TYPE_CHECKING:
@@ -37,11 +43,41 @@ if TYPE_CHECKING:
 
 BASE = 0x10000
 PAGE = 0x1000
-EM_RISCV = 243
+EM_RISCV, EM_AARCH64, EM_X86_64 = 243, 183, 62
 
 
 class LinkError(Exception):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class Machine:
+    name: str
+    em: int                             # e_machine
+    base: int                           # where the executable is loaded: GNU ld's default for RISC-V,
+    page: int                           # 0x400000 for the others; AArch64 kernels may have 64 KiB pages
+    code_align: int                     # .text's least alignment
+    fill: Callable[[int], bytes]        # n bytes of code padding, as GNU ld pads between objects
+    insn_align: int                     # each object's .text's least alignment: where an instruction can start
+
+
+def word_fill(nop: bytes) -> Callable[[int], bytes]:
+    """Padding for fixed-width code: zeros up to the next word, then no-ops (as GNU as pads)."""
+    return lambda n: bytes(n % 4) + nop * (n // 4)
+
+
+MACHINES = {
+    "riscv64": Machine("riscv64", EM_RISCV, BASE, PAGE, 4, word_fill(b"\x13\x00\x00\x00"), 4),  # addi x0, x0, 0
+    "aarch64": Machine("aarch64", EM_AARCH64, 0x400000, 0x10000, 4, a64.fill, 4),
+    "x86_64": Machine("x86_64", EM_X86_64, 0x400000, 0x1000, 16, x64.link_fill, 1),
+}
+
+
+def machine_of(objs: list[Object]) -> Machine:
+    names = {o.machine for o in objs}
+    if len(names) > 1:
+        raise LinkError(f"objects for different machines: {', '.join(sorted(names))}")
+    return MACHINES[names.pop() if names else "riscv64"]
 
 
 @dataclass(slots=True)
@@ -52,11 +88,14 @@ class Image:
     bss_size: int
     symbols: dict[str, int]             # every symbol, for the symbol table (locals made unique)
     text_off: int                       # file offset of .text
+    machine: Machine
 
 
 def link(objs: list[Object], entry: str = "_start", dyn: "Dynamic | None" = None) -> bytes:
     """A static executable; with ``dyn``, a dynamic executable or a shared library (dynamic.py)."""
     if dyn is not None:
+        if machine_of(objs).name != "riscv64":
+            raise LinkError("dynamic linking is RISC-V only (ld-sable.so is RISC-V code)")
         from .dynamic import link_dynamic
         return link_dynamic(objs, entry, dyn)
     return write_elf(layout_and_relocate(objs, entry))
@@ -76,6 +115,7 @@ class Layout:
 def place(objs: list[Object], start: int, order: list[str], synth: dict[str, tuple[int, int]]) -> Layout:
     """Lay the sections out from ``start`` in ``order``. A section in ``synth`` is one the linker
     makes itself (size, alignment); the others are the objects' parts, end to end."""
+    mach = machine_of(objs)
     part: list[dict[str, int]] = [{} for _ in objs]
     out: dict[str, bytearray] = {s: bytearray() for s in SECTIONS if s != ".bss"}
     addr: dict[str, int] = {}
@@ -83,22 +123,23 @@ def place(objs: list[Object], start: int, order: list[str], synth: dict[str, tup
     cur = start
     for sec in order:
         if sec == NEW_PAGE:                             # the writable segment starts on a new page,
-            cur = (cur + PAGE - 1) // PAGE * PAGE + (cur % PAGE)   # at the same offset within it
+            pg = mach.page                              # at the same offset within it
+            cur = (cur + pg - 1) // pg * pg + (cur % pg)
             continue
         if sec in synth:
             size, al = synth[sec]
         else:
-            al = max([o.align[sec] for o in objs] + [8 if sec != ".text" else 4])
+            al = max([o.align[sec] for o in objs] + [8 if sec != ".text" else mach.code_align])
         cur = (cur + al - 1) // al * al
         addr[sec] = cur
         if sec not in synth:
             size = 0
             for i, o in enumerate(objs):
-                a = o.align[sec]
+                a = max(o.align[sec], mach.insn_align) if sec == ".text" else o.align[sec]
                 pad = -size % a
                 size += pad
                 if sec != ".bss":
-                    out[sec] += bytes(pad) if sec != ".text" else b"\x13\x00\x00\x00" * (pad // 4)
+                    out[sec] += bytes(pad) if sec != ".text" else mach.fill(pad)
                     out[sec] += o.sections[sec]
                 part[i][sec] = cur + size
                 size += o.size(sec)
@@ -121,7 +162,7 @@ def symbols(objs: list[Object], part: list[dict[str, int]]) -> tuple[dict[str, i
                 table[name] = a
             elif not name.startswith(".L"):
                 table[name if name not in table else f"{name}.{i}"] = a
-        for g in o.globals:
+        for g in sorted(o.globals):                 # sorted: the same error whatever the hash seed
             if g not in o.symbols:
                 raise LinkError(f".globl {g} is not defined")
     return exported, table
@@ -142,7 +183,13 @@ def patch(buf: bytearray, at: int, kind: str, place: int, target: int, symbol: s
     off = target - place
     word = int.from_bytes(buf[at:at + 4], "little")
     try:
-        if kind == "BRANCH":
+        if kind == "ABS64":
+            buf[at:at + 8] = (target & ((1 << 64) - 1)).to_bytes(8, "little")
+        elif kind in (x64.PC8, x64.PC32):
+            x64.patch(buf, at, kind, off)
+        elif kind in (a64.JUMP26, a64.CONDBR19, a64.ADR_PAGE, a64.ADD_LO12, a64.LDST64_LO12):
+            a64.patch(buf, at, kind, place, target)
+        elif kind == "BRANCH":
             word = (word & 0x01FFF07F) | isa.b_type(0, 0, 0, 0, off)
             buf[at:at + 4] = word.to_bytes(4, "little")
         elif kind == "JAL":
@@ -154,18 +201,16 @@ def patch(buf: bytearray, at: int, kind: str, place: int, target: int, symbol: s
             w2 = int.from_bytes(buf[at + 4:at + 8], "little")
             w2 = (w2 & 0xFFFFF) | ((lo & 0xFFF) << 20)
             buf[at:at + 8] = w1.to_bytes(4, "little") + w2.to_bytes(4, "little")
-        elif kind == "ABS64":
-            buf[at:at + 8] = target.to_bytes(8, "little")
         else:
             raise LinkError(f"unknown relocation {kind}")
-    except isa.EncodeError as e:
+    except (isa.EncodeError, a64.EncodeError, ValueError) as e:
         raise LinkError(f"{symbol} is out of reach from {place:#x}: {e}") from None
 
 
 def layout_and_relocate(objs: list[Object], entry: str) -> Image:
     ehdr, phdr = 64, 56
     text_off = (ehdr + 2 * phdr + 15) & ~15
-    lay = place(objs, BASE + text_off, [".text", ".rodata", NEW_PAGE, ".data", ".bss"], {})
+    lay = place(objs, machine_of(objs).base + text_off, [".text", ".rodata", NEW_PAGE, ".data", ".bss"], {})
     exported, table = symbols(objs, lay.part)
     for i, o in enumerate(objs):
         for r in o.relocs:
@@ -178,14 +223,16 @@ def layout_and_relocate(objs: list[Object], entry: str) -> Image:
             patch(lay.out[r.section], p - lay.addr[r.section], r.kind, p, target + r.addend, r.symbol)
     if entry not in exported:
         raise LinkError(f"no entry point: {entry} is not exported")
-    return Image(exported[entry], lay.addr, lay.out, lay.size[".bss"], table, text_off)
+    return Image(exported[entry], lay.addr, lay.out, lay.size[".bss"], table, text_off, machine_of(objs))
 
 
 # ---------------------------------------------------------------------- ELF
 
 def write_elf(im: Image) -> bytes:
     text, ro, data = im.data[".text"], im.data[".rodata"], im.data[".data"]
-    off = {s: a - BASE for s, a in im.addr.items()}       # file offset == address - BASE
+    mach = im.machine
+    base = mach.base
+    off = {s: a - base for s, a in im.addr.items()}       # file offset == address - base
     # The file is the image of [BASE, end of .data); .bss takes no space.
     end_data = off[".data"] + len(data)
     body = bytearray(max(end_data, off[".rodata"] + len(ro)))
@@ -233,7 +280,7 @@ def write_elf(im: Image) -> bytes:
         return struct.pack("<IIQQQQIIQQ", name, typ, flags, addr, offset, size, link, info, align, entsize)
     A, W, X = 2, 1, 4
     shdrs = [bytes(64),
-             sh(names[".text"], 1, A | X, im.addr[".text"], off[".text"], len(text), align=4),
+             sh(names[".text"], 1, A | X, im.addr[".text"], off[".text"], len(text), align=mach.code_align),
              sh(names[".rodata"], 1, A, im.addr[".rodata"], off[".rodata"], len(ro), align=8),
              sh(names[".data"], 1, A | W, im.addr[".data"], off[".data"], len(data), align=8),
              sh(names[".bss"], 8, A | W, im.addr[".bss"], off[".data"] + len(data), im.bss_size, align=8),
@@ -243,13 +290,13 @@ def write_elf(im: Image) -> bytes:
     blob += b"".join(shdrs)
 
     ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
-    ehdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, EM_RISCV, 1, im.entry, 64, shoff, 0,
+    ehdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, mach.em, 1, im.entry, 64, shoff, 0,
                                64, 56, 2, 64, len(shdrs), 7)
     rx_size = off[".rodata"] + len(ro)
     rw_mem = im.addr[".bss"] + im.bss_size - im.addr[".data"]
-    ph = struct.pack("<IIQQQQQQ", 1, 4 | 1, 0, BASE, BASE, rx_size, rx_size, PAGE)
+    ph = struct.pack("<IIQQQQQQ", 1, 4 | 1, 0, base, base, rx_size, rx_size, mach.page)
     ph += struct.pack("<IIQQQQQQ", 1, 4 | 2, off[".data"], im.addr[".data"], im.addr[".data"],
-                      len(data), rw_mem, PAGE)
+                      len(data), rw_mem, mach.page)
     blob[0:len(ehdr) + len(ph)] = ehdr + ph
     del sh_off_data
     return bytes(blob)

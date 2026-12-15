@@ -1,1 +1,1 @@
-program p; var unit: Integer; begin unit := 1; WriteLn(unit) end.
+program p; begin WriteLn(1) 'a	bÂ cÃ©' end.

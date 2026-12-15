@@ -1,1 +1,1 @@
-bad/b252.pas:1:33: 'Push' is declared in the interface but not implemented
+bad/b252.pas:1:17: unit 'U' not found
