@@ -295,8 +295,7 @@ let rewrite_own (p : t) (f : function_) : int =
       (* Stores on entry to the loops that call but do not assign. *)
       let num = Hashtbl.create 16 in
       List.iteri (fun i b -> Hashtbl.replace num b i) order;
-      let entry_saves = Hashtbl.create 8 in
-      let entry_order = ref [] in
+      let entry_saves = Ordered_table.create () in
       List.iter
         (fun b ->
           List.iter
@@ -325,20 +324,19 @@ let rewrite_own (p : t) (f : function_) : int =
                       List.iter
                         (fun q ->
                           if (not (Hashtbl.mem loop q)) && IS.mem s (Hashtbl.find out_a q) then begin
-                            if not (Hashtbl.mem entry_saves q) then entry_order := q :: !entry_order;
-                            Hashtbl.replace entry_saves q
-                              (IS.add s (try Hashtbl.find entry_saves q with Not_found -> IS.empty))
+                            Ordered_table.replace entry_saves q
+                              (IS.add s (Option.value (Ordered_table.find_opt entry_saves q) ~default:IS.empty))
                           end)
                         (preds h))
                   slots
               end)
             (successors (block f b).term))
         order;
-      List.iter
-        (fun q ->
+      Ordered_table.iter
+        (fun q saves ->
           Hashtbl.replace items q
-            (Hashtbl.find items q @ List.map (fun s -> Save { slot = s; needed = true }) (IS.elements (Hashtbl.find entry_saves q))))
-        !entry_order;
+            (Hashtbl.find items q @ List.map (fun s -> Save { slot = s; needed = true }) (IS.elements saves)))
+        entry_saves;
       decide_saves items order preds vslot;
       let named = Hashtbl.create 8 in
       List.iter
@@ -539,8 +537,7 @@ let rewrite_outer (p : t) (f : function_) : int =
         (* Loads on entry to the loops that use or assign a slot and call nothing that may write it. *)
         let num = Hashtbl.create 16 in
         List.iteri (fun i b -> Hashtbl.replace num b i) order;
-        let entry_fills = Hashtbl.create 8 in
-        let entry_order = ref [] in
+        let entry_fills = Ordered_table.create () in
         List.iter
           (fun b ->
             List.iter
@@ -579,21 +576,19 @@ let rewrite_outer (p : t) (f : function_) : int =
                         List.iter
                           (fun q ->
                             if not (Hashtbl.mem loop q) then begin
-                              if not (Hashtbl.mem entry_fills q) then entry_order := q :: !entry_order;
-                              Hashtbl.replace entry_fills q
-                                (IS.add s (try Hashtbl.find entry_fills q with Not_found -> IS.empty))
+                              Ordered_table.replace entry_fills q
+                                (IS.add s (Option.value (Ordered_table.find_opt entry_fills q) ~default:IS.empty))
                             end)
                           (preds h))
                     slots
                 end)
               (successors (block f b).term))
           order;
-        List.iter
-          (fun q ->
+        Ordered_table.iter
+          (fun q fills ->
             Hashtbl.replace items q
-              (Hashtbl.find items q
-              @ List.map (fun s -> Fill { slot = s; needed = true }) (IS.elements (Hashtbl.find entry_fills q))))
-          !entry_order;
+              (Hashtbl.find items q @ List.map (fun s -> Fill { slot = s; needed = true }) (IS.elements fills)))
+          entry_fills;
         (* Where v holds the variable's value (a must analysis): a load is needed only where it does not. *)
         let full = IS.of_list slots in
         let valid b state decide =
