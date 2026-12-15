@@ -27,19 +27,19 @@ inductive Loc where
   | refFrame (slot : SlotId) (level : Nat)  -- アドレスがスロットにある
   deriving Inhabited
 
-def relOp (op : String) : Option Op :=
-  match op with
-  | "=" => some .eq | "<>" => some .ne | "<" => some .lt | "<=" => some .le
-  | ">" => some .gt | ">=" => some .ge | _ => none
+/-- 比較演算子の Quad の比較。 -/
+def A.BinOp.toRel? : A.BinOp → Option Op
+  | .eq => some .eq | .ne => some .ne | .lt => some .lt | .le => some .le
+  | .gt => some .gt | .ge => some .ge | _ => none
 
-def arithOp (op : String) : Op :=
-  match op with
-  | "+" => .add | "-" => .sub | "*" => .mul | "and" => .and | "or" => .or
-  | "xor" => .xor | "shl" => .shl | _ => .shr
+/-- 算術・ビット演算子の Quad の演算（div と mod は 0 除算の検査と共に別に扱う）。 -/
+def A.BinOp.toArith : A.BinOp → Op
+  | .add => .add | .sub => .sub | .mul => .mul | .and => .and | .or => .or
+  | .xor => .xor | .shl => .shl | _ => .shr
 
 /-- 静的データのラベル。型つき定数は手続きのもの（二つの手続きがそれぞれ `k` を持てる）。 -/
 def globalLabel (I : Info) (v : VarSym) : String :=
-  if v.kind != "typedconst" then "G." ++ v.name
+  if v.kind != .typedConst then "G." ++ v.name
   else match v.owner with
     | some o =>
       let R := I.rt o
@@ -57,10 +57,10 @@ def le64 (n : Int) : List UInt8 :=
   (List.range 8).map fun k => ((u >>> (8 * k)) % 256).toUInt8
 
 /-- 型つき定数の初期値のバイト列。 -/
-partial def encodeInit (I : Info) (init : A.Expr) (t : Ty) : List UInt8 :=
+def encodeInit (I : Info) (init : A.Expr) (t : Ty) : List UInt8 :=
   let ts := I.tys
   match init with
-  | .initList _ _ items => items.foldl (fun acc x => acc ++ encodeInit I x (ts.arrayElem t)) []
+  | .initList _ _ items => items.attach.flatMap fun ⟨x, _⟩ => encodeInit I x (ts.arrayElem t)
   | _ =>
     let v := I.consts[init.nid]?.getD (.int 0)
     if ts.isString t then
@@ -96,13 +96,15 @@ structure LState where
   withs : HashMap (Nat × Nat) Temp := {}
   resultPtr : Option Temp := none
 
-abbrev LM := StateT LState (Except String)
+/-- 下降のモナド。誤り（内部の誤りだけ）は位置つきの診断一つ。 -/
+abbrev LM := StateT LState (Except Diag)
 
 namespace Lower
 
 def info : LM Info := return (← get).info
 def tys : LM TyTab := return (← get).info.tys
-def bug {α} (msg : String) : LM α := throw s!"0:0: internal error in lowering: {msg}"
+/-- 内部の誤り（意味解析を通ったプログラムでは起きない）。 -/
+def bug {α} (msg : String) : LM α := throw ⟨⟨0, 0⟩, s!"internal error in lowering: {msg}"⟩
 
 def newSlot (owner : RId) (size align : Nat) (name : String := "") : LM SlotId := do
   let st ← get
@@ -201,11 +203,11 @@ def varLoc (v : VId) : LM Loc := do
   let I := st.info
   let s := I.var v
   let ownerLevel := s.owner.map fun o => (I.rt o).level
-  if s.kind == "typedconst" || ownerLevel == some 0 then return .global (globalLabel I s)
+  if s.kind == .typedConst || ownerLevel == some 0 then return .global (globalLabel I s)
   if let some sl := st.varSlot[v]? then
     let some o := s.owner | bug "owner"
     let lvl := (I.rt o).level
-    if I.isRef v || (s.kind == "result" && I.returnsString o) then return .refFrame sl lvl
+    if I.isRef v || (s.kind == .result && I.returnsString o) then return .refFrame sl lvl
     return .frame sl lvl
   bug s!"no location for {s.name}"
 
@@ -287,6 +289,35 @@ def rangeCheck (v : Operand) (t : Ty) : LM Unit := do
     let k ← if lo != 0 then Operand.temp <$> bin .sub v (imm lo) else pure v
     emit (.check 201 .leu k (imm (hi - lo)))
 
+/-- 0..63 に切った a..b のビット（Python の `small_range`）：
+      a2 := a; if a2 < 0 then a2 := 0;  b2 := b; if b2 > 63 then b2 := 63;
+      m := 0; if a2 <= b2 then m := (-1 shl a2) and (-1 shr (63 - b2)) -/
+def smallRange (a b : Operand) : LM Temp := do
+  let clamp (x : Operand) (rel : Op) (edge : Int) : LM Temp := do
+    let d ← tmp
+    emit (.copy d x)
+    let fix ← newBlock
+    let join ← newBlock
+    curTerm (.branch rel (.temp d) (imm edge) fix join)
+    start fix
+    emit (.copy d (imm edge))
+    jumpTo join
+    return d
+  let a2 ← clamp a .lt 0
+  let b2 ← clamp b .gt 63
+  let m ← tmp
+  emit (.copy m (imm 0))
+  let some_ ← newBlock
+  let join ← newBlock
+  curTerm (.branch .le (.temp a2) (.temp b2) some_ join)
+  start some_
+  let x ← bin .shl (imm (-1)) (.temp a2)
+  let k ← bin .sub (imm 63) (.temp b2)
+  let y ← bin .shr (imm (-1)) (.temp k)
+  emit (.bin m .and (.temp x) (.temp y))
+  jumpTo join
+  return m
+
 mutual
 
 /-- メモリにある指示子：そのアドレスを「基底 + 定数オフセット」で。 -/
@@ -353,23 +384,23 @@ partial def cond (e : A.Expr) (t f : BlockId) : LM Unit := do
     return
   let ts ← tys
   match e with
-  | .unary _ _ "not" x =>
+  | .unary _ _ .not x =>
     if ts.isBool (ts.baseOf (← ty x)) then return ← cond x f t
-  | .binary _ _ "and" l r =>
+  | .binary _ _ .and l r =>
     if ts.isBool (ts.baseOf (← ty l)) then
       let mid ← newBlock
       cond l mid f
       start mid
       return ← cond r t f
-  | .binary _ _ "or" l r =>
+  | .binary _ _ .or l r =>
     if ts.isBool (ts.baseOf (← ty l)) then
       let mid ← newBlock
       cond l t mid
       start mid
       return ← cond r t f
-  | .binary _ _ "in" l r => return ← in_ l r t f
+  | .binary _ _ .in_ l r => return ← in_ l r t f
   | .binary _ _ op l r =>
-    if let some rel := relOp op then
+    if let some rel := op.toRel? then
       let lt ← ty l
       let rt' ← ty r
       if ts.isScalar lt && ts.isScalar rt' && !ts.isSet lt then
@@ -404,8 +435,8 @@ partial def setValue (e : A.Expr) (st : Ty) : LM Operand := do
   emit (.store m 0 v 8)
   return .temp m
 
-partial def setCompare (op : String) (l r : A.Expr) (t f : BlockId) : LM Unit := do
-  let (op, l, r) := if op == ">=" then ("<=", r, l) else (op, l, r)
+partial def setCompare (op : A.BinOp) (l r : A.Expr) (t f : BlockId) : LM Unit := do
+  let (op, l, r) := if op == .ge then (A.BinOp.le, r, l) else (op, l, r)
   let lt ← ty l
   let rt' ← ty r
   -- どちらかがメモリの集合ならメモリで比べる
@@ -413,14 +444,14 @@ partial def setCompare (op : String) (l r : A.Expr) (t f : BlockId) : LM Unit :=
   let a ← setValue l st
   let b ← setValue r st
   if (← tys).isSmallSet st then
-    let (a, b) ← if op == "<=" then do        -- a ⊆ b ⇔ a and not b = 0
+    let (a, b) ← if op == .le then do        -- a ⊆ b ⇔ a and not b = 0
         let nb ← bin .xor b (imm (-1))
         let x ← bin .and a (.temp nb)
         pure (Operand.temp x, imm 0)
       else pure (a, b)
-    return ← endT (.branch (if op == "<>" then .ne else .eq) a b t f)
-  let k ← rt (if op == "<=" then "set_le" else "set_eq") [a, b]
-  endT (.branch (if op == "<>" then .eq else .ne) (.temp k) (imm 0) t f)
+    return ← endT (.branch (if op == .ne then .ne else .eq) a b t f)
+  let k ← rt (if op == .le then "set_le" else "set_eq") [a, b]
+  endT (.branch (if op == .ne then .eq else .ne) (.temp k) (imm 0) t f)
 
 partial def in_ (l r0 : A.Expr) (t f : BlockId) : LM Unit := do
   let st ← ty r0
@@ -487,10 +518,12 @@ partial def value (e : A.Expr) (wantResult : Bool := true) : LM Operand := do
   | .nilLit .. => return imm 0
   | .unary _ _ op x =>
     let xv ← value x
-    if op == "-" then return .temp (← bin .sub (imm 0) xv)
-    if op == "+" then return xv
-    if ts.isBool (ts.baseOf (← ty x)) then return .temp (← bin .xor xv (imm 1))
-    return .temp (← bin .xor xv (imm (-1)))
+    match op with
+    | .neg => return .temp (← bin .sub (imm 0) xv)
+    | .pos => return xv
+    | .not =>
+      if ts.isBool (ts.baseOf (← ty x)) then return .temp (← bin .xor xv (imm 1))
+      return .temp (← bin .xor xv (imm (-1)))
   | .binary _ _ op l r => binary e op l r
   | .setCons .. => setCons e
   | .addrOf _ _ x => return .temp (← address x)
@@ -520,13 +553,13 @@ partial def asBool (e : A.Expr) : LM Operand := do
   jumpTo join
   return .temp d
 
-partial def binary (e : A.Expr) (op : String) (l r : A.Expr) : LM Operand := do
+partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LM Operand := do
   let lt ← ty l
   let rt' ← ty r
   let rest ← ty e
   let ts ← tys
-  let rel := relOp op
-  if ts.isBool (ts.baseOf rest) && (["and", "or", "in"].contains op ||
+  let rel := op.toRel?
+  if ts.isBool (ts.baseOf rest) && ([.and, .or, .in_].contains op ||
       (rel.isSome && !(ts.isScalar lt && ts.isScalar rt' && !ts.isSet lt))) then
     return ← asBool e
   if let some rel := rel then
@@ -543,20 +576,20 @@ partial def binary (e : A.Expr) (op : String) (l r : A.Expr) : LM Operand := do
     let a ← setValue l rest
     let b ← setValue r rest
     if ts.isSmallSet rest then
-      if op == "+" then return .temp (← bin .or a b)
-      if op == "*" then return .temp (← bin .and a b)
+      if op == .add then return .temp (← bin .or a b)
+      if op == .mul then return .temp (← bin .and a b)
       let nb ← bin .xor b (imm (-1))
       return .temp (← bin .and a (.temp nb))
     let dst ← tempSlot 32 8 "set"
-    rtProc (if op == "+" then "set_union" else if op == "*" then "set_inter" else "set_diff")
+    rtProc (if op == .add then "set_union" else if op == .mul then "set_inter" else "set_diff")
       [.temp dst, a, b]
     return .temp dst
   let a ← value l
   let b ← value r
-  if op == "div" || op == "mod" then
+  if op == .div || op == .mod then
     emit (.check 200 .ne b (imm 0))
-    return .temp (← bin (if op == "div" then .div else .rem) a b)
-  return .temp (← bin (arithOp op) a b)
+    return .temp (← bin (if op == .div then .div else .rem) a b)
+  return .temp (← bin op.toArith a b)
 
 partial def setCons (e : A.Expr) : LM Operand := do
   let .setCons _ _ elems := e | bug "set constructor"
@@ -593,35 +626,6 @@ partial def setCons (e : A.Expr) : LM Operand := do
     | some hi => rtProc "set_range" [.temp dst, a, ← value hi]
   return .temp dst
 
-/-- 0..63 に切った a..b のビット（Python の `small_range`）：
-      a2 := a; if a2 < 0 then a2 := 0;  b2 := b; if b2 > 63 then b2 := 63;
-      m := 0; if a2 <= b2 then m := (-1 shl a2) and (-1 shr (63 - b2)) -/
-partial def smallRange (a b : Operand) : LM Temp := do
-  let clamp (x : Operand) (rel : Op) (edge : Int) : LM Temp := do
-    let d ← tmp
-    emit (.copy d x)
-    let fix ← newBlock
-    let join ← newBlock
-    curTerm (.branch rel (.temp d) (imm edge) fix join)
-    start fix
-    emit (.copy d (imm edge))
-    jumpTo join
-    return d
-  let a2 ← clamp a .lt 0
-  let b2 ← clamp b .gt 63
-  let m ← tmp
-  emit (.copy m (imm 0))
-  let some_ ← newBlock
-  let join ← newBlock
-  curTerm (.branch .le (.temp a2) (.temp b2) some_ join)
-  start some_
-  let x ← bin .shl (imm (-1)) (.temp a2)
-  let k ← bin .sub (imm 63) (.temp b2)
-  let y ← bin .shr (imm (-1)) (.temp k)
-  emit (.bin m .and (.temp x) (.temp y))
-  jumpTo join
-  return m
-
 partial def stringAddr (e : A.Expr) : LM Temp := do
   let t ← ty e
   if (← tys).isString t then return ← asTemp (← value e)
@@ -637,7 +641,10 @@ partial def stringAddr (e : A.Expr) : LM Temp := do
 partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM Operand := do
   let I ← info
   match I.calls[e.nid]? with
-  | some (.builtin name) => builtin e name args
+  | some (.builtin b) => builtin e b args
+  | some .cast =>
+    let [a] := args | throw ⟨e.pos, "builtin cast not lowered"⟩
+    cast e a.expr
   | some (.routine r) =>
     let R := I.rt r
     let ts := I.tys
@@ -649,7 +656,7 @@ partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM 
       argv := argv.push (.temp res)
     for (a, pv) in args.zip R.params.toList do
       let P := I.var pv
-      if P.mode == "var" then
+      if P.mode == .var then
         argv := argv.push (.temp (← address a.expr))
       else if ts.isString P.type then
         argv := argv.push (.temp (← stringAddr a.expr))
@@ -682,12 +689,21 @@ partial def callExpr (e : A.Expr) (args : List A.Arg) (_wantResult : Bool) : LM 
     return match d with | some d => .temp d | none => imm 0
   | none => bug "call target"
 
-partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operand := do
+/-- Chr、Byte(...)、Char(...)：広い値は畳み込みと同じくバイトに回す。 -/
+partial def cast (e x : A.Expr) : LM Operand := do
+  let ts ← tys
+  if ts.sizeOf (← ty e) == 1 && ts.sizeOf (← ty x) != 1 then
+    match ← value x with
+    | .imm n => return imm (n % 256)
+    | v => return .temp (← bin .and v (imm 255))
+  else value x
+
+partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : LM Operand := do
   let ts ← tys
   let x := args.head?.map (·.expr)
   let argE (k : Nat) : A.Expr := (args[k]!).expr
-  match name, x with
-  | "write", _ | "writeln", _ =>
+  match b, x with
+  | .write, _ | .writeln, _ =>
     for a in args do
       let t ← ty a.expr
       let w ← match a.width with
@@ -698,8 +714,8 @@ partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operan
       else if ts.isChar b then rtProc "write_char" [← value a.expr, w]
       else if ts.isBool b then rtProc "write_bool" [← value a.expr, w]
       else rtProc "write_int" [← value a.expr, w]
-    if name == "writeln" then rtProc "writeln" []
-  | "read", _ | "readln", _ =>
+    if b == .writeln then rtProc "writeln" []
+  | .read, _ | .readln, _ =>
     for a in args do
       let t ← ty a.expr
       if ts.isString t then
@@ -707,11 +723,11 @@ partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operan
       else
         let v ← rt (if ts.isChar (ts.baseOf t) then "read_char" else "read_int") []
         store a.expr (.temp v) t
-    if name == "readln" then rtProc "readln" []
-  | "inc", some x | "dec", some x =>
+    if b == .readln then rtProc "readln" []
+  | .inc, some x | .dec, some x =>
     let t ← ty x
     let step ← if args.length == 2 then value (argE 1) else pure (imm 1)
-    let op : Op := if name == "inc" then .add else .sub
+    let op : Op := if b == .inc then .add else .sub
     if let some r ← isReg x then
       let n ← bin op (.temp r) step
       store x (.temp n) t
@@ -721,64 +737,58 @@ partial def builtin (e : A.Expr) (name : String) (args : List A.Arg) : LM Operan
       emit (.load old b o (width ts t))
       let n ← bin op (.temp old) step
       emit (.store b o (.temp n) (width ts t))
-  | "break", _ | "continue", _ =>
+  | .break_, _ | .continue_, _ =>
     let some (brk, cont) := (← get).loops.head? | bug "break outside a loop"
-    endT (.jump (if name == "break" then brk else cont))
-  | "exit", _ => endT (.jump (← get).exit)
-  | "halt", _ =>
+    endT (.jump (if b == .break_ then brk else cont))
+  | .exit, _ => endT (.jump (← get).exit)
+  | .halt, _ =>
     let v ← match x with
       | some x => value x
       | none => pure (imm 0)
     rtProc "halt" [v]
-  | "new", some x =>
+  | .new, some x =>
     let pt ← ty x
     let some tgt := ts.pointerTarget pt | bug "new"
     let p ← rt "new" [imm (ts.sizeOf tgt)]
     store x (.temp p) pt
-  | "dispose", _ => pure ()
-  | "str", some x =>
+  | .dispose, _ => pure ()
+  | .str, some x =>
     let st ← ty (argE 1)
     let v ← value x
     let a ← address (argE 1)
     rtProc "int_str" [v, .temp a, imm (ts.maxlen st)]
-  | "chr", some x | "cast", some x =>
-    -- Chr、Byte(...)、Char(...)：広い値は畳み込みと同じくバイトに回す
-    if ts.sizeOf (← ty e) == 1 && ts.sizeOf (← ty x) != 1 then
-      match ← value x with
-      | .imm n => return imm (n % 256)
-      | v => return .temp (← bin .and v (imm 255))
-    else return ← value x
-  | "ord", some x => return ← value x
-  | "succ", some x | "pred", some x =>
-    return .temp (← bin (if name == "succ" then .add else .sub) (← value x) (imm 1))
-  | "abs", some x =>
+  | .chr, some x => return ← cast e x
+  | .ord, some x => return ← value x
+  | .succ, some x | .pred, some x =>
+    return .temp (← bin (if b == .succ then .add else .sub) (← value x) (imm 1))
+  | .abs, some x =>
     let v ← value x
     let s ← bin .sar v (imm 63)
     let y ← bin .xor v (.temp s)
     return .temp (← bin .sub (.temp y) (.temp s))
-  | "sqr", some x =>
+  | .sqr, some x =>
     let v ← asTemp (← value x)
     return .temp (← bin .mul (.temp v) (.temp v))
-  | "odd", some x => return .temp (← bin .and (← value x) (imm 1))
-  | "upcase", some x => return .temp (← rt "upcase" [← value x])
-  | "length", some x =>
+  | .odd, some x => return .temp (← bin .and (← value x) (imm 1))
+  | .upcase, some x => return .temp (← rt "upcase" [← value x])
+  | .length, some x =>
     if !ts.isString (← ty x) then return imm 1
     let d ← tmp
     let a ← stringAddr x
     emit (.load d a 0 1)
     return .temp d
-  | "copy", some x =>
+  | .copy, some x =>
     let dst ← tempSlot 256 1 "copy"
     let s ← stringAddr x
     let p ← value (argE 1)
     let n ← value (argE 2)
     rtProc "str_copy" [.temp dst, .temp s, p, n]
     return .temp dst
-  | "pos", some x =>
+  | .pos, some x =>
     let a ← stringAddr x
     let b ← stringAddr (argE 1)
     return .temp (← rt "str_pos" [.temp a, .temp b])
-  | _, _ => throw s!"{e.pos}: builtin {name} not lowered"
+  | _, _ => throw ⟨e.pos, s!"builtin {b.name} not lowered"⟩
   return imm 0
 
 end
@@ -977,7 +987,7 @@ def run (r : RId) : LM Function := do
   for v in locals do
     let V := I.var v
     let vs := (← get).varSlot[v]?
-    if V.kind == "result" && I.returnsString r then
+    if V.kind == .result && I.returnsString r then
       let some s := vs | bug "result slot"
       let some rp := (← get).resultPtr | bug "result pointer"
       let a ← slotAddr s
@@ -1026,7 +1036,7 @@ def module : LM Module := do
     let vs := R.locals ++ R.params ++ (match R.resultVar with | some v => #[v] | none => #[])
     for v in vs do
       let V := I.var v
-      if V.kind == "param" && I.isRef v then
+      if V.kind == .param && I.isRef v then
         if V.escapes then
           let s ← newSlot r 8 8 V.name
           modify fun st => { st with varSlot := st.varSlot.insert v s }
@@ -1035,8 +1045,8 @@ def module : LM Module := do
           let d : Data := { label := globalLabel I V, size := (ts.sizeOf V.type).toNat,
                             align := (max (ts.alignOf V.type) 8).toNat, init := none }
           modify fun st => { st with data := st.data.push d }
-      else if V.escapes || (V.kind == "result" && I.returnsString r) then
-        let s ← if V.kind == "result" && I.returnsString r then newSlot r 8 8 "result"
+      else if V.escapes || (V.kind == .result && I.returnsString r) then
+        let s ← if V.kind == .result && I.returnsString r then newSlot r 8 8 "result"
           else newSlot r (ts.sizeOf V.type).toNat (ts.alignOf V.type).toNat V.name
         modify fun st => { st with varSlot := st.varSlot.insert v s }
     if I.hasLink r && !R.nested.isEmpty then
@@ -1056,7 +1066,8 @@ def module : LM Module := do
 
 end Lower
 
-def lower (info : Info) : Except String Module :=
+/-- 下降：意味解析の結果から Quad IR のモジュールへ。 -/
+def lower (info : Info) : Except Diag Module :=
   (Lower.module.run { info }).map (·.1)
 
 end SableC

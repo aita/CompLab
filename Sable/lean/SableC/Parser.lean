@@ -103,7 +103,7 @@ private def atKw (words : List Kw) : ParseM Bool := do
   | .kw k => return words.contains k
   | _ => return false
 
-private def atSym (s : Sym) : ParseM Bool := return (← tok).isSym s
+private def atSym (s : Punct) : ParseM Bool := return (← tok).isSym s
 
 private def atIdent : ParseM Bool := do
   match (← tok).kind with
@@ -114,7 +114,7 @@ private def kw (word : Kw) : ParseM Token := do
   unless ← atKw [word] do fail s!"'{word.spelling}' expected but {(← tok).describe} found"
   advance
 
-private def sym (s : Sym) : ParseM Token := do
+private def sym (s : Punct) : ParseM Token := do
   unless ← atSym s do fail s!"'{s.spelling}' expected but {(← tok).describe} found"
   advance
 
@@ -125,7 +125,7 @@ private def ident : ParseM Name := do
   return ⟨t.pos, id, t.text⟩
 
 /-- `p { sep p }`：区切りで並んだ一つ以上。 -/
-@[specialize] private def sepBy1 {α} (p : ParseM α) (sep : Sym := .comma) : ParseM (Array α) := do
+@[specialize] private def sepBy1 {α} (p : ParseM α) (sep : Punct := .comma) : ParseM (Array α) := do
   let mut xs := #[← p]
   while ← atSym sep do
     skip

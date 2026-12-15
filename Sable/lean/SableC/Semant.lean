@@ -299,7 +299,7 @@ def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
   else ts.isOrdinal p && ts.isOrdinal a && ts.sameOrdinalFamily p a
     && ts.bounds p == ts.bounds a && ts.sizeOf p == ts.sizeOf a
 
-partial def isDesignator (e : Expr) : CM Bool := do
+def isDesignator (e : Expr) : CM Bool := do
   match e with
   | .name .. =>
     match ← refOf? e with
@@ -310,7 +310,7 @@ partial def isDesignator (e : Expr) : CM Bool := do
   | _ => return false
 
 /-- 指示子が含まれる const 引数（cs[1]、cr.f）。ポインタの先（cp^.f）なら引数は変わらない。 -/
-partial def constRoot (e : Expr) : CM (Option Name) := do
+def constRoot (e : Expr) : CM (Option Name) := do
   match e with
   | .name _ _ nm =>
     if let some (.var v) ← refOf? e then
@@ -326,7 +326,7 @@ def noConst (e : Expr) : CM Unit := do
     err_ c.pos s!"cannot modify the const parameter '{c.text}'"
 
 /-- 指示子の根の変数のアドレスが要る。 -/
-partial def addressTaken (e : Expr) : CM Unit := do
+def addressTaken (e : Expr) : CM Unit := do
   match e with
   | .name .. =>
     if let some (.var v) ← refOf? e then
@@ -769,7 +769,7 @@ end
 -- ------------------------------------------------------------------ 型の式
 
 /-- Python の `type_expr`。前方参照のポインタは `pending` に入れる。 -/
-partial def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
+def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
   match te with
   | .tname p n =>
     match ← lookup n with
@@ -810,7 +810,7 @@ partial def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
   | .trecord _ groups =>
     let mut fields : Array (String × Int × Ty) := #[]
     let mut off : Int := 0
-    for (names, fte) in groups do
+    for ⟨(names, fte), _hmem⟩ in groups.attach do
       let ft ← typeExpr fte ""
       let ts ← tys
       if ts.isError ft then continue
@@ -843,6 +843,12 @@ partial def typeExpr (te : TypeExpr) (name : String) : CM Ty := do
       let pt ← newTy (.pointer none name)
       modify fun st => { st with pending := st.pending.push (pt, tn, p) }
       return pt
+termination_by te
+decreasing_by
+  all_goals simp_wf
+  all_goals first
+    | omega
+    | (have := List.sizeOf_lt_of_mem _hmem; simp at this; omega)
 
 /-- 未解決のポインタを捨てる `type_expr(te, "", [])`。 -/
 def typeExprFresh (te : TypeExpr) (name : String) : CM Ty := do
@@ -997,7 +1003,8 @@ partial def stmt (s : Stmt) : CM Unit := do
 
 -- ------------------------------------------------------------------ 宣言
 
-partial def checkInit (init : Expr) (t : Ty) : CM Unit := do
+/-- 型つき定数の初期値を調べる。集成体は配列の要素ごとに。 -/
+def checkInit (init : Expr) (t : Ty) : CM Unit := do
   let ts ← tys
   if let .initList _ p items := init then
     if !ts.isArray t then
@@ -1006,7 +1013,7 @@ partial def checkInit (init : Expr) (t : Ty) : CM Unit := do
     let (lo, hi) := ts.bounds (ts.arrayIndex t)
     if (items.length : Int) != hi - lo + 1 then
       err_ p s!"{hi - lo + 1} values expected, {items.length} given"
-    for it in items do checkInit it (ts.arrayElem t)
+    for ⟨it, _⟩ in items.attach do checkInit it (ts.arrayElem t)
     return
   let et ← expr init
   let ts ← tys

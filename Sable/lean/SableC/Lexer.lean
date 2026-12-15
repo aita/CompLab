@@ -40,27 +40,27 @@ def ofString? (s : String) : Option Kw := all.find? (·.spelling == s)
 
 end Kw
 
-/-- 記号。綴りは `Sym.spelling`。 -/
-inductive Sym where
+/-- 区切り記号・演算子の記号。綴りは `Punct.spelling`。 -/
+inductive Punct where
   | assign | le | ge | ne | dotdot | plus | minus | star | slash | eq | lt | gt
   | lparen | rparen | lbrack | rbrack | comma | semi | colon | dot | caret | at
   deriving Repr, BEq, DecidableEq, Inhabited
 
-namespace Sym
+namespace Punct
 
 /-- ソースでの綴り。 -/
-def spelling : Sym → String
+def spelling : Punct → String
   | .assign => ":=" | .le => "<=" | .ge => ">=" | .ne => "<>" | .dotdot => ".." | .plus => "+"
   | .minus => "-" | .star => "*" | .slash => "/" | .eq => "=" | .lt => "<" | .gt => ">"
   | .lparen => "(" | .rparen => ")" | .lbrack => "[" | .rbrack => "]" | .comma => ","
   | .semi => ";" | .colon => ":" | .dot => "." | .caret => "^" | .at => "@"
 
 /-- 長いものから順に（最長一致がこの並びの素直な走査になる）。 -/
-def all : List Sym :=
+def all : List Punct :=
   [.assign, .le, .ge, .ne, .dotdot, .plus, .minus, .star, .slash, .eq, .lt, .gt,
    .lparen, .rparen, .lbrack, .rbrack, .comma, .semi, .colon, .dot, .caret, .at]
 
-end Sym
+end Punct
 
 /-- 字句の種類と値。識別子は小文字に揃えた名前、文字列は解読後の中身、指令は `{$` と `}` の間。 -/
 inductive TokKind where
@@ -69,7 +69,7 @@ inductive TokKind where
   | string (value : String)
   | directive (body : String)
   | kw (k : Kw)
-  | sym (s : Sym)
+  | sym (s : Punct)
   | eof
   deriving Repr, BEq, Inhabited
 
@@ -117,7 +117,7 @@ def showChar (c : Char) : String :=
 
 namespace Token
 def isKw (t : Token) (k : Kw) : Bool := t.kind == .kw k
-def isSym (t : Token) (s : Sym) : Bool := t.kind == .sym s
+def isSym (t : Token) (s : Punct) : Bool := t.kind == .sym s
 /-- メッセージでの字句の表し方。 -/
 def describe (t : Token) : String := if t.kind == .eof then "end of file" else pyRepr t.text
 end Token
@@ -268,7 +268,7 @@ def next : LexM Token := do
   if c == '\'' || c == '#' then
     let v ← string p
     return ⟨.string v, ← slice start (← get).i, p⟩
-  for s in Sym.all do
+  for s in Punct.all do
     if ← startsWith s.spelling then
       advance s.spelling.length
       return ⟨.sym s, s.spelling, p⟩
