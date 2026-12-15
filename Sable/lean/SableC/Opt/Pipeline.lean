@@ -14,6 +14,8 @@ import SableC.Opt.Loops
 import SableC.Opt.Promote
 import SableC.Opt.Inline
 import SableC.Opt.Inplace
+import SableC.Opt.Loads
+import SableC.Opt.Arith
 
 namespace SableC.Opt
 
@@ -21,7 +23,7 @@ open Std
 
 /-- -O のパスの名前（`--skip` に書くもの）。 -/
 def passNames : List String :=
-  ["inplace", "inline", "promote", "sccp", "copyprop", "dvnt", "dce", "addrfold", "loops", "licm",
+  ["inplace", "inline", "promote", "sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "addrfold", "loops", "licm",
    "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light"]
 
 /-- まだ Lean に写していないパス。-O はこれらを `--skip` で外したときだけ走る。 -/
@@ -62,7 +64,8 @@ def scalar (c : Config) (f0 : Fn) : Fn := Id.run do
   let mut f := f0
   for _ in [0:10] do
     let mut changed := false
-    for (n, p) in [("sccp", sccp), ("copyprop", copyprop), ("dvnt", dvnt), ("copyprop", copyprop), ("dce", dce)] do
+    for (n, p) in [("sccp", sccp), ("copyprop", copyprop), ("dvnt", dvnt), ("loadvn", loadvn),
+        ("divconst", divconst), ("divchecks", divchecks), ("copyprop", copyprop), ("dce", dce)] do
       let (f', ch) := c.run n p f
       f := f'
       changed := changed || ch
