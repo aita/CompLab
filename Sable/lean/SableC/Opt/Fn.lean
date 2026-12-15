@@ -1,0 +1,345 @@
+/-
+  Fn：-O の中間段（SSA とその前後）で使う関数の形。Python の `quad.py` の `Function` を、
+  φ と「辞書の挿入順」まで写したもの。
+
+  - ブロックは `order`（Python の `f.blocks` の挿入順）と、番号からブロックへの表 `blocks` で持つ。
+    ブロックを消すと `order` から抜け、作ると末尾に付く（Python の dict と同じ）。
+  - φ の引数は（前任、値）の配列で、順序は Python の dict の挿入順。
+  - スロットは `Function.slots` と同じく配列（Python の dict の順）。
+  -O0 の後半は `SableC.Function` を受け取るので、SSA を出た後で `toFunction` で戻す。
+-/
+import SableC.Quad
+import SableC.Cfg
+import Std.Data.HashMap
+import Std.Data.HashSet
+
+namespace SableC.Opt
+
+open Std
+
+/-- φ：`dst = φ(B: v, ...)`。引数の順は Python の dict の挿入順。 -/
+structure Phi where
+  dst : Temp
+  args : Array (BlockId × Operand)
+  deriving Inhabited, BEq
+
+/-- -O のブロック：φ、本体、終端。 -/
+structure OBlock where
+  id : BlockId
+  phis : Array Phi := #[]
+  body : Array Quad := #[]
+  term : Term := .ret none
+  deriving Inhabited
+
+/-- -O の関数。 -/
+structure Fn where
+  name : String
+  params : List Temp
+  link : Option Temp
+  entry : BlockId
+  order : Array BlockId
+  blocks : HashMap BlockId OBlock
+  slots : Array Slot
+  nextTemp : Nat
+  nextBlock : Nat
+  deriving Inhabited
+
+
+namespace Fn
+
+/-- `SableC.Function` から。 -/
+def ofFunction (f : Function) : Fn :=
+  { name := f.name, params := f.params, link := f.link, entry := f.entry,
+    order := f.blocks.map (·.id),
+    blocks := f.blocks.foldl (fun m b => m.insert b.id { id := b.id, body := b.body, term := b.term }) {},
+    slots := f.slots, nextTemp := f.nextTemp, nextBlock := f.nextBlock }
+
+/-- `SableC.Function` へ（φ は無いこと）。 -/
+def toFunction (f : Fn) : Function :=
+  { name := f.name, params := f.params, link := f.link, entry := f.entry,
+    blocks := f.order.map fun b => let x := f.blocks[b]!; { id := x.id, body := x.body, term := x.term },
+    slots := f.slots, nextTemp := f.nextTemp, nextBlock := f.nextBlock }
+
+/-- ブロック（無ければ空のブロック）。 -/
+def blk (f : Fn) (b : BlockId) : OBlock := f.blocks[b]?.getD { id := b }
+
+/-- ブロックがあるか。 -/
+def has (f : Fn) (b : BlockId) : Bool := f.blocks.contains b
+
+/-- ブロックを書き戻す。 -/
+def set (f : Fn) (x : OBlock) : Fn := { f with blocks := f.blocks.insert x.id x }
+
+/-- ブロックを書き換える。 -/
+def modify (f : Fn) (b : BlockId) (g : OBlock → OBlock) : Fn :=
+  match f.blocks[b]? with
+  | some x => { f with blocks := f.blocks.insert b (g x) }
+  | none => f
+
+/-- 全てのブロック（`order` の順）。 -/
+def blockList (f : Fn) : Array OBlock := f.order.map f.blk
+
+/-- `f.new_temp()`。 -/
+def newTemp (f : Fn) : Temp × Fn := (f.nextTemp, { f with nextTemp := f.nextTemp + 1 })
+
+/-- `f.new_block()`：空で `ret` で終わるブロックを末尾に足す。 -/
+def newBlock (f : Fn) : BlockId × Fn :=
+  let b := f.nextBlock
+  (b, { f with nextBlock := b + 1, order := f.order.push b, blocks := f.blocks.insert b { id := b } })
+
+/-- ブロックを消す（Python の `del f.blocks[b]`）。 -/
+def erase (f : Fn) (bs : HashSet BlockId) : Fn :=
+  { f with order := f.order.filter (!bs.contains ·), blocks := bs.fold (fun m b => m.erase b) f.blocks }
+
+end Fn
+
+/-! 命令の読み書き -/
+
+/-- 終端の後継（同じ行き先は 1 つ。then が先）。 -/
+def successors : Term → List BlockId := Cfg.successors
+
+/-- 全てのオペランド（Python の `Q.operands`）。 -/
+def operands : Quad → List Operand
+  | .bin _ _ a b => [a, b]
+  | .check _ _ a b => [a, b]
+  | .copy _ s => [s]
+  | .load _ b _ _ => [.temp b]
+  | .store b _ s _ => [.temp b, s]
+  | .frameAddr _ _ b => match b with | some b => [.temp b] | none => []
+  | .addr .. => []
+  | .call _ _ args l => args ++ (match l with | some l => [l] | none => [])
+
+/-- 終端のオペランド。 -/
+def termOperands : Term → List Operand
+  | .branch _ a b _ _ => [a, b]
+  | .jump _ => []
+  | .ret v => match v with | some v => [v] | none => []
+
+private def temps (os : List Operand) : List Temp :=
+  os.filterMap fun o => match o with | .temp t => some t | .imm _ => none
+
+/-- 使う temp。 -/
+def uses (q : Quad) : List Temp := temps (operands q)
+/-- 終端の使う temp。 -/
+def termUses (t : Term) : List Temp := temps (termOperands t)
+/-- φ の使う temp。 -/
+def phiUses (p : Phi) : List Temp := temps (p.args.toList.map (·.2))
+
+/-- 定義する temp。 -/
+def defs : Quad → List Temp
+  | .bin d .. | .copy d _ | .load d .. | .frameAddr d .. | .addr d _ => [d]
+  | .call d .. => match d with | some d => [d] | none => []
+  | _ => []
+
+/-- 定義する temp（あれば）。 -/
+def def? (q : Quad) : Option Temp := (defs q).head?
+
+/-- 定義する temp を付け替える（定義があれば）。 -/
+def setDst (q : Quad) (d : Temp) : Quad :=
+  match q with
+  | .bin _ o a b => .bin d o a b
+  | .copy _ s => .copy d s
+  | .load _ b o w => .load d b o w
+  | .frameAddr _ s b => .frameAddr d s b
+  | .addr _ s => .addr d s
+  | .call (some _) fn a l => .call (some d) fn a l
+  | q => q
+
+/-- 効果がなく、定義先を定めるだけ（使われなければ消せ、不変なら動かせる）。φ も（φ は別扱い）。 -/
+def isPure : Quad → Bool
+  | .bin .. | .copy .. | .frameAddr .. | .addr .. => true
+  | _ => false
+
+/-- `Q.map_operands`（モナドつき。呼ぶ順は Python と同じ）。番地の基底は temp のままにする。 -/
+def mapOperandsM {m : Type → Type} [Monad m] (g : Operand → m Operand) : Quad → m Quad
+  | .bin d o a b => do let a ← g a; let b ← g b; return .bin d o a b
+  | .check c r a b => do let a ← g a; let b ← g b; return .check c r a b
+  | .copy d s => return .copy d (← g s)
+  | .load d b o w => do
+    let b' ← g (.temp b)
+    return .load d (match b' with | .temp t => t | .imm _ => b) o w
+  | .store b o s w => do
+    let b' ← g (.temp b)
+    let s ← g s
+    return .store (match b' with | .temp t => t | .imm _ => b) o s w
+  | .frameAddr d s (some b) => do
+    let b' ← g (.temp b)
+    return .frameAddr d s (some (match b' with | .temp t => t | .imm _ => b))
+  | .frameAddr d s none => return .frameAddr d s none
+  | .addr d s => return .addr d s
+  | .call d fn args l => do
+    let args ← args.mapM g
+    let l ← match l with | some l => some <$> g l | none => pure none
+    return .call d fn args l
+
+/-- 終端の `map_operands`。 -/
+def mapTermM {m : Type → Type} [Monad m] (g : Operand → m Operand) : Term → m Term
+  | .branch r a b t e => do let a ← g a; let b ← g b; return .branch r a b t e
+  | .jump t => return .jump t
+  | .ret (some v) => return .ret (some (← g v))
+  | .ret none => return .ret none
+
+/-- `Q.map_operands`。 -/
+def mapOperands (g : Operand → Operand) (q : Quad) : Quad := Id.run (mapOperandsM (pure ∘ g) q)
+/-- 終端の `map_operands`。 -/
+def mapTerm (g : Operand → Operand) (t : Term) : Term := Id.run (mapTermM (pure ∘ g) t)
+/-- φ の `map_operands`。 -/
+def mapPhi (g : Operand → Operand) (p : Phi) : Phi := { p with args := p.args.map fun (k, v) => (k, g v) }
+
+/-! φ の引数（dict）の操作 -/
+
+/-- `p.args.get(k)`。 -/
+def argOf (p : Phi) (k : BlockId) : Option Operand := (p.args.find? (·.1 == k)).map (·.2)
+
+/-- `p.args[k] = v`：あれば置き換え、なければ末尾。 -/
+def setArg (p : Phi) (k : BlockId) (v : Operand) : Phi :=
+  if p.args.any (·.1 == k) then { p with args := p.args.map fun (k', v') => if k' == k then (k', v) else (k', v') }
+  else { p with args := p.args.push (k, v) }
+
+/-- `p.args.pop(k, None)`。 -/
+def popArg (p : Phi) (k : BlockId) : Phi := { p with args := p.args.filter (·.1 != k) }
+
+/-! 表示（Python の `show_function`） -/
+
+/-- オペランドの表示。 -/
+def showOperand : Operand → String
+  | .temp t => s!"%{t}"
+  | .imm v => toString v
+
+private def showOpt (o : Option Operand) : String := match o with | some o => showOperand o | none => ""
+
+/-- 命令の表示。 -/
+def showQuad : Quad → String
+  | .bin d o a b => s!"%{d} = {showOperand a} {o.spelling} {showOperand b}"
+  | .copy d x => s!"%{d} = {showOperand x}"
+  | .load d b o w => s!"%{d} = load{w} [%{b} + {o}]"
+  | .store b o x w => s!"store{w} [%{b} + {o}] = {showOperand x}"
+  | .frameAddr d sl b =>
+    let wh := match b with | none => "fp" | some b => s!"%{b}"
+    s!"%{d} = frameaddr {wh}" ++ (match sl with | none => "" | some s => s!" slot{s}")
+  | .addr d n => s!"%{d} = addr {n}"
+  | .call d fn args l =>
+    let lk := match l with | none => "" | some _ => s!" link {showOpt l}"
+    let c := s!"call {fn}({", ".intercalate (args.map showOperand)}){lk}"
+    match d with | none => c | some d => s!"%{d} = {c}"
+  | .check c r a b => s!"check{c} {showOperand a} {r.spelling} {showOperand b}"
+
+/-- φ の表示。 -/
+def showPhi (p : Phi) : String :=
+  s!"%{p.dst} = φ(" ++ ", ".intercalate (p.args.toList.map fun (k, v) => s!"B{k}: {showOperand v}") ++ ")"
+
+/-- 終端の表示。 -/
+def showTerm : Term → String
+  | .branch r a b t e => s!"if {showOperand a} {r.spelling} {showOperand b} goto B{t} else B{e}"
+  | .jump t => s!"jump B{t}"
+  | .ret none => "ret"
+  | .ret (some v) => s!"ret {showOperand v}"
+
+/-- 関数の表示（`--dump`）。 -/
+def showFn (f : Fn) : String := Id.run do
+  let mut lines : Array String :=
+    #[s!"function {f.name}({", ".intercalate (f.params.map (s!"%{·}"))})" ++
+      (match f.link with | none => "" | some l => s!" link %{l}")]
+  for b in f.blockList do
+    lines := lines.push s!"B{b.id}:"
+    for p in b.phis do lines := lines.push ("    " ++ showPhi p)
+    for q in b.body do lines := lines.push ("    " ++ showQuad q)
+    lines := lines.push ("    " ++ showTerm b.term)
+  return "\n".intercalate lines.toList
+
+/-! 制御フローグラフ（Python の `cfg.py` と `Q.predecessors`） -/
+
+namespace Fn
+
+/-- 各ブロックの前任（`order` の順。Python の `Q.predecessors`）。 -/
+def preds (f : Fn) : HashMap BlockId (Array BlockId) := Id.run do
+  let mut p : HashMap BlockId (Array BlockId) := f.order.foldl (fun m b => m.insert b #[]) {}
+  for b in f.order do
+    for s in successors (f.blk b).term do
+      p := p.insert s ((p.getD s #[]).push b)
+  return p
+
+/-- 入口から到達できるブロック（逆後順）。 -/
+def reachable (f : Fn) : Array BlockId := Id.run do
+  let mut seen : HashSet BlockId := HashSet.empty.insert f.entry
+  let mut post : Array BlockId := #[]
+  let mut stack : Array (BlockId × Nat) := #[(f.entry, 0)]
+  while h : stack.size > 0 do
+    let (b, k) := stack[stack.size - 1]
+    stack := stack.pop
+    let succ := successors (f.blk b).term
+    if h2 : k < succ.length then
+      stack := stack.push (b, k + 1)
+      let s := succ[k]
+      if !seen.contains s then
+        seen := seen.insert s
+        stack := stack.push (s, 0)
+    else
+      post := post.push b
+  return post.reverse
+
+/-- 到達できないブロックを消し、φ から消えた前任の引数を除く。消したブロック（`order` の順）も返す。 -/
+def removeUnreachable (f : Fn) : Fn × Array BlockId :=
+  let keep : HashSet BlockId := f.reachable.foldl (·.insert ·) {}
+  let gone := f.order.filter (!keep.contains ·)
+  let f := f.erase (gone.foldl (·.insert ·) {})
+  let f := f.order.foldl (init := f) fun f b => f.modify b fun x =>
+    if x.phis.isEmpty then x
+    else { x with phis := x.phis.map fun p => { p with args := p.args.filter (keep.contains ·.1) } }
+  (f, gone)
+
+/-- `jump B` だけのブロックを飛ばす（入口と、φ のあるブロックとその前は除く）。 -/
+def threadJumps (f : Fn) : Fn := Id.run do
+  let final (f : Fn) (b0 : BlockId) : BlockId := Id.run do
+    let mut seen : HashSet BlockId := {}
+    let mut b := b0
+    for _ in [0:f.order.size + 1] do
+      let x := f.blk b
+      match x.term with
+      | .jump nxt =>
+        if b == f.entry || !x.body.isEmpty || !x.phis.isEmpty || seen.contains b then return b
+        seen := seen.insert b
+        if !(f.blk nxt).phis.isEmpty then return b
+        b := nxt
+      | _ => return b
+    return b
+  let mut f := f
+  for b in f.order do
+    let x := f.blk b
+    match x.term with
+    | .jump t => f := f.set { x with term := .jump (final f t) }
+    | .branch r a c th el =>
+      let th' := final f th
+      let el' := final f el
+      f := f.set { x with term := if th' == el' then .jump th' else .branch r a c th' el' }
+    | .ret _ => pure ()
+  return f
+
+/-- -O0 と同じ整形：ジャンプの短絡、到達不能ブロックの除去。 -/
+def tidy (f : Fn) : Fn := (f.threadJumps.removeUnreachable).1
+
+/-- 危険辺（後継が複数のブロックから、前任が複数のブロックへの辺）に、ブロックを置く。 -/
+def splitCriticalEdges (f : Fn) : Fn := Id.run do
+  let mut preds := f.preds
+  let mut f := f
+  for b in f.order do
+    let x := f.blk b
+    let .branch r a c th0 el0 := x.term | continue
+    let mut th := th0
+    let mut el := el0
+    for isThen in [true, false] do
+      let s := if isThen then th else el
+      if (preds.getD s #[]).size > 1 then
+        let (m, f') := f.newBlock
+        f := f'.modify m fun y => { y with term := .jump s }
+        if isThen then th := m else el := m
+        let move (p : Phi) : Phi := match argOf p b with
+          | some v => setArg (popArg p b) m v
+          | none => p
+        f := f.modify s fun y => { y with phis := y.phis.map move }
+        preds := preds.insert s ((preds.getD s #[]).map fun p => if p == b then m else p)
+    f := f.modify b fun y => { y with term := .branch r a c th el }
+  return f
+
+end Fn
+
+end SableC.Opt

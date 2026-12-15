@@ -50,3 +50,40 @@ def test_sablec_reports_errors(tmp_path: Path) -> None:
     bad.write_text("program a; var x: Integer; begin x := 'a' end.")
     r = subprocess.run([str(SABLEC), str(bad)], capture_output=True, text=True)
     assert r.returncode == 1 and r.stderr.startswith(f"{bad}:1:")
+
+
+# ------------------------------------------------------------------- sablec -O
+
+# The stages whose dumps sablec -O already writes as Python does (lean/tests/sablec_opt.sh).
+OPT_DUMPS = "quad,ssa,opt,dessa"
+
+
+def _unported() -> str:
+    """The -O passes not yet ported to Lean, from sablec's own refusal of a bare -O."""
+    r = subprocess.run([str(SABLEC), str(EXAMPLES[0]), "-O", "-o", "/dev/null"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if r.returncode == 0:
+        return ""
+    assert r.returncode == 2 and "not ported" in r.stderr, r.stderr
+    return r.stderr.split("yet: ", 1)[1].split(" not ported", 1)[0].replace(", ", ",")
+
+
+@pytest.mark.parametrize("k", [25, 9])
+@pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
+def test_sablec_opt_stages(src: Path, k: int, tmp_path: Path) -> None:
+    """Every stage of sablec -O dumps what Python's -O dumps, with the passes not yet ported
+    left out on both sides (lean/tests/pyopt.py); once all are ported, the .s is the same too."""
+    skip = _unported()
+    lean, py = tmp_path / "lean.s", tmp_path / "py.s"
+    extra = ["--skip", skip] if skip else []
+    ld = subprocess.run([str(SABLEC), str(src), "-O", "--k", str(k), "--dump", OPT_DUMPS, "-o", str(lean),
+                         *extra], check=True, capture_output=True, stdin=subprocess.DEVNULL).stdout
+    if skip:
+        cmd = [sys.executable, str(ROOT / "lean" / "tests" / "pyopt.py"), str(src), "--skip", skip]
+    else:
+        cmd = [sys.executable, "-m", "sable", str(src), "-O"]
+    pd = subprocess.run([*cmd, "--k", str(k), "--dump", OPT_DUMPS, "-o", str(py)], check=True,
+                        capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL).stdout
+    assert ld == pd
+    if not skip:
+        assert lean.read_bytes() == py.read_bytes()

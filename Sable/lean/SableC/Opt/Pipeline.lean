@@ -1,0 +1,148 @@
+/-
+  Pipeline：-O の道筋。Python の `compiler.compile_module`（-O・IRC）と `pipeline.optimize`。
+
+    in-place ─ tidy ─ 末尾再帰と展開 ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー
+      ─（検査器：支配木・厳格 SSA）─ SSA から出る（検査器：並列コピー）─ tidy ─ ラッチの写しの融合
+      ─ shrink-wrapping ─ 命令選択 ─ IRC（検査器）─ emit
+
+  段ごとのダンプ（`--dump quad,ssa,opt,dessa,asm,alloc`）は Python と同じ文字列になる。
+  `skip` に挙げたパスは飛ばす（Python 側は `lean/tests/pyopt.py --skip` が同じものを飛ばす）。
+-/
+import SableC.Back
+import SableC.Opt.Ssa
+import SableC.Opt.Loops
+
+namespace SableC.Opt
+
+open Std
+
+/-- -O のパスの名前（`--skip` に書くもの）。 -/
+def passNames : List String :=
+  ["inplace", "inline", "promote", "sccp", "copyprop", "dvnt", "dce", "addrfold", "loops", "licm",
+   "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light"]
+
+/-- まだ Lean に写していないパス。-O はこれらを `--skip` で外したときだけ走る。 -/
+def unported : List String :=
+  ["inplace", "inline", "promote", "merge", "wrap", "rotate", "hoist", "near", "light"]
+
+/-- ダンプの段（Python の `STAGES`）。 -/
+def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
+
+/-- -O の設定。 -/
+structure Config where
+  k : Nat := 25
+  skip : List String := []
+  dumps : List String := []
+
+/-- -O の出力：アセンブリと、段ごとのダンプ（関数ごとの文字列）。 -/
+structure Output where
+  asm : String
+  dumps : List (String × Array String)
+
+/-- 後半の誤りか、-O の段の誤り。 -/
+abbrev OptM := StateT (HashMap String (Array String)) (Except String)
+
+private def dump (c : Config) (stage : String) (s : String) : OptM Unit :=
+  if c.dumps.contains stage then modify fun m => m.insert stage ((m.getD stage #[]).push s) else pure ()
+
+private def lift {α : Type} (e : Except BackError α) : OptM α :=
+  match e with
+  | .ok a => pure a
+  | .error err => throw (toString err)
+
+/-- パスを 1 つ（`skip` にあれば何もしない）。 -/
+def Config.run (c : Config) (name : String) (p : Fn → Fn × Bool) (f : Fn) : Fn × Bool :=
+  if c.skip.contains name then (f, false) else p f
+
+/-- スカラーのパスを、どれも何も変えなくなるまで（10 回まで）繰り返す（Python の `pipeline.scalar`）。 -/
+def scalar (c : Config) (f0 : Fn) : Fn := Id.run do
+  let mut f := f0
+  for _ in [0:10] do
+    let mut changed := false
+    for (n, p) in [("sccp", sccp), ("copyprop", copyprop), ("dvnt", dvnt), ("copyprop", copyprop), ("dce", dce)] do
+      let (f', ch) := c.run n p f
+      f := f'
+      changed := changed || ch
+    if !changed then break
+  return f
+
+/-- ループの最適化（Python の `pipeline.loops`）。 -/
+def loops (c : Config) (f : Fn) : Fn := Id.run do
+  if c.skip.contains "loops" then return f
+  let (f, ls, d) := loopsWithPreheaders f
+  let f := if c.skip.contains "licm" then f else (licm f ls).1
+  let f := if c.skip.contains "checkelim" then f else (checkelim f ls d).1
+  let f := if c.skip.contains "strength" then f else (strengthReduce f ls d).1
+  if c.skip.contains "ivpointers" then f else (ivpointers f ls d).1
+
+/-- SSA の上のパス（Python の `pipeline.optimize`）。 -/
+def optimize (c : Config) (f : Fn) : Fn :=
+  let f := scalar c f
+  let f := loops c f
+  let f := scalar c f
+  let f := (c.run "addrfold" addrfold f).1
+  (c.run "dce" dce f).1
+
+/-- 1 関数を割付けまで（Python の compile_module の、関数ごとの -O の部分）。 -/
+def compileFunction (c : Config) (f0 : Fn) (nextSlot : Nat) :
+    OptM (Function × Array Assem.Instr × Nat) := do
+  let f := f0.tidy
+  dump c "quad" (showFn f)
+  let (f, _) := build f
+  dump c "ssa" (showFn f)
+  let f := optimize c f
+  dump c "opt" (showFn f)
+  -- 検査器：支配木と厳格 SSA（証明済みの検査器が受理しなければ止まる）
+  let d := dominators f
+  if !Sable.checkDom (domCert f d) then throw s!"{f.name}: dominator tree rejected by the checker"
+  let sc := ssaCert f d
+  if !Sable.checkSSAF sc then
+    throw s!"{f.name}: SSA rejected by the checker: {", ".intercalate ((Sable.ssaChecksF sc).filter (!·.2) |>.map (·.1))}"
+  let (f, pcs) ← match destruct f with
+    | .ok r => pure r
+    | .error e => throw s!"{f.name}: {e}"
+  for pc in pcs do
+    if !Sable.checkPCopy pc then throw s!"{f.name}: parallel copy rejected by the checker"
+  let f := f.tidy
+  dump c "dessa" (showFn f)
+  let fn := f.toFunction
+  let colours ← lift (Assem.colours c.k)
+  let callee := Assem.CALLEE.filter colours.contains
+  let attempt (f : Function) (long : Bool) (nextSlot : Nat) :
+      Except BackError (Function × Array Assem.Instr × Array Assem.Instr × Regalloc.Result) := do
+    let (instrs, nt) ← Select.select f callee long
+    let r ← Regalloc.allocate f.name instrs c.k nt nextSlot
+    let result := Regalloc.applyColour r.code r.colour
+    let cert := Regalloc.certificate r.code r.colour colours result
+    if !Sable.checkRegalloc cert then
+      throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
+    let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
+    return (f', instrs, result, r)
+  let mut (f', instrs, result, r) ← lift (attempt fn false nextSlot)
+  if Back.outOfReach f' result then
+    (f', instrs, result, r) ← lift (attempt { fn with nextTemp := f'.nextTemp } true r.nextSlot)
+  let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, x) => m.insert t x) {}
+  dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
+  dump c "alloc" ("\n".intercalate (r.code.toList.map (Assem.formatInstr · (cm[·]?))))
+  return (f', result, r.nextSlot)
+
+/-- モジュール全体を -O でコンパイルする。 -/
+def compile (m : Module) (c : Config) : Except String Output := do
+  let go : OptM String := do
+    let maxSlot := m.functions.foldl (fun a f => f.slots.foldl (fun a s => max a (s.id + 1)) a) 0
+    let mut nextSlot := max 1000000 maxSlot
+    let mut fs : Array Function := #[]
+    let mut codes : Array (Array Assem.Instr) := #[]
+    -- モジュール全体のパス：in-place の更新、tidy、末尾再帰と展開（Python の compile_module の頭）
+    let mut fns := m.functions.map Fn.ofFunction
+    fns := fns.map Fn.tidy
+    for f in fns do
+      let (f', code, ns) ← compileFunction c f nextSlot
+      nextSlot := ns
+      fs := fs.push f'
+      codes := codes.push code
+    lift (Emit.emitModule { m with functions := fs } codes)
+  let (asm, ds) ← go.run {}
+  return { asm, dumps := stages.filterMap fun s => (ds[s]?).map (s, ·) }
+
+end SableC.Opt
