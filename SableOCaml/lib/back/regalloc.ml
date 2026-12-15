@@ -232,11 +232,18 @@ let build g (live_out : IS.t array) =
       List.iter (fun n -> if Hashtbl.mem g.remat n then Hashtbl.replace made n (i, w)) (defs i))
     g.code;
   (* what goes with n's definition: the instruction, and for a move from a temp
-     used nowhere else, what goes with that temp's (dead_defs) *)
-  let rec saved n =
-    match Hashtbl.find made n with
-    | Move { src; _ }, w -> w +. (if Hashtbl.find count src = 1 then saved src else 0.0)
-    | _, w -> w *. Float.of_int (Hashtbl.find g.remat n)
+     used nowhere else, what goes with that temp's (dead_defs).  Along a chain of
+     moves w1 +. (w2 +. (... +. w *. size)), summed from the far end (a loop, as in
+     regalloc.py: a long chain needs no stack) *)
+  let saved n =
+    let rec chain n ws =
+      match Hashtbl.find made n with
+      | Move { src; _ }, w ->
+        if Hashtbl.find count src = 1 then chain src (w :: ws) else (0.0, w :: ws)
+      | _, w -> (w *. Float.of_int (Hashtbl.find g.remat n), ws)
+    in
+    let total, ws = chain n [] in
+    List.fold_left (fun acc w -> w +. acc) total ws
   in
   (* spilled, a temp in remat costs its instruction before each use, no store, and
      its definition goes: when that is no more than a store and the loads, that is

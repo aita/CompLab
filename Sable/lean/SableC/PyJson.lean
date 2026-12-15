@@ -130,6 +130,10 @@ def floatRepr (x : Float) : String :=
         for p in [1:18] do
           let (n, xx) := q.round p
           if roundTrips m e n (xx - p + 1) then return (n, xx)
+          -- 仮数がちょうど 2^52 なら上の隙間が下の倍なので、最も近い p 桁が下に外れても
+          -- 1 つ上の p 桁が読み戻せることがある（Python は短い方を取る。2^-24 → 5.960464477539063e-08）
+          if m == 2 ^ 52 && e > -1074 && roundTrips m e (n + 1) (xx - p + 1) then
+            return (if n + 1 == 10 ^ p then ((n + 1) / 10, xx + 1) else (n + 1, xx))
         return q.round 17
       let ds := digits n
       -- 'r' の書式：小数点の位置 decpt = X + 1 が (-4, 16] なら固定小数点
@@ -195,3 +199,23 @@ partial def Value.render (ascii : Bool) : Value → String
   | .obj kvs => "{" ++ ", ".intercalate (kvs.toList.map fun (k, v) => quote k ascii ++ ": " ++ v.render ascii) ++ "}"
 
 end SableC.PyJson
+
+/-! ## 試験（`lake build` のたびに評価する。値は Python の `repr`） -/
+
+section Tests
+open SableC.PyJson
+#guard floatRepr (Float.ofBits 0x3E70000000000000) == "5.960464477539063e-08"    -- 2^-24
+#guard floatRepr (Float.ofBits 0x0D70000000000000) == "5.858190679279809e-244"
+#guard floatRepr (Float.ofBits 0x4AB0000000000000) == "5.986310706507379e+51"
+#guard floatRepr (Float.ofBits 0x5300000000000000) == "6.518515124270356e+91"
+#guard floatRepr (Float.ofBits 0x43B0000000000000) == "1.152921504606847e+18"    -- 2^60
+#guard floatRepr (Float.ofBits 0x0010000000000000) == "2.2250738585072014e-308"  -- 最小の正規化数
+#guard floatRepr (Float.ofBits 0x4341C37937E08000) == "1e+16"
+#guard floatRepr (Float.ofBits 0x3FB999999999999A) == "0.1"
+#guard floatRepr (Float.ofBits 0x3EE4F8B588E368F1) == "1e-05"
+#guard floatRepr (Float.ofBits 0x0000000000000001) == "5e-324"
+#guard floatRepr (Float.ofBits 0x7FEFFFFFFFFFFFFF) == "1.7976931348623157e+308"
+#guard floatRepr 1.0 == "1.0"
+#guard floatRepr 3.0 == "3.0"
+#guard fmtG 3 (10.0 / 3.0) == "3.33"
+end Tests

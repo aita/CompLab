@@ -39,10 +39,17 @@ structure Config where
   /-- 試験用：最初の関数の頭で `fuelOut` を呼ぶ（燃料が尽きたときの道を試す。§9.5）。sablec は
       環境変数 `SABLEC_DEBUG_FUEL_OUT` があればこれを立てる。 -/
   debugFuelOut : Bool := false
+  /-- 試験用：割付けの色を全て 1 つのレジスタにする（検査器が退ける証明書。`--verify` の終了コード 3 の道）。
+      sablec は環境変数 `SABLEC_DEBUG_BAD_COLOUR` があればこれを立てる。 -/
+  debugBadColour : Bool := false
   /-- 証明書の JSON を作るか（`--cert`・`--verify`）。 -/
   cert : Bool := false
   /-- 記録を取るか（`--viz`）。 -/
   trace : Bool := false
+  /-- `--verify`：証明書に書く検査（最適化の後の支配木と SSA、並行コピー、割付け）で止まらず、
+      全てを書いてから `--verify` が証明書を検査する（Python と同じく `certificate REJECTED`、終了コード 3）。
+      証明書に入らない検査（作ったばかりの SSA とその支配木、届く定義）はこれまで通りその場で止まる。 -/
+  verify : Bool := false
 
 /-- 関数ごとの報告（Python の `Output.stats`・`Output.cert` の 1 関数分・`Output.trace` の 1 関数分）。 -/
 structure FnReport where
@@ -139,18 +146,18 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   let stats := pre ++ loopStats.map (fun (k, n) => (k, toString n)) ++ #[("quads", s!"({before}, {quadCount f})")]
   dump c "opt" (showFn f)
   let optShown := if c.trace then showFn f else ""
-  -- 検査器：支配木と厳格 SSA（証明済みの検査器が受理しなければ止まる）
+  -- 検査器：支配木と厳格 SSA（証明済みの検査器が受理しなければ止まる。`--verify` なら証明書で）
   let d := dominators f
   let dc := domCert f d
-  if !Sable.checkDom dc then throw s!"{f.name}: dominator tree rejected by the checker"
+  if !c.verify && !Sable.checkDom dc then throw s!"{f.name}: dominator tree rejected by the checker"
   let sc := ssaCert f d
-  if !Sable.checkSSAF sc then
+  if !c.verify && !Sable.checkSSAF sc then
     throw s!"{f.name}: SSA rejected by the checker: {", ".intercalate ((Sable.ssaChecksF sc).filter (!·.2) |>.map (·.1))}"
   let (f, pcs) ← match destruct f with
     | .ok r => pure r
     | .error e => throw s!"{f.name}: {e}"
   for pc in pcs do
-    if !Sable.checkPCopy pc then throw s!"{f.name}: parallel copy rejected by the checker"
+    if !c.verify && !Sable.checkPCopy pc then throw s!"{f.name}: parallel copy rejected by the checker"
   let f := f.tidy
   -- ラッチの末尾のコピーの融合（G）と shrink-wrapping（§3。うまく行かなければ peel_entry も戻す）
   let (f, merged) := if c.skip.contains "merge" then (f, 0) else mergeLatchCopies f
@@ -181,9 +188,10 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
     let fn := f.toFunction
     let (instrs, nt) ← lift (Select.select fn callee long (some tune))
     let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true) (trace := c.trace))
+    let r := if c.debugBadColour then { r with colour := r.colour.map fun (t, _) => (t, colours.headD t) } else r
     let result := Regalloc.applyColour r.code r.colour
     let cert := Regalloc.certificate r.code r.colour colours result
-    if !Sable.checkRegalloc cert then
+    if !c.verify && !Sable.checkRegalloc cert then
       throw (toString (BackError.rejected fn.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
     let f' := { fn with slots := fn.slots ++ r.newSlots, nextTemp := r.nextTemp }
     last := some (f', instrs, result, r)
@@ -255,7 +263,7 @@ def compileO0 (m : Module) (c : Config) (runtime : Bool := true) : Except String
       let f ← lift (Cfg.tidy f0)
       let quadShown := showFn (Fn.ofFunction f)
       dump c "quad" quadShown
-      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace))
+      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify))
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code

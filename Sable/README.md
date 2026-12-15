@@ -125,7 +125,8 @@ source ─ lexer ─ parser ─ semant ─ lower ──► Quad IR (three-addres
   ─ out of SSA (critical edges, parallel copies) ─ merging of latch copies
   ─ shrink-wrapping (with the loop's test copied to the entry)
   ─ instruction selection (loop rotation, constants built before loops)
-  ─ liveness ─ iterated register coalescing (weighing callee-saved saves)
+  ─ liveness ─ iterated register coalescing (weighing callee-saved saves,
+    rematerialisation, biased colouring)
   ─ frames ─ RV64 assembly + runtime
 ```
 

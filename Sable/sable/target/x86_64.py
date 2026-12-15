@@ -277,6 +277,11 @@ class X86_64(Target):
     # it would need one.
     naive_scratch = [RBX, NUM["r12"], NUM["r13"]]
     move_asm = "mov `d0, `s0"
+    # `xor r32, r32` (a zero) writes the flags, and rematerialisation puts it
+    # between two selected instructions: safe because every flags reader (jcc,
+    # setcc) is in the same Oper as its cmp or test (test_targets.py
+    # test_x86_flags_consumers_carry_their_compare). A selection that splits them
+    # must drop "xor" here (or rebuild a zero as mov r, 0).
     remat_ops = frozenset({"mov", "xor", "movabs", "lea"})
     frame_ops = frozenset({"lea"})
     prelude = ["    .intel_syntax noprefix", "    .text"]

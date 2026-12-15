@@ -166,7 +166,9 @@ Python のタプルの比較と同じ順です。
   `Regalloc.remat_values`・`dead_defs`・`rewrite ~remat ~cheap` と、`build` の後半の費用、
   `biased`（偏りのある彩色）が Python の同名の関数に対応します。`biased` は move の番号を `IS`（昇順）で
   回り、Python の `sorted(move_list[n])` と同じ順に見ます。
-  偏りのある彩色で spill が出たら最初の色の規則で塗り直して費用を比べる所は、`assign_colors` と
+  消える定義の重みは move の鎖をたどって Python と同じく右から足します（`build` の `saved`。長い鎖でも
+  スタックを深くしないよう、鎖を集めてから `List.fold_left` で足します）。
+  偏りのある彩色で実スピルが出たら最初の色の規則で塗り直してスピルの費用を比べる所は、`assign_colors` と
   `paint` が Python の `IRC.assign_colors`・`IRC.paint` に対応します（`color` は `Hashtbl.copy` で取っておきます）。
 
 `naive.py` のスピルスロット番号はプロセス全体のカウンタ（1000000 から）です。番号そのものは

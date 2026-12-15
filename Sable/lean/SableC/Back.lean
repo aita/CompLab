@@ -56,8 +56,9 @@ def outOfReach (f : Function) (code : Array Assem.Instr) : Bool :=
     次の spill スロット、（ダンプのために）選んだ命令列と割付けの結果。
     Python の `compiler.compile_module` と同じく、まず短い条件分岐で選び（900 命令を超えれば長い形）、
     割付け後の関数が分岐の届く範囲を超えれば、長い条件分岐で選び直して、元のスロットから割り付け直す。
-    spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。 -/
-def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := false) :
+    spill スロットと temp の番号は 1 回目の続きから取る（Python では大域の数と `f.new_temp`）。
+    `check` でなければ（sablec の `--verify`）検査器で止まらず、証明書の検査に任せる。 -/
+def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := false) (check : Bool := true) :
     Except BackError (Function × Array Assem.Instr × Nat × Array Assem.Instr × Regalloc.Result) := do
   let f ← Cfg.tidy f0
   let colours ← Assem.colours k
@@ -69,7 +70,7 @@ def compileFunction (f0 : Function) (k : Nat) (nextSlot : Nat) (trace : Bool := 
     let r ← Regalloc.allocate f.name instrs k nt nextSlot (trace := trace)
     let result := Regalloc.applyColour r.code r.colour
     let cert := Regalloc.certificate r.code r.colour colours result
-    if !Sable.checkRegalloc cert then
+    if check && !Sable.checkRegalloc cert then
       throw (.rejected f.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1)))
     let f' := { f with slots := f.slots ++ r.newSlots, nextTemp := r.nextTemp }
     return (f', result, r.nextSlot, instrs, r)
