@@ -5,18 +5,7 @@ typedef unsigned char Str[256];
 static long long counts[HashSize];
 static long long seed;
 
-/* __rt_str_assign, __rt_str_concat and __rt_str_pos of runtime/rt.s */
-static void str_assign(unsigned char *dst, int max, const unsigned char *src) {
-  int n = src[0] <= max ? src[0] : max;
-  dst[0] = n;
-  for (int k = 1; k <= n; k++) dst[k] = src[k];
-}
-static void str_concat(unsigned char *dst, const unsigned char *a, const unsigned char *b) {
-  int n = 0;
-  for (int k = 1; k <= a[0]; k++) dst[++n] = a[k];
-  for (int k = 1; k <= b[0] && n < 255; k++) dst[++n] = b[k];
-  dst[0] = n;
-}
+/* Pos, as __rt_str_pos of runtime/rt.s */
 static long long str_pos(const unsigned char *sub, const unsigned char *s) {
   int m = sub[0], n = s[0];
   if (m == 0) return 0;
@@ -27,12 +16,9 @@ static long long str_pos(const unsigned char *sub, const unsigned char *s) {
   }
   return 0;
 }
-/* s := s + c */
+/* s := s + c, in place: a full string (255 characters) stays as it is */
 static void append_char(unsigned char *s, int c) {
-  Str one, t;
-  one[0] = 1; one[1] = c;
-  str_concat(t, s, one);
-  str_assign(s, 255, t);
+  if (s[0] < 255) s[++s[0]] = c;
 }
 
 static int in_letters(int c) { return c >= 'a' && c <= 'z'; }

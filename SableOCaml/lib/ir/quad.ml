@@ -246,7 +246,13 @@ let copy_quad = function
   | Check r -> Check { r with code = r.code }
   | Addr r -> Addr { r with dst = r.dst }
   | FrameAddr r -> FrameAddr { r with dst = r.dst }
-  | (Call _ | Phi _) as q -> q
+  | Call r -> Call { r with dst = r.dst }
+  | Phi p -> Phi { p with pdst = p.pdst }
+
+let copy_term = function
+  | Branch r -> Branch { r with rel = r.rel }
+  | Jump { target } -> Jump { target }
+  | Ret { value } -> Ret { value }
 
 (** No effect but defining its destination: may be removed if unused, moved if invariant. *)
 let is_pure = function

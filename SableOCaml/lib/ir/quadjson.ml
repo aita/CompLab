@@ -77,7 +77,7 @@ let to_string m = Json.to_string (module_json m)
 
 let read_opnd = function
   | Json.Int v -> Temp (Int64.to_int v)
-  | j -> Imm (Json.to_int64 (Json.member "imm" j))
+  | j -> Imm (Json.to_wrapped_int64 (Json.member "imm" j))
 
 let width j =
   match Json.to_int j with 1 | 8 as w -> w | w -> Json.error "width %d" w

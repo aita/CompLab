@@ -3,6 +3,7 @@
 
 open Sable_ir
 open Quad
+module IS = Set.Make (Int)
 
 let small_limit = 32
 let big_limit = 1000
@@ -10,6 +11,19 @@ let rounds = 4
 let once_limit = 128  (* a nested routine called from one place only *)
 
 let size (f : function_) = List.fold_left (fun n b -> n + List.length b.body + 1) 0 (blocks f)
+
+(* Python's zip: pairs up to the end of the shorter list (a Quad JSON call
+   may pass more or fewer arguments than the routine has parameters) *)
+let rec zip a b = match a, b with x :: a, y :: b -> (x, y) :: zip a b | _ -> []
+
+(* [body] split at index [k]: the quads before it, the quad there, those after *)
+let split_at k body =
+  let rec go i before = function
+    | q :: after when i = k -> (List.rev before, q, after)
+    | q :: rest -> go (i + 1) (q :: before) rest
+    | [] -> invalid_arg "split_at"
+  in
+  go 0 [] body
 
 (** The index of a tail call of [f] to itself in [blk], if there is one. *)
 let tail_target (f : function_) (blk : block) : int option =
@@ -22,18 +36,19 @@ let tail_target (f : function_) (blk : block) : int option =
   in
   match ret with
   | Some (Ret { value }) -> (
-    let k = List.length blk.body - 1 in
-    let step =
-      if k >= 0 then
-        match List.nth blk.body k with
-        | Copy { dst; src } -> (
-          match value with Some (Temp v) when v = dst -> Some (Some src, k - 1) | _ -> None)
-        | _ -> Some (value, k)
-      else Some (value, k)
+    let last = List.length blk.body - 1 in
+    (* the call, its index, and the value returned: the call's result, or
+       what a copy after the call copies to the result *)
+    let call =
+      match List.rev blk.body, value with
+      | Copy { dst; src } :: q :: _, Some (Temp v) when v = dst -> Some (q, last - 1, Some src)
+      | Copy _ :: _, _ -> None
+      | q :: _, _ -> Some (q, last, value)
+      | [], _ -> None
     in
-    match step with
-    | Some (v, k) when k >= 0 -> (
-      match List.nth blk.body k with
+    match call with
+    | Some (q, k, v) -> (
+      match q with
       | Call { dst; fn; link; _ } when fn = f.name ->
         let same_link =
           match link, f.link with None, None -> true | Some (Temp a), Some b -> a = b | _ -> false
@@ -68,13 +83,13 @@ let tailrec (f : function_) : int =
       List.iter
         (fun (b, k) ->
           let blk = block f (if b = f.entry then start.id else b) in
-          match List.nth blk.body k with
-          | Call { args; _ } ->
+          match split_at k blk.body with
+          | before, Call { args; _ }, _ ->
             let fresh = List.map (fun _ -> new_temp f) args in
             blk.body <-
-              List.filteri (fun j _ -> j < k) blk.body
-              @ List.map2 (fun t a -> Copy { dst = t; src = a }) fresh args
-              @ List.map2 (fun p t -> Copy { dst = p; src = Temp t }) f.params fresh;
+              before
+              @ List.map (fun (t, a) -> Copy { dst = t; src = a }) (zip fresh args)
+              @ List.map (fun (p, t) -> Copy { dst = p; src = Temp t }) (zip f.params fresh);
             blk.term <- Jump { target = start.id }
           | _ -> assert false)
         sites;
@@ -99,7 +114,9 @@ let all_quads (f : function_) = List.concat_map (fun b -> b.body) (blocks f)
 
 (* every quad's uses, and the terminators' *)
 let uses_everywhere (f : function_) =
-  List.concat_map (fun b -> List.concat_map Quad.uses b.body @ term_uses b.term) (blocks f)
+  List.fold_left
+    (fun s b -> List.fold_left (fun s q -> IS.add_seq (List.to_seq (Quad.uses q)) s) (IS.add_seq (List.to_seq (term_uses b.term)) s) b.body)
+    IS.empty (blocks f)
 
 let ndefs (g : function_) t = List.length (List.filter (fun q -> List.mem t (defs q)) (all_quads g))
 
@@ -140,8 +157,8 @@ let inlinable (m : module_) : (string, function_) Hashtbl.t =
 let own_frame (f : function_) (blk : block) k (link : operand option) =
   match link with
   | Some (Temp l) ->
-    let before = List.rev (List.filteri (fun i _ -> i < k) blk.body) in
-    (match List.find_opt (fun q -> List.mem l (defs q)) before with
+    let before, _, _ = split_at k blk.body in
+    (match List.find_opt (fun q -> List.mem l (defs q)) (List.rev before) with
      | Some (FrameAddr { slot = None; base = None; _ }) -> ndefs f l = 1
      | _ -> false)
   | _ -> false
@@ -190,10 +207,10 @@ let link_slot (m : module_) (f : function_) : int option =
     static link: a slot of that frame is then [f]'s own, and a load of [f]'s
     link slot [lslot] through it is [f]'s static link. *)
 let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) : block =
-  match List.nth blk.body k with
-  | Call call ->
+  match split_at k blk.body with
+  | before, Call call, rest ->
     let after = new_block f in
-    after.body <- List.filteri (fun j _ -> j > k) blk.body;
+    after.body <- rest;
     after.term <- blk.term;
     let temps = Hashtbl.create 16 in
     let parent =
@@ -210,8 +227,9 @@ let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) :
       | None -> let r = new_temp f in Hashtbl.replace temps t r; r
     in
     let temp = function Imm _ as o -> o | Temp t -> Temp (temp_of t) in
-    let ids = List.map (fun gb -> (gb.id, (new_block f).id)) (blocks g) in
-    let bid b = List.assoc b ids in
+    let ids = Hashtbl.create 16 in
+    List.iter (fun gb -> Hashtbl.replace ids gb.id (new_block f).id) (blocks g);
+    let bid b = Hashtbl.find ids b in
     List.iter
       (fun gb ->
         let nb = block f (bid gb.id) in
@@ -254,7 +272,7 @@ let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) :
              Branch { rel = r.rel; a; b; then_ = bid r.then_; else_ = bid r.else_ }))
       (blocks g);
     let params = List.map (fun p -> temp_of p) g.params in
-    blk.body <- List.filteri (fun j _ -> j < k) blk.body @ List.map2 (fun p a -> Copy { dst = p; src = a }) params call.args;
+    blk.body <- before @ List.map (fun (p, a) -> Copy { dst = p; src = a }) (zip params call.args);
     blk.term <- Jump { target = bid g.entry };
     after
   | _ -> assert false
@@ -330,7 +348,7 @@ let inline_module (m : module_) : (string * (int * int)) list =
         List.iter
           (fun b ->
             b.body <-
-              List.filter (function FrameAddr { slot = None; base = None; dst } -> List.mem dst used | _ -> true) b.body)
+              List.filter (function FrameAddr { slot = None; base = None; dst } -> IS.mem dst used | _ -> true) b.body)
           (blocks f);
         Cfg.tidy f
       end;

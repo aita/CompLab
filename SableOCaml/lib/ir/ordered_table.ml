@@ -58,4 +58,3 @@ let bindings d =
 let keys d = List.map fst (bindings d)
 let values d = List.map snd (bindings d)
 let iter f d = List.iter (fun (k, v) -> f k v) (bindings d)
-let fold f d acc = List.fold_left (fun acc (k, v) -> f k v acc) acc (bindings d)

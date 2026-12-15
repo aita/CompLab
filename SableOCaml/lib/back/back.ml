@@ -23,14 +23,18 @@ let show_stats o =
        (fun (name, st) -> name ^ " " ^ String.concat " " (List.map (fun (k, v) -> k ^ "=" ^ show_stat v) st) ^ "\n")
        o.stats)
 
-(** What [--dump a,b] prints: "==== stage ====\n<text>\n\n" for each stage asked for. *)
-let show_dumps o (wanted : string list) =
+(** What [--dump a,b] prints for the modules compiled: "==== stage ====\n<text>\n\n"
+    for each stage asked for, the modules' texts joined by blank lines. *)
+let show_dumps outs (wanted : string list) =
   String.concat ""
     (List.filter_map
        (fun s ->
-         if List.mem s wanted then Option.map (fun d -> Printf.sprintf "==== %s ====\n%s\n\n" s d) (List.assoc_opt s o.dumps)
-         else None)
+         match List.filter_map (fun o -> List.assoc_opt s o.dumps) outs with
+         | ds when List.mem s wanted && ds <> [] -> Some (Printf.sprintf "==== %s ====\n%s\n\n" s (String.concat "\n\n" ds))
+         | _ -> None)
        stages)
+
+type regalloc = Irc | Naive
 
 let count_quads (f : Quad.function_) =
   List.fold_left (fun n (b : Quad.block) -> n + List.length b.body + List.length b.phis) 0 (Quad.blocks f)
@@ -64,7 +68,7 @@ let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
   in
   go code
 
-let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ]) ~k (m : Quad.module_) : output =
+let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : Quad.module_) : output =
   let dumps = Hashtbl.create 8 in
   let dump s text = Tbl.push dumps s text in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
@@ -81,7 +85,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
   let promotion = if optimize then Some (Promote.analyse m) else None in
   let callee_saved () =
     let colours_k = Target.colours target k in
-    match regalloc with `Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | `Naive -> []
+    match regalloc with Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | Naive -> []
   in
   let tune =
     if optimize then Some { Target.default_tuning with near = near_routines m; saved = List.length (callee_saved ()) }
@@ -102,7 +106,16 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
     Ssa_destruct.destruct f;
     Cfg.tidy f;
     let merged = ("merged", Int (Ssa_destruct.merge_latch_copies f)) in
-    let wrap = if regalloc = `Irc then Layout.shrink_wrap f else None in
+    (* the block that sets up the frame, and the routine as it was before *)
+    let wrap =
+      if regalloc = Irc then begin
+        let unwrapped = Layout.snapshot f in
+        match Layout.shrink_wrap f with
+        | Some fb -> Some (fb, unwrapped)
+        | None -> Layout.restore f unwrapped; None (* what peel_entry did, if it led nowhere *)
+      end
+      else None
+    in
     dump "dessa" (Quad.show_function f);
     (head @ passes @ [ quads; merged ], wrap)
   in
@@ -118,31 +131,32 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
            for them (RISC-V's reach ±4 KiB): then select again with long ones,
            and allocate again, without the spill slots of the first try. A
            routine shrink-wrapped (-O) whose frameless part, allocated, uses
-           the frame after all (a spill) is selected and allocated again
-           without it. *)
+           the frame after all (a spill) is selected and allocated again as
+           it was before shrink_wrap (and peel_entry). *)
         let restore () =
           Ordered_table.clear f.slots;
           List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved
         in
         let rec attempt ~long ~wrap =
-          let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap }) tune in
+          let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = Option.map fst wrap }) tune in
           let instrs = target.select f callee long ftune in
           let final, colour, irc =
             match regalloc with
-            | `Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
-            | `Irc ->
+            | Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
+            | Irc ->
               let r = Regalloc.allocate ~target f instrs k in
               (r.code, r.colour, Some r)
           in
-          if wrap <> None && not (wrap_ok f final target.fp) then begin
+          match wrap with
+          | Some (_, unwrapped) when not (wrap_ok f final target.fp) ->
             restore ();
+            Layout.restore f unwrapped;
+            Hashtbl.replace dumps "dessa" (Quad.show_function f :: List.tl (Hashtbl.find dumps "dessa"));
             attempt ~long ~wrap:None
-          end
-          else if long || not (target.out_of_reach f final colour) then (instrs, final, colour, irc)
-          else begin
+          | _ when long || not (target.out_of_reach f final colour) -> (instrs, final, colour, irc)
+          | _ ->
             restore ();
             attempt ~long:true ~wrap
-          end
         in
         let instrs, final, colour, irc = attempt ~long:false ~wrap in
         let alloc_stats =
@@ -166,5 +180,3 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : [ `Irc | `Naive ])
   in
   { program; dumps; stats }
 
-(** The assembly of a module, without the runtime. *)
-let compile_module ?target ~optimize ~regalloc ~k m = (compile ?target ~optimize ~regalloc ~k m).program

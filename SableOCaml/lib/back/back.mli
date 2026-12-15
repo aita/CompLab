@@ -17,17 +17,20 @@ type output = {
   stats : (string * (string * stat) list) list;  (** per function, in Python's order *)
 }
 
-val compile : ?target:Target.t -> optimize:bool -> regalloc:[ `Irc | `Naive ] -> k:int -> Quad.module_ -> output
+(** The register allocator: iterated register coalescing, or naive (every
+    temp in memory). *)
+type regalloc = Irc | Naive
+
+val compile : ?target:Target.t -> optimize:bool -> regalloc:regalloc -> k:int -> Quad.module_ -> output
 (** For [target] (default RISC-V, see [Targets.get]); [k] is the number of
     colours, from the target's [kmin] to its [kmax] ([Invalid_argument] below).
     A function whose allocated code has a short branch that may not reach
     ([target.out_of_reach]) is selected and allocated again with long branches. *)
 
-val compile_module : ?target:Target.t -> optimize:bool -> regalloc:[ `Irc | `Naive ] -> k:int -> Quad.module_ -> string
-(** The assembly of a module, without the runtime: [(compile ...).program]. *)
-
-val show_dumps : output -> string list -> string
-(** What Python's [--dump a,b] prints: "==== stage ====\n<text>\n\n" for each stage asked for. *)
+val show_dumps : output list -> string list -> string
+(** What Python's [--dump a,b] prints for the modules compiled (a program
+    and its units): "==== stage ====\n<text>\n\n" for each stage asked for,
+    the modules' texts joined by blank lines. *)
 
 val show_stats : output -> string
 (** The lines Python's [--stats] prints, one per function ("name k=v ..."). *)

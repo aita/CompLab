@@ -198,11 +198,17 @@ let hoist_homes (f : function_) (saved : int) : (block_id, block_id) Hashtbl.t *
 (** The label where a shrink-wrapped routine sets up its frame. *)
 let frame_label (f : function_) = ".L" ^ f.name ^ ".frame"
 
-let frameless (b : block) = not (List.exists (function Call _ | FrameAddr _ -> true | _ -> false) b.body)
+let frameless_body = List.for_all (function Call _ | FrameAddr _ -> false | _ -> true)
+let frameless (b : block) = frameless_body b.body
+
+(** The most quads the head of the loop may have for [peel_entry] to copy it. *)
+let peel_max = 8
 
 (** Give the entry of a routine whose recursion became a loop the test of the
-    loop's head, for shrink_wrap (cfg.py's peel_entry, doc/21-backopt.md §12).
-    Returns whether it did. *)
+    loop's head, for shrink_wrap (cfg.py's peel_entry, doc/21-backopt.md §12),
+    if that head has at most [peel_max] quads. Returns whether it did; the
+    caller (Back.compile) undoes it with [restore] when shrink-wrapping does
+    not follow. *)
 let peel_entry (f : function_) : bool =
   let preds = predecessors f in
   let entry = block f f.entry in
@@ -230,8 +236,8 @@ let peel_entry (f : function_) : bool =
       let h = block f target in
       match h.term with
       | Branch ht
-        when ht.then_ <> ht.else_ && frameless h
-             && frameless { entry with body }
+        when ht.then_ <> ht.else_ && List.length h.body <= peel_max && frameless h
+             && frameless_body body
              && not (List.for_all frameless (blocks f)) ->
         let rec try_ = function
           | [] -> false
@@ -254,6 +260,22 @@ let peel_entry (f : function_) : bool =
       | _ -> false)
     | _ -> false
   end
+
+type snapshot = (block_id * block) list * block_id * int * int
+
+let snapshot (f : function_) : snapshot =
+  let copy (b : block) =
+    { id = b.id; phis = List.map (fun p -> { p with pdst = p.pdst }) b.phis; body = List.map copy_quad b.body;
+      term = copy_term b.term }
+  in
+  (List.map (fun (i, b) -> (i, copy b)) (Ordered_table.bindings f.blocks), f.entry, f.next_temp, f.next_block)
+
+let restore (f : function_) ((blocks, entry, next_temp, next_block) : snapshot) =
+  Ordered_table.clear f.blocks;
+  List.iter (fun (i, b) -> Ordered_table.replace f.blocks i b) blocks;
+  f.entry <- entry;
+  f.next_temp <- next_temp;
+  f.next_block <- next_block
 
 (** Prepare a routine for shrink-wrapping (cfg.py's shrink_wrap,
     doc/21-backopt.md §3): returns the block that sets up the frame. *)

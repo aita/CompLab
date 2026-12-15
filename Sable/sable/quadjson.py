@@ -73,7 +73,7 @@ def module_json(m: Q.Module) -> dict[str, Any]:
 def read_opnd(j: Any) -> Operand:
     if isinstance(j, int):
         return j
-    return Imm(int(j["imm"]))
+    return Imm(Q.signed(int(j["imm"])))     # 64 bits, as every immediate
 
 
 def width(j: Any) -> Literal[1, 8]:

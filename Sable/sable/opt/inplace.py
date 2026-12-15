@@ -35,9 +35,19 @@ Moving a write of the destination earlier is allowed only past quads that
 cannot see it: no call, no store, and no load that may read the destination.
 The order of everything else is kept. Slots no ``FrameAddr`` names any more
 are then dropped from their routine.
+
+The pass reads each block once, from the front: after a rewrite it goes on
+at the first quad the rewrite changed (none before it can match now), and
+after an append in the block made by the split. The numbers of uses and of
+definitions of every temp of the routine, which most tests ask for, are
+counted once per routine and kept up to date by the rewrites, and a search
+for the earlier uses of a temp stops once all of them are found; so the
+pass takes time about linear in the size of the routine.
 """
 
 from __future__ import annotations
+
+from collections import Counter, deque
 
 from .. import quad as Q
 from ..quad import Imm, Op
@@ -50,18 +60,46 @@ class _Pass:
         self.m, self.f, self.refs = m, f, refs
         self.aligned = {d.label for d in m.data if d.align >= 8}
         self.count = 0
+        self.resume = 0         # where the scan of a block goes on after a rewrite
+        self.nuses: Counter[int] = Counter()    # occurrences as an operand
+        self.ndefs: Counter[int] = Counter()    # quads of the bodies that define it
+        for b in f.blocks.values():
+            self.add_counts(*b.phis)
+            self.add_counts(*b.body, b.term)
 
     # ------------------------------------------------------------- helpers
 
     def tmp(self) -> int:
         return self.f.new_temp()
 
+    def add_counts(self, *qs: Q.Quad | Q.Term, by: int = 1) -> None:
+        for q in qs:
+            for u in Q.uses(q):
+                self.nuses[u] += by
+            if not isinstance(q, Q.Phi):
+                for d in Q.defs(q):
+                    self.ndefs[d] += by
+
+    def drop_counts(self, *qs: Q.Quad | Q.Term) -> None:
+        self.add_counts(*qs, by=-1)
+
     def uses(self, t: int) -> int:
-        n = 0
-        for b in self.f.blocks.values():
-            for q in [*b.phis, *b.body, b.term]:
-                n += sum(1 for u in Q.uses(q) if u == t)
-        return n
+        return self.nuses[t]
+
+    def sites_before(self, body: list[Q.Quad], t: int, j: int) -> list[int]:
+        """The indices of the quads before ``body[j]`` that use ``t``, in order;
+        the search stops once every use of ``t`` in the routine is found."""
+        left = self.nuses[t] - Q.uses(body[j]).count(t)
+        out: list[int] = []
+        i = j - 1
+        while i >= 0 and left > 0:
+            n = Q.uses(body[i]).count(t)
+            if n:
+                out.append(i)
+                left -= n
+            i -= 1
+        out.reverse()
+        return out
 
     @staticmethod
     def def_before(body: list[Q.Quad], t: int, i: int) -> tuple[int, Q.Quad] | None:
@@ -99,7 +137,7 @@ class _Pass:
         """The slot of a lowering temporary ``t`` (used at ``body[i]``): its own
         ``FrameAddr`` in this block, of a slot ``name`` of ``size`` bytes that
         nothing else names."""
-        if not isinstance(t, int):
+        if not isinstance(t, int) or self.ndefs[t] != 1:
             return None
         d = self.def_before(body, t, i)
         if d is None or not isinstance(d[1], Q.FrameAddr):
@@ -109,8 +147,6 @@ class _Pass:
             return None
         s = self.f.slots.get(q.slot)
         if s is None or s.name != name or s.size != size:
-            return None
-        if sum(1 for b in self.f.blocks.values() for x in b.body if t in Q.defs(x)) != 1:
             return None
         return q.slot
 
@@ -218,20 +254,36 @@ class _Pass:
     # ------------------------------------------------------------ rewrites
 
     def block(self, blk: Q.Block) -> Q.Block | None:
-        """One rewrite in ``blk``; returns the block to go on with (``blk``, or
-        the block after a split), or None when nothing applies."""
-        for local in (False, True):
-            for j, q in enumerate(blk.body):
-                if not isinstance(q, Q.Call):
-                    continue
-                r = self.local(blk.body, j, q) if local else self.shape(blk, j, q)
+        """The rewrites of ``blk``: first the whole statements (``shape``), then
+        the single calls (``local``). Returns the block made by a split, to go
+        on with, or None when the block is done."""
+        j = 0
+        while j < len(blk.body):
+            q = blk.body[j]
+            if isinstance(q, Q.Call):
+                r = self.shape(blk, j, q)
                 if r is not None:
                     self.count += 1
-                    return blk if local else r
+                    if r is not blk:
+                        return r
+                    j = self.resume
+                    continue
+            j += 1
+        j = 0
+        while j < len(blk.body):
+            q = blk.body[j]
+            if isinstance(q, Q.Call):
+                n = self.local(blk.body, j, q)
+                if n is not None:
+                    self.count += 1
+                    j += n
+                    continue
+            j += 1
         return None
 
     def shape(self, blk: Q.Block, j: int, q: Q.Call) -> Q.Block | None:
-        """The rewrites of whole statements, tried first."""
+        """The rewrites of whole statements, tried first: ``blk``, with
+        ``resume`` set to the first quad changed, or the block after a split."""
         body = blk.body
         if q.fn == "__rt_str_assign":
             return self.append(blk, j, q)
@@ -243,24 +295,27 @@ class _Pass:
             return blk
         return None
 
-    def local(self, body: list[Q.Quad], j: int, q: Q.Call) -> Q.Block | None:
-        """One run-time call replaced by quads in place; returns a non-None marker."""
+    def replace(self, body: list[Q.Quad], j: int, qs: list[Q.Quad]) -> int:
+        self.drop_counts(body[j])
+        self.add_counts(*qs)
+        body[j:j + 1] = qs
+        return len(qs)
+
+    def local(self, body: list[Q.Quad], j: int, q: Q.Call) -> int | None:
+        """One run-time call replaced by quads in place; returns their number."""
         fn, args = q.fn, q.args
         if fn == "__rt_set_range" and isinstance(args[0], int) and args[1] == args[2]:
-            body[j:j + 1] = self.set_bit(args[0], args[1], True, self.byte(body, args[1], j))
-            return Q.Block(-1)
+            return self.replace(body, j, self.set_bit(args[0], args[1], True, self.byte(body, args[1], j)))
         if fn == "__rt_set_in" and q.dst is not None and isinstance(args[1], int):
             qs, _, b, lo, inr = self.bit(args[1], args[0], self.byte(body, args[0], j))
             v = self.tmp()
             # (byte shr (x and 7)) and (x <u 256)
-            body[j:j + 1] = qs + [Q.Bin(v, Op.SHR, b, lo), Q.Bin(q.dst, Op.AND, v, inr)]
-            return Q.Block(-1)
+            return self.replace(body, j, qs + [Q.Bin(v, Op.SHR, b, lo), Q.Bin(q.dst, Op.AND, v, inr)])
         if fn == "__rt_memzero" and isinstance(args[1], Imm):
             n = args[1].value
             if 0 < n <= 32 and n % 8 == 0 and self.known_aligned(body, args[0], j):
                 assert isinstance(args[0], int)
-                body[j:j + 1] = [Q.Store(args[0], o, Imm(0), 8) for o in range(0, n, 8)]
-                return Q.Block(-1)
+                return self.replace(body, j, [Q.Store(args[0], o, Imm(0), 8) for o in range(0, n, 8)])
         return None
 
     def append(self, blk: Q.Block, j: int, q: Q.Call) -> Q.Block | None:
@@ -280,7 +335,9 @@ class _Pass:
         _, a, d = cat.args
         if self.private(body, d, k, "char", 2) is None or self.uses(d) != 3:  # type: ignore[arg-type]
             return None
-        stores = [i for i in range(k) if isinstance(body[i], Q.Store) and body[i].base == d]  # type: ignore[union-attr]
+        assert isinstance(d, int)
+        stores = [i for i in self.sites_before(body, d, k)
+                  if isinstance(body[i], Q.Store) and body[i].base == d]  # type: ignore[union-attr]
         if len(stores) != 2:
             return None
         s0, s1 = (body[i] for i in stores)
@@ -296,7 +353,9 @@ class _Pass:
         app, full, after = f.new_block(), f.new_block(), f.new_block()
         after.body, after.term = body[j + 1:], blk.term
         n, p, n1 = self.tmp(), self.tmp(), self.tmp()
-        keep = [x for i, x in enumerate(body[:j]) if i not in (k, *stores)]
+        gone = (k, *stores)
+        self.drop_counts(*(body[i] for i in gone), q)
+        keep = [x for i, x in enumerate(body[:j]) if i not in gone]
         blk.body = keep + [Q.Load(n, dst, 0, 1)]
         blk.term = Q.Branch(Op.GEU, n, mx, full.id, app.id)     # the usual case falls through
         app.body = [Q.Bin(p, Op.ADD, dst, n), Q.Store(p, 1, c, 1), Q.Bin(n1, Op.ADD, n, Imm(1)),
@@ -304,15 +363,17 @@ class _Pass:
         app.term = Q.Jump(after.id)
         full.body = [Q.Store(dst, 0, mx, 1)]
         full.term = Q.Jump(after.id)
+        self.add_counts(blk.body[-1], blk.term, *app.body, app.term, *full.body, full.term)
         return after
 
     def direct(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
         dst, r, _ = q.args
         if not isinstance(r, int) or self.private(body, r, j, "set", 32) is None or self.uses(r) != 2:
             return False
-        k = next((i for i in range(j - 1, -1, -1) if r in Q.uses(body[i])), None)
-        if k is None:
+        before = self.sites_before(body, r, j)
+        if not before:
             return False
+        k = before[-1]
         op = body[k]
         if not (isinstance(op, Q.Call) and op.fn in SETOPS and op.args[0] == r):
             return False
@@ -322,16 +383,19 @@ class _Pass:
         if how is None or isinstance(how, Q.Imm):
             return False
         pend, b = self.materialise(how)
+        self.drop_counts(op, q)
         op.args = [b, op.args[1], op.args[2]]
+        self.add_counts(op, *pend)
         del body[j]
         body[k:k] = pend
+        self.resume = k
         return True
 
     def build(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
         dst, r, _ = q.args
         if not isinstance(r, int) or self.private(body, r, j, "set", 32) is None:
             return False
-        sites = [i for i in range(j) if r in Q.uses(body[i])]
+        sites = self.sites_before(body, r, j)
         if not sites or 1 + len(sites) != self.uses(r):
             return False
         i0 = sites[0]
@@ -352,9 +416,13 @@ class _Pass:
         for i in sites[1:]:
             x = body[i]
             assert isinstance(x, Q.Call)
+            self.drop_counts(x)
             x.args = [b, *x.args[1:]]
+            self.add_counts(x)
+        self.drop_counts(q)
         del body[j]
-        body[i0:i0 + 1] = pend + [Q.Store(b, o, Imm(0), 8) for o in range(0, 32, 8)]
+        self.replace(body, i0, pend + [Q.Store(b, o, Imm(0), 8) for o in range(0, 32, 8)])
+        self.resume = i0
         return True
 
     def add(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
@@ -363,7 +431,7 @@ class _Pass:
             return False
         if not self.same_place(body, a, j, dst, j) or not isinstance(a, int):
             return False
-        sites = [i for i in range(j) if t in Q.uses(body[i])]
+        sites = self.sites_before(body, t, j)
         if len(sites) < 2 or 1 + len(sites) != self.uses(t):
             return False
         z = body[sites[0]]
@@ -384,22 +452,28 @@ class _Pass:
             return False
         pend, b = self.materialise(how)
         on = q.fn == "__rt_set_union"
+        i0, ranges = sites[0], set(sites[1:])
+        self.drop_counts(body[i0], q)
+        self.add_counts(*pend)
         out: list[Q.Quad] = []
-        for i, x in enumerate(body):
-            if i == sites[0] or i == j:
-                continue
+        for i in range(i0 + 1, j):
+            x = body[i]
             if i == s1:
                 out += pend
-            if i in sites[1:]:
+            if i in ranges:
                 assert isinstance(x, Q.Call)
+                self.drop_counts(x)
                 if on:
                     x.args = [b, *x.args[1:]]
-                    out.append(x)
+                    new = [x]
                 else:
-                    out += self.set_bit(b, x.args[1], False, self.byte(body, x.args[1], i))
+                    new = self.set_bit(b, x.args[1], False, self.byte(body, x.args[1], i))
+                self.add_counts(*new)
+                out += new
                 continue
             out.append(x)
-        body[:] = out
+        body[i0:j + 1] = out
+        self.resume = i0
         return True
 
 
@@ -415,15 +489,11 @@ def inplace_module(m: Q.Module) -> dict[str, int]:
     out: dict[str, int] = {}
     for f in m.functions:
         p = _Pass(m, f, refs)
-        work = list(f.blocks)
+        work = deque(f.blocks.values())
         while work:
-            blk: Q.Block | None = f.blocks[work.pop(0)]
-            while blk is not None:
-                nxt = p.block(blk)
-                if nxt is not None and nxt is not blk:
-                    work.insert(0, nxt.id)
-                    nxt = None
-                blk = nxt
+            nxt = p.block(work.popleft())
+            if nxt is not None:
+                work.appendleft(nxt)
         out[f.name] = p.count
     used: set[int] = set()
     for f in m.functions:

@@ -1,5 +1,6 @@
 (* A small JSON reader and writer, enough for the Quad JSON (Sable/lean/QUAD.md).
-   Numbers are integers only, read as [int64].  The writer prints like
+   Integers are read as [int64]; other numbers (beyond 64 bits, or with a
+   fraction or an exponent) are kept as written.  The writer prints like
    Python's [json.dumps] with its default separators ", " and ": " and
    [ensure_ascii], so that files can be compared with Python's. *)
 
@@ -7,6 +8,7 @@ type t =
   | Null
   | Bool of bool
   | Int of int64
+  | Number of string
   | String of string
   | List of t list
   | Assoc of (string * t) list
@@ -103,12 +105,23 @@ let parse (s : string) : t =
         members []
     | '-' | '0' .. '9' ->
       let st = !i in
+      let digits () =
+        let d = !i in
+        while !i < n && (match s.[!i] with '0' .. '9' -> true | _ -> false) do incr i done;
+        if !i = d then error "bad number at %d" st
+      in
       if peek () = '-' then incr i;
-      while !i < n && (match s.[!i] with '0' .. '9' -> true | _ -> false) do incr i done;
-      if !i < n && (match s.[!i] with '.' | 'e' | 'E' -> true | _ -> false) then error "non-integer number at %d" st;
-      (match Int64.of_string_opt (String.sub s st (!i - st)) with
-       | Some v -> Int v
-       | None -> error "number out of range at %d" st)
+      digits ();
+      let integer = ref true in
+      if peek () = '.' then (integer := false; incr i; digits ());
+      if peek () = 'e' || peek () = 'E' then begin
+        integer := false;
+        incr i;
+        if peek () = '+' || peek () = '-' then incr i;
+        digits ()
+      end;
+      let text = String.sub s st (!i - st) in
+      (match Int64.of_string_opt text with Some v when !integer -> Int v | _ -> Number text)
     | c -> error "unexpected '%c' at %d" c !i
   in
   let v = value () in
@@ -168,6 +181,7 @@ let rec write b = function
   | Null -> Buffer.add_string b "null"
   | Bool x -> Buffer.add_string b (if x then "true" else "false")
   | Int v -> Buffer.add_string b (Int64.to_string v)
+  | Number text -> Buffer.add_string b text
   | String s -> escape b s
   | List l ->
     Buffer.add_char b '[';
@@ -188,7 +202,33 @@ let member k = function
 
 let member_opt k = function Assoc l -> List.assoc_opt k l | _ -> None
 let to_int = function Int v -> Int64.to_int v | _ -> error "expected an integer"
-let to_int64 = function Int v -> v | _ -> error "expected an integer"
+let to_int64 = function Int v -> v | Number _ -> error "number out of range" | _ -> error "expected an integer"
+
+(* the integer [text] (digits, perhaps after a minus) modulo 2^64 *)
+let wrap_integer text =
+  let neg = text.[0] = '-' in
+  let v = ref 0L in
+  String.iter (fun c -> if c <> '-' then v := Int64.add (Int64.mul !v 10L) (Int64.of_int (Char.code c - 48))) text;
+  if neg then Int64.neg !v else !v
+
+(* Python's int(x) of a float, modulo 2^64: toward zero; beyond 2^63 the
+   float is an integer, m * 2^e with m of 53 bits *)
+let wrap_float text =
+  let x = Float.trunc (float_of_string text) in
+  if not (Float.is_finite x) then error "cannot convert float infinity to integer"
+  else if Float.abs x < 0x1p63 then Int64.of_float x
+  else begin
+    let m, e = Float.frexp (Float.abs x) in
+    let shift = e - 53 in
+    let v = if shift >= 64 then 0L else Int64.shift_left (Int64.of_float (Float.ldexp m 53)) shift in
+    if x < 0. then Int64.neg v else v
+  end
+
+let to_wrapped_int64 = function
+  | Int v -> v
+  | Number text when String.exists (function '.' | 'e' | 'E' -> true | _ -> false) text -> wrap_float text
+  | Number text -> wrap_integer text
+  | _ -> error "expected a number"
 let to_string_v = function String s -> s | _ -> error "expected a string"
 let to_list = function List l -> l | _ -> error "expected a list"
 let to_bool = function Bool b -> b | _ -> error "expected a boolean"

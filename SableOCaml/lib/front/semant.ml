@@ -134,7 +134,7 @@ let new_scope parent routine = { sparent = parent; sroutine = routine; names = O
 
 let rec lookup s name =
   match Ordered_table.find_opt s.names name with
-  | Some x -> Some x
+  | Some _ as r -> r
   | None -> (match s.sparent with Some p -> lookup p name | None -> None)
 
 let ids = ref 0

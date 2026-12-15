@@ -229,7 +229,7 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
                 if q.op == Op.MUL:
                     c = q.b.value
                 elif q.op == Op.SHL:
-                    c = 1 << (q.b.value & 63)
+                    c = Q.signed(1 << (q.b.value & 63))     # 2^63 is an Integer too: -2^63
                 else:
                     continue
                 iv = ivs[q.a]

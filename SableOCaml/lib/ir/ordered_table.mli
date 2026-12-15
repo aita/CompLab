@@ -30,4 +30,3 @@ val bindings : ('k, 'v) t -> ('k * 'v) list
 val keys : ('k, 'v) t -> 'k list
 val values : ('k, 'v) t -> 'v list
 val iter : ('k -> 'v -> unit) -> ('k, 'v) t -> unit
-val fold : ('k -> 'v -> 'acc -> 'acc) -> ('k, 'v) t -> 'acc -> 'acc

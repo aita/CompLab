@@ -40,7 +40,8 @@ let uses = function Oper { src; _ } -> src | Move { src; _ } -> [ src ] | Label 
 let asm_text = function Oper { asm; _ } | Move { asm; _ } | Label { asm; _ } -> asm
 
 let reg_name ?colour t =
-  if t < 32 then names.(t)
+  (* a negative temp (only from hand-written Quad JSON) indexes from the end, as Python's list does *)
+  if t < 32 then names.(if t < 0 then Array.length names + t else t)
   else
     match Option.bind colour (fun c -> Hashtbl.find_opt c t) with
     | Some r -> names.(r)

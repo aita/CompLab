@@ -15,18 +15,29 @@ state.
 **Inlining.** A call of a routine ``G`` of this module is replaced by a copy
 of ``G``'s body when ``G``:
 
-  * is not exported (a shared library may bind an exported name elsewhere),
-  * is not nested and has no frame slots and no ``FrameAddr`` (its body then
+  * is not exported (a shared library may bind an exported name elsewhere)
+    and is not the main program,
+  * has no frame slots and takes no address in its own frame (its body then
     means the same in any frame),
   * calls nothing, itself included (so inlining terminates),
-  * has at most ``SMALL`` instructions (terminators included);
+  * has at most ``SMALL`` instructions (terminators included), or ``ONCE``
+    if it is nested and called from one place only;
+  * if nested, uses its static link only as the base of ``FrameAddr``s of
+    slots of its parent (``link_only_as_base``), and is called with the
+    caller's own frame as the link (``own_frame``): the call is then in the
+    parent itself, and those slots are the caller's own. A load of the
+    parent's link slot (``link_slot``) through the link is the parent's own
+    static link;
 
 and the caller has fewer than ``BIG``. The caller's block is split at the
 call: the part before it copies the arguments to fresh copies of ``G``'s
 parameters and jumps to the copy of ``G``'s entry; a ``return v`` becomes
 ``dst := v`` and a jump to the part after. A routine whose calls were all
 inlined may then be inlined itself, so this runs in rounds (``ROUNDS`` at
-most). ``G`` itself stays, for its other callers.
+most). ``G`` itself stays, for its other callers, unless it is nested and no
+call names it any more: then it is removed, and a slot of its parent that is
+then only stored to (the link slot) goes with its stores
+(``drop_written_only``).
 """
 
 from __future__ import annotations

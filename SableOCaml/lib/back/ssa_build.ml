@@ -79,6 +79,7 @@ let build (f : function_) : Dom.t =
   in
   List.iter (fun b -> List.iter (fun q -> List.iter (fun t -> site t b.id) (defs q)) b.body) (blocks f);
   Probe_set.iter (fun t -> site t f.entry) params;
+  let placed = Hashtbl.create 64 in  (* block -> its new φs, newest first *)
   Ordered_table.iter
     (fun v sites ->
       let has_phi = Hashtbl.create 8 in
@@ -91,8 +92,7 @@ let build (f : function_) : Dom.t =
               (fun y more ->
                 if (not (Hashtbl.mem has_phi y)) && IS.mem v (Hashtbl.find live y) then begin
                   Hashtbl.replace has_phi y ();
-                  let yb = block f y in
-                  yb.phis <- yb.phis @ [ { pdst = v; pargs = [] } ];
+                  Tbl.push placed y { pdst = v; pargs = [] };
                   if Probe_set.mem sites y then more else y :: more
                 end else more)
               (Hashtbl.find d.frontier x) rest
@@ -101,9 +101,12 @@ let build (f : function_) : Dom.t =
       in
       place (List.rev (Probe_set.elements sites)))
     defsites;
-  (* the variable of each φ, by physical identity (Python keys this by id(φ)) *)
-  let phi_var = List.concat_map (fun b -> List.map (fun p -> (p, p.pdst)) b.phis) (blocks f) in
-  let var_of p = List.assq p phi_var in
+  Hashtbl.iter (fun y phis -> let yb = block f y in yb.phis <- yb.phis @ List.rev phis) placed;
+  (* the variable of each φ (Python keys this by id(φ)): beside its block's
+     φs, in their order, taken before the renaming changes their pdst *)
+  let phi_vars = Hashtbl.create 64 in
+  List.iter (fun b -> Hashtbl.replace phi_vars b.id (List.map (fun p -> p.pdst) b.phis)) (blocks f);
+  let with_vars b fn = List.iter2 fn (block f b).phis (Hashtbl.find phi_vars b) in
   (* Renaming along the dominator tree. *)
   let stacks : (temp, temp list) Hashtbl.t = Hashtbl.create 64 in
   Probe_set.iter (fun t -> Hashtbl.replace stacks t [ t ]) params;
@@ -127,7 +130,7 @@ let build (f : function_) : Dom.t =
     | `Enter b :: rest ->
       let pushed = ref [] in
       let blk = block f b in
-      List.iter (fun p -> p.pdst <- fresh (var_of p) pushed) blk.phis;
+      with_vars b (fun p v -> p.pdst <- fresh v pushed);
       List.iter
         (fun q ->
           map_operands rename_use q;
@@ -142,7 +145,7 @@ let build (f : function_) : Dom.t =
         blk.body;
       map_term_operands rename_use blk.term;
       List.iter
-        (fun s -> List.iter (fun p -> phi_set p b (Temp (top (var_of p)))) (block f s).phis)
+        (fun s -> with_vars s (fun p v -> phi_set p b (Temp (top v))))
         (successors blk.term);
       walk (List.map (fun c -> `Enter c) (Dom.children d b) @ (`Leave !pushed :: rest))
   in

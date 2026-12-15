@@ -67,14 +67,14 @@ let licm (f : function_) (loops : loop list) : int =
           (fun (keep, moved) q ->
             match q with
             | (Bin _ | Addr _ | FrameAddr _) when List.for_all invariant (operands q) ->
-              pre.body <- pre.body @ [ q ];
               Hashtbl.remove inside (List.hd (defs q));
-              (keep, moved + 1)
+              (keep, q :: moved)
             | _ -> (q :: keep, moved))
-          ([], 0) blk.body
+          ([], []) blk.body
       in
       blk.body <- List.rev keep;
-      moved
+      pre.body <- pre.body @ List.rev moved;
+      List.length moved
     in
     let rec fixpoint total =
       match List.fold_left (fun n b -> n + hoist b) 0 (sorted_blocks l) with 0 -> total | n -> fixpoint (total + n)
@@ -85,6 +85,27 @@ let licm (f : function_) (loops : loop list) : int =
 
 (* ----------------------------------------------- induction variables *)
 
+(* Python's unbounded integers, as far as the ranges of checkelim need them:
+   sums and differences of a few int64s, exact as 128-bit two's complement
+   [hi * 2^64 + lo] ([lo] unsigned), so that a range that leaves the int64s
+   does not wrap back into them. *)
+module Wide = struct
+  type t = { hi : int64; lo : int64 }
+
+  let of_int64 v = { hi = (if v < 0L then -1L else 0L); lo = v }
+
+  let add a b =
+    let lo = Int64.add a.lo b.lo in
+    let carry = if Int64.unsigned_compare lo a.lo < 0 then 1L else 0L in
+    { hi = Int64.add (Int64.add a.hi b.hi) carry; lo }
+
+  let neg a = add { hi = Int64.lognot a.hi; lo = Int64.lognot a.lo } (of_int64 1L)
+  let sub a b = add a (neg b)
+  let pred a = sub a (of_int64 1L)
+  let succ a = add a (of_int64 1L)
+  let ( <= ) a b = match Int64.compare a.hi b.hi with 0 -> Int64.unsigned_compare a.lo b.lo <= 0 | c -> c < 0
+end
+
 type basic_iv = {
   phi : phi;
   init : operand;
@@ -92,8 +113,8 @@ type basic_iv = {
   inc : temp;
   inc_block : block_id;
   loop : loop;
-  mutable whole : (int64 * int64) option;
-  mutable after : (int64 * int64) option;
+  mutable whole : (Wide.t * Wide.t) option;  (* the range everywhere in the loop *)
+  mutable after : (Wide.t * Wide.t) option;  (* where the test was passed *)
   mutable test_ok : block_id option;
 }
 
@@ -111,8 +132,9 @@ let bound_iv (f : function_) (iv : basic_iv) (d : Dom.t) =
           (fun (rel, stay) ->
             if Probe_set.mem iv.loop.blocks stay && List.length (Dom.preds d stay) = 1
                && Dom.dominates d stay iv.inc_block then
-              if iv.step = 1L && (rel = NE || rel = LT) && c0 <= n then Some ((c0, n), (c0, Int64.pred n), stay)
-              else if iv.step = -1L && (rel = NE || rel = GT) && c0 >= n then Some ((n, c0), (Int64.succ n, c0), stay)
+              let w0 = Wide.of_int64 c0 and wn = Wide.of_int64 n in
+              if iv.step = 1L && (rel = NE || rel = LT) && c0 <= n then Some ((w0, wn), (w0, Wide.pred wn), stay)
+              else if iv.step = -1L && (rel = NE || rel = GT) && c0 >= n then Some ((wn, w0), (Wide.succ wn, w0), stay)
               else None
             else None)
           [ (rel, then_); (negate rel, else_) ]
@@ -162,47 +184,47 @@ let basic_ivs (f : function_) (l : loop) (d : Dom.t) : basic_iv list =
   | _ -> []
 
 let checkelim (f : function_) (loops : loop list) (d : Dom.t) : int =
-  let removed = ref 0 in
-  List.iter
-    (fun l ->
-      let ivs = Hashtbl.create 8 in
-      List.iter (fun iv -> if iv.whole <> None then Hashtbl.replace ivs iv.phi.pdst iv) (basic_ivs f l d);
-      if Hashtbl.length ivs > 0 then begin
-        let where = defsite f in
-        let rec rng o b =
-          match o with
-          | Imm v -> Some (v, v)
-          | Temp t when Hashtbl.mem ivs t ->
-            let iv = Hashtbl.find ivs t in
-            if Dom.dominates d (Option.get iv.test_ok) b then iv.after else iv.whole
-          | Temp t when Hashtbl.mem where t -> (
-            match snd (Hashtbl.find where t) with
-            | Bin { op = (ADD | SUB) as op; a; b = Imm k; _ } -> (
-              match rng a b with
-              | Some (lo, hi) ->
-                let k = if op = ADD then k else Int64.neg k in
-                Some (Int64.add lo k, Int64.add hi k)
-              | None -> None)
-            | Bin { op = SUB; a = Imm c; b = x; _ } -> (
-              match rng x b with Some (lo, hi) -> Some (Int64.sub c hi, Int64.sub c lo) | None -> None)
-            | _ -> None)
-          | _ -> None
-        in
-        Probe_set.iter
-          (fun b ->
-            let blk = block f b in
-            let redundant = function
-              | Check { rel = LEU; a; b = Imm hi; _ } -> (
-                match rng a b with Some (lo, top) -> 0L <= lo && top <= hi | None -> false)
-              | _ -> false
-            in
-            let gone, kept = List.partition redundant blk.body in
-            removed := !removed + List.length gone;
-            blk.body <- kept)
-          l.blocks
-      end)
-    loops;
-  !removed
+  let in_loop l =
+    let ivs = Hashtbl.create 8 in
+    List.iter (fun iv -> if iv.whole <> None then Hashtbl.replace ivs iv.phi.pdst iv) (basic_ivs f l d);
+    if Hashtbl.length ivs = 0 then 0
+    else begin
+      let where = defsite f in
+      (* the range of [o] in block [at], if known *)
+      let rec rng o at =
+        match o with
+        | Imm v -> Some (Wide.of_int64 v, Wide.of_int64 v)
+        | Temp t when Hashtbl.mem ivs t ->
+          let iv = Hashtbl.find ivs t in
+          if Dom.dominates d (Option.get iv.test_ok) at then iv.after else iv.whole
+        | Temp t when Hashtbl.mem where t -> (
+          match snd (Hashtbl.find where t) with
+          | Bin { op = (ADD | SUB) as op; a; b = Imm k; _ } ->
+            let k = if op = ADD then Wide.of_int64 k else Wide.neg (Wide.of_int64 k) in
+            Option.map (fun (lo, hi) -> (Wide.add lo k, Wide.add hi k)) (rng a at)
+          | Bin { op = SUB; a = Imm c; b = x; _ } ->
+            let c = Wide.of_int64 c in
+            Option.map (fun (lo, hi) -> (Wide.sub c hi, Wide.sub c lo)) (rng x at)
+          | _ -> None)
+        | _ -> None
+      in
+      Probe_set.fold
+        (fun at removed ->
+          let blk = block f at in
+          let redundant = function
+            | Check { rel = LEU; a; b = Imm hi; _ } -> (
+              match rng a at with
+              | Some (lo, top) -> Wide.(of_int64 0L <= lo && top <= of_int64 hi)
+              | None -> false)
+            | _ -> false
+          in
+          let gone, kept = List.partition redundant blk.body in
+          blk.body <- kept;
+          removed + List.length gone)
+        l.blocks 0
+    end
+  in
+  List.fold_left (fun n l -> n + in_loop l) 0 loops
 
 (* ------------------------------------------------ strength reduction *)
 

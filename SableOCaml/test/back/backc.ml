@@ -21,11 +21,11 @@ let () =
   | json :: o :: ra :: k :: out :: rest ->
     let m = Quadjson.of_string (read json) in
     let r =
-      Sable_back.Back.compile ~target ~optimize:(o = "-O") ~regalloc:(if ra = "irc" then `Irc else `Naive)
+      Sable_back.Back.compile ~target ~optimize:(o = "-O") ~regalloc:(if ra = "irc" then Irc else Naive)
         ~k:(int_of_string k) m
     in
     write out r.program;
     (match rest with
-     | [ d ] -> write d (Sable_back.Back.show_dumps r Sable_back.Back.stages ^ "==== stats ====\n" ^ Sable_back.Back.show_stats r)
+     | [ d ] -> write d (Sable_back.Back.show_dumps [ r ] Sable_back.Back.stages ^ "==== stats ====\n" ^ Sable_back.Back.show_stats r)
      | _ -> ())
   | _ -> prerr_endline "usage: backc [--target T] FILE.json -O|-O0 irc|naive K OUT.s [OUT.dump]"; exit 2

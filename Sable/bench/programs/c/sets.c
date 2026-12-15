@@ -40,31 +40,34 @@ static long long Greedy(long long n, long long start) {
   return maxc + 1;
 }
 
-static CharSet set_union(CharSet x, CharSet y) { CharSet r; for (int i = 0; i < 4; i++) r.w[i] = x.w[i] | y.w[i]; return r; }
-static CharSet set_inter(CharSet x, CharSet y) { CharSet r; for (int i = 0; i < 4; i++) r.w[i] = x.w[i] & y.w[i]; return r; }
-static CharSet set_diff(CharSet x, CharSet y) { CharSet r; for (int i = 0; i < 4; i++) r.w[i] = x.w[i] & ~y.w[i]; return r; }
-static CharSet set_single(int e) { CharSet r = {{0, 0, 0, 0}}; r.w[e >> 6] = (uint64_t)1 << (e & 63); return r; }
-static int set_in(int e, CharSet x) { return (x.w[e >> 6] >> (e & 63)) & 1; }
-static int set_le(CharSet x, CharSet y) { for (int i = 0; i < 4; i++) if (x.w[i] & ~y.w[i]) return 0; return 1; }
+/* in place, as a C programmer writes them: the destination may be an operand */
+static void set_union(CharSet *d, const CharSet *x, const CharSet *y) { for (int i = 0; i < 4; i++) d->w[i] = x->w[i] | y->w[i]; }
+static void set_inter(CharSet *d, const CharSet *x, const CharSet *y) { for (int i = 0; i < 4; i++) d->w[i] = x->w[i] & y->w[i]; }
+static void set_diff(CharSet *d, const CharSet *x, const CharSet *y) { for (int i = 0; i < 4; i++) d->w[i] = x->w[i] & ~y->w[i]; }
+static void set_add(CharSet *s, int e) { s->w[e >> 6] |= (uint64_t)1 << (e & 63); }
+static int set_in(int e, const CharSet *x) { return (x->w[e >> 6] >> (e & 63)) & 1; }
+static int set_le(const CharSet *x, const CharSet *y) { for (int i = 0; i < 4; i++) if (x->w[i] & ~y->w[i]) return 0; return 1; }
 
 static long long CharSets(long long rounds) {
   long long r, k, total;
-  CharSet a, b, both, either;
+  CharSet a, b, both, either, t;
   int ch;
   total = 0;
   for (r = 1; r <= rounds; r++) {
     a = (CharSet){{0, 0, 0, 0}};
     b = (CharSet){{0, 0, 0, 0}};
     for (k = 1; k <= 40; k++) {
-      a = set_union(a, set_single(NextRand(256)));
-      b = set_union(b, set_single(NextRand(256)));
+      set_add(&a, NextRand(256));
+      set_add(&b, NextRand(256));
     }
-    both = set_inter(a, b);
-    either = set_diff(set_union(a, b), both);
+    set_inter(&both, &a, &b);
+    set_union(&either, &a, &b);
+    set_diff(&either, &either, &both);
     for (ch = 0; ch <= 255; ch++)
-      if (set_in(ch, both)) total = total + 3;
-      else if (set_in(ch, either)) total = total + 1;
-    if (set_le(a, set_union(either, both))) total = total + 1;
+      if (set_in(ch, &both)) total = total + 3;
+      else if (set_in(ch, &either)) total = total + 1;
+    set_union(&t, &either, &both);
+    if (set_le(&a, &t)) total = total + 1;
   }
   return total;
 }
