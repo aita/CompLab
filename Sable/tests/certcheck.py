@@ -42,6 +42,7 @@ def check_regalloc(c: dict[str, Any]) -> None:
         for t in d | u:
             col(t)
     check_metadata(c)
+    check_remat(c)
 
 
 # The machine tables of the Lean checker (archOf in lean/SableProof/Coloring.lean):
@@ -109,3 +110,94 @@ def check_metadata(c: dict[str, Any]) -> None:
         u0 = i0.get("uses", []) if i0["kind"] != "label" else []
         live_in = set(u0) | (set(c["live_out"][0]) - set(d0))
         assert all(t < 32 for t in live_in), "a virtual temp is live on entry"
+
+
+# The rematerialisation table of the Lean checker (rematArchOf in lean/SableProof/Remat.lean):
+# the frame pointer, and the shapes of an instruction that reads nothing ("plain") or
+# fp alone ("frame"). A shape is a list of pieces, and then the pieces that may repeat
+# after it: a literal, "int" (an optional '-' and digits), "sym" (name characters),
+# or ("opt", s): optionally s and an int. A slot is part of the asm (" @slot N").
+LSL = ("opt", ", lsl #")
+Shape = tuple[list[Any], list[Any]]
+REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
+    "riscv64": (8, [(["li `d0, ", "int"], []), (["la `d0, ", "sym"], [])],
+                [(["addi `d0, `s0, ", "int"], []), (["addi `d0, `s0, {off} @slot ", "int"], [])]),
+    "aarch64": (30, [(["mov `d0, #", "int"], []),
+                     (["movz `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),
+                     (["movn `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),
+                     (["adrp `d0, ", "sym", "\n    add `d0, `d0, :lo12:", "sym"], [])],
+                [(["add `d0, `s0, #", "int"], []), (["add `d0, `s0, {off} @slot ", "int"], [])]),
+    "x86_64": (6, [(["xor `d0.d, `d0.d"], []), (["mov `d0, ", "int"], []), (["mov `d0.d, ", "int"], []),
+                   (["movabs `d0, ", "int"], []), (["lea `d0, [rip + ", "sym", "]"], [])],
+               [(["lea `d0, [`s0]"], []), (["lea `d0, [`s0{off}] @slot ", "int"], [])]),
+}
+
+
+def cert_asm(i: dict[str, Any]) -> str:
+    """The asm the Lean checker reads: with the slot, if any (Cert.lean)."""
+    return i["asm"] + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
+
+
+def _int(s: str) -> str | None:
+    t = s[1:] if s.startswith("-") else s
+    n = len(t) - len(t.lstrip("0123456789"))
+    return None if n == 0 else t[n:]
+
+
+def _pieces(ps: list[Any], s: str) -> str | None:
+    for p in ps:
+        if p == "int":
+            r = _int(s)
+        elif p == "sym":
+            n = 0
+            while n < len(s) and (s[n].isascii() and s[n].isalnum() or s[n] in "_.$"):
+                n += 1
+            r = s[n:] if n else None
+        elif isinstance(p, tuple):
+            r = _int(s[len(p[1]):]) if s.startswith(p[1]) else s
+        else:
+            r = s[len(p):] if s.startswith(p) else None
+        if r is None:
+            return None
+        s = r
+    return s
+
+
+def shape_ok(shape: Shape, asm: str) -> bool:
+    first, more = shape
+    rest = _pieces(first, asm)
+    while rest:
+        nxt = _pieces(more, rest) if more else None
+        if nxt is None or len(nxt) >= len(rest):
+            return False
+        rest = nxt
+    return rest == ""
+
+
+def check_remat(c: dict[str, Any]) -> None:
+    """The Lean checker's rematerialisation checks (doc/08-regalloc.md §12)."""
+    if not c.get("remat"):
+        return
+    fp, plain, frame = REMAT[c.get("target", "riscv64")]
+    ins = c["instrs"]
+    temps = {t for i in ins if i["kind"] != "label" for t in i["defs"] + i["uses"]}
+    defined = {t for i in ins if i["kind"] != "label" for t in i["defs"]}
+    for r in c["remat"]:
+        o = r["def"]
+        assert o["kind"] == "oper" and o.get("jumps") is None and len(o["defs"]) == 1, f"remat %{r['temp']}: not one def"
+        u = o.get("uses", [])
+        asm = cert_asm(o)
+        assert (u == [] and any(shape_ok(s, asm) for s in plain)) or \
+            (u == [fp] and any(shape_ok(s, asm) for s in frame)), f"remat %{r['temp']}: {asm!r} is not rematerialisable"
+        assert r["temp"] not in temps, f"remat %{r['temp']} still occurs"
+        assert not set(u) & defined, f"remat %{r['temp']}: an operand is redefined"
+        for x in r["copies"]:
+            dpos = [k for k, i in enumerate(ins) if i["kind"] != "label" and x in i["defs"]]
+            upos = [k for k, i in enumerate(ins) if i["kind"] != "label" and x in i["uses"]]
+            assert dpos and len(upos) == 1, f"remat copy %{x}: not defined, or not used once"
+            for k in dpos:
+                i = ins[k]
+                assert k < upos[0] and i["kind"] == "oper" and i.get("jumps") is None and i["defs"] == [x] \
+                    and i.get("uses", []) == u and cert_asm(i) == asm, f"remat copy %{x} differs from its original"
+            assert all(ins[k]["kind"] != "label" for k in range(dpos[0] + 1, upos[0] + 1)), \
+                f"remat copy %{x}: a label between the copy and its use"

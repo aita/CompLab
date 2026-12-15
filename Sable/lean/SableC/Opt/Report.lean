@@ -43,15 +43,26 @@ def instr : Sable.Instr → Value
   | .oper a d s js => .obj #[("kind", "oper"), ("asm", a), ("defs", nats d), ("uses", nats s),
       ("jumps", match js with | some ls => .arr (ls.toArray.map .str) | none => .null)]
 
-/-- 割付けの証明書（Python の `regalloc.certificate`）。 -/
-def regalloc (c : Sable.RegallocCert) : Value :=
-  .obj #[("allocatable", nats c.allocatable), ("instrs", .arr (c.instrs.toArray.map instr)),
-         ("live_out", .arr (c.liveOut.toArray.map nats)), ("color", natPairs c.color),
-         ("result", .arr (c.result.toArray.map instr)), ("target", "riscv64")]
+/-- 命令 1 つ（Python の `instr_json`）。スロットのある oper は `slot` も書く。 -/
+def asmInstr : Assem.Instr → Value
+  | .oper a d s js sl =>
+    let base : Array (String × Value) := #[("kind", .str "oper"), ("asm", .str a), ("defs", nats d),
+      ("uses", nats s), ("jumps", match js with | some ls => .arr (ls.toArray.map .str) | none => .null)]
+    .obj (base ++ (match sl with | some n => #[("slot", .int n)] | none => #[]))
+  | i => instr i.toMach
 
-/-- 割付けの結果から、その証明書（Back と Pipeline が検査したものと同じ）。 -/
+/-- 割付けの結果から、その証明書（Python の `regalloc.certificate`。スロットは `Regalloc.slotNumbers` の番号。Back と Pipeline が検査した
+    `Regalloc.certificate` と同じものを、スロットつきで書く）。 -/
 def regallocOf (r : Regalloc.Result) (colours : List Temp) : Value :=
-  regalloc (Regalloc.certificate r.code r.colour colours (Regalloc.applyColour r.code r.colour))
+  let sm := Regalloc.slotNumbers r.code
+  let asmInstr (i : Assem.Instr) := asmInstr (Regalloc.numberSlot sm i)
+  let remat := r.remat.map fun (t, o, cs) =>
+    Value.obj #[("temp", .int t), ("def", asmInstr o), ("copies", nats cs.toList)]
+  let fields : Array (String × Value) := #[("allocatable", nats colours), ("instrs", .arr (r.code.map asmInstr)),
+         ("live_out", .arr ((Liveness.liveness r.code).map fun s => nats s.toList)),
+         ("color", natPairs r.colour.toList),
+         ("result", .arr ((Regalloc.applyColour r.code r.colour).map asmInstr)), ("target", .str "riscv64")]
+  .obj (fields ++ (if remat.isEmpty then #[] else #[("remat", .arr remat)]))
 
 /-! ## 記録（`--viz`） -/
 

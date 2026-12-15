@@ -6,7 +6,7 @@
   temp 0..31 は物理レジスタ x0..x31、32 以上が仮想。
 -/
 import SableC.Quad
-import SableProof.Mach
+import SableProof.Remat
 
 namespace SableC.Assem
 
@@ -70,9 +70,10 @@ def isMove : Instr → Bool
   | move .. => true
   | _ => false
 
-/-- 検査器（SableProof.Mach）の命令に写す。 -/
+/-- 検査器（SableProof.Mach）の命令に写す。スロットは asm の一部にする（`Sable.slotAsm`、
+    証明書を読むときと同じ）。 -/
 def toMach : Instr → Sable.Instr
-  | oper a d s j _ => .oper a d s j
+  | oper a d s j sl => .oper (Sable.slotAsm a sl) d s j
   | move a d s => .move a d s
   | label _ l => .label l
 

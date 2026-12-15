@@ -37,7 +37,7 @@ from sable import quad as Q
 from sable.assem import Instr, LabelI, MoveI, Oper
 from sable.regalloc import IRC, allocate, apply_colour
 from sable.target import get
-from tests.certcheck import check_regalloc
+from tests.certcheck import REMAT, check_regalloc, shape_ok
 from tests.props import examples
 from tests.props.certs import check_lean
 
@@ -272,6 +272,8 @@ def test_every_constant_is_rematerialisable(v: int, target: str) -> None:
     want = {"riscv64": 1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8,
             "aarch64": len(mov_imm(v)), "x86_64": 1}[target]
     assert tg.remat_size(i) == want
+    # the checker's table of pure shapes (lean/SableProof/Remat.lean, tests/certcheck.py) has it
+    assert any(shape_ok(s, i.asm) for s in REMAT[target][1]), i.asm
     assert not tg.remat(Oper(i.asm, [100], [101]))
     assert not tg.remat(Oper(i.asm, [100, 102], []))
     assert not tg.remat(Oper(i.asm, [100], [], [".L1"]))
