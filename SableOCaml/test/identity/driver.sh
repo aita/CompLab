@@ -375,6 +375,24 @@ printf "$start"'    mov al, 300\n' > "$d/x4.s"
 printf "$start"'    .p2align 3\n    lea rax, [rip+msg]\n' > "$d/x5.s"
 printf "$start"'    imul rax, rbx, 5\n    call foo\n' > "$d/x6.s"
 printf "$start"'    jmp 1f\n    .zero 100\n1:  mov rax, 60\n    xor edi, edi\n    syscall\n' > "$d/xok.s"
+# the reproducers of a review: a tab and a space after the mnemonic, a .bss of
+# 1 TiB, jumps across alignments, padding after data and of 88 bytes or more,
+# byte moves, an AArch64 object of an odd size, what AArch64 must refuse
+printf "$start"'    add\t rax, 1\n    .byte\t 1\n    ret\n' > "$d/x7.s"
+printf "$start"'    ret\n    .bss\n    .zero 0x10000000000\n' > "$d/x8.s"
+printf "$start"'    jne L1\n    .p2align 3\n    jb L1\n    je L1\n    jmp L0\nL0: je L1\n    .zero 115\n    jg L1\n    .p2align 4\nL1: ret\n' > "$d/x9.s"
+printf "$start"'L1: .zero 127\n    jg L1\n    .zero 122\n    jmp L6\n    .p2align 3\n    je L1\n    .zero 105\n    jne L1\nL6: ret\n' > "$d/x10.s"
+printf "$start"'    push rcx\n    .zero 0\n    .p2align 2\n    .ascii ""\n    .p2align 3\n    .byte\n    .p2align 9\n    nop\n    .p2align 8\n    mov al, 5\n    mov sil, 1\n    ret\n' > "$d/x11.s"
+printf '    .text\n    .byte 1\n' > "$d/a6.s"
+printf "$start"'    mov x0, #7\n    mov x8, #93\n    svc #0\n' > "$d/a7.s"
+k=0
+for insn in 'mov x0, #0x1ffffffffffffffff' 'and x0, x1, #0x10000000000000001' 'br' 'tst x0' \
+           'add x0, x0, :lo12:foo, lsl #12' 'sub x0, x0, :lo12:foo' 'cset x0, al' 'ldur x0, [x1, x2]' \
+           'ldur x0, [x1], #8' 'ldr x0, [x1, x2, lsl #03]' 'str xzr, [x10, #,]'; do
+  k=$((k+1)); printf "$start"'    %s\n' "$insn" > "$d/ab$k.s"
+done
+printf "$start"'    ldrb w0, [x1, x2, lsl #0]\n    ret\n    .byte 1\n    .p2align 4\n    ret\n' > "$d/a8.s"
+printf "$start"'    ret\n    .globl b, a\n' > "$d/a9.s"
 while IFS= read -r args; do
   case "$args" in "#"*) continue ;; esac
   eval "set -- $args"
@@ -416,6 +434,26 @@ ok.s -o nodir/x
 --target x86_64 ok.s -o out
 --target x86_64 x1.s xok.s -o out
 --target aarch64 aok.s -o out
+--target x86_64 x7.s -o out
+--target x86_64 x8.s -o out
+--target aarch64 x8.s -o out
+--target x86_64 x9.s -o out
+--target x86_64 x10.s -o out
+--target x86_64 x11.s -o out
+--target aarch64 a6.s a7.s -o out
+--target aarch64 a8.s -o out
+--target aarch64 a9.s -o out
+--target aarch64 ab1.s -o out
+--target aarch64 ab2.s -o out
+--target aarch64 ab3.s -o out
+--target aarch64 ab4.s -o out
+--target aarch64 ab5.s -o out
+--target aarch64 ab6.s -o out
+--target aarch64 ab7.s -o out
+--target aarch64 ab8.s -o out
+--target aarch64 ab9.s -o out
+--target aarch64 ab10.s -o out
+--target aarch64 ab11.s -o out
 EOF
 
 echo "driver identity: $ok identical, $bad different"

@@ -190,7 +190,9 @@ def test_every_bitmask_immediate() -> None:
     ("add x0, x1, #4096", 0x91400420), ("cset x0, eq", 0x9A9F17E0), ("lsl x0, x1, #3", 0xD37DF020),
     ("asr x0, x1, #63", 0x937FFC20), ("stp x29, x30, [sp, #-16]!", 0xA9BF7BFD), ("ldp x29, x30, [sp], #16", 0xA8C17BFD),
     ("str x0, [sp, #-16]!", 0xF81F0FE0), ("ldr x0, [sp], #16", 0xF84107E0), ("ldr x0, [x1, x2]", 0xF8626820),
-    ("strb w0, [x1, x2]", 0x38226820), ("svc #0", 0xD4000001), ("movk x0, #5, lsl #16", 0xF2A000A0)])
+    ("strb w0, [x1, x2]", 0x38226820), ("svc #0", 0xD4000001), ("movk x0, #5, lsl #16", 0xF2A000A0),
+    ("ldrb w0, [x1, x2, lsl #0]", 0x38627820), ("ldr x0, [x1, x2, lsl #0]", 0xF8626820), ("ret", 0xD65F03C0),
+    ("mov x0, #0xffffffffffffffff", 0x92800000)])
 def test_aarch64_encodings(text: str, want: int) -> None:
     """Checked against GNU as 2.42."""
     assert word(text) == want, f"{word(text):#010x}"
@@ -199,10 +201,33 @@ def test_aarch64_encodings(text: str, want: int) -> None:
 @pytest.mark.parametrize("text, msg", [
     ("and x0, x1, #5", "not a bitmask"), ("mov x0, #0x12345", "not one instruction"),
     ("add x0, x1, #5000", "does not fit"), ("ldrb x0, [x1]", "takes a w register"), ("frob x0", "unknown"),
-    ("ldr x0, [x1, #300]!", "does not fit"), ("stp x0, x1, [sp, #4]", "multiple of 8")])
+    ("ldr x0, [x1, #300]!", "does not fit"), ("stp x0, x1, [sp, #4]", "multiple of 8"),
+    # GNU as rejects these too: none is quietly turned into another instruction
+    ("mov x0, #0x1ffffffffffffffff", "does not fit in 64 bits"), ("mov x0, #0x10000000000000000", "64 bits"),
+    ("and x0, x1, #0x10000000000000001", "64 bits"), ("mov x0, #-0x8000000000000001", "64 bits"),
+    ("br", "unknown"), ("blr", "unknown"), ("tst x0", "unknown"),
+    ("add x0, x0, :lo12:foo, lsl #12", "only for add"), ("sub x0, x0, :lo12:foo", "only for add"),
+    ("adds x0, x0, :lo12:foo", "only for add"), ("cset x0, al", "other than al and nv"),
+    ("csetm x0, nv", "other than al and nv"), ("ldur x0, [x1, x2]", r"\[base, #imm\] only"),
+    ("ldur x0, [x1, #8]!", "only"), ("ldur x0, [x1], #8", "only"), ("ldr x0, [x1, x2, lsl #64]", "bad memory")])
 def test_aarch64_errors(text: str, msg: str) -> None:
     with pytest.raises(AsmError, match=msg):
         assemble(text, "aarch64")
+
+
+def test_aarch64_objects_start_on_a_word() -> None:
+    """An object whose .text is not whole words still puts the next one's code on
+    a word (as GNU ld does: GNU as aligns AArch64 .text to 4)."""
+    odd = assemble("    .text\n    .byte 1\n", "aarch64")
+    main = assemble("    .globl _start\n_start:\n    mov x0, #7\n    mov x8, #93\n    svc #0\n", "aarch64")
+    im = layout_and_relocate([odd, main], "_start")
+    assert im.entry % 4 == 0 and bytes(im.data[".text"])[im.entry - im.addr[".text"] - 3:][:3] == bytes(3)
+
+
+def test_aarch64_pads_as_gnu() -> None:
+    """Zeros up to a word, then nops (GNU as 2.42)."""
+    text = bytes(assemble("    ret\n    .byte 1\n    .p2align 4\n    ret\n", "aarch64").sections[".text"])
+    assert text.hex() == "c0035fd6" "01000000" "1f2003d5" "1f2003d5" "c0035fd6"
 
 
 def test_aarch64_branch_ranges() -> None:
@@ -243,7 +268,8 @@ def x86(text: str) -> bytes:
     ("imul rax, rbx, 1000", "4869c3e8030000"), ("mov byte ptr [rcx + rax], dil", "40883c01"),
     ("lea rax, [r13 + rbx]", "498d441d00"), ("mov rax, qword ptr [rbx + r13]", "4a8b042b"),
     ("push r12", "4154"), ("pop rbx", "5b"), ("cqo", "4899"), ("idiv r9", "49f7f9"), ("cmp al, 5", "3c05"),
-    ("test rax, 5", "48a905000000"), ("lea rax, [rax + rcx*8 + 16]", "488d44c810")])
+    ("test rax, 5", "48a905000000"), ("lea rax, [rax + rcx*8 + 16]", "488d44c810"),
+    ("mov al, 5", "b005"), ("mov sil, 1", "40b601"), ("mov r9b, 255", "41b1ff"), ("mov byte ptr [rax], 3", "c60003")])
 def test_x86_encodings(text: str, want: str) -> None:
     """Checked against GNU as 2.42."""
     assert x86(f"    {text}\n").hex() == want
@@ -262,11 +288,103 @@ def test_x86_jumps_relax_at_the_edge_of_rel8() -> None:
     assert len(code) == 11 + 129 and code[0] == 0xE9 and code[5:7] == b"\x0f\x84"     # as GNU as 2.42
 
 
+RELAX_LARGER = """\
+_start:
+    jne L1
+    .p2align 3
+    jb L1
+    je L1
+    jmp L0
+L0:
+    je L1
+    .zero 115
+    jg L1
+    .p2align 4
+L1:
+"""
+RELAX_SMALLER = """\
+_start:
+L7:
+L4:
+L2:
+L3:
+    .zero 127
+    jg L2
+    .zero 122
+    nop
+    jmp L6
+L1:
+    .p2align 3
+    je L2
+    .zero 105
+    nop
+    jb L4
+    jmp L2
+    jne L1
+    je L3
+    jmp L6
+    .zero 3
+    nop
+    jmp L7
+    jmp L3
+L6:
+"""
+
+
+@pytest.mark.parametrize("src, size, sha", [
+    (RELAX_LARGER, 144, "b61a622e9a65fbac1a6b5fb2afd2f705fed46f699d408e9455eb08b62f583cd1"),
+    (RELAX_SMALLER, 415, "116ab767d137bbc5cc00157336ccc9c1e1fdae3f004fa562d61a516c26607fed")])
+def test_x86_relaxation_across_alignments_as_gnu(src: str, size: int, sha: str) -> None:
+    """An alignment between a jump and its label: the jumps that end up long are
+    the ones GNU as 2.42 makes long (sizes and bytes of as + ld --no-relax), neither
+    more (the first) nor fewer (the second)."""
+    import hashlib
+    im = layout_and_relocate([assemble("    .intel_syntax noprefix\n    .globl _start\n" + src, "x86_64")], "_start")
+    text = bytes(im.data[".text"])
+    assert len(text) == size and hashlib.sha256(text).hexdigest() == sha
+
+
+def test_x86_tab_then_space_after_the_mnemonic() -> None:
+    assert x86("    add\t rax, 1\n    .byte\t 1\n").hex() == "4883c00101"
+
+
+def test_huge_bss_is_only_counted() -> None:
+    obj = assemble("    .globl _start\n_start:\n    ret\n    .bss\n    .zero 0x10000000000\n", "x86_64")
+    assert obj.bss_size == 1 << 40
+
+
+# What GNU as 2.42 pads with, n bytes after an instruction
+GNU_PAD = ["", "90", "6690", "0f1f00", "0f1f4000", "0f1f440000", "660f1f440000", "0f1f8000000000",
+           "0f1f840000000000", "660f1f840000000000", "662e0f1f840000000000", "66662e0f1f840000000000",
+           "66662e0f1f84000000000090", "66662e0f1f8400000000006690", "66662e0f1f8400000000000f1f00",
+           "66662e0f1f8400000000000f1f4000"]
+
+
 def test_x86_alignment_pads_with_gnus_nops() -> None:
     for n in range(1, 16):
         code = x86("    nop\n" * (16 - n) + "    .p2align 4\n    ret\n")
-        assert len(code) == 17 and code[16 - n:] == x64.fill(n) + b"\xc3"
-    assert x64.fill(14) == bytes.fromhex("66662e0f1f8400000000000f1f00")       # GNU as 2.42
+        assert code.hex() == "90" * (16 - n) + GNU_PAD[n] + "c3", n
+
+
+NOP11 = "66662e0f1f840000000000"
+
+
+@pytest.mark.parametrize("src, want", [
+    ("push rcx\n.zero 5\n.p2align 3", "51" "0000000000" "9090"),
+    ("push rcx\n.byte 1\n.p2align 4", "51" "01" "90" + NOP11 + "6690"),
+    ("push rcx\n.zero 0\n.p2align 2", "51" "906690"),
+    ('push rcx\n.ascii ""\n.p2align 2', "51" "906690"),
+    ("push rcx\n.byte\n.p2align 2", "51" "0f1f00"),
+    ("push rcx\nL:\n.p2align 2", "51" "0f1f00"),
+    ("push rcx\n.byte 1\n.p2align 1\n.p2align 3", "51" "01" "90" "0f1f440000"),
+    ("nop\n" * 40 + ".p2align 7", "90" * 40 + "eb56" + NOP11 * 7 + "660f1f840000000000"),
+    ("nop\n" * 127 + ".p2align 8", "90" * 127 + "eb7f" + NOP11 * 11 + "660f1f440000"),
+    ("nop\n" * 126 + ".p2align 8", "90" * 126 + "e97d000000" + NOP11 * 11 + "0f1f4000"),
+    ("nop\n" * 28 + ".byte 1\n.p2align 7", "90" * 28 + "01" + "90" + "eb60" + NOP11 * 8 + "0f1f840000000000")])
+def test_x86_alignment_after_data_and_far(src: str, want: str) -> None:
+    """As GNU as 2.42 pads: after data (even .zero 0 or .ascii ""), a one-byte nop
+    first; from 88 bytes on, a jump over the rest."""
+    assert x86(src + "\nret\n").hex() == want + "c3"
 
 
 @pytest.mark.parametrize("text, msg", [

@@ -34,15 +34,18 @@ type machine = {
   mpage : int;
   code_align : int;            (* .text's least alignment *)
   mfill : int -> string;       (* n bytes of padding in .text *)
+  insn_align : int;            (* each object's .text's least alignment: where an instruction can start *)
 }
 
 let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
 
 let machines = [
-  { mname = "riscv64"; em = 243; mbase = base; mpage = page; code_align = 4;
-    mfill = (fun n -> String.concat "" (List.init (n / 4) (fun _ -> nop_bytes))) };
-  { mname = "aarch64"; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; mfill = A64.fill };
-  { mname = "x86_64"; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; mfill = X64.link_fill };
+  { mname = "riscv64"; em = 243; mbase = base; mpage = page; code_align = 4; insn_align = 4;
+    (* zeros up to the next word, then no-ops, as GNU as pads *)
+    mfill = (fun n -> String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> nop_bytes))) };
+  { mname = "aarch64"; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4; mfill = A64.fill };
+  { mname = "x86_64"; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; insn_align = 1;
+    mfill = X64.link_fill };
 ]
 
 let machine_of (objs : obj array) =
@@ -95,7 +98,7 @@ let place (objs : obj array) ~start ?(synth = []) order =
   let out = Array.init 4 (fun _ -> Buffer.create 1024) in
   (* object i's part of [sec], after [size] bytes of it, from [start] *)
   let add_part sec start size (i, o) =
-    let size' = round_up size o.align.(sec) in
+    let size' = round_up size (if sec = text then max o.align.(sec) mach.insn_align else o.align.(sec)) in
     let pad = size' - size in
     if sec <> bss then begin
       (* .text is padded with no-ops *)
@@ -155,7 +158,7 @@ let symbols (objs : obj array) (part : int array array) =
             let name = if Ordered.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname in
             Ordered.replace table name a)
         o.symbols;
-      List.iter (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g) o.globals)
+      List.iter (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g) (List.sort compare o.globals))
     objs;
   (exported, Ordered.to_list table)
 

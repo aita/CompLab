@@ -35,6 +35,7 @@ type machine = {
   mpage : int;
   code_align : int;            (** .text's least alignment *)
   mfill : int -> string;       (** n bytes of padding in .text *)
+  insn_align : int;            (** each object's .text's least alignment: where an instruction can start *)
 }
 
 val machines : machine list
