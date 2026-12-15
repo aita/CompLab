@@ -36,13 +36,17 @@ val read_bytes : string -> string
 (** The whole file (the OCaml exception on failure). *)
 val read_file : string -> string
 
-(** {1 RISC-V with our assembler and linkers} *)
+(** {1 Our assembler and linkers} *)
 
-(** The program, crt0.s and rt.s: a static executable. *)
-val link_own : string -> string
+(** Assembly text of [target] (riscv64, aarch64, x86_64; default riscv64) to an object. *)
+val assemble : ?target:string -> string -> Assembler.obj
 
-(** Each module (the program, then its units) on its own, then crt0.s and rt.s. *)
-val link_units : string list -> string
+(** The program, crt0.s and rt.s of [target]: a static executable. *)
+val link_own : ?target:string -> string -> string
+
+(** Each module (the program, then its units) on its own, then crt0.s and rt.s
+    of [target]. *)
+val link_units : ?target:string -> string list -> string
 
 (** "libsablert.so" or "ld-sable.so", linked once per process. *)
 val shared_runtime : string -> string
@@ -64,7 +68,7 @@ val qemu : unit -> string
     (minus the signal that killed it). Raises [Timeout] after 60 s. *)
 val run_exe : ?stdin:string -> string -> string * int
 
-(** {1 GNU as and ld} *)
+(** {1 GNU as and ld (--toolchain gnu)} *)
 
 (** riscv64 with --toolchain gnu: $SABLE_CROSS as/ld on the files, into exe. *)
 val gnu_link_riscv : string list -> string -> unit

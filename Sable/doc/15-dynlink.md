@@ -6,6 +6,14 @@
 手書きした 900 行ほどの自前のローダ `ld-sable.so` です。仕様は[付録 B §2](B-units-dynlink.md#2-動的リンク)
 にあり、この章はその実装の説明です。
 
+動的リンクは **RISC-V だけ**です。[13章 §8](13-asm.md) で AArch64 と x86-64 も Sable 自身でアセンブル・
+静的リンクできるようになりましたが、ローダ `ld-sable.so` と PLT のスタブ（§4）は RISC-V の命令で書いて
+あり、`la` の書き換え（`auipc` + `addi` → `auipc` + `ld`）も RISC-V の命令の形に頼っています。ほかの機械で
+動的リンクするには、ローダとスタブを書き直し、その機械の GOT・PLT への参照（AArch64 なら `adrp` +
+`ldr :got_lo12:`、x86-64 なら `[rip + x@GOTPCREL]`）を再配置に加える必要があります。それまでは
+`link(..., dyn=...)` が RISC-V 以外のオブジェクトに `LinkError: dynamic linking is RISC-V only` を返し、
+コマンドラインの `--dynamic`（`--shared`）も `--target riscv64` 以外ではエラーです。
+
 | ファイル | 中身 |
 |---|---|
 | `sable/asm/dynamic.py` | 共有ライブラリ（`ET_DYN`）と動的な実行ファイルを書くリンカ |

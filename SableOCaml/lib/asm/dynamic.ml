@@ -261,7 +261,8 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
         (match r.kind with
          | Call | Jal -> add plt r.sym
          | Pcrel -> add got r.sym
-         | Branch | Abs64 -> ());
+         | Branch | Abs64 -> ()
+         | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 -> assert false (* RISC-V only *));
         add undefined r.sym
       end) objs;
   let plt_l = Ordered.keys plt and got_l = Ordered.keys got in
@@ -336,7 +337,8 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
               patch buf ~at r.kind ~place ~target:(gslot r.sym) r.sym
           | Branch | Abs64 ->
               writable r place;
-              rela := { dplace = place; dkind = r_riscv_64; dsym = r.sym; daddend = r.addend } :: !rela)
+              rela := { dplace = place; dkind = r_riscv_64; dsym = r.sym; daddend = r.addend } :: !rela
+          | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 -> assert false (* RISC-V only *))
     objs;
   let rela =
     List.map (fun s -> { dplace = gslot s; dkind = r_riscv_64; dsym = s; daddend = 0 }) got_l @ List.rev !rela
@@ -413,4 +415,7 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
 let link ?entry ?dyn objs =
   match dyn with
   | None -> Linker.link_static ?entry objs
-  | Some d -> link_dynamic ?entry objs d
+  | Some d ->
+      if (Linker.machine_of (Array.of_list objs)).mname <> "riscv64" then
+        fail "dynamic linking is RISC-V only (ld-sable.so is RISC-V code)";
+      link_dynamic ?entry objs d

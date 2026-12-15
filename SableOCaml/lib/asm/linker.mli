@@ -4,7 +4,7 @@
 
 exception Link_error of string
 
-(** The address of a static executable (and of a dynamic one). *)
+(** The address of a static RISC-V executable (and of a dynamic one). *)
 val base : int
 
 val page : int
@@ -24,6 +24,23 @@ module Section : sig
   (** The output section of an object's section (Assembler.text, ...). *)
   val of_obj : int -> t
 end
+
+(** {1 Machines} *)
+
+(** What the linker needs to know of a machine. *)
+type machine = {
+  mname : string;              (** riscv64, aarch64, x86_64 *)
+  em : int;                    (** e_machine *)
+  mbase : int;                 (** the address of the image *)
+  mpage : int;
+  code_align : int;            (** .text's least alignment *)
+  mfill : int -> string;       (** n bytes of padding in .text *)
+}
+
+val machines : machine list
+
+(** The objects' machine; [Link_error] if they differ. *)
+val machine_of : Assembler.obj array -> machine
 
 (** {1 Layout} *)
 

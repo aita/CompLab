@@ -30,7 +30,7 @@ let section_names = [| ".text"; ".rodata"; ".data"; ".bss" |]
 let section_index = function
   | ".text" -> Some text | ".rodata" -> Some rodata | ".data" -> Some data | ".bss" -> Some bss | _ -> None
 
-type kind = Branch | Jal | Call | Pcrel | Abs64
+type kind = Branch | Jal | Call | Pcrel | Abs64 | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12
 
 type reloc = {
   rsec : int;
@@ -44,6 +44,7 @@ type reloc = {
 type symbol = { sname : string; ssec : int; soff : int }
 
 type obj = {
+  machine : string;
   sections : Bytes.t array;
   bss_size : int;
   align : int array;
@@ -590,6 +591,6 @@ let assemble src =
         | Some (kind, sym, rd) -> { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: relocs)
       st.relocs lines
   in
-  { sections = secs; bss_size = st.bss_size; align = st.align;
+  { machine = "riscv64"; sections = secs; bss_size = st.bss_size; align = st.align;
     symbols = Array.of_list (List.rev st.symbols); symtab = st.symtab;
     globals = List.rev st.globals; relocs = Array.of_list (List.rev relocs) }

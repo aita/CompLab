@@ -12,7 +12,8 @@ on, everything that depends on one is in a ``Target``:
   two instructions the allocators add, a spill load and a spill store;
 * the emitter: prologue, epilogue, frame offsets that do not fit;
 * the run-time library (``runtime/<target>/crt0.s`` and ``rt.s``);
-* how to assemble, link and run the result.
+* how to assemble, link and run the result (Sable's own assembler and linker,
+  sable/asm, on every machine; GNU as and ld with ``toolchain="gnu"``).
 
 The register allocator, liveness and the certificates know nothing else:
 register numbers are just numbers below 32. Number 0 is never a colour on
@@ -190,12 +191,22 @@ class Target:
         (empty: run it directly)."""
         raise NotImplementedError
 
-    def available(self) -> bool:
+    def available(self, toolchain: str = "sable") -> bool:
+        """Whether executables can be made and run here: with Sable's own assembler
+        and linker, only the command that runs them is needed; with GNU's, as and ld too."""
         as_, ld, run = self.tools()
-        return all(shutil.which(c) is not None for c in [as_, ld, *run[:1]])
+        need = run[:1] if toolchain == "sable" else [as_, ld, *run[:1]]
+        return all(shutil.which(c) is not None for c in need)
 
-    def link_exe(self, asms: list[str], exe: Path) -> None:
-        """GNU as on each file, ld on the objects; the first file holds the runtime."""
+    def link_exe(self, asms: list[str], exe: Path, toolchain: str = "sable") -> None:
+        """Assemble each file and link the objects into ``exe``; the first file holds
+        the runtime. ``toolchain`` "sable": Sable's assembler and linker (sable/asm);
+        "gnu": GNU as on each file, ld on the objects."""
+        if toolchain == "sable":
+            from ..asm import assemble, link
+            exe.write_bytes(link([assemble(a, self.name) for a in asms]))
+            exe.chmod(0o755)
+            return
         as_, ld, _ = self.tools()
         with tempfile.TemporaryDirectory() as tmp:
             objs = []

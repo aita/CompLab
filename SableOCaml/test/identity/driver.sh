@@ -351,6 +351,22 @@ printf '    .text\n    .globl _start\n_start:\n    nop\n' > "$d/ok.s"
 for f in "$d"/*.s; do
   check last "$d" /dev/null asm "$(basename "$f")" -o out
 done
+# AArch64 and x86-64 (--target): bad instructions, operands out of range,
+# macros, branches that do not reach
+start='    .text\n    .globl _start\n_start:\n'
+printf "$start"'    add x0, x1, #4096\n' > "$d/a1.s"
+printf "$start"'    and x0, x1, #5\n' > "$d/a2.s"
+printf "$start"'    ldr x0, [x1, #3]\n    b nowhere\n' > "$d/a3.s"
+printf "$start"'    .macro m a\n    mov x0, \\a\n' > "$d/a4.s"
+printf "$start"'    cbz x0, 1f\n    .zero 1048576\n1:  ret\n' > "$d/a5.s"
+printf "$start"'    mov x0, #0x12340000\n    movk x0, #1, lsl 48\n    orr x1, x2, #0xff00ff00ff00ff00\n    ret\n' > "$d/aok.s"
+printf "$start"'    mov rax, [rbx+rsp*2]\n' > "$d/x1.s"
+printf "$start"'    add eax, 4294967296\n' > "$d/x2.s"
+printf "$start"'    jmp 1f\n    .zero 200\n1:  frob rax\n' > "$d/x3.s"
+printf "$start"'    mov al, 300\n' > "$d/x4.s"
+printf "$start"'    .p2align 3\n    lea rax, [rip+msg]\n' > "$d/x5.s"
+printf "$start"'    imul rax, rbx, 5\n    call foo\n' > "$d/x6.s"
+printf "$start"'    jmp 1f\n    .zero 100\n1:  mov rax, 60\n    xor edi, edi\n    syscall\n' > "$d/xok.s"
 while IFS= read -r args; do
   case "$args" in "#"*) continue ;; esac
   eval "set -- $args"
@@ -375,6 +391,23 @@ ok.s -o nodir/x
 -- -x
 -r d --dynamic ok.s
 --dynamic-linker=/x --dynamic ok.s
+--target arm ok.s
+--target x86_64 --dynamic ok.s
+--target aarch64 --shared ok.s
+--tar aarch64 a1.s -o out
+--target aarch64 a2.s -o out
+--target aarch64 a3.s -o out
+--target aarch64 a4.s -o out
+--target aarch64 a5.s -o out
+--target x86_64 x1.s -o out
+--target x86_64 x2.s -o out
+--target x86_64 x3.s -o out
+--target x86_64 x4.s -o out
+--target x86_64 x5.s -o out
+--target x86_64 x6.s -o out
+--target x86_64 ok.s -o out
+--target x86_64 x1.s xok.s -o out
+--target aarch64 aok.s -o out
 EOF
 
 echo "driver identity: $ok identical, $bad different"
