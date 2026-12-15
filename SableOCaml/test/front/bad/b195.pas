@@ -1,1 +1,1 @@
-unit A; interface const v = 1; implementation end.
+program p; var x: Real; i: Integer; begin i := RealBits(x) end.

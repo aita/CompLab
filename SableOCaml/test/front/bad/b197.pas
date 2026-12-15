@@ -1,1 +1,1 @@
-program M; uses B; begin WriteLn(w, v) end.
+program p; begin WriteLn('

@@ -1,0 +1,7 @@
+bad/b263.pas:4:10: cannot assign to this expression
+bad/b263.pas:4:27: '@' needs a variable
+bad/b263.pas:4:38: a var argument must be a variable
+bad/b263.pas:4:52: Read needs variables
+bad/b263.pas:4:65: inc needs an ordinal variable
+bad/b263.pas:4:75: cannot assign to this expression
+bad/b263.pas:4:100: cannot assign to this expression

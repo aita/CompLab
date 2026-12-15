@@ -29,6 +29,31 @@ let reg_table =
 
 let reg_of_name = Hashtbl.find_opt reg_table
 
+(* the D extension's registers, by their ABI names or f0..f31 *)
+let fregs =
+  [| "ft0"; "ft1"; "ft2"; "ft3"; "ft4"; "ft5"; "ft6"; "ft7"; "fs0"; "fs1";
+     "fa0"; "fa1"; "fa2"; "fa3"; "fa4"; "fa5"; "fa6"; "fa7";
+     "fs2"; "fs3"; "fs4"; "fs5"; "fs6"; "fs7"; "fs8"; "fs9"; "fs10"; "fs11";
+     "ft8"; "ft9"; "ft10"; "ft11" |]
+
+let freg_table =
+  let h = Hashtbl.create 80 in
+  Array.iteri (fun i n -> Hashtbl.replace h n i) fregs;
+  for i = 0 to 31 do Hashtbl.replace h (Printf.sprintf "f%d" i) i done;
+  h
+
+let freg_of_name = Hashtbl.find_opt freg_table
+
+(* The D extension (OP-FP, 0x53): funct7 and funct3 of the instructions on two
+   doubles; with no rounding mode written, funct3 is 7 (dynamic), as GNU as has it. *)
+let op_fp = 0x53
+let fp_ops = [ "fadd.d", (0x01, 7); "fsub.d", (0x05, 7); "fmul.d", (0x09, 7); "fdiv.d", (0x0D, 7);
+               "fsgnj.d", (0x11, 0); "fsgnjn.d", (0x11, 1); "fsgnjx.d", (0x11, 2) ]
+let fp_cmps = [ "feq.d", 2; "flt.d", 1; "fle.d", 0 ]  (* funct7 0x51: x[rd] = f[rs1] op f[rs2] *)
+let fp_sign = [ "fmv.d", 0; "fneg.d", 1; "fabs.d", 2 ]  (* fsgnj*.d rd, rs, rs *)
+let rounding = [ "rne", 0; "rtz", 1; "rdn", 2; "rup", 3; "rmm", 4; "dyn", 7 ]
+let fp_others = [ "fld"; "fsd"; "fsqrt.d"; "fcvt.d.l"; "fcvt.l.d"; "fmv.x.d"; "fmv.d.x" ]
+
 (* the major opcodes *)
 let op_load = 0x03 and op_imm = 0x13 and op_auipc = 0x17 and op_imm32 = 0x1B and op_store = 0x23
 and op_reg = 0x33 and op_lui = 0x37 and op_branch = 0x63 and op_jalr = 0x67

@@ -1,1 +1,4 @@
-bad/b187.pas:1:33: 'Push' is declared in the interface but not implemented
+bad/b187.pas:1:28: real constant out of range
+bad/b187.pas:1:28: constant expression expected
+bad/b187.pas:1:40: division by zero in a constant expression
+bad/b187.pas:1:40: constant expression expected

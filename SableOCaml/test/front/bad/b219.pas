@@ -1,2 +1,1 @@
-program p; var s: set of 0..63; g: set of Byte; x: Integer;
-begin s := [100]; s := [1, 64..70]; g := [300]; if x in s + [64] then; s := [x, 63] end.
+program r; function F(n: Integer): Integer; begin if n = 0 then F := 0 else F := F(n - 1) + 1 end; begin writeln(F(20000)) end.

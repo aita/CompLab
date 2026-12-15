@@ -1,1 +1,1 @@
-program a; var x: Integer; begin x := 1 / 2 end.
+program p; const Msg = 'hello'; var p: ^Char; begin p := @Msg[1] end.

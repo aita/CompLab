@@ -1,1 +1,1 @@
-program M; uses A, B; const n = 3; begin WriteLn(n, A.n) end.
+program p; var x: Integer; begin case x of 1: ; ; 2: end end.

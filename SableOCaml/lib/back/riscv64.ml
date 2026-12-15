@@ -51,11 +51,14 @@ let out_of_reach f code colour =
 (** la is auipc and addi; li one instruction to 8, as max_size counts them
     (target/riscv64.py RiscV64.remat_size). *)
 let remat_size i =
-  match Target.words (asm_text i) with
+  let lines = String.split_on_char '\n' (asm_text i) in
+  match Target.words (List.hd lines) with
   | "la" :: _ -> 2
   | "li" :: rest ->
+    (* a real constant is li t6 and fmv.d.x *)
     let v = Int64.of_string (List.nth rest (List.length rest - 1)) in
-    if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8
+    (if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8)
+    + List.length lines - 1
   | _ -> 1
 
 let target : Target.t =
@@ -73,12 +76,19 @@ let target : Target.t =
     k_reason = "a0..a7 are needed for every call";
     naive_scratch = [ num "t0"; num "t1"; num "t2" ];
     move_asm = "mv `d0, `s0";
+    fnames;
+    fargs;
+    ftemps;
+    fcallee;
+    fmove_asm = "fmv.d `d0, `s0";
+    fnaive_scratch = [ fnum "ft0"; fnum "ft1"; fnum "ft2" ];
     prelude = [ "    .text" ];
-    format = (fun colour i -> format_instr ?colour i);
-    select = (fun f callee_saved long tune -> if long then Select.select_long f callee_saved tune else Select.select f callee_saved tune);
+    format = (fun phys colour i -> format_instr ?colour ~phys i);
+    select = (fun fsig f callee_saved long tune ->
+      if long then Select.select_long ~fsig f callee_saved tune else Select.select ~fsig f callee_saved tune);
     out_of_reach;
     remat = Target.remat_with ~fp ~remat_ops:[ "li"; "la" ] ~frame_ops:[ "addi" ];
     remat_size;
-    spill_load = (fun r slot -> oper ~slot "ld `d0, {off}(`s0)" [ r ] [ fp ]);
-    spill_store = (fun r slot -> oper ~slot "sd `s0, {off}(`s1)" [] [ r; fp ]);
+    spill_load = (fun r slot real -> oper ~slot ((if real then "fld" else "ld") ^ " `d0, {off}(`s0)") [ r ] [ fp ]);
+    spill_store = (fun r slot real -> oper ~slot ((if real then "fsd" else "sd") ^ " `s0, {off}(`s1)") [] [ r; fp ]);
     emit_function = (fun globl light f code colour offsets -> Emit.emit_function ~globl ~light f code colour offsets) }

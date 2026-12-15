@@ -99,7 +99,7 @@ let module_gen : module_ G.t =
   Ordered_table.replace h.blocks 2
     { id = 2; phis = []; body = [ Bin { dst = 34; op = XOR; a = Temp 34; b = Temp 33 } ]; term = Ret { value = Some (Temp 34) } };
   ignore ret;
-  return { functions = [ f; h ]; data = []; main = "sable_main"; exports = [] }
+  return { functions = [ f; h ]; data = []; main = "sable_main"; exports = []; fsig = [] }
 
 (** A deep copy, through the JSON form. *)
 let copy m = Quadjson.of_string (Quadjson.to_string m)
@@ -330,4 +330,4 @@ let nested_gen : module_ G.t =
   let main = mk_function ~has_calls:true ~name:"sable_main" ~params:[] ~entry:0 ~next_temp:32 ~next_block:1 () in
   Ordered_table.replace main.blocks 0
     { id = 0; phis = []; body = [ Call { dst = None; fn = "P.F"; args = []; link = None } ]; term = Ret { value = None } };
-  return { functions = [ main; f; g0; g1; h; v ]; data = []; main = "sable_main"; exports = [] }
+  return { functions = [ main; f; g0; g1; h; v ]; data = []; main = "sable_main"; exports = []; fsig = [] }
