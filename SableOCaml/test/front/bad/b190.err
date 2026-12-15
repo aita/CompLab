@@ -1,2 +1,5 @@
-bad/b190.pas:1:52: sqrt needs a real
-bad/b190.pas:1:67: sin needs a real
+bad/b190.pas:1:75: decimals are allowed only for a real
+bad/b190.pas:1:87: decimals are allowed only for a real
+bad/b190.pas:1:104: width must be an integer
+bad/b190.pas:1:113: decimals are allowed only for a real
+bad/b190.pas:1:121: Str converts an integer or a real

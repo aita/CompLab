@@ -1,1 +1,1 @@
-program n; var p: ^Integer; begin writeln(1); p := nil; writeln(p^) end.
+program b; {$R-} var g: Byte; begin g := -1; writeln(g) end.

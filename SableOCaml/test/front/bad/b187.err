@@ -1,4 +1,2 @@
-bad/b187.pas:1:28: real constant out of range
-bad/b187.pas:1:28: constant expression expected
-bad/b187.pas:1:40: division by zero in a constant expression
-bad/b187.pas:1:40: constant expression expected
+bad/b187.pas:1:50: 'div' is integer division; '/' divides reals
+bad/b187.pas:1:66: 'mod' is integer division; '/' divides reals

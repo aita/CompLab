@@ -30,13 +30,24 @@ expect call_ok.json             0 "F regalloc ok"
 expect bad_call_defs.json       1 "regalloc FAIL: call that does not define every caller-saved allocatable register"
 expect bad_branch_jumps.json    1 "regalloc FAIL: label in asm missing from jumps"
 expect bad_move_kind.json       1 "regalloc FAIL: move whose asm is not the target's register move"
-# 再実体化（-O）。remat_ok.json が元（定数とフレームの番地を 1 つずつ作り直す）で、どれも 1 か所だけ偽る
+# 再実体化（-O）。remat_ok.json が元（定数とフレームの番地を 1 つずつ作り直す。input つき）で、どれも 1 か所だけ偽る
 expect remat_ok.json            0 "R regalloc ok"
 expect bad_remat_load.json      1 "regalloc FAIL: rematerialised instruction is not a pure shape of the target"
 expect bad_remat_copy.json      1 "regalloc FAIL: copy differs from its original"
 expect bad_remat_slot.json      1 "regalloc FAIL: copy differs from its original"
 expect bad_remat_label.json     1 "regalloc FAIL: copy differs from its original, or is not used once right after it"
 expect bad_remat_fp.json        1 "regalloc FAIL: operand of a rematerialised instruction is redefined"
+# 割付けに渡された命令列（input）と照らす。どれも remat_ok.json を 1 か所だけ偽る
+expect bad_remat_value.json     1 "regalloc FAIL: rematerialised temp is not defined in input by its original$"
+expect bad_remat_notremat.json  1 "regalloc FAIL: rematerialised temp is not defined in input by its original$"
+expect bad_remat_missing.json   1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+expect bad_remat_copies.json    1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+# 第 5 回の見直しの偽造（review5 forge1〜4）：鎖に入口の値（a0）を持つ temp、a0 を書く「スピルのコード」、
+# 入力の命令を飛ばす分岐を「スピルのコード」と偽る、input を remat・removed ごと落とした IRC の証明書
+expect bad_remat_entry.json     1 "regalloc FAIL: rematerialised temp is not defined in input by its original$"
+expect bad_spill_write.json     1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+expect bad_spill_jump.json      1 "regalloc FAIL: instrs is not input with rematerialisation and spill code$"
+expect bad_no_input.json        1 "regalloc FAIL: certificate without input names a virtual temp$"
 # 実数（doc/23-real.md §5）：レジスタのクラスが 2 つ。real_ok.json が元
 expect real_ok.json             0 "F regalloc ok"
 expect bad_real_move.json       1 "regalloc FAIL: move whose asm is not the target's register move of its class"

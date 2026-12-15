@@ -484,8 +484,10 @@ class Checker:
                             self.err(n.pos, f"duplicate field '{n.text}'")
                         rec.fields[n.id] = (off, ft)
                         off += T.size_of(ft)
-                a = T.align_of(rec)
+                rec.align = a = max((T.align_of(ft) for _, ft in rec.fields.values()), default=1)
                 rec.size = max(1, (off + a - 1) // a * a)
+                if rec.size > 1 << 26:      # as for arrays: sizes stay far from 2^63
+                    return self.err(te.pos, "record is too large")
                 return rec
             case A.TSet(base=b):
                 bt = self.type_expr(b, "", pending)

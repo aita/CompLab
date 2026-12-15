@@ -65,6 +65,9 @@ class RecordT:
     fields: dict[str, tuple[int, PType]] = field(default_factory=dict)
     size: int = 0
     name: str = ""
+    # the largest alignment of a field, kept: computed from the fields at each
+    # use, records of records took time exponential in their nesting
+    align: int = 1
 
 
 @tdef
@@ -185,8 +188,8 @@ def align_of(t: PType) -> int:
     match t:
         case ArrayT(elem=el):
             return align_of(el)
-        case RecordT(fields=fs):
-            return max((align_of(ft) for _, ft in fs.values()), default=1)
+        case RecordT(align=a):
+            return a
         case StringT():
             return 1
         case SetT():

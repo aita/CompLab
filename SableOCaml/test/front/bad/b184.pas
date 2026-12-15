@@ -1,1 +1,1 @@
-program p; var i: Integer; x: Real; begin x := 1; i := x; i := 2.5 end.
+program p; begin WriteLn(1) 'a	b cé' end.

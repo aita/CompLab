@@ -1,1 +1,4 @@
-bad/b193.pas:1:36: cannot read a Real
+bad/b193.pas:1:71: case selector must be ordinal
+bad/b193.pas:1:76: case label of type Integer for a Real selector
+bad/b193.pas:1:86: index of type Real for 1..2
+bad/b193.pas:1:99: inc needs an ordinal variable

@@ -183,6 +183,11 @@ private def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_'
 private def isSpace (c : Char) : Bool :=
   c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\x0c'
 
+/-- 指令の本文の前後から字句の間の空白（`isSpace`）だけを除く。Python の `strip(BLANKS)` と同じ
+（`String.trim` は Unicode の空白の一部も除くので、`{$R+\x0b}` などで食い違った）。 -/
+def trimBlanks (s : String) : String :=
+  String.mk ((s.toList.dropWhile isSpace).reverse.dropWhile isSpace).reverse
+
 /-- `f` を満たす文字を読み飛ばす（残りの文字数で抑えた繰り返し）。 -/
 private def readWhile (f : Char → Bool) : LexM Unit := do
   let st ← get
@@ -203,7 +208,7 @@ private def comment : LexM (Option String) := do
     advance
   let text ← slice body (← get).i
   advance close.length
-  if text.startsWith "$" then return some (text.drop 1).trim
+  if text.startsWith "$" then return some (trimBlanks (text.drop 1))
   return none
 
 /-- 'it''s' と #13#10 を並べて書いたものは一つの文字列になる。 -/

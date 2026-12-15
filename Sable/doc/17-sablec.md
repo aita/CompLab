@@ -8,7 +8,7 @@ Python を使わずに `.pas` から RISC-V のアセンブリまでを作りま
 cd lean
 lake build sablec
 .lake/build/bin/sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json]
-                         [-O | -O0] [--dump quad,ssa,opt,dessa,asm,alloc] [--skip PASS,...]
+                         [-O | -O0] [--dump quad,ssa,opt,dessa,asm,alloc,peep,sched] [--skip PASS,...]
                          [--stats] [--cert cert.json] [--verify] [--viz page.html]
 ```
 
@@ -693,6 +693,7 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 | `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
 | `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
 | `Opt/Backend.lean` | ラッチの写しの融合、peel_entry と shrink_wrap、定数の前出し、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
+| `Opt/Post.lean` | 割り付けの後の覗き穴の最適化と命令のスケジューリング（21 章 §17、§18。RISC-V の規則だけ） | `peephole.py` `sched.py` |
 | `Opt/Pipeline.lean` | 道筋、`--dump`・`--skip`、検査器の関門、選び直し | `compiler.py` `pipeline.py` |
 
 後半の -O の分は、既存のファイルに引数を足しました。`Select.select` は `Tuning`（ブロックの順、
@@ -766,7 +767,7 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
 
 | 試験 | 何を比べるか |
 |---|---|
-| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc` の出力と `.s` が `python3 -m sable -O` と同じ。あわせて `bench/big.py` の `gen(140)` を K = 9 で（割り付けた後で分岐が届かず、長い分岐で選び直す道） |
+| `bash lean/tests/sablec_opt.sh` | 全例題を K = 25 と 9 で：`--dump quad,ssa,opt,dessa,asm,alloc,peep,sched` の出力と `.s` が `python3 -m sable -O` と同じ。あわせて `bench/big.py` の `gen(140)` を K = 9 で（割り付けた後で分岐が届かず、長い分岐で選び直す道） |
 | `pytest tests/test_sablec.py -k opt` | 同じものを pytest から（全例題 × K = 25, 9 と `gen(140)`） |
 
 試験の外でも、次の全てで 6 段のダンプと `.s` が一致しました：全例題（当時 52 本）を K = 25 と 9、
@@ -847,7 +848,7 @@ certificate accepted
 | オプション | 書くもの | Lean の側 |
 |---|---|---|
 | `--stats` | 関数ごとに 1 行、標準エラーへ。`-O` はその場の更新（`inplace`）・末尾再帰・展開・ループの各パスの数、`quads=(SSA 直後, 最適化後)`、ラッチの写しの融合、割り付けの回数・スピル・融合した move。`-O0` は割り付けの 3 つだけ | 各パスが数も返す（`inplaceModule`・`inlineModule`・`loops`・`mergeLatchCopies`）。`Opt.FnReport.stats` |
-| `--cert JSON` | 検査器の読む証明書（[11 章](11-lean.md)）。`-O` は関数ごとに `dom`・`ssa`・`pcopies`・`regalloc`、`-O0` は `regalloc` だけ。`regalloc` には `"target": "riscv64"`、スロットのある命令には `slot`、`-O` で作り直した temp があれば `remat`（[8 章 §12](08-regalloc.md)） | sablec が関門で検査したのと同じ証明書の値（`Sable.DomCert` など）を `Opt.Report` が JSON に。`regalloc` だけは、スロットを書くために割り付けの結果（`Regalloc.Result` の命令列と `remat`）から直接書く |
+| `--cert JSON` | 検査器の読む証明書（[11 章](11-lean.md)）。`-O` は関数ごとに `dom`・`ssa`・`pcopies`・`regalloc`、`-O0` は `regalloc` だけ。`regalloc` には `"target": "riscv64"`、スロットのある命令には `slot`、`-O` で作り直した temp があれば `remat` と `removed`、IRC なら割付けに渡された命令列 `input`（[8 章 §12](08-regalloc.md)） | sablec が関門で検査したのと同じ証明書の値（`Sable.DomCert` など）を `Opt.Report` が JSON に。`regalloc` だけは、スロットを書くために割り付けの結果（`Regalloc.Result` の命令列と `remat`）から直接書く |
 | `--verify` | 証明書を検査して、検査器の行と `certificate accepted`（拒否なら `certificate REJECTED` で終了コード 3）を標準エラーへ | `sable-check` の検査を `SableProof/Check.lean` の `Sable.Check.run` に移し、`sable-check` と sablec の両方がそれを呼ぶ。sablec は別のプロセスを起こさず、書いた証明書の文字列をその場で検査する。証明書に書く関門（§9.2）では止まらず、拒否はここで出す |
 | `--viz HTML` | アルゴリズムを再生するページ（[10 章](10-viz.md)） | `Regalloc` が出来事（`Event`）と Build 直後のグラフ（`Snapshot`）を記録し、`Opt.Report` が `trace.py` と同じ形に |
 
@@ -869,7 +870,9 @@ certificate accepted
 - **再実体化の記録**。`Regalloc.rewrite` は、作り直すたびに「temp・元の命令・コピーの temp」を返し、
   `allocate` が回をまたいで集めます。`rematOf` が Python の `remat_json` と同じく、temp の番号の順に、
   最後の命令列でまだ定義されているコピーだけを昇順に残します（後の回で、コピーの唯一の使用だった move を
-  作り直すとコピーも消えるため）。関門（§9.2）の `Regalloc.certificate` も同じ `remat` を持ち、
+  作り直すとコピーも消えるため。コピーが 1 つも残らない temp も書きます）。`rewrite` は消した定義の temp
+  （`removed`）も返し、`Result` は割付けに渡された命令列（`input`）も持ちます。関門（§9.2）の
+  `Regalloc.certificate` も同じ `remat`・`removed`・`input` を持ち、
   スロットは `Assem.Instr.toMach` が `Sable.slotAsm` で asm の後ろに付けます（`Cert.lean` が JSON の
   `slot` を読むのと同じ形）。スロットの番号は Python の `slot_numbers` と同じく関数ごとに付け直します（`Regalloc.slotNumbers`）。
   スロットそのものの ID は、Python ではユニットのモジュールをまたいで続き、sablec ではモジュールごとに

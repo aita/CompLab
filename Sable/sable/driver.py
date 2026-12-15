@@ -71,6 +71,15 @@ class _Unit:
     sym: UnitSym
 
 
+def _is_file(path: Path) -> bool:
+    """Path.is_file, False where the name cannot be a file (too long for the
+    file system: ENAMETOOLONG), as the OCaml and Lean compilers read it."""
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
 def _at(e: CompileError, path: Path) -> CompileError:
     """The positions of a diagnostic that has no file yet are in ``path``."""
     if e.path is None:
@@ -107,7 +116,7 @@ class Units:
         fname = n.id + ".pas"
         for d in [where, *self.include]:
             path = d / fname
-            if path.is_file():
+            if _is_file(path):
                 break
         else:
             raise CompileError([(n.pos, f"unit '{n.text}' not found")])

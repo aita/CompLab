@@ -1,1 +1,1 @@
-bad/b224.pas:1:24: unit 'B' not found
+bad/b224.pas:1:34: cannot assign Real to Integer: use Trunc or Round

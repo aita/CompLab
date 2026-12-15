@@ -104,7 +104,7 @@ def test_sablec_cannot_read(path: str) -> None:
 # ------------------------------------------------------------------- sablec -O
 
 # Every stage sablec -O dumps (lean/tests/sablec_opt.sh).
-OPT_DUMPS = "quad,ssa,opt,dessa,asm,alloc"
+OPT_DUMPS = "quad,ssa,opt,dessa,asm,alloc,peep,sched"
 
 
 @pytest.mark.parametrize("k", [25, 9])

@@ -1,1 +1,1 @@
-unit A; interface const v = 1; implementation end.
+program M; uses U; begin WriteLn(U.secret, secret) end.

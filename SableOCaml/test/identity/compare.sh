@@ -13,7 +13,8 @@
 # For AArch64 and x86-64 (--target) it compares, at -O and -O0, with IRC at
 # K max and K min (--k 9) and with the naive allocator: the assembly (the
 # program's with the runtime, and each unit's), every --dump with --stats,
-# and the executable that GNU as and ld make of it.
+# and the executable that Sable's own assembler and linker make of it; and
+# sableas --target alone on each example's Python .s (with the runtime) at -O.
 #
 #   IDENTITY_TARGETS="aarch64 x86_64" test/identity/compare.sh   (default: all three)
 #
@@ -63,7 +64,10 @@ case " $targets " in *" riscv64 "*) riscv=1 ;; *) riscv=0 ;; esac
     d="$tmp/asm_$name"; mkdir -p "$d"
     s="$tmp/$(echo "$name-O" | tr -c 'a-zA-Z0-9\n' '_')/py/$name.s"
     [ -e "$s" ] || continue
-    (cd "$sable" && python3 -m sable.asm "$s" -o "$d/py") && "$sableas" "$s" -o "$d/ml" && same "sableas $name" "$d/py" "$d/ml"
+    # a program with reals comes with the SysReal unit's .s (doc/23-real.md)
+    r=$(dirname "$s")/sysreal.s; [ -e "$r" ] || r=
+    # shellcheck disable=SC2086
+    (cd "$sable" && python3 -m sable.asm "$s" $r -o "$d/py") && "$sableas" "$s" $r -o "$d/ml" && same "sableas $name" "$d/py" "$d/ml"
   done
 done
 [ $riscv = 1 ] && for rt in rt.s ldsable.s; do
@@ -71,7 +75,7 @@ done
   "$sableas" --shared "$here/runtime/$rt" -o "$tmp/ml_$rt.so" --soname "py_$rt.so" && same "sableas --shared $rt" "$tmp/py_$rt.so" "$tmp/ml_$rt.so"
   cmp -s "$here/runtime/$rt" "$sable/sable/runtime/$rt" || echo "NOTE runtime/$rt differs from Sable's copy"
 done
-all=quad,ssa,opt,dessa,asm,alloc
+all=quad,ssa,opt,dessa,asm,alloc,peep,sched
 for target in $targets; do
   [ "$target" = riscv64 ] && continue
   for dir in "$here/examples" "$here/examples/units"; do
@@ -93,6 +97,12 @@ for target in $targets; do
           rel=${f#"$tmp/$tag/py/"}
           same "$name --target $target $cfg $rel" "$f" "$tmp/$tag/ml/$rel"
         done
+        s="$tmp/$tag/py/$name.s"
+        if [ "$cfg" = "-O" ] && [ "$dir" = "$here/examples" ] && [ -e "$s" ]; then
+          (cd "$sable" && python3 -m sable.asm --target "$target" "$s" -o "$tmp/$tag/asm_py") &&
+            "$sableas" --target "$target" "$s" -o "$tmp/$tag/asm_ml" &&
+            same "sableas --target $target $name" "$tmp/$tag/asm_py" "$tmp/$tag/asm_ml"
+        fi
         rm -rf "${tmp:?}/$tag"
       done
     done

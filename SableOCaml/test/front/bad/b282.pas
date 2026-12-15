@@ -1,1 +1,1 @@
-program p; var x: Integer.Foo; begin end.
+program p; uses Nowhere, nowhere; begin end.

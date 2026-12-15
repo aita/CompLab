@@ -1,1 +1,3 @@
-program a; var x: Integer; begin x := 'a' end.
+program P;
+type TS = set of 0..255;
+     Short = string[

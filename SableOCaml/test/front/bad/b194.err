@@ -1,3 +1,1 @@
-bad/b194.pas:1:21: subrange bounds must be ordinal
-bad/b194.pas:1:59: succ needs an ordinal
-bad/b194.pas:1:72: Ord needs an ordinal
+bad/b194.pas:1:36: cannot read a Real

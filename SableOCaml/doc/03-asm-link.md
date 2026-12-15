@@ -1,20 +1,23 @@
 # 3. アセンブラ、リンカ、ドライバ — `lib/asm/` と `bin/`
 
 この章は、SableOCaml の後ろ半分を説明します。バックエンド（[2章](02-ir-back.md)）が出したアセンブリの
-文字列を、RISC-V の ELF ファイルにして qemu で動かすまでです。
+文字列を、ELF ファイルにして（qemu で）動かすまでです。RISC-V のほか、AArch64 と x86-64 のアセンブラも
+ここにあります（§4.1）。
 
 | ファイル | 中身 |
 |---|---|
 | `lib/asm/isa.ml` | 6 つの命令形式の符号化、命令の表、`li` の展開、`auipc` の組の分け方 |
 | `lib/asm/decode.ml` | 逆向き：32 ビットの語から命令へ。小さな RV64 のモデル（テスト用） |
 | `lib/asm/assembler.ml` | 2 パスのアセンブラ。テキストから再配置可能なオブジェクト（`obj`）へ |
-| `lib/asm/linker.ml` | 配置（`place`）、記号、再配置（`patch`）、静的な ELF の書き出し |
+| `lib/asm/twopass.ml` | AArch64 と x86-64 のアセンブラ：読み込み、マクロ、ジャンプの緩和、符号化 |
+| `lib/asm/a64.ml`, `x64.ml` | AArch64 と x86-64 の命令の符号化（表）。`insn.ml` は両方が返す命令の型と即値 |
+| `lib/asm/linker.ml` | 機械の表、配置（`place`）、記号、再配置（`patch`）、静的な ELF の書き出し |
 | `lib/asm/dynamic.ml` | 動的リンク：`-shared` の ET_DYN、動的な実行形式、GOT/PLT、`.dynamic`、SysV ハッシュ |
 | `lib/asm/elfbuf.ml`, `elfread.ml` | ELF を書くためのバイト列、読むための小さな解析器 |
 | `lib/asm/toolchain.ml` | ランタイムのオブジェクト、静的・動的リンクの手順、qemu での実行 |
 | `lib/asm/runtime_files.ml` | **生成物**。`runtime/*.s` を OCaml の文字列にしたもの（dune の規則） |
 | `bin/sablec.ml` | コンパイラのコマンドライン |
-| `bin/sableas.ml` | アセンブラとリンカだけのコマンド（`python3 -m sable.asm` と同じ引数、同じ誤りの文と終了コード） |
+| `bin/sableas.ml` | アセンブラとリンカだけのコマンド（`python3 -m sable.asm` と同じ引数（`--target` も）、同じ誤りの文と終了コード） |
 | `lib/asm/pyargparse.ml` | Python 3.13 の `argparse` の写し（`sablec` と `sableas` のコマンド行） |
 
 元にしたのは Python の Sable の `sable/asm/`（`isa.py`, `assembler.py`, `linker.py`, `dynamic.py`）と
@@ -112,6 +115,29 @@ let hi, s = strip_zeros (shift_right (sub v (of_int lo)) 12) 0 in
 他のオブジェクトの輸出」を引き、`patch` は 1 つの参照の即値の欄だけを書き換えます。範囲を外れれば
 `Link_error "... is out of reach from 0x...: ..."` です。
 
+### 4.1 AArch64 と x86-64
+
+Python の `twopass.py`、`a64.py`、`x64.py`（Sable [13章 §8](../../Sable/doc/13-asm.md)）を写したのが
+`twopass.ml`、`a64.ml`、`x64.ml` です。命令の形の表は同じ順に並べてあり（最初に合った形を使う）、
+x86-64 のジャンプの緩和も同じく GNU as（gas の `relax_segment`）の手順です。全て短い形から始め、
+項目を前から順に、それまでの伸び（stretch）を足しながら見て、届かないジャンプを長くするパスを、
+何も伸びなくなるまで繰り返します。境界揃えの詰め物も同じ規則（データの直後は `90` から、88 バイト
+以上は飛び越すジャンプから）で、`.bss` は大きさを数えるだけで、その大きさの領域は取りません。`Twopass.assemble` は節ごとに項目（ラベル、データ、`.zero`、境界揃え、命令）を
+並べ、記号表には Python と同じく節の順（`.text`、`.rodata`、`.data`、`.bss`）、その中は項目の順に
+記号を入れます。誤りの文も Python のものです。
+
+整数の幅には気をつけました。x86-64 の `movabs` と AArch64 の `mov`/ビットマスクの即値は 64 ビット
+全体を使い、Python の `int` は 2⁶⁴ を超える数も読みます。`Insn.imm` は数を符号と `Int64` の大きさ
+（と、64 ビットに収まらないかどうか）で持ち、`between`、`in64` で「何ビットに収まるか」を
+Python の比較と同じに判定します。ビットマスクの判定は `Int64` で行います。
+
+リンカは `Linker.machine`（`em`、番地、ページ、`.text` の最小の境界、`.text` の詰め物、各オブジェクトの
+`.text` の最小の境界 `insn_align`）の表で機械の違いを吸収します。オブジェクトは `machine` を持ち（RISC-V のアセンブラは `"riscv64"`）、違う機械を
+混ぜると `objects for different machines`、RISC-V 以外を動的リンクしようとすると
+`dynamic linking is RISC-V only (ld-sable.so is RISC-V code)` です。再配置の種類 `Assembler.kind` に
+`Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12` を加え、`patch` が `X64.patch`、`A64.patch` に
+回します。
+
 ## 5. 動的リンク
 
 `dynamic.ml` は付録 B §2 と Python の `dynamic.py` のとおりです。処理は 4 段です。
@@ -182,7 +208,7 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 | `-O` / `-O0` | SSA の最適化あり（既定）／なし。同時には指定できない |
 | `--target riscv64\|aarch64\|x86_64` | 出力する機械（既定は `riscv64`） |
 | `--regalloc irc\|naive`, `--k N` | レジスタ割り付け。`N` は 9..25（riscv64）、9..27（aarch64）、9..14（x86_64）（外れると Python と同じ文で終了コード 2） |
-| `--dump quad,ssa,opt,dessa,asm,alloc`, `--stats` | 各段の出力、各パスの統計（標準エラー） |
+| `--dump quad,ssa,opt,dessa,asm,alloc,peep,sched`, `--stats` | 各段の出力、各パスの統計（標準エラー） |
 | `--interp` | Quad の解釈系で実行（ユニットは 1 つのモジュールにまとめてから） |
 | `--exe FILE`, `--run` | 実行形式を書く／書いて qemu で動かす |
 | `-c`, `-I DIR` | 1 ファイルだけをコンパイル、ユニットを探すディレクトリ |
@@ -232,6 +258,7 @@ Python も OCaml も `sable: unit Sablert would be libsablert.so, the run-time l
 |---|---|
 | `test/asm/test_asm.ml` | QCheck の性質（下） |
 | `test/asm/test_dynrun.ml` | ランダムな共有ライブラリ群を qemu で動かす。ローダの誤り |
+| `test/asm/test_asm_targets.ml` | AArch64 と x86-64：ランタイムと乱数の命令列（ラベル・`.zero`・`.p2align` を挟む）を GNU as/ld と比べる、ジャンプの緩和の境目、レビューで見つかった入力（境界揃えを挟む緩和、詰め物、奇数の大きさのオブジェクト、1 TiB の `.bss`、拒むべき AArch64 の命令）、リンカが断るもの |
 | `test/e2e/test_e2e.ml` | 全ての例題を `sablec` で全ての構成でコンパイルし、qemu で動かす |
 | `test/e2e/test_interop.ml` | Python の作った `.so` と OCaml の作った実行形式を混ぜて動かす |
 | `test/identity/compare.sh` | Python とのバイト単位の比較（開発用。dune のテストではない） |

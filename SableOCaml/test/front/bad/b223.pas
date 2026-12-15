@@ -1,1 +1,1 @@
-program a; var x: Integer; begin x := 1 / 2 end.
+program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end.

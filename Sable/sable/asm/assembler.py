@@ -43,7 +43,7 @@ class AsmError(Exception):
 class Reloc:
     section: str
     offset: int
-    kind: str          # BRANCH, JAL, CALL (auipc+jalr), PCREL (auipc+addi), ABS64
+    kind: str          # BRANCH, JAL, CALL (auipc+jalr), PCREL (auipc+addi), ABS64; a64.py and x64.py add theirs
     symbol: str
     addend: int = 0
     rd: int = 0        # for CALL and PCREL: the register of the pair
@@ -58,6 +58,7 @@ class Symbol:
 
 @dataclass(slots=True)
 class Object:
+    machine: str = "riscv64"            # riscv64 (here), aarch64 or x86_64 (twopass.py)
     sections: dict[str, bytearray] = field(default_factory=lambda: {s: bytearray() for s in SECTIONS})
     bss_size: int = 0
     align: dict[str, int] = field(default_factory=lambda: {s: 1 for s in SECTIONS})

@@ -1,1 +1,4 @@
-program b; {$R-} var g: Byte; begin g := -1; writeln(g) end.
+program d; var i, s: Integer;
+begin
+  i := 0; s := 0;
+  while i < 10 do begin

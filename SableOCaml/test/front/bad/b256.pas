@@ -1,1 +1,1 @@
-unit Foo; interface implementation end.
+program M; uses Stack; begin end.

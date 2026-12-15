@@ -3,8 +3,9 @@
 ``each_pass`` is the sequence of tests/test_examples.py's
 ``test_each_pass_keeps_meaning``: lowered, in-place updates, tail recursion
 and inlining, SSA,
-every scalar and loop pass in the order ``optimize`` runs them, and out of
-SSA, with ``check_ssa`` after every pass in SSA form.
+every scalar and loop pass in the order ``optimize`` runs them, out of
+SSA, the copies merged into loop latches, and shrink-wrapping (with the
+entry peeled off a loop), with ``check_ssa`` after every pass in SSA form.
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ from collections.abc import Callable
 from hypothesis import reject
 
 from sable import quad as Q
-from sable.cfg import tidy
+from sable.cfg import shrink_wrap, tidy
 from sable.opt.inline import inline_module
 from sable.opt.inplace import inplace_module
 from sable.opt.promote import Promotion
@@ -40,7 +41,7 @@ def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
     for f in m.functions:
         tidy(f)
     inline_module(m)
-    same("inline")
+    same("tail, inline")
     promotion = Promotion(m)
     for f in m.functions:
         tidy(f)
@@ -63,6 +64,9 @@ def each_pass(m: Q.Module, same: Callable[[str], None]) -> None:
     for f in m.functions:
         merge_latch_copies(f)
     same("latch copies")
+    for f in m.functions:
+        shrink_wrap(f)                  # with peel_entry; compiler.py may undo it after allocation
+    same("shrink wrap")
 
 
 def optimise(m: Q.Module) -> None:

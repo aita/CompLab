@@ -18,12 +18,32 @@ reject, and every program it produces stops:
   a small range on a control variable that nothing else assigns (and that no
   inner loop reuses). Every routine has a first parameter ``d``, the depth it
   may still recurse: its body runs only when ``d > 0``, and every call inside a
-  routine passes ``d - 1``. The main program passes 0..2.
+  routine passes ``d - 1``. The main program passes 0..2, or up to 39 to a
+  tail-recursive routine (whose only call is the one of itself).
 * **No undefined behaviour.** Under ``{$R-}`` an index is always in range
   (``lo + Abs(e mod n)``), var arguments have exactly the parameter's type (a
   ``string`` var parameter given a shorter string would overflow it), and a
   string is indexed only where its bytes past the length are known (a
   variable, which starts zeroed, not a value parameter).
+
+**What -O works on.** Routines nest up to four deep and use the locals of
+the routines around them (through static links); some are never called, and
+-O deletes them with what is nested in them. Small routines on Integers
+that call nothing (``L...``) are inlined, and ``T...`` routines end in a call
+of themselves (tail recursion, a loop at -O). A var argument is now and then
+the same place as an earlier one (aliasing), or a global the routine also
+changes by name. There are pointers to Integers, records, sets and strings
+(``New`` again, ``p := q``, ``if p <> nil``), ``with`` on a field, an array
+element or ``p^``, arrays whose bounds are far from 0, sets of 0..255 and
+strings updated from themselves (``S := S + [x]``, ``s := s + c``), loops
+that store to and load from Integer array elements (and through two pointers)
+whose indices may be the same, ``div``
+and ``mod`` by constants (negative, powers of two, ``MinInt``, ``MaxInt``),
+``for`` loops left by ``Break`` or ``Exit``, ``case`` with wide ranges far
+from 0, blocks of 10 to 22 values live at once across a call (many of them
+constants no instruction takes as an immediate), and routines with more than
+8 parameters. The program ends by printing every global, aggregates leaf by
+leaf and sets element by element.
 
 Run-time errors are allowed and are part of the behaviour compared: a
 divisor that is 0 when the program runs gives error 200, and under ``{$R+}``
@@ -98,7 +118,7 @@ class Ty:
             case "rec":
                 return "record " + "; ".join(f"{n}: {t.name}" for n, t in self.fields) + " end"
             case "set":
-                return "set of 0..63"
+                return f"set of 0..{self.hi}"
             case "str":
                 return f"String[{self.maxlen}]"
             case "enum":
@@ -115,7 +135,8 @@ INT = Ty("int", "Integer")
 BYTE = Ty("byte", "Byte")
 BOOL = Ty("bool", "Boolean")
 CHAR = Ty("char", "Char")
-SET = Ty("set", "TSet")
+SET = Ty("set", "TSet", hi=63)         # one word
+BSET = Ty("set", "TBig", hi=255)       # 32 bytes in memory: in-place updates (doc/21-backopt.md §6)
 STRING = Ty("str", "String", maxlen=255)      # the type of a concatenation or a Copy
 REAL = Ty("real", "Real")
 SCALARS = (INT, BOOL, CHAR, BYTE)
@@ -486,7 +507,7 @@ class Call(Expr):
 @dataclass
 class SetC(Expr):
     elems: list[tuple[Expr, Expr | None]]
-    ty: Ty = SET
+    ty: Ty = SET                      # SET or BSET; an empty [] fits either
 
     def show(self, p: "Printer") -> tuple[str, int]:
         return "[" + ", ".join(p.at(a, 0) + ("" if b is None else ".." + p.at(b, 0))
@@ -664,6 +685,9 @@ class Routine:
     locals: list[tuple[str, Ty]] = field(default_factory=list)
     nested: list["Routine"] = field(default_factory=list)
     body: list[Stmt] = field(default_factory=list)
+    base: list[Stmt] | None = None    # what runs when d = 0 (a tail routine's result)
+    kind: str = "plain"               # "plain", "leaf" (inlinable) or "tail" (tail recursive)
+    fuel: int = 3                     # the largest d the main program passes
 
     def heading(self) -> str:
         kw = "function" if self.result is not None else "procedure"
@@ -676,7 +700,7 @@ class Routine:
             out.append(ind + "var " + " ".join(f"{n}: {t.name};" for n, t in self.locals))
         for r in self.nested:
             out += r.lines(p, ind + "  ")
-        out += block_lines([If(Bin(">", Var("d", INT), Lit(INT, 0), BOOL), self.body, None)], p, ind)
+        out += block_lines([If(Bin(">", Var("d", INT), Lit(INT, 0), BOOL), self.body, self.base)], p, ind)
         out[-1] += ";"
         return out
 
@@ -786,6 +810,16 @@ class Frame:
 INTERESTING = [0, 1, -1, 2, 7, 63, 64, 255, 256, -256, 1 << 31, -(1 << 31), (1 << 31) - 1,
                1 << 32, MAXINT, MININT, MAXINT - 1, MININT + 1, 1 << 62, 10 ** 18]
 
+# Constant divisors (divconst turns them into multiplications and shifts,
+# doc/21-backopt.md §11): powers of two, small odd numbers, negatives and extremes.
+DIVISORS = [2, 3, 4, 5, 7, 8, 10, 16, 3, 641, 1000, 1 << 20, 1000000007, (1 << 31) - 1, 1 << 32,
+            -1, -2, -3, -7, -8, -1000, 1 << 62, -(1 << 62), MAXINT, MININT, MAXINT - 1, MININT + 1]
+
+# Constants no instruction takes as an immediate: built with li/movz+movk/movabs,
+# and rematerialised at a small K instead of spilled (doc/08-regalloc.md §12).
+WIDE = [1000003, 77777, -77771, 91, -93, 4294967295, 12345678901, 98765432101, -(1 << 40) - 7,
+        1311768467463790320, 0x7FFFFFFFFFFFF800, MININT, MAXINT, 1 << 32]
+
 
 class Gen:
     """One program, drawn piece by piece from ``draw``."""
@@ -846,16 +880,20 @@ class Gen:
     # ------------------------------------------------------------------ types
 
     def gen_types(self) -> None:
-        for _ in range(self.int_(0, 4)):
+        if self.chance(30):
+            self.types.append(BSET)
+        for _ in range(self.int_(0, 5)):
             k = self.int_(0, 6)
             small = [INT, CHAR, BOOL, BYTE] + ([REAL] if self.reals else []) + [t for t in self.types if t.kind in ("enum", "sub")]
             if k <= 1:
-                elem = self.pick(small + [t for t in self.types if t.kind in ("rec", "arr")])
-                lo = self.int_(-3, 3)
-                n = self.int_(1, 6)
+                elem = self.pick(small + [t for t in self.types if t.kind in ("rec", "arr", "set")])
+                # index bounds far from 0 now and then: the base is folded into addresses
+                lo = self.int_(-3, 3) if self.chance(70) else self.pick([-1000, -64, 17, 100, 4096, 1 << 40])
+                n = self.int_(1, 6) if self.chance(85) else self.int_(7, 20)
                 self.types.append(Ty("arr", self.fresh("TA"), elem=elem, lo=lo, hi=lo + n - 1))
             elif k == 2:
-                fs = tuple((self.fresh("f"), self.pick(small)) for _ in range(self.int_(1, 3)))
+                fields = small + [t for t in self.types if t.kind in ("set", "str", "arr")]
+                fs = tuple((self.fresh("f"), self.pick(fields)) for _ in range(self.int_(1, 4)))
                 self.types.append(Ty("rec", self.fresh("TR"), fields=fs))
             elif k == 3:
                 self.types.append(Ty("str", self.fresh("TS"), maxlen=self.int_(1, 12)))
@@ -867,7 +905,9 @@ class Gen:
                 lo = self.int_(-5, 5)
                 self.types.append(Ty("sub", self.fresh("TU"), lo=lo, hi=lo + self.int_(0, 20)))
             else:
-                self.types.append(Ty("ptr", self.fresh("TP"), elem=INT))
+                # to an Integer, or to a record, a set or a string on the heap
+                to = [INT] + [t for t in self.types if t.kind in ("rec", "set", "str")]
+                self.types.append(Ty("ptr", self.fresh("TP"), elem=self.pick(to)))
 
     def any_type(self) -> Ty:
         return self.pick(list(SCALARS) + ([REAL] if self.reals else []) + self.types)
@@ -900,8 +940,10 @@ class Gen:
         k = self.int_(0, 9)
         if k <= 5:
             return Lit(INT, self.int_(-10, 10) if k < 5 else self.int_(-1000, 1000))
-        if k <= 8:
+        if k <= 7:
             return Lit(INT, self.pick(INTERESTING))
+        if k == 8:
+            return Lit(INT, self.pick(WIDE))
         return Lit(INT, self.int_(MININT, MAXINT))
 
     def rlit(self) -> RLit:
@@ -992,9 +1034,12 @@ class Gen:
         args: list[Expr] = []
         for prm in r.params:
             if prm.name == "d":
-                args.append(self.fuel())
+                args.append(self.fuel(r))
             elif prm.mode == "var":
-                e = self.place(prm.ty, d, assignable=True, need_exact=True)
+                # the same place for two var parameters now and then: they alias
+                same = [a for a, q in zip(args, r.params) if q.mode == "var" and q.ty == prm.ty]
+                e = self.pick(same) if same and self.chance(40) else \
+                    self.place(prm.ty, d, assignable=True, need_exact=True)
                 if e is None:
                     return None
                 args.append(e)
@@ -1007,9 +1052,11 @@ class Gen:
                 args.append(self.expr(prm.ty, d - 1))
         return Call(r.name, args, r.result or INT)
 
-    def fuel(self) -> Expr:
+    def fuel(self, r: Routine) -> Expr:
+        """The ``d`` a call of ``r`` passes: from the main program at most ``r.fuel``
+        (more for a tail routine, whose recursion is a loop), else one less."""
         if self.frame.routine is None:
-            return Lit(INT, 1 + self.int_(0, 2) if self.chance(90) else 0)
+            return Lit(INT, 1 + self.int_(0, r.fuel - 1) if self.chance(90) else 0)
         return Bin("-", Var("d", INT), Lit(INT, 1), INT)
 
     def expr(self, ty: Ty, d: int) -> Expr:
@@ -1039,13 +1086,13 @@ class Gen:
             if ty.kind in ("arr", "rec"):
                 raise AssertionError("aggregate without a variable")
             if ty.kind == "set":
-                return SetC([(self.elem(0), None)] if "empty-set-compare" in KNOWN_BUGS else [])
+                return SetC([(self.elem(0, ty), None)] if "empty-set-compare" in KNOWN_BUGS else [], ty)
             if ty.kind == "str":
                 return SLit(self.str_value())
             return self.lit(ty)
         if k == 2 or d <= 0:
             if ty.kind == "set":
-                return SetC([(self.elem(d), None)])
+                return SetC([(self.elem(d, ty), None)], ty)
             if ty.kind == "str":
                 return SLit(self.str_value())
             return self.lit(ty)
@@ -1057,7 +1104,7 @@ class Gen:
             case "char":
                 return self.char_expr(d)
             case "set":
-                return self.set_expr(d)
+                return self.set_expr(d, ty)
             case "str":
                 return self.str_expr(d)
             case "real":
@@ -1130,6 +1177,8 @@ class Gen:
             return Bin(op, self.expr(INT, d - 1), self.expr(INT, d - 1), INT)
         if k == 4:
             op = self.pick(["div", "mod"])
+            if self.chance(50):                            # by a constant
+                return Bin(op, self.expr(INT, d - 1), Lit(INT, self.pick(DIVISORS)), INT)
             r = self.expr(INT, d - 1)
             if self.chance(50):
                 r = Bin("or", r, Lit(INT, 1), INT)           # never 0
@@ -1169,11 +1218,13 @@ class Gen:
         if k == 7:
             return Call("Odd", [self.expr(INT, d - 1)], BOOL)
         if k == 8:
-            x = self.expr(INT, d - 1) if self.chance(30) else self.elem(d - 1)
-            return Bin("in", x, self.expr(SET, d - 1), BOOL)
+            t = self.set_type()
+            x = self.expr(INT, d - 1) if self.chance(30) else self.elem(d - 1, t)
+            return Bin("in", x, self.expr(t, d - 1), BOOL)
         if k == 9:
             op = self.pick(["=", "<>", "<=", ">="])
-            l, r = self.expr(SET, d - 1), self.expr(SET, d - 1)
+            t = self.set_type()
+            l, r = self.expr(t, d - 1), self.expr(t, d - 1)
             return Bin(op, l, r, BOOL)
         if k == 10:
             op = self.pick(["=", "<>", "<", "<=", ">", ">="])
@@ -1195,21 +1246,24 @@ class Gen:
         c = self.call_user(d, CHAR)
         return c if c is not None else self.lit(CHAR)
 
-    def elem(self, d: int) -> Expr:
-        """A set element in 0..63."""
+    def set_type(self) -> Ty:
+        return self.pick([t for t in self.types if t.kind == "set"])
+
+    def elem(self, d: int, ty: Ty = SET) -> Expr:
+        """A set element in 0..63 (0..255 for a TBig)."""
         e = self.expr(INT, d)
         v = e.const()
         if isinstance(v, int):
-            return Lit(INT, v & 63)
-        return Bin("and", e, Lit(INT, 63), INT)
+            return Lit(INT, v & ty.hi)
+        return Bin("and", e, Lit(INT, ty.hi), INT)
 
-    def set_expr(self, d: int) -> Expr:
+    def set_expr(self, d: int, ty: Ty = SET) -> Expr:
         if self.chance(50):
             elems: list[tuple[Expr, Expr | None]] = []
             for _ in range(self.int_(1 if "empty-set-compare" in KNOWN_BUGS else 0, 3)):
-                elems.append((self.elem(d - 1), self.elem(d - 1) if self.chance(30) else None))
-            return SetC(elems)
-        return Bin(self.pick(["+", "-", "*"]), self.expr(SET, d - 1), self.expr(SET, d - 1), SET)
+                elems.append((self.elem(d - 1, ty), self.elem(d - 1, ty) if self.chance(30) else None))
+            return SetC(elems, ty)
+        return Bin(self.pick(["+", "-", "*"]), self.expr(ty, d - 1), self.expr(ty, d - 1), ty)
 
     def str_value(self) -> str:
         n = self.int_(0, 6)
@@ -1248,7 +1302,7 @@ class Gen:
         return [self.stmt(d) for _ in range(self.int_(lo, hi))]
 
     def stmt(self, d: int) -> Stmt:
-        k = self.int_(0, 19) if d > 0 else self.int_(0, 7)
+        k = self.int_(0, 24) if d > 0 else self.int_(0, 7)
         if k <= 3:
             return self.assign(d)
         if k <= 6:
@@ -1288,11 +1342,21 @@ class Gen:
             return self.write()
         if k == 18:
             return self.with_(d)
-        return self.aggregate_assign()
+        if k == 19:
+            return self.aggregate_assign()
+        if k == 20:
+            return self.update()
+        if k == 21:
+            return self.pressure()
+        if k == 22:
+            return self.pointer_stmt(d)
+        if k == 23:
+            return self.search(d)
+        return self.shuffle()
 
     def assign(self, d: int) -> Stmt:
         ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET] + ([REAL, REAL] if self.reals else [])
-                       + [t for t in self.types if t.kind in ("str", "enum", "sub", "ptr")])
+                       + [t for t in self.types if t.kind in ("str", "enum", "sub", "ptr") or t is BSET])
         if ty.kind == "ptr" and ty not in self.pointers():
             ty = INT
         tgt = self.place(ty, 2, assignable=True)
@@ -1392,7 +1456,7 @@ class Gen:
         return Block(out)
 
     def for_(self, d: int) -> Stmt:
-        if self.chance(10):
+        if self.chance(15):
             return self.const_loop()
         fr = self.frame
         free = [v for v in fr.for_vars if v not in fr.active_for]
@@ -1414,6 +1478,8 @@ class Gen:
         return For(var, lo, hi, down, body)
 
     def case(self, d: int) -> Stmt:
+        if self.chance(30):
+            return self.wide_case(d)
         enums = self.enums()
         en = self.pick(enums) if enums and self.chance(30) else None
         is_char = en is None and self.chance(25)
@@ -1447,21 +1513,209 @@ class Gen:
         else_ = self.stmts(d - 1, 1, 2) if self.chance(50) else None
         return Case(sel, arms, else_)
 
+    def wide_case(self, d: int) -> Stmt:
+        """A case on an Integer with ranges wide and narrow, near and far apart,
+        some far from 0 (lowered to a chain of comparisons, doc/03-quad.md §9:
+        a range is one unsigned comparison of ``x - a`` with ``b - a``)."""
+        arms: list[tuple[list[tuple[int, int | None]], list[Stmt]]] = []
+        at = self.pick([-3, 0, -1000, 1 << 40, -(1 << 62)])
+        for _ in range(self.int_(1, 6)):
+            labels: list[tuple[int, int | None]] = []
+            for _ in range(self.int_(1, 3)):
+                a = at + self.pick([0, 1, 2, 7, 100, 5000, 1 << 33])
+                b = a + self.pick([0, 0, 1, 3, 9, 250, 100000])
+                labels.append((a, None if a == b else b))
+                at = b + 1
+            arms.append((labels, self.stmts(d - 1, 1, 2)))
+        e = self.expr(INT, 2)
+        lo = arms[0][0][0][0]
+        sel = e if self.chance(40) else Bin("+", Lit(INT, lo), Bin("mod", e, Lit(INT, at - lo + 3), INT), INT)
+        if sel.const() is not None:
+            sel = Lit(INT, lo)
+        return Case(sel, arms, self.stmts(d - 1, 1, 2) if self.chance(50) else None)
+
     def with_(self, d: int) -> Stmt:
-        recs = [v for v in self.visible_vars() if v.ty.kind == "rec"]
-        if not recs:
+        """``with r do``, the record a variable, an array element or ``p^``."""
+        recs = [t for t in self.types if t.kind == "rec"]
+        cands = [(v, path) for t in recs for v, path in self.designators(t, assignable=False)]
+        if not cands:
             return self.write()
-        v = self.pick(recs)
+        v, path = self.pick(cands)
+        rec = self.build_path(v, path, 1, False)
         fr = self.frame
-        added = [VarInfo(n, t, v.assignable) for n, t in v.ty.fields]
+        added = [VarInfo(n, t, v.assignable, v.zeroed) for n, t in rec.ty.fields]
         fr.vars += added
         body = self.stmts(d - 1, 1, 3)
         fr.vars = [x for x in fr.vars if not any(x is a for a in added)]
-        return With(Var(v.name, v.ty), body)
+        return With(rec, body)
+
+    def update(self) -> Stmt:
+        """A set or a string updated from itself: ``S := S + [x]``, ``s := s + c``
+        (opt/inplace.py rewrites them to change the place where it is)."""
+        sets = [t for t in self.types if t.kind == "set"]
+        strs = [t for t in self.types if t.kind == "str"]
+        if self.chance(50) or not strs:
+            ty = self.pick(sets)
+            tgt = self.place(ty, 2, assignable=True)
+            if tgt is None:
+                return self.write()
+            e = self.expr(INT, 1)                 # may be outside the set's range, unless constant
+            if self.chance(70) or e.const() is not None:
+                e = self.elem(1, ty)
+            rhs = self.pick([
+                Bin("+", tgt, SetC([(e, None)], ty), ty),
+                Bin("-", tgt, SetC([(e, None)], ty), ty),
+                Bin("+", tgt, SetC([(self.elem(1, ty), self.elem(1, ty))], ty), ty),
+                Bin("*", tgt, self.expr(ty, 2), ty),
+                Bin("+", SetC([(e, None)], ty), tgt, ty),
+                Bin("-", Bin("+", tgt, self.expr(ty, 1), ty), SetC([(e, None)], ty), ty)])
+            return Assign(tgt, rhs)
+        ty = self.pick(strs)
+        tgt = self.place(ty, 2, assignable=True)
+        if tgt is None:
+            return self.write()
+        add = self.expr(CHAR, 1) if self.chance(60) else self.expr(STRING, 1)
+        rhs = Bin("+", tgt, add, STRING) if self.chance(80) or add.ty.kind == "char" else Bin("+", add, tgt, STRING)
+        return Assign(tgt, rhs)
+
+    def pressure(self) -> Stmt:
+        """More values live at once than there are registers at a small K, many of
+        them constants no instruction takes as an immediate, across a call."""
+        vs = [self.new_local(INT, "r") for _ in range(self.int_(10, 22))]
+        out: list[Stmt] = []
+        for n, v in enumerate(vs):
+            if n < 3 or self.chance(50):
+                val: Expr = Lit(INT, self.pick(WIDE)) if self.chance(60) else self.expr(INT, 1)
+            else:
+                val = Bin(self.pick(["+", "-", "xor", "*"]), Var(vs[n - 1], INT), Var(vs[n - 3], INT), INT)
+            out.append(Assign(Var(v, INT), val))
+        c = self.call_user(2, None)
+        out.append(CallS(c) if c is not None else self.write())
+        for n in range(0, len(vs), 4):
+            out.append(Write([(x, None) for v in vs[n:n + 4] for x in (Var(v, INT), Lit(CHAR, 32))], True))
+        self.frame.vars += [VarInfo(v, INT, assignable=True) for v in vs]
+        return Block(out)
+
+    def pointer_stmt(self, d: int) -> Stmt:
+        """``New(p)`` again, ``p := q``, or ``p^`` changed where ``p <> nil``."""
+        ps = self.pointers()
+        if not ps:
+            return self.assign(d)
+        ty = self.pick(ps)
+        tgt = self.place(ty, 2, assignable=True)
+        if tgt is None:
+            return self.assign(d)
+        k = self.int_(0, 2)
+        if k == 0:
+            return CallS(Call("New", [tgt], INT))
+        if k == 1:
+            return Assign(tgt, self.expr(ty, 1))
+        el = ty.elem
+        assert el is not None
+        at = Der(tgt, el)
+        body: list[Stmt] = [self.write()]
+        if el.kind == "int":
+            body = [Assign(at, self.expr(INT, 2))]
+        elif el.kind == "set":
+            body = [Assign(at, Bin("+", at, SetC([(self.elem(1, el), None)], el), el))]
+        elif el.kind == "str":
+            body = [Assign(at, Bin("+", at, self.expr(CHAR, 1), STRING))]
+        else:
+            ints = [(n, t) for n, t in el.fields if t.kind == "int"]
+            if ints:
+                n, t = self.pick(ints)
+                body = [Assign(Fld(at, n, t), self.expr(INT, 2))]
+        return If(Bin("<>", tgt, Nil(ty), BOOL), body, [self.write()] if self.chance(30) else None)
+
+    def shuffle(self) -> Stmt:
+        """Loads and stores of Integer array elements whose indices may be equal, in
+        a loop: ``j := Abs((j * 5 + i + 3) mod n); a[j] := a[k] + i; s := s + a[..]``
+        (the scheduler must keep a store and a load of the same element in order;
+        on AArch64 an element read once is ``ldr d, [b, i, lsl #3]``, the
+        ``scaled`` rule of sable/peephole.py), and the same through two pointers
+        to Integers that may be the same."""
+        vs = [v for v in self.visible_vars() if v.assignable and v.ty.kind == "arr" and v.ty.elem is INT]
+        out: list[Stmt] = []
+        if vs and self.chance(60):
+            v = self.pick(vs)
+            arr, ty = v.name, v.ty
+        else:
+            cands = [t for t in self.types if t.kind == "arr" and t.elem is INT]
+            if cands and self.chance(50):
+                ty = self.pick(cands)
+            else:
+                lo = self.pick([0, 0, 0, 1, -2])
+                ty = Ty("arr", self.fresh("TA"), elem=INT, lo=lo, hi=lo + self.int_(2, 12))
+                self.types.append(ty)
+            arr = self.new_local(ty, "a")
+            i0 = self.new_local(INT, "i")
+            out.append(For(i0, Lit(INT, ty.lo), Lit(INT, ty.hi), False,
+                           [Assign(Idx(Var(arr, ty), Var(i0, INT), INT), self.expr(INT, 1))]))
+            self.frame.vars.append(VarInfo(arr, ty, assignable=True))
+        n = ty.hi - ty.lo + 1
+
+        def mod(e: Expr) -> Expr:
+            return Call("Abs", [Bin("mod", e, Lit(INT, n), INT)], INT)
+
+        def idx(e: Expr) -> Expr:
+            """``arr[lo + e]``, ``e`` in 0..n-1"""
+            return Idx(Var(arr, ty), Bin("+", Lit(INT, ty.lo), e, INT) if ty.lo else e, INT)
+
+        def at(e: Expr) -> Expr:
+            return idx(mod(e))
+
+        # not "k": the hoisted literals are k1, k2, ... (Printer)
+        i, j, k, acc = (self.new_local(INT, x) for x in ("i", "j", "m", "s"))
+        I, J, K, S = (Var(x, INT) for x in (i, j, k, acc))
+        out += [Assign(J, mod(self.expr(INT, 2))), Assign(S, Lit(INT, 0))]
+        body: list[Stmt] = [
+            Assign(J, mod(Bin("+", Bin("*", J, Lit(INT, self.pick([3, 5, 7])), INT), Bin("+", I, Lit(INT, 3), INT), INT))),
+            Assign(K, mod(Bin("+", Bin("*", J, Lit(INT, self.pick([2, 3])), INT), Lit(INT, 1), INT))),
+            Assign(idx(J), Bin(self.pick(["+", "-", "xor"]), idx(K), I, INT)),
+            Assign(S, Bin("-", S, idx(K), INT)),         # k may be j
+            Assign(S, Bin("+", S, at(Bin("+", K, I, INT)), INT))]
+        if self.chance(50):
+            body.append(Assign(idx(K), Bin("+", S, idx(J), INT)))
+        if self.chance(50):
+            body.append(Assign(S, Bin("xor", S, at(Bin("*", S, Lit(INT, 3), INT)), INT)))
+        out.append(For(i, Lit(INT, 0), Lit(INT, self.int_(2, 2 * n + 2)), False, body))
+        ps = {v.name: v.ty for v in self.visible_vars() if v.ty.kind == "ptr" and v.ty.elem is INT}
+        if ps and self.chance(60):
+            p = self.pick(sorted(ps))
+            same = [q for q in sorted(ps) if ps[q] == ps[p]]
+            q = p if self.chance(40) else self.pick(same)
+            P, Q = Der(Var(p, ps[p]), INT), Der(Var(q, ps[q]), INT)
+            out.append(If(Bin("<>", Var(p, ps[p]), Nil(ps[p]), BOOL),
+                          [If(Bin("<>", Var(q, ps[q]), Nil(ps[q]), BOOL),
+                              [Assign(P, Bin("+", P, S, INT)), Assign(S, Bin("-", S, Q, INT)),
+                               Assign(Q, Bin("xor", Q, S, INT)), Assign(S, Bin("+", S, P, INT))], None)], None))
+        out.append(Write([(S, None)], True))
+        self.frame.vars += [VarInfo(x, INT, assignable=True) for x in (j, k, acc)]
+        return Block(out)
+
+    def search(self, d: int) -> Stmt:
+        """A loop that leaves early: ``for i := a to b do if cond then Break``."""
+        fr = self.frame
+        var = self.new_local(INT, "i")
+        fr.for_vars.append(var)
+        fr.vars.append(VarInfo(var, INT, assignable=False))
+        fr.active_for.add(var)
+        fr.loops += 1
+        cond = self.expr(BOOL, 2)
+        exit_ = Raw("Exit") if fr.routine is not None and self.chance(20) else Raw("Break")
+        body = self.stmts(d - 1, 0, 2) + [If(cond, [exit_], None)] + self.stmts(d - 1, 0, 2)
+        fr.loops -= 1
+        fr.active_for.discard(var)
+        return For(var, self.small(), Lit(INT, self.int_(2, 9)), False, body)
 
     # --------------------------------------------------------------- routines
 
     def routine(self, depth: int) -> Routine:
+        k = self.int_(0, 9)
+        if k == 8:
+            return self.small_routine("leaf")
+        if k == 9:
+            return self.small_routine("tail")
         self.routine_count += 1
         is_fn = self.chance(50)
         result = self.pick([INT, INT, BOOL, CHAR] + ([REAL] if self.reals else []) + [t for t in self.types if t.kind in ("str", "enum")]) \
@@ -1483,14 +1737,97 @@ class Gen:
             t = self.any_type()
             r.locals.append((n := self.fresh("l"), t))
             fr.vars.append(VarInfo(n, t, True))
-        if depth < 2 and self.routine_count < self.max_routines:
-            for _ in range(self.int_(0, 1)):
+        # Nested routines, up to four levels: they reach the locals of the
+        # routines around them through static links. Some are never called
+        # (-O deletes them, and what is nested in them, doc/21-backopt.md §5).
+        if depth < 3 and self.routine_count < self.max_routines:
+            for _ in range(self.int_(0, 2)):
                 nr = self.routine(depth + 1)
                 r.nested.append(nr)
-                fr.routines.append(nr)
+                if not self.chance(20):
+                    fr.routines.append(nr)
         r.body = self.news(r.locals) + self.stmts(2, 1, 4)
         self.frames.pop()
         return r
+
+    def small_routine(self, kind: str) -> Routine:
+        """A routine on Integers that -O removes: a ``leaf`` calls nothing, so it is
+        inlined (a nested one may change its parent's locals); a ``tail`` routine
+        ends in a call of itself, which becomes a loop. Their expressions use only
+        their own parameters and the Integers of the scope around them."""
+        is_fn = kind == "tail" or self.chance(70)
+        params = [Param("", "d", INT)] + [Param("", self.fresh("p"), INT) for _ in range(self.int_(1, 3))]
+        r = Routine(self.fresh("L" if kind == "leaf" else "T"), params, INT if is_fn else None, kind=kind)
+        own = [VarInfo(p.name, INT, p.name != "d") for p in params]
+        outer = [v for v in self.frame.vars if v.ty.kind == "int"]
+        if kind == "tail":
+            r.fuel = self.int_(3, 40)
+            outer = [v for v in outer if not v.assignable]      # read only: the loop runs many times
+        names = own + outer
+        targets = [v for v in names if v.assignable]
+        body: list[Stmt] = []
+        for _ in range(self.int_(0, 3)):
+            v = self.pick(targets)
+            a = Assign(Var(v.name, INT), self.pure_int(names, 2))
+            if self.chance(30):
+                cond = Bin(self.pick(["<", "=", ">="]), self.pure_int(names, 1), self.pure_int(names, 1), BOOL)
+                body.append(If(cond, [a], [Assign(Var(v.name, INT), self.pure_int(names, 1))]
+                               if self.chance(50) else None))
+            else:
+                body.append(a)
+        if kind == "tail":
+            if self.chance(30):
+                body.append(Write([(Var(self.pick(own[1:]).name, INT), None), (Lit(CHAR, 32), None)], False))
+            args: list[Expr] = [Bin("-", Var("d", INT), Lit(INT, 1), INT)]
+            args += [self.pure_int(names, 2) for _ in params[1:]]
+            call = Call(r.name, args, INT)
+            body.append(Assign(Var(r.name, INT), call) if is_fn else CallS(call))
+            r.base = [Assign(Var(r.name, INT), self.pure_int(names, 1))] if is_fn else None
+        elif is_fn:
+            body.append(Assign(Var(r.name, INT), self.pure_int(names, 2)))
+        r.body = body or [Assign(Var(own[1].name, INT), Lit(INT, 0))]
+        return r
+
+    def pure_int(self, vs: list[VarInfo], d: int) -> Expr:
+        """An Integer expression over ``vs`` that calls nothing: no routine, no
+        run-time check (division only by a constant)."""
+        k = self.int_(0, 7) if d > 0 else self.int_(0, 2)
+        if k == 0:
+            return Var(self.pick(vs).name, INT)
+        if k == 1:
+            return self.lit(INT)
+        if k == 2:
+            return Var(self.pick(vs).name, INT) if self.chance(50) else Lit(INT, self.int_(-5, 5))
+        if k <= 4:
+            op = self.pick(["+", "-", "*", "and", "or", "xor", "shl", "shr"])
+            return Bin(op, self.pure_int(vs, d - 1), self.pure_int(vs, d - 1), INT)
+        if k == 5:
+            return Bin(self.pick(["div", "mod"]), self.pure_int(vs, d - 1), Lit(INT, self.pick(DIVISORS)), INT)
+        if k == 6:
+            return Call(self.pick(["Abs", "Sqr"]), [self.pure_int(vs, d - 1)], INT)
+        return Un("-", self.pure_int(vs, d - 1), INT)
+
+    def shown(self, e: Expr, depth: int) -> list[tuple[Expr, int | None]]:
+        """``Write`` arguments that show the value of ``e``: the leaves of an
+        aggregate (sets are shown by the loops after them, and not inside one)."""
+        t = e.ty
+        sp: list[tuple[Expr, int | None]] = [(Lit(CHAR, 32), None)]
+        if t.kind in ("int", "byte", "sub", "bool", "char", "str", "real"):
+            return [(e, None)] + sp
+        if t.kind == "enum":
+            return [(Call("Ord", [e], INT), None)] + sp
+        if depth >= 2:
+            return []
+        if t.kind == "ptr":
+            assert t.elem is not None
+            return self.shown(Der(e, t.elem), depth + 1)
+        if t.kind == "rec":
+            return [x for n, ft in t.fields for x in self.shown(Fld(e, n, ft), depth + 1)]
+        if t.kind == "arr":
+            assert t.elem is not None
+            return [x for i in range(t.lo, min(t.hi, t.lo + 7) + 1)
+                    for x in self.shown(Idx(e, Lit(INT, i), t.elem), depth + 1)]
+        return []
 
     def news(self, vs: list[tuple[str, Ty]]) -> list[Stmt]:
         """Every pointer variable points somewhere before anything reads it."""
@@ -1509,29 +1846,35 @@ class Gen:
             self.globals.append((n, t))
             main.vars.append(VarInfo(n, t, True))
         routines: list[Routine] = []
-        for _ in range(self.int_(0, 3)):
+        for _ in range(self.int_(0, 4)):
             if self.routine_count >= self.max_routines:
                 break
             r = self.routine(0)
             routines.append(r)
-            main.routines.append(r)
+            if not self.chance(10):
+                main.routines.append(r)
         news = self.news(self.globals)
         body = news + self.stmts(3, 1, 6)
-        # Print every global scalar at the end: the final state is part of the output.
-        finals: list[tuple[Expr, int | str | None]] = []
-        for n, t in self.globals:
-            if t.kind in ("int", "byte", "sub", "bool", "char", "str", "real"):
-                finals += [(Var(n, t), None), (Lit(CHAR, 32), None)]
-            elif t.kind == "enum":
-                finals += [(Call("Ord", [Var(n, t)], INT), None), (Lit(CHAR, 32), None)]
-            elif t.kind == "ptr":
-                finals += [(Der(Var(n, t), INT), None), (Lit(CHAR, 32), None)]
+        # Print every global at the end: the final state is part of the output.
+        shown = [(n, t) for n, t in self.globals if t.kind != "ptr"] + \
+            [(n, t) for n, t in self.globals if t.kind == "ptr"]  # last: p^ may fail with 204
+        finals: list[tuple[Expr, int | None]] = []
+        for n, t in shown:
+            finals += self.shown(Var(n, t), 0)
         if finals:
             body.append(Write(finals, True))
+        sets = [(n, t) for n, t in self.globals if t.kind == "set"]
+        if sets:
+            i = self.new_local(INT, "z")
+            body += [For(i, Lit(INT, 0), Lit(INT, t.hi), False,
+                         [If(Bin("in", Var(i, INT), Var(n, t), BOOL), [Write([(Var(i, INT), None),
+                                                                           (Lit(CHAR, 32), None)], False)], None)])
+                     for n, t in sets]
+            body.append(Write([], True))
         self.frames.pop()
         return Program(self.rcheck, self.types, self.globals, routines, body)
 
 
 @st.composite
-def programs(draw: st.DrawFn, max_routines: int = 4, reals: bool | None = None) -> Program:
+def programs(draw: st.DrawFn, max_routines: int = 6, reals: bool | None = None) -> Program:
     return Gen(draw, max_routines, reals).program()

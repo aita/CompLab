@@ -24,7 +24,7 @@ Lean 側の実装（`SableProof/`）に合わせて、次のとおり精密化�
   - `oper` は省略可能な `slot`（自然数）を持つ。フレームのスロットで、asm の `{off}` の値を決める。Python と sablec は
     関数ごとに `instrs` が最初に名指す順に 0, 1, … と番号を付け直して書く。検査器は
     asm の後ろに ` @slot N` を付けた文字列として読む（`Sable.slotAsm`）。スロットの違う命令は違う命令になる。
-  - 省略可能な `remat`（`-O` の再実体化）を読む。下の「remat」の節の (11)〜(14)。
+  - 省略可能な `remat`（`-O` の再実体化）、`removed`、`input` を読む。下の「remat」の節の (11)〜(18)。
   - 実行の意味（定理の前提）：一般命令の意味は「アセンブリ文字列・メモリ・使用値の列」の任意の決定的な関数で、
     新しいメモリ・定義値の列・`jumps` の添字を返す。`jumps` が `[]` か、添字が範囲外なら停止する。
     最後の命令から落ちた場合も停止する。
@@ -150,7 +150,7 @@ Python 側は信用しない。Lean の検査器は、この JSON が言うこ�
   あることも信用している。
   命令の意味（move 以外）は使用値とメモリだけに依存する、という抽象的な命令意味論の上で示す。
 
-### remat — 再実体化（省略可。-O で作り直した temp があるときだけ）
+### remat、removed、input — 再実体化（`remat`・`removed` は -O で作り直した temp があるときだけ。`input` は IRC の証明書にいつも）
 
 ```json
 "remat": [ { "temp": 33,
@@ -162,8 +162,10 @@ Python 側は信用しない。Lean の検査器は、この JSON が言うこ�
              "copies": [41] } ]
 ```
 
-作り直した temp ごとに、その temp、元の命令（`instrs` と同じ形）、`instrs` に残っているコピーの temp（昇順）。
-temp の番号の順。検査（`SableProof/Remat.lean`、`rematChecks`）：
+作り直した temp ごとに、その temp、元の命令（`instrs` と同じ形）、`instrs` に残っているコピーの temp（昇順。
+後の回で消えて空のこともある）。temp の番号の順。`"removed": [33, 34]` は定義を消した `input` の temp（昇順）、
+`"input": [...]` は割付けに渡された命令列（`instrs` と同じ形。スロットの番号は `instrs`、続けて `input` が最初に
+名指す順）。検査（`SableProof/Remat.lean`、`rematChecks`）：
 (11) `def` は `jumps` が `null` の `oper` で、`defs` は 1 つ、`uses` は `[]` か `[fp]`（riscv64 は 8、aarch64 は 30、
 x86_64 は 6）、asm（スロットつき）は `rematArchOf` の形のどれか（`[]` なら定数・記号の番地、`[fp]` なら
 フレームの番地。実数の定数は、riscv64 では ``li t6, 数`` と ``fmv.d.x `d0, t6``（t6 は割り付けない）、
@@ -173,6 +175,17 @@ Python の写しは `tests/certcheck.py` の `REMAT`）。
 (13) コピーの temp を使う命令はちょうど 1 つで、全ての定義より後ろ。最初の定義の次からその命令までにラベルがない。
 `temp` は `instrs` のどこにも現れない。
 (14) `def` の `uses` の temp を定義する命令が `instrs` にない。
+(15) `temp` の鎖（`rematChain`：`temp` と、鎖の temp を `input` で定義する move の元を繰り返し足したもの）の temp を
+`input` で定義する命令は、鎖の中からの move か、`def` と `defs` だけが違う `oper` だけ。`temp` の定義と、鎖のどれかを
+`def` で定義する命令が `input` にある。鎖の temp は全て仮想 temp（32 以上）。`def` の `uses` を `input` も定義しない。コピーは `input` の temp でない。
+(16) `removed` の temp はどれかの鎖の temp で、`instrs` に現れない。
+(17) `instrs` は `input` から次だけでできる（`alignGo`）：定義が `removed` の temp 1 つだけの命令を除く。コピーを定義する
+命令と、スピルのコード（機械のスピルの load/store の形そのままで、`input` が名指さないスロット、土台は fp、読み書きするのは
+新しい仮想 temp 1 つ）を入れる。残す命令は同じ（asm・スロット・`jumps`）で、
+`defs` は同じか、スピルの命令に現れる新しい temp（`input` になくコピーでない）、`uses` はそれか、元の temp を鎖に持つコピー。
+(18) `input` がなければ `remat` と `removed` は空で、命令は仮想 temp を名指さない（素朴な割り付けの出力）。
 定理（`remat_sound`、`remat_sound_result`）：受理されれば、`instrs`（と `result`）を実行したとき、一般命令が
 コピーから読む値は、元の命令を入口の環境で実行した値。(11) の形の命令の値がメモリによらないこと（`RematPure`）を仮定する
 （リテラルプールからの読み出しは、プールが `.rodata` にあってどの命令も書かないことでこれを満たす）。
+`remat_origin`：`input` を実行したとき、鎖の temp から読む値は、元の命令の値か、鎖の temp（仮想 temp）の入口の値。
+`remat_aligned`：`instrs` は `input` と (17) の関係（`Aligned`）にある。

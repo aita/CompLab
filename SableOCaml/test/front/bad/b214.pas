@@ -1,1 +1,2 @@
-program p; var a: Integer; begin if a = 1 then if a = 2 then a := 3 else a := 4 end.
+program b; {$R-} var x: Byte; i: Integer;
+    begin x := 250; for i := 1 to 10 do x := x + 1; writeln(x); inc(x, 300); writeln(x) end.

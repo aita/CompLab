@@ -1,1 +1,1 @@
-program M; uses A; begin end.
+unit B; interface uses A; implementation end.

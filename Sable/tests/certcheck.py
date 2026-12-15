@@ -51,6 +51,7 @@ def check_regalloc(c: dict[str, Any]) -> None:
             col(t)
     check_metadata(c)
     check_remat(c)
+    check_input(c)
 
 
 # The machine tables of the Lean checker (archOf in lean/SableProof/Coloring.lean):
@@ -158,6 +159,17 @@ REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
 }
 
 
+# The spill code of each machine (Target.spill_load and spill_store; spillLoad and
+# spillStores in rematArchOf): fp, the loads and the stores (integer, then real).
+SPILL: dict[str, tuple[int, list[str], list[str]]] = {
+    "riscv64": (8, ["ld `d0, {off}(`s0)", "fld `d0, {off}(`s0)"],
+                ["sd `s0, {off}(`s1)", "fsd `s0, {off}(`s1)"]),
+    "aarch64": (30, ["ldr `d0, [`s0, {off}]"], ["str `s0, [`s1, {off}]"]),
+    "x86_64": (6, ["mov `d0, qword ptr [`s0{off}]", "movsd `d0, qword ptr [`s0{off}]"],
+               ["mov qword ptr [`s1{off}], `s0", "movsd qword ptr [`s1{off}], `s0"]),
+}
+
+
 def cert_asm(i: dict[str, Any]) -> str:
     """The asm the Lean checker reads: with the slot, if any (Cert.lean)."""
     asm: str = i["asm"]
@@ -227,3 +239,120 @@ def check_remat(c: dict[str, Any]) -> None:
                     and i.get("uses", []) == u and cert_asm(i) == asm, f"remat copy %{x} differs from its original"
             assert all(ins[k]["kind"] != "label" for k in range(dpos[0] + 1, upos[0] + 1)), \
                 f"remat copy %{x}: a label between the copy and its use"
+
+
+def remat_chain(q: list[dict[str, Any]], t: int) -> list[int]:
+    """The temps whose value the input's ``t`` may be: ``t`` and, again and again,
+    the source of a move that defines one of them (Remat.lean's ``rematChain``)."""
+    cs = [t]
+    changed = True
+    while changed:
+        changed = False
+        for i in q:
+            if i["kind"] == "move" and i["defs"][0] in cs and i["uses"][0] not in cs:
+                cs.append(i["uses"][0])
+                changed = True
+    return cs
+
+
+def origin_ok(q: list[dict[str, Any]], cs: list[int], o: dict[str, Any]) -> bool:
+    """Every definition in the input of a temp of the chain ``cs`` is a move from
+    the chain or the original instruction ``o`` (but for its destination), the
+    first temp of the chain has one, and so does one temp of the chain by ``o``."""
+    root = False
+    for i in q:
+        if i["kind"] == "label" or not set(i["defs"]) & set(cs):
+            continue
+        if i["kind"] == "move":
+            assert i["uses"][0] in cs
+            continue
+        if not (len(i["defs"]) == 1 and i.get("jumps") is None and cert_asm(i) == cert_asm(o)
+                and i["uses"] == o["uses"]):
+            return False
+        root = True
+    first = any(i["kind"] != "label" and cs[0] in i["defs"] for i in q)
+    # every temp of the chain is virtual: a move from an argument or callee-saved
+    # register (a value at entry) is not a definition by the original
+    return root and first and all(t >= 32 for t in cs)
+
+
+def check_input(c: dict[str, Any]) -> None:
+    """The rematerialisation against the code the allocator was given (``input``,
+    doc/08-regalloc.md §12): each listed temp's definitions there are its original
+    (through moves), and ``instrs`` is ``input`` with only this: the definitions
+    of the temps ``removed`` (of the chains) taken out, listed copies and spill
+    code (the machine's spill load or store, at a slot ``input`` does not name) put in, and operands renamed to a copy of the
+    operand's chain or to a new temp that spill code loads or stores."""
+    rs = c.get("remat", [])
+    if "input" not in c:
+        # only the naive allocator's certificate has no input, and it names no virtual temp
+        assert not rs and not c.get("removed"), "rematerialisation without input"
+        assert all(t < c.get("physical", 32) for i in c["instrs"] if i["kind"] != "label" for t in i["defs"] + i["uses"]), \
+            "certificate without input names a virtual temp"
+        return
+    fp, load, store = SPILL[c.get("target", "riscv64")]
+    q, p = c["input"], c["instrs"]
+    qtemps = {t for i in q if i["kind"] != "label" for t in i["defs"] + i["uses"]}
+    qslots = {i["slot"] for i in q if i.get("slot") is not None}
+    chains = [remat_chain(q, r["temp"]) for r in rs]
+    owner: dict[int, int] = {}
+    for k, r in enumerate(rs):
+        for x in r["copies"]:
+            owner.setdefault(x, k)
+    for r, cs in zip(rs, chains):
+        assert origin_ok(q, cs, r["def"]), f"remat %{r['temp']}: not defined in input by its original"
+        assert not set(r["def"]["uses"]) & {t for i in q if i["kind"] != "label" for t in i["defs"]}, \
+            f"remat %{r['temp']}: an operand is redefined in input"
+        assert not set(r["copies"]) & qtemps, f"remat %{r['temp']}: a copy is a temp of input"
+    gone = set(c.get("removed", []))
+    assert gone <= {t for cs in chains for t in cs}, "a removed temp is not in a rematerialised temp's chain"
+    assert not gone & {t for i in p if i["kind"] != "label" for t in i["defs"] + i["uses"]}, \
+        "a removed temp still occurs"
+
+    def new_temp(t: int) -> bool:
+        return t >= 32 and t not in qtemps and t not in owner
+
+    def spill_code(i: dict[str, Any]) -> bool:
+        """The machine's spill load (fp to a new temp) or store (a new temp to fp)
+        at a slot ``input`` does not name, and nothing else."""
+        if i["kind"] != "oper" or i.get("jumps") is not None or i.get("slot") is None or i["slot"] in qslots:
+            return False
+        if i["asm"] in load:
+            return len(i["defs"]) == 1 and i["uses"] == [fp] and new_temp(i["defs"][0])
+        if i["asm"] in store:
+            return i["defs"] == [] and len(i["uses"]) == 2 and i["uses"][1] == fp and new_temp(i["uses"][0])
+        return False
+
+    spill = {t for i in p if spill_code(i) for t in i["defs"] + i["uses"] if t >= 32}
+
+    def new(t: int) -> bool:
+        return new_temp(t) and t in spill
+
+    def put_in(i: dict[str, Any]) -> bool:
+        return spill_code(i) or (i["kind"] == "oper" and any(x in owner for x in i["defs"]))
+
+    def removable(i: dict[str, Any]) -> bool:
+        return i["kind"] != "label" and len(i["defs"]) == 1 and i["defs"][0] in gone
+
+    def same(i: dict[str, Any], j: dict[str, Any]) -> bool:
+        if i["kind"] != j["kind"]:
+            return False
+        if i["kind"] == "label":
+            return bool(i["label"] == j["label"])
+        if cert_asm(i) != cert_asm(j) or i.get("jumps") != j.get("jumps") \
+                or len(i["defs"]) != len(j["defs"]) or len(i["uses"]) != len(j["uses"]):
+            return False
+        return all(d == e or new(e) for d, e in zip(i["defs"], j["defs"])) and \
+            all(u == v or new(v) or (v in owner and u in chains[owner[v]]) for u, v in zip(i["uses"], j["uses"]))
+
+    a = b = 0
+    while a < len(q) or b < len(p):
+        if b < len(p) and put_in(p[b]):
+            b += 1
+        elif a < len(q) and removable(q[a]):
+            a += 1
+        elif a < len(q) and b < len(p) and same(q[a], p[b]):
+            a += 1
+            b += 1
+        else:
+            raise AssertionError(f"instrs is not input with rematerialisation and spill code (input {a}, instrs {b})")

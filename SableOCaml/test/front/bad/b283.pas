@@ -1,1 +1,1 @@
-program p; type P = ^Integer.Foo; begin end.
+program p; procedure q(a: Integer.Foo); begin end; begin end.

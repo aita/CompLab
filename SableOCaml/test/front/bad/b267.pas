@@ -1,1 +1,1 @@
-program p; const A = '$(printf 'a%.0s' $(seq 200))'; B = A + A; begin WriteLn(B) end.
+program p; begin WriteLn('$(printf 'y%.0s' $(seq 256))') end.

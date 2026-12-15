@@ -1,1 +1,4 @@
-bad/b188.pas:1:36: real constant out of range
+bad/b188.pas:1:28: real constant out of range
+bad/b188.pas:1:28: constant expression expected
+bad/b188.pas:1:40: division by zero in a constant expression
+bad/b188.pas:1:40: constant expression expected

@@ -1,1 +1,1 @@
-bad/b196.pas:1:35: the control variable must be of an ordinal type
+bad/b196.pas:1:56: 'RealBits' is not declared

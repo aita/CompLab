@@ -1,4 +1,5 @@
-(* The static linker: relocatable objects to a static ELF64 RISC-V executable.
+(* The static linker: relocatable objects to a static ELF64 executable for
+   RISC-V, AArch64 or x86-64 (the objects' machine).
 
    1. Layout. The sections of the same name from every object are laid end to
       end, each object's part aligned as that object asked. .text and .rodata
@@ -9,6 +10,10 @@
       symbols of all objects.
    3. Relocation. Each reference is filled in with the distance from the
       instruction to the symbol, and its range is checked.
+
+   What depends on the machine is a [machine]: the ELF machine number, where
+   the image goes, the page size, how .text is aligned and padded. Dynamic
+   linking (dynamic.ml) is RISC-V only.
 
    [place], [symbols], [lookup] and [patch] are shared with the dynamic
    linker (dynamic.ml). *)
@@ -21,6 +26,34 @@ let base = 0x10000
 let page = 0x1000
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Link_error s)) fmt
+
+type machine = {
+  mname : string;
+  em : int;                    (* e_machine *)
+  mbase : int;                 (* the address of the image *)
+  mpage : int;
+  code_align : int;            (* .text's least alignment *)
+  mfill : int -> string;       (* n bytes of padding in .text *)
+  insn_align : int;            (* each object's .text's least alignment: where an instruction can start *)
+}
+
+let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
+
+let machines = [
+  { mname = "riscv64"; em = 243; mbase = base; mpage = page; code_align = 4; insn_align = 4;
+    (* zeros up to the next word, then no-ops, as GNU as pads *)
+    mfill = (fun n -> String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> nop_bytes))) };
+  { mname = "aarch64"; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4; mfill = A64.fill };
+  { mname = "x86_64"; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; insn_align = 1;
+    mfill = X64.link_fill };
+]
+
+let machine_of (objs : obj array) =
+  let names = List.sort_uniq compare (Array.to_list (Array.map (fun o -> o.machine) objs)) in
+  match names with
+  | [] -> List.hd machines
+  | [ n ] -> List.find (fun m -> m.mname = n) machines
+  | _ -> fail "objects for different machines: %s" (String.concat ", " names)
 
 let round_up v a = (v + a - 1) / a * a
 
@@ -59,18 +92,17 @@ let part lay = lay.part
 let addr_of lay s = Smap.find s lay.addr
 let size_of lay s = Smap.find s lay.size
 
-let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
-
 let place (objs : obj array) ~start ?(synth = []) order =
+  let mach = machine_of objs in
   let part = Array.map (fun _ -> Array.make 4 0) objs in
   let out = Array.init 4 (fun _ -> Buffer.create 1024) in
   (* object i's part of [sec], after [size] bytes of it, from [start] *)
   let add_part sec start size (i, o) =
-    let size' = round_up size o.align.(sec) in
+    let size' = round_up size (if sec = text then max o.align.(sec) mach.insn_align else o.align.(sec)) in
     let pad = size' - size in
     if sec <> bss then begin
-      (* .text is padded with nops, whole ones only *)
-      if sec = text then for _ = 1 to pad / 4 do Buffer.add_string out.(sec) nop_bytes done
+      (* .text is padded with no-ops *)
+      if sec = text then Buffer.add_string out.(sec) (mach.mfill pad)
       else Elfbuf.zeros out.(sec) pad;
       Buffer.add_bytes out.(sec) o.sections.(sec)
     end;
@@ -78,14 +110,14 @@ let place (objs : obj array) ~start ?(synth = []) order =
     size' + Assembler.size o sec
   in
   let step (cur, addr, size) = function
-    | New_page -> (round_up cur page + (cur mod page), addr, size)
+    | New_page -> (round_up cur mach.mpage + (cur mod mach.mpage), addr, size)
     | Place s ->
         let start, sz =
           match List.assoc_opt s synth with
           | Some (sz, al) -> (round_up cur al, sz)
           | None ->
               let sec = Option.get (Section.obj_index s) in
-              let al = Array.fold_left (fun m o -> max m o.align.(sec)) (if sec <> text then 8 else 4) objs in
+              let al = Array.fold_left (fun m o -> max m o.align.(sec)) (if sec <> text then 8 else mach.code_align) objs in
               let start = round_up cur al in
               (start, Seq.fold_left (add_part sec start) 0 (Array.to_seqi objs))
         in
@@ -126,7 +158,7 @@ let symbols (objs : obj array) (part : int array array) =
             let name = if Ordered.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname in
             Ordered.replace table name a)
         o.symbols;
-      List.iter (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g) o.globals)
+      List.iter (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g) (List.sort compare o.globals))
     objs;
   (exported, Ordered.to_list table)
 
@@ -151,7 +183,9 @@ let patch buf ~at kind ~place ~target sym =
         Elfbuf.put_u32 buf at ((w1 land 0xFFF) lor (hi lsl 12));
         Elfbuf.put_u32 buf (at + 4) ((w2 land 0xFFFFF) lor ((lo land 0xFFF) lsl 20))
     | Abs64 -> Elfbuf.put_u64 buf at target
-  with Isa.Encode_error e -> fail "%s is out of reach from 0x%x: %s" sym place e
+    | Pc8 | Pc32 -> X64.patch buf at kind off
+    | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12 -> A64.patch buf at kind ~place ~target
+  with Isa.Encode_error e | Insn.Bad e -> fail "%s is out of reach from 0x%x: %s" sym place e
 
 (* the address of an object's reference, and where it is in [lay.out] *)
 let place_of lay i r =
@@ -162,12 +196,14 @@ type image = {
   entry : int;
   lay : layout;
   table : (string * int) list;       (* every symbol for the symbol table *)
+  mach : machine;
 }
 
 let layout_and_relocate ?(entry = "_start") objs =
   let objs = Array.of_list objs in
   let text_off = (64 + (2 * 56) + 15) land lnot 15 in
-  let lay = place objs ~start:(base + text_off) [ Place Text; Place Rodata; New_page; Place Data; Place Bss ] in
+  let mach = machine_of objs in
+  let lay = place objs ~start:(mach.mbase + text_off) [ Place Text; Place Rodata; New_page; Place Data; Place Bss ] in
   let exported, table = symbols objs lay.part in
   Array.iteri (fun i o ->
       Array.iter (fun r ->
@@ -181,7 +217,7 @@ let layout_and_relocate ?(entry = "_start") objs =
     objs;
   match Hashtbl.find_opt exported entry with
   | None -> fail "no entry point: %s is not exported" entry
-  | Some e -> { entry = e; lay; table }
+  | Some e -> { entry = e; lay; table; mach }
 
 (* ---------------------------------------------------------------- ELF *)
 
@@ -191,7 +227,8 @@ let shf_write = 1 and shf_alloc = 2 and shf_execinstr = 4
 let by_address table = List.stable_sort (fun (_, a) (_, b) -> compare a b) table
 
 let write_elf im =
-  let lay = im.lay in
+  let lay = im.lay and mach = im.mach in
+  let base = mach.mbase and page = mach.mpage in
   let ad = addr_of lay in
   let off s = ad s - base in
   let text_b = lay.out.(text) and ro = lay.out.(rodata) and dat = lay.out.(data) in
@@ -231,7 +268,7 @@ let write_elf im =
   let shdr s = Elfbuf.shdr blob ~name:(List.assoc s names) in
   let a_ = shf_alloc and w_ = shf_write and x_ = shf_execinstr in
   shdr Text ~typ:sht_progbits ~flags:(a_ lor x_) ~addr:(ad Text) ~offset:(off Text)
-    ~size:(Bytes.length text_b) ~align:4 ();
+    ~size:(Bytes.length text_b) ~align:mach.code_align ();
   shdr Rodata ~typ:sht_progbits ~flags:a_ ~addr:(ad Rodata) ~offset:(off Rodata) ~size:(Bytes.length ro) ~align:8 ();
   shdr Data ~typ:sht_progbits ~flags:(a_ lor w_) ~addr:(ad Data) ~offset:(off Data) ~size:(Bytes.length dat) ~align:8 ();
   shdr Bss ~typ:sht_nobits ~flags:(a_ lor w_) ~addr:(ad Bss) ~offset:(off Data + Bytes.length dat)
@@ -241,7 +278,7 @@ let write_elf im =
   shdr Strtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:strtab_off ~size:(String.length (Elfbuf.contents strtab)) ();
   shdr Shstrtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:shstr_off ~size:(String.length (Elfbuf.contents shstr)) ();
   let hdr = Elfbuf.create () in
-  Elfbuf.ehdr hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2 ~shnum:(List.length sections + 1)
+  Elfbuf.ehdr ~em:mach.em hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2 ~shnum:(List.length sections + 1)
     ~shstrndx:(index Shstrtab);
   let rx_size = off Rodata + Bytes.length ro in
   let rw_mem = ad Bss + bss_total - ad Data in
