@@ -21,16 +21,13 @@ module Ordered_table = Sable_ir.Ordered_table
 
 type loc = Reg of Q.temp | Frame of int * int (* slot, level *) | Global of string | Ref of loc
 
-let rel_op = function
-  | "=" -> Some Q.EQ | "<>" -> Some Q.NE | "<" -> Some Q.LT | "<=" -> Some Q.LE | ">" -> Some Q.GT
-  | ">=" -> Some Q.GE | _ -> None
-
-let is_rel op = rel_op op <> None
-let rel op = match rel_op op with Some r -> r | None -> assert false
+let rel = function
+  | Eq -> Q.EQ | Ne -> Q.NE | Lt -> Q.LT | Le -> Q.LE | Gt -> Q.GT | Ge -> Q.GE
+  | op -> invalid_arg ("rel " ^ binop_text op)
 
 let arith = function
-  | "+" -> Q.ADD | "-" -> Q.SUB | "*" -> Q.MUL | "and" -> Q.AND | "or" -> Q.OR | "xor" -> Q.XOR
-  | "shl" -> Q.SHL | "shr" -> Q.SHR | op -> failwith ("arith " ^ op)
+  | Add -> Q.ADD | Sub -> Q.SUB | Mul -> Q.MUL | And -> Q.AND | Or -> Q.OR | Xor -> Q.XOR
+  | Shl -> Q.SHL | Shr -> Q.SHR | op -> failwith ("arith " ^ binop_text op)
 
 let imm n = Q.Imm n
 let imm_i n = Q.Imm (Int64.of_int n)
@@ -114,7 +111,7 @@ type fl = {
   r : routine_sym;
   f : Q.function_;
   mutable cur : Q.block;
-  bodies : (int, Q.quad list ref) Hashtbl.t;       (* reversed bodies, by block *)
+  bodies : (int, Q.quad list) Hashtbl.t;           (* reversed bodies, by block *)
   loc : (int, loc) Hashtbl.t;                       (* vid -> loc *)
   mutable loops : (int * int) list;                 (* (break target, continue target) *)
   exit : Q.block;
@@ -124,13 +121,7 @@ type fl = {
 
 let info fl = fl.ms.info
 
-let emit fl q =
-  let l =
-    match Hashtbl.find_opt fl.bodies fl.cur.id with
-    | Some l -> l
-    | None -> let l = ref [] in Hashtbl.replace fl.bodies fl.cur.id l; l
-  in
-  l := q :: !l
+let emit fl q = Sable_ir.Tbl.push fl.bodies fl.cur.id q
 
 let tmp fl = Q.new_temp fl.f
 let new_block fl = Q.new_block fl.f
@@ -207,16 +198,18 @@ let var_loc fl (v : var_sym) : loc =
 let frame_of fl level : Q.temp option =
   if level = fl.r.level then None
   else begin
-    let fp = ref (match fl.f.link with Some l -> l | None -> assert false) in
-    let r = ref (match fl.r.parent with Some p -> p | None -> assert false) in
-    while !r.level > level do
-      let d = tmp fl in
-      let a = slot_addr ~base:!fp fl (Hashtbl.find fl.ms.link_slot !r.rid) in
-      emit fl (Q.Load { dst = d; base = a; off = 0L; width = 8 });
-      fp := d;
-      r := (match !r.parent with Some p -> p | None -> assert false)
-    done;
-    Some !fp
+    let parent (r : routine_sym) = match r.parent with Some p -> p | None -> assert false in
+    (* follow the static links up from r's frame, held in fp *)
+    let rec up fp (r : routine_sym) =
+      if r.level > level then begin
+        let d = tmp fl in
+        let a = slot_addr ~base:fp fl (Hashtbl.find fl.ms.link_slot r.rid) in
+        emit fl (Q.Load { dst = d; base = a; off = 0L; width = 8 });
+        up d (parent r)
+      end
+      else Some fp
+    in
+    up (match fl.f.link with Some l -> l | None -> assert false) (parent fl.r)
   end
 
 let loc_addr fl (l : loc) : Q.temp =
@@ -354,13 +347,13 @@ and cond fl (e : expr) (t : int) (f : int) =
   | None -> (
       let is_bool x = match base_of (ty fl x) with TBool -> true | _ -> false in
       match e.e with
-      | Unary ("not", x) when is_bool x -> cond fl x f t
-      | Binary ("and", l, r) when is_bool l ->
+      | Unary (Not, x) when is_bool x -> cond fl x f t
+      | Binary (And, l, r) when is_bool l ->
           let mid = new_block fl in
           cond fl l mid.id f;
           start fl mid;
           cond fl r t f
-      | Binary ("or", l, r) when is_bool l ->
+      | Binary (Or, l, r) when is_bool l ->
           let mid = new_block fl in
           cond fl l t mid.id;
           start fl mid;
@@ -379,7 +372,7 @@ and cond fl (e : expr) (t : int) (f : int) =
               let b = string_addr fl r in
               let c = rt fl "str_cmp" [ tw a; tw b ] in
               end_ fl (Q.Branch { rel = rel op; a = tw c; b = imm 0L; then_ = t; else_ = f }))
-      | Binary ("in", l, r) -> in_ fl l r t f
+      | Binary (In, l, r) -> in_ fl l r t f
       | _ ->
           let x = value fl e in
           end_ fl (Q.Branch { rel = Q.NE; a = x; b = imm 0L; then_ = t; else_ = f }))
@@ -406,7 +399,7 @@ and set_value fl e st =
   | _ -> v
 
 and set_compare fl op l r t f =
-  let op, l, r = if op = ">=" then ("<=", r, l) else (op, l, r) in
+  let op, l, r = if op = Ge then (Le, r, l) else (op, l, r) in
   let lt = ty fl l and rt' = ty fl r in
   (* a set in memory on either side: compare in memory *)
   let st = if is_small_set lt && not (is_small_set rt') then rt' else lt in
@@ -414,16 +407,16 @@ and set_compare fl op l r t f =
   let b = set_value fl r st in
   if is_small_set st then begin
     let a, b =
-      if op = "<=" then
+      if op = Le then
         (* a <= b  <=>  a and not b = 0 *)
         (Q.Temp (bin fl Q.AND a (tw (bin fl Q.XOR b (imm (-1L))))), imm 0L)
       else (a, b)
     in
-    end_ fl (Q.Branch { rel = (if op = "<>" then Q.NE else Q.EQ); a; b; then_ = t; else_ = f })
+    end_ fl (Q.Branch { rel = (if op = Ne then Q.NE else Q.EQ); a; b; then_ = t; else_ = f })
   end
   else begin
-    let k = rt fl (if op = "<=" then "set_le" else "set_eq") [ a; b ] in
-    end_ fl (Q.Branch { rel = (if op = "<>" then Q.EQ else Q.NE); a = tw k; b = imm 0L; then_ = t; else_ = f })
+    let k = rt fl (if op = Le then "set_le" else "set_eq") [ a; b ] in
+    end_ fl (Q.Branch { rel = (if op = Ne then Q.EQ else Q.NE); a = tw k; b = imm 0L; then_ = t; else_ = f })
   end
 
 and in_ fl l r t f =
@@ -506,8 +499,8 @@ and value ?(want_result = true) fl (e : expr) : Q.operand =
       | NilLit -> imm 0L
       | Unary (op, x) ->
           let xv = value fl x in
-          if op = "-" then Q.Temp (bin fl Q.SUB (imm 0L) xv)
-          else if op = "+" then xv
+          if op = Neg then Q.Temp (bin fl Q.SUB (imm 0L) xv)
+          else if op = Pos then xv
           else if (match base_of (ty fl x) with TBool -> true | _ -> false) then Q.Temp (bin fl Q.XOR xv (imm 1L))
           else Q.Temp (bin fl Q.XOR xv (imm (-1L)))
       | Binary (op, l, r) -> binary fl e op l r
@@ -544,7 +537,7 @@ and binary fl e op l r : Q.operand =
   let rest = ty fl e in
   let scalar_cmp = is_scalar lt && is_scalar rt_ && (match lt with TSet _ -> false | _ -> true) in
   if (match base_of rest with TBool -> true | _ -> false)
-     && (List.mem op [ "and"; "or"; "in" ] || (is_rel op && not scalar_cmp))
+     && (List.mem op [ And; Or; In ] || (is_rel op && not scalar_cmp))
   then as_bool fl e
   else if is_rel op then begin
     let a = value fl l in
@@ -563,21 +556,21 @@ and binary fl e op l r : Q.operand =
         let a = set_value fl l rest in
         let b = set_value fl r rest in
         if is_small_set rest then begin
-          if op = "+" then Q.Temp (bin fl Q.OR a b)
-          else if op = "*" then Q.Temp (bin fl Q.AND a b)
+          if op = Add then Q.Temp (bin fl Q.OR a b)
+          else if op = Mul then Q.Temp (bin fl Q.AND a b)
           else Q.Temp (bin fl Q.AND a (tw (bin fl Q.XOR b (imm (-1L)))))
         end
         else begin
           let dst = temp_slot fl 32 8 "set" in
-          rt_proc fl (match op with "+" -> "set_union" | "*" -> "set_inter" | _ -> "set_diff") [ tw dst; a; b ];
+          rt_proc fl (match op with Add -> "set_union" | Mul -> "set_inter" | _ -> "set_diff") [ tw dst; a; b ];
           Q.Temp dst
         end
     | _ ->
         let a = value fl l in
         let b = value fl r in
-        if op = "div" || op = "mod" then begin
+        if op = Div || op = Mod then begin
           emit fl (Q.Check { code = 200; rel = Q.NE; a = b; b = imm 0L });
-          Q.Temp (bin fl (if op = "div" then Q.DIV else Q.REM) a b)
+          Q.Temp (bin fl (if op = Div then Q.DIV else Q.REM) a b)
         end
         else Q.Temp (bin fl (arith op) a b)
 
@@ -585,9 +578,8 @@ and set_cons fl (e : expr) : Q.operand =
   let st = Hashtbl.find (info fl).set_ctx e.eid in
   let elems = match e.e with SetCons el -> el | _ -> assert false in
   if is_small_set st then begin
-    let acc = ref (imm 0L) in
-    List.iter
-      (fun (lo, hi) ->
+    List.fold_left
+      (fun acc (lo, hi) ->
         let a = value fl lo in
         let m =
           match hi with
@@ -603,9 +595,8 @@ and set_cons fl (e : expr) : Q.operand =
                   bin fl Q.AND (tw x) (tw y)
               | _ -> small_range fl a b)
         in
-        acc := Q.Temp (bin fl Q.OR !acc (tw m)))
-      elems;
-    !acc
+        Q.Temp (bin fl Q.OR acc (tw m)))
+      (imm 0L) elems
   end
   else begin
     let dst = temp_slot fl 32 8 "set" in
@@ -668,7 +659,6 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
   | CBuiltin name -> builtin fl e name args
   | CRoutine r ->
       let result = if returns_string r then Some (temp_slot fl 256 1 "result") else None in
-      let argv = ref (match result with Some t -> [ tw t ] | None -> []) in
       let rec zip a p =
         match a, p with
         | a :: ar, p :: pr ->
@@ -687,13 +677,10 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
                 | v -> tw (bin fl Q.AND v (imm 255L))
               else value fl a.aexpr
             in
-            argv := v :: !argv;
-            zip ar pr
-        | _ -> ()
+            v :: zip ar pr
+        | _ -> []
       in
-      argv := List.rev !argv;
-      zip args r.params;
-      let argv = List.rev !argv in
+      let argv = List.map tw (Option.to_list result) @ zip args r.params in
       let link =
         if has_link r then begin
           let parent = match r.parent with Some p -> p | None -> assert false in
@@ -1070,7 +1057,7 @@ let run ms (r : routine_sym) : Q.function_ =
    | _ -> exit.term <- Q.Ret { value = None });
   List.iter
     (fun (b : Q.block) ->
-      match Hashtbl.find_opt fl.bodies b.id with Some l -> b.body <- List.rev !l | None -> ())
+      match Hashtbl.find_opt fl.bodies b.id with Some l -> b.body <- List.rev l | None -> ())
     (Q.blocks f);
   f
 

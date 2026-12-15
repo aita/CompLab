@@ -10,6 +10,24 @@ open Source
 
 type name = { npos : pos; id : string (* lower case *); text : string (* as written *) }
 
+(* Operators, by precedence: relational, adding, multiplying. *)
+type unop = Neg | Pos | Not
+
+type binop =
+  | Eq | Ne | Lt | Le | Gt | Ge | In
+  | Add | Sub | Or | Xor
+  | Mul | Div | Mod | And | Shl | Shr
+
+let unop_text = function Neg -> "-" | Pos -> "+" | Not -> "not"
+
+let binop_text = function
+  | Eq -> "=" | Ne -> "<>" | Lt -> "<" | Le -> "<=" | Gt -> ">" | Ge -> ">=" | In -> "in"
+  | Add -> "+" | Sub -> "-" | Or -> "or" | Xor -> "xor"
+  | Mul -> "*" | Div -> "div" | Mod -> "mod" | And -> "and" | Shl -> "shl" | Shr -> "shr"
+
+(* The comparisons =, <>, <, <=, >, >= (not "in"). *)
+let is_rel = function Eq | Ne | Lt | Le | Gt | Ge -> true | _ -> false
+
 type expr = { eid : int; epos : pos; e : edesc }
 
 and edesc =
@@ -21,8 +39,8 @@ and edesc =
   | Index of expr * expr * bool     (* base, index, {$R+} in force; a[i, j] = a[i][j] *)
   | Deref of expr * bool
   | Call of expr * arg list
-  | Unary of string * expr          (* "-", "+", "not" *)
-  | Binary of string * expr * expr
+  | Unary of unop * expr
+  | Binary of binop * expr * expr
   | SetCons of (expr * expr option) list
   | AddrOf of expr
   | InitList of expr list           (* an aggregate (1, 2, 3) *)

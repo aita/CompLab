@@ -76,15 +76,30 @@ let at_kw st words = match (tok st).tok with KEYWORD w -> List.mem w words | _ -
 let at_sym st syms = match (tok st).tok with SYM s -> List.mem s syms | _ -> false
 let at_ident st = match (tok st).tok with IDENT _ -> true | _ -> false
 
+let expected st what = fail st (Printf.sprintf "'%s' expected but %s found" what (show_token (tok st)))
+
 let kw st word =
-  if not (at_kw st [ word ]) then
-    raise (fail st (Printf.sprintf "'%s' expected but %s found" word (show_token (tok st))));
+  if not (at_kw st [ word ]) then raise (expected st (Kw.to_string word));
   advance st
 
 let sym st s =
-  if not (at_sym st [ s ]) then
-    raise (fail st (Printf.sprintf "'%s' expected but %s found" s (show_token (tok st))));
+  if not (at_sym st [ s ]) then raise (expected st (Sym.to_string s));
   advance st
+
+(* The operator a token is at each precedence level, if any. *)
+let rel_op = function
+  | SYM Sym.Eq -> Some Eq | SYM Sym.Ne -> Some Ne | SYM Sym.Lt -> Some Lt | SYM Sym.Le -> Some Le
+  | SYM Sym.Gt -> Some Gt | SYM Sym.Ge -> Some Ge | KEYWORD Kw.In -> Some In
+  | _ -> None
+
+let add_op = function
+  | SYM Sym.Plus -> Some Add | SYM Sym.Minus -> Some Sub | KEYWORD Kw.Or -> Some Or | KEYWORD Kw.Xor -> Some Xor
+  | _ -> None
+
+let mul_op = function
+  | SYM Sym.Star -> Some Mul | KEYWORD Kw.Div -> Some Div | KEYWORD Kw.Mod -> Some Mod
+  | KEYWORD Kw.And -> Some And | KEYWORD Kw.Shl -> Some Shl | KEYWORD Kw.Shr -> Some Shr
+  | _ -> None
 
 let ident st : name =
   let t = tok st in
@@ -92,10 +107,41 @@ let ident st : name =
   | IDENT v -> ignore (advance st); { npos = t.pos; id = v; text = t.text }
   | _ -> raise (fail st (Printf.sprintf "identifier expected but %s found" (show_token t)))
 
-let ident_list st =
-  let first = ident st in
-  let rec go acc = if at_sym st [ "," ] then (ignore (advance st); go (ident st :: acc)) else List.rev acc in
-  go [ first ]
+(* The rest of item {sep item}, after [acc] (reversed): the items in order. *)
+let rec more st sep item acc =
+  if at_sym st [ sep ] then begin
+    ignore (advance st);
+    let x = item st in
+    more st sep item (x :: acc)
+  end
+  else List.rev acc
+
+(* The same where an item may be empty (when [present st] is false). *)
+let rec more_opt st sep present item acc =
+  if at_sym st [ sep ] then begin
+    ignore (advance st);
+    more_opt st sep present item (if present st then item st :: acc else acc)
+  end
+  else List.rev acc
+
+(* item {sep item} *)
+let sep_by st sep item =
+  let first = item st in
+  more st sep item [ first ]
+
+(* The same for expressions: also the highest of their heights (st.h after each). *)
+let sep_by_h st sep item first =
+  let rec go acc h =
+    if at_sym st [ sep ] then begin
+      ignore (advance st);
+      let x = item st in
+      go (x :: acc) (max h st.h)
+    end
+    else (List.rev acc, h)
+  in
+  go [ first ] st.h
+
+let ident_list st = sep_by st Sym.Comma ident
 
 let real_div = "'/' is real division, and Sable has no Real; use 'div'"
 
@@ -105,23 +151,36 @@ let rec expr st : expr =
   enter st;
   let left = simple_expr st in
   let e =
-    if at_sym st [ "="; "<>"; "<"; "<="; ">"; ">=" ] || at_kw st [ "in" ] then begin
-      let t = advance st in
-      let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
-      let h = st.h in
-      let r = simple_expr st in
-      st.h <- grow st (max h st.h + 1) t.pos;
-      mk_e t.pos (Binary (op, left, r))
-    end
-    else left
+    match rel_op (tok st).tok with
+    | Some op ->
+        let t = advance st in
+        let h = st.h in
+        let r = simple_expr st in
+        st.h <- grow st (max h st.h + 1) t.pos;
+        mk_e t.pos (Binary (op, left, r))
+    | None -> left
   in
   leave st;
   e
 
+(* A chain of operators of one level, left-associative. *)
+and chain st op_of operand e =
+  match op_of (tok st).tok with
+  | Some op ->
+      let t = advance st in
+      let h = st.h in
+      let r = operand st in
+      st.h <- grow st (max h st.h + 1) t.pos;
+      chain st op_of operand (mk_e t.pos (Binary (op, e, r)))
+  | None -> e
+
 and simple_expr st =
   let p = (tok st).pos in
   let sign =
-    if at_sym st [ "+"; "-" ] then (match (advance st).tok with SYM s -> Some s | _ -> None) else None
+    match (tok st).tok with
+    | SYM Sym.Plus -> ignore (advance st); Some Pos
+    | SYM Sym.Minus -> ignore (advance st); Some Neg
+    | _ -> None
   in
   let e = term st in
   let e =
@@ -129,33 +188,11 @@ and simple_expr st =
     | Some s -> st.h <- grow st (st.h + 1) p; mk_e p (Unary (s, e))
     | None -> e
   in
-  let rec go e =
-    if at_sym st [ "+"; "-" ] || at_kw st [ "or"; "xor" ] then begin
-      let t = advance st in
-      let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
-      let h = st.h in
-      let r = term st in
-      st.h <- grow st (max h st.h + 1) t.pos;
-      go (mk_e t.pos (Binary (op, e, r)))
-    end
-    else e
-  in
-  go e
+  chain st add_op term e
 
 and term st =
-  let rec go e =
-    if at_sym st [ "*" ] || at_kw st [ "div"; "mod"; "and"; "shl"; "shr" ] then begin
-      let t = advance st in
-      let op = match t.tok with SYM s | KEYWORD s -> s | _ -> assert false in
-      let h = st.h in
-      let r = factor st in
-      st.h <- grow st (max h st.h + 1) t.pos;
-      go (mk_e t.pos (Binary (op, e, r)))
-    end
-    else e
-  in
-  let e = go (factor st) in
-  if at_sym st [ "/" ] then raise (fail st real_div);
+  let e = chain st mul_op factor (factor st) in
+  if at_sym st [ Sym.Slash ] then raise (fail st real_div);
   e
 
 and factor st =
@@ -164,72 +201,51 @@ and factor st =
   match t.tok with
   | INT v -> ignore (advance st); st.h <- 1; mk_e p (IntLit v)
   | STRING s -> ignore (advance st); st.h <- 1; mk_e p (StrLit s)
-  | KEYWORD "nil" -> ignore (advance st); st.h <- 1; mk_e p NilLit
+  | KEYWORD Kw.Nil -> ignore (advance st); st.h <- 1; mk_e p NilLit
   | IDENT _ -> designator st
-  | SYM "(" ->
+  | SYM Sym.Lparen ->
       (* factor = "(" expr {"," expr} ")": one expression is a parenthesised
          expression, several are an aggregate. *)
       ignore (advance st);
       let e = expr st in
-      if at_sym st [ "," ] then begin
-        let h = ref st.h in
-        let rec go acc =
-          if at_sym st [ "," ] then begin
-            ignore (advance st);
-            let x = expr st in
-            h := max !h st.h;
-            go (x :: acc)
-          end
-          else List.rev acc
-        in
-        let items = go [ e ] in
-        ignore (sym st ")");
-        st.h <- grow st (!h + 1) p;
+      if at_sym st [ Sym.Comma ] then begin
+        let items, h = sep_by_h st Sym.Comma expr e in
+        ignore (sym st Sym.Rparen);
+        st.h <- grow st (h + 1) p;
         mk_e p (InitList items)
       end
-      else (ignore (sym st ")"); e)
-  | KEYWORD "not" ->
+      else (ignore (sym st Sym.Rparen); e)
+  | KEYWORD Kw.Not ->
       ignore (advance st);
       enter st;
       let x = factor st in
       leave st;
       st.h <- grow st (st.h + 1) p;
-      mk_e p (Unary ("not", x))
-  | SYM "@" ->
+      mk_e p (Unary (Not, x))
+  | SYM Sym.At ->
       ignore (advance st);
       let d = designator st in
       st.h <- grow st (st.h + 1) p;
       mk_e p (AddrOf d)
-  | SYM "[" ->
+  | SYM Sym.Lbrack ->
       ignore (advance st);
-      let h = ref 0 in
-      let elems =
-        if at_sym st [ "]" ] then []
+      let elems, h =
+        if at_sym st [ Sym.Rbrack ] then ([], 0)
         else begin
           let first = set_elem st in
-          h := st.h;
-          let rec go acc =
-            if at_sym st [ "," ] then begin
-              ignore (advance st);
-              let x = set_elem st in
-              h := max !h st.h;
-              go (x :: acc)
-            end
-            else List.rev acc
-          in
-          go [ first ]
+          sep_by_h st Sym.Comma set_elem first
         end
       in
-      ignore (sym st "]");
-      st.h <- grow st (!h + 1) p;
+      ignore (sym st Sym.Rbrack);
+      st.h <- grow st (h + 1) p;
       mk_e p (SetCons elems)
-  | SYM "/" -> raise (fail st real_div)
+  | SYM Sym.Slash -> raise (fail st real_div)
   | _ -> raise (fail st (Printf.sprintf "expression expected but %s found" (show_token t)))
 
 (* Sets st.h to the higher of the two expressions. *)
 and set_elem st =
   let lo = expr st in
-  if at_sym st [ ".." ] then begin
+  if at_sym st [ Sym.Dotdot ] then begin
     ignore (advance st);
     let h = st.h in
     let hi = expr st in
@@ -240,67 +256,48 @@ and set_elem st =
 
 and designator st =
   let n = ident st in
-  let e = mk_e n.npos (Name n) in
-  let h = ref 1 in
-  let rec go e =
+  let rec go e h =
     let p = (tok st).pos in
-    if at_sym st [ "." ] then begin
-      ignore (advance st);
-      let f = ident st in
-      let e = mk_e p (Field (e, f.id, f.text)) in
-      h := grow st (!h + 1) p;
-      go e
-    end
-    else if at_sym st [ "[" ] then begin
-      let rc = st.rcheck in
-      ignore (advance st);
-      let ix = expr st in
-      let e = ref (mk_e p (Index (e, ix, rc))) in
-      h := grow st (max !h st.h + 1) p;
-      while at_sym st [ "," ] do
+    match (tok st).tok with
+    | SYM Sym.Dot ->
         ignore (advance st);
-        let ix = expr st in
-        e := mk_e p (Index (!e, ix, rc));
-        h := grow st (max !h st.h + 1) p
-      done;
-      ignore (sym st "]");
-      go !e
-    end
-    else if at_sym st [ "^" ] then begin
-      ignore (advance st);
-      let e = mk_e p (Deref (e, st.rcheck)) in
-      h := grow st (!h + 1) p;
-      go e
-    end
-    else if at_sym st [ "(" ] then begin
-      ignore (advance st);
-      let first = arg st in
-      let ha = ref st.h in
-      let rec args acc =
-        if at_sym st [ "," ] then begin
-          ignore (advance st);
-          let a = arg st in
-          ha := max !ha st.h;
-          args (a :: acc)
-        end
-        else List.rev acc
-      in
-      let a = args [ first ] in
-      ignore (sym st ")");
-      let e = mk_e p (Call (e, a)) in
-      h := grow st (max !h !ha + 1) p;
-      go e
-    end
-    else (st.h <- !h; e)
+        let f = ident st in
+        let e = mk_e p (Field (e, f.id, f.text)) in
+        go e (grow st (h + 1) p)
+    | SYM Sym.Lbrack ->
+        let rc = st.rcheck in
+        ignore (advance st);
+        (* a[i, j] = a[i][j] *)
+        let rec index e h =
+          let ix = expr st in
+          let e = mk_e p (Index (e, ix, rc)) in
+          let h = grow st (max h st.h + 1) p in
+          if at_sym st [ Sym.Comma ] then (ignore (advance st); index e h) else (e, h)
+        in
+        let e, h = index e h in
+        ignore (sym st Sym.Rbrack);
+        go e h
+    | SYM Sym.Caret ->
+        ignore (advance st);
+        let e = mk_e p (Deref (e, st.rcheck)) in
+        go e (grow st (h + 1) p)
+    | SYM Sym.Lparen ->
+        ignore (advance st);
+        let first = arg st in
+        let args, ha = sep_by_h st Sym.Comma arg first in
+        ignore (sym st Sym.Rparen);
+        let e = mk_e p (Call (e, args)) in
+        go e (grow st (max h ha + 1) p)
+    | _ -> st.h <- h; e
   in
-  go e
+  go (mk_e n.npos (Name n)) 1
 
 (* Sets st.h to the higher of the expression and its width. *)
 and arg st =
   let p = (tok st).pos in
   let e = expr st in
   let width =
-    if at_sym st [ ":" ] then begin
+    if at_sym st [ Sym.Colon ] then begin
       ignore (advance st);
       let h = st.h in
       let w = expr st in
@@ -321,63 +318,52 @@ let rec type_ st : type_expr =
 
 and type_inner st : type_expr =
   let p = (tok st).pos in
-  if at_kw st [ "string" ] then begin
+  if at_kw st [ Kw.String ] then begin
     ignore (advance st);
-    if at_sym st [ "[" ] then begin
+    if at_sym st [ Sym.Lbrack ] then begin
       ignore (advance st);
       let n = expr st in
-      ignore (sym st "]");
+      ignore (sym st Sym.Rbrack);
       { tpos = p; t = TString (Some n) }
     end
     else { tpos = p; t = TString None }
   end
   else begin
-    if at_kw st [ "packed" ] then begin
+    if at_kw st [ Kw.Packed ] then begin
       ignore (advance st);
-      if not (at_kw st [ "array" ]) then raise (fail st "'array' expected after 'packed'")
+      if not (at_kw st [ Kw.Array ]) then raise (fail st "'array' expected after 'packed'")
     end;
-    if at_kw st [ "array" ] then begin
+    if at_kw st [ Kw.Array ] then begin
       ignore (advance st);
-      ignore (sym st "[");
-      let first = simple_type st in
-      let rec dims acc =
-        if at_sym st [ "," ] then (ignore (advance st); dims (simple_type st :: acc)) else List.rev acc
-      in
-      let ds = dims [ first ] in
-      ignore (sym st "]");
-      ignore (kw st "of");
+      ignore (sym st Sym.Lbrack);
+      let ds = sep_by st Sym.Comma simple_type in
+      ignore (sym st Sym.Rbrack);
+      ignore (kw st Kw.Of);
       let elem = type_ st in
       List.fold_right (fun d el -> { tpos = p; t = TArray (d, el) }) ds elem
     end
-    else if at_kw st [ "record" ] then begin
+    else if at_kw st [ Kw.Record ] then begin
       ignore (advance st);
-      let fields = ref [] in
-      if at_ident st then begin
+      let field st =
         let names = ident_list st in
-        ignore (sym st ":");
-        fields := [ (names, type_ st) ];
-        while at_sym st [ ";" ] do
-          ignore (advance st);
-          if at_ident st then begin
-            let names = ident_list st in
-            ignore (sym st ":");
-            let t = type_ st in
-            fields := (names, t) :: !fields
-          end
-        done
-      end;
-      ignore (kw st "end");
-      { tpos = p; t = TRecord (List.rev !fields) }
+        ignore (sym st Sym.Colon);
+        let t = type_ st in
+        (names, t)
+      in
+      (* fields separated by ";", which may also end the list *)
+      let fields = if at_ident st then more_opt st Sym.Semi at_ident field [ field st ] else [] in
+      ignore (kw st Kw.End);
+      { tpos = p; t = TRecord fields }
     end
-    else if at_kw st [ "set" ] then begin
+    else if at_kw st [ Kw.Set ] then begin
       ignore (advance st);
-      ignore (kw st "of");
+      ignore (kw st Kw.Of);
       { tpos = p; t = TSet (simple_type st) }
     end
-    else if at_sym st [ "^" ] then begin
+    else if at_sym st [ Sym.Caret ] then begin
       ignore (advance st);
       let n = ident st in
-      if at_sym st [ "." ] then begin
+      if at_sym st [ Sym.Dot ] then begin
         (* ^U.T *)
         ignore (advance st);
         { tpos = p; t = TPointer ((ident st).id, Some n.id) }
@@ -389,16 +375,16 @@ and type_inner st : type_expr =
 
 and simple_type st =
   let p = (tok st).pos in
-  if at_sym st [ "(" ] then begin
+  if at_sym st [ Sym.Lparen ] then begin
     (* conflict 2: always an enumeration *)
     ignore (advance st);
     let names = ident_list st in
-    ignore (sym st ")");
+    ignore (sym st Sym.Rparen);
     { tpos = p; t = TEnum names }
   end
   else begin
     let lo = simple_expr st in
-    if at_sym st [ ".." ] then begin
+    if at_sym st [ Sym.Dotdot ] then begin
       ignore (advance st);
       { tpos = p; t = TSubrange (lo, simple_expr st) }
     end
@@ -411,10 +397,10 @@ and simple_type st =
 
 let type_ref st =
   let p = (tok st).pos in
-  if at_kw st [ "string" ] then (ignore (advance st); { tpos = p; t = TString None })
+  if at_kw st [ Kw.String ] then (ignore (advance st); { tpos = p; t = TString None })
   else begin
     let n = ident st in
-    if at_sym st [ "." ] then begin
+    if at_sym st [ Sym.Dot ] then begin
       (* U.T *)
       ignore (advance st);
       { tpos = p; t = TName ((ident st).id, Some n.id) }
@@ -425,15 +411,13 @@ let type_ref st =
 (* ------------------------------------------------------------- statements *)
 
 let rec compound st : stmt =
-  let p = (kw st "begin").pos in
+  let p = (kw st Kw.Begin).pos in
   let stmts = stmt_seq st in
-  ignore (kw st "end");
+  ignore (kw st Kw.End);
   mk_s p (Compound stmts)
 
 and stmt_seq st =
-  let first = stmt st in
-  let rec go acc = if at_sym st [ ";" ] then (ignore (advance st); go (stmt st :: acc)) else List.rev acc in
-  List.filter (fun s -> s.s <> Empty) (go [ first ])
+  List.filter (fun s -> s.s <> Empty) (sep_by st Sym.Semi stmt)
 
 and stmt st : stmt =
   enter st;
@@ -447,152 +431,153 @@ and stmt_inner st : stmt =
   match t.tok with
   | IDENT _ ->
       let target = designator st in
-      if at_sym st [ ":=" ] then begin
+      if at_sym st [ Sym.Becomes ] then begin
         let rc = st.rcheck in
         ignore (advance st);
         mk_s p (Assign (target, expr st, rc))
       end
       else mk_s p (CallStmt target)
-  | KEYWORD "begin" -> compound st
-  | KEYWORD "if" ->
+  | KEYWORD Kw.Begin -> compound st
+  | KEYWORD Kw.If ->
       ignore (advance st);
       let cond = expr st in
-      ignore (kw st "then");
+      ignore (kw st Kw.Then);
       let th = stmt st in
       (* conflict 1: the innermost if takes the else *)
-      let el = if at_kw st [ "else" ] then (ignore (advance st); Some (stmt st)) else None in
+      let el = if at_kw st [ Kw.Else ] then (ignore (advance st); Some (stmt st)) else None in
       mk_s p (If (cond, th, el))
-  | KEYWORD "case" -> case st
-  | KEYWORD "while" ->
+  | KEYWORD Kw.Case -> case st
+  | KEYWORD Kw.While ->
       ignore (advance st);
       let cond = expr st in
-      ignore (kw st "do");
+      ignore (kw st Kw.Do);
       mk_s p (While (cond, stmt st))
-  | KEYWORD "repeat" ->
+  | KEYWORD Kw.Repeat ->
       ignore (advance st);
       let body = stmt_seq st in
-      ignore (kw st "until");
+      ignore (kw st Kw.Until);
       mk_s p (Repeat (body, expr st))
-  | KEYWORD "for" ->
+  | KEYWORD Kw.For ->
       ignore (advance st);
       let v = ident st in
       let var = mk_e v.npos (Name v) in
-      ignore (sym st ":=");
+      ignore (sym st Sym.Becomes);
       let lo = expr st in
       let down =
-        if at_kw st [ "to"; "downto" ] then (advance st).tok = KEYWORD "downto"
+        if at_kw st [ Kw.To; Kw.Downto ] then (advance st).tok = KEYWORD Kw.Downto
         else raise (fail st "'to' or 'downto' expected")
       in
       let hi = expr st in
-      ignore (kw st "do");
+      ignore (kw st Kw.Do);
       mk_s p (For (var, lo, hi, down, stmt st))
-  | KEYWORD "with" ->
+  | KEYWORD Kw.With ->
       ignore (advance st);
-      let first = designator st in
-      let rec go acc =
-        if at_sym st [ "," ] then (ignore (advance st); go (designator st :: acc)) else List.rev acc
-      in
-      let recs = go [ first ] in
-      ignore (kw st "do");
+      let recs = sep_by st Sym.Comma designator in
+      ignore (kw st Kw.Do);
       mk_s p (With (recs, stmt st))
   | _ -> mk_s p Empty
 
 and case st =
-  let p = (kw st "case").pos in
+  let p = (kw st Kw.Case).pos in
   let e = expr st in
-  ignore (kw st "of");
-  let arms = ref [ case_arm st ] in
-  while at_sym st [ ";" ] do
-    ignore (advance st);
-    if not (at_kw st [ "else"; "end" ]) then arms := case_arm st :: !arms
-  done;
-  let el = if at_kw st [ "else" ] then (ignore (advance st); Some (stmt_seq st)) else None in
-  ignore (kw st "end");
-  mk_s p (Case (e, List.rev !arms, el))
+  ignore (kw st Kw.Of);
+  let first = case_arm st in
+  let arms = more_opt st Sym.Semi (fun st -> not (at_kw st [ Kw.Else; Kw.End ])) case_arm [ first ] in
+  let el = if at_kw st [ Kw.Else ] then (ignore (advance st); Some (stmt_seq st)) else None in
+  ignore (kw st Kw.End);
+  mk_s p (Case (e, arms, el))
 
 and case_arm st =
   let p = (tok st).pos in
-  let first = case_label st in
-  let rec go acc =
-    if at_sym st [ "," ] then (ignore (advance st); go (case_label st :: acc)) else List.rev acc
-  in
-  let labels = go [ first ] in
-  ignore (sym st ":");
+  let labels = sep_by st Sym.Comma case_label in
+  ignore (sym st Sym.Colon);
   { cpos = p; labels; body = stmt st }
 
 and case_label st =
   let lo = expr st in
-  if at_sym st [ ".." ] then (ignore (advance st); (lo, Some (expr st))) else (lo, None)
+  if at_sym st [ Sym.Dotdot ] then (ignore (advance st); (lo, Some (expr st))) else (lo, None)
 
 (* --------------------------------------------------------- declarations *)
 
 let const_decl st =
   let name = ident st in
-  if at_sym st [ ":" ] then begin
+  if at_sym st [ Sym.Colon ] then begin
     ignore (advance st);
     let ty = type_ st in
-    ignore (sym st "=");
+    ignore (sym st Sym.Eq);
     (* typedConst = expr: an aggregate (1, 2, 3) is a factor *)
     let init = expr st in
-    ignore (sym st ";");
+    ignore (sym st Sym.Semi);
     ConstDecl { cdpos = name.npos; cname = name; ctype = Some ty; value = init }
   end
   else begin
-    ignore (sym st "=");
+    ignore (sym st Sym.Eq);
     let value = expr st in
-    ignore (sym st ";");
+    ignore (sym st Sym.Semi);
     ConstDecl { cdpos = name.npos; cname = name; ctype = None; value }
   end
 
 let type_decl st =
   let name = ident st in
-  ignore (sym st "=");
+  ignore (sym st Sym.Eq);
   let ty = type_ st in
-  ignore (sym st ";");
+  ignore (sym st Sym.Semi);
   TypeDecl { tdpos = name.npos; tname = name; ty }
 
 let var_decl st =
   let names = ident_list st in
-  ignore (sym st ":");
+  ignore (sym st Sym.Colon);
   let ty = type_ st in
-  ignore (sym st ";");
+  ignore (sym st Sym.Semi);
   VarDecl { vdpos = (List.hd names).npos; vnames = names; vtype = ty }
 
 let param_group st =
   let p = (tok st).pos in
   let mode =
-    if at_kw st [ "var"; "const" ] then (if (advance st).tok = KEYWORD "var" then Var else Const)
+    if at_kw st [ Kw.Var; Kw.Const ] then (if (advance st).tok = KEYWORD Kw.Var then Var else Const)
     else Val
   in
   let names = ident_list st in
-  ignore (sym st ":");
+  ignore (sym st Sym.Colon);
   { ppos = p; mode; pnames = names; ptype = type_ref st }
 
 (* "procedure" ident [params] | "function" ident [params] ":" typeRef *)
 let heading st =
-  let is_fn = (advance st).tok = KEYWORD "function" in
+  let is_fn = (advance st).tok = KEYWORD Kw.Function in
   let name = ident st in
   let params =
-    if at_sym st [ "(" ] then begin
+    if at_sym st [ Sym.Lparen ] then begin
       ignore (advance st);
-      let first = param_group st in
-      let rec go acc =
-        if at_sym st [ ";" ] then (ignore (advance st); go (param_group st :: acc)) else List.rev acc
-      in
-      let ps = go [ first ] in
-      ignore (sym st ")");
+      let ps = sep_by st Sym.Semi param_group in
+      ignore (sym st Sym.Rparen);
       ps
     end
     else []
   in
-  let result = if is_fn then (ignore (sym st ":"); Some (type_ref st)) else None in
+  let result = if is_fn then (ignore (sym st Sym.Colon); Some (type_ref st)) else None in
   (name, params, result)
+
+(* {"const" ... | "type" ... | "var" ... | routine}: the declarations in order. *)
+let decl_part st routine =
+  let rec many item acc = if at_ident st then many item (item st :: acc) else acc in
+  let section item acc =
+    ignore (advance st);
+    many item (item st :: acc)
+  in
+  let rec go acc =
+    if at_kw st [ Kw.Const ] then go (section const_decl acc)
+    else if at_kw st [ Kw.Type ] then go (section type_decl acc)
+    else if at_kw st [ Kw.Var ] then go (section var_decl acc)
+    else if at_kw st [ Kw.Procedure; Kw.Function ] then go (routine st :: acc)
+    else List.rev acc
+  in
+  go []
 
 let rec routine st =
   let name, params, result = heading st in
-  ignore (sym st ";");
+  ignore (sym st Sym.Semi);
   let body =
-    if at_kw st [ "forward" ] then (ignore (advance st); None)
+    if at_kw st [ Kw.Forward ] then (ignore (advance st); None)
     else begin
       enter st;
       let b = block st in
@@ -600,37 +585,10 @@ let rec routine st =
       Some b
     end
   in
-  ignore (sym st ";");
+  ignore (sym st Sym.Semi);
   Routine { rpos = name.npos; rname = name; params; result; rbody = body }
 
-and decls st =
-  let out = ref [] in
-  let rec go () =
-    if at_kw st [ "const" ] then begin
-      ignore (advance st);
-      out := const_decl st :: !out;
-      while at_ident st do out := const_decl st :: !out done;
-      go ()
-    end
-    else if at_kw st [ "type" ] then begin
-      ignore (advance st);
-      out := type_decl st :: !out;
-      while at_ident st do out := type_decl st :: !out done;
-      go ()
-    end
-    else if at_kw st [ "var" ] then begin
-      ignore (advance st);
-      out := var_decl st :: !out;
-      while at_ident st do out := var_decl st :: !out done;
-      go ()
-    end
-    else if at_kw st [ "procedure"; "function" ] then begin
-      out := routine st :: !out;
-      go ()
-    end
-  in
-  go ();
-  List.rev !out
+and decls st = decl_part st routine
 
 and block st : block =
   let p = (tok st).pos in
@@ -645,73 +603,48 @@ let eof st =
 let uses_clause st =
   ignore (advance st);
   let names = ident_list st in
-  ignore (sym st ";");
+  ignore (sym st Sym.Semi);
   names
 
 let program st : program =
-  let p = (kw st "program").pos in
+  let p = (kw st Kw.Program).pos in
   let name = ident st in
-  if at_sym st [ "(" ] then begin
+  if at_sym st [ Sym.Lparen ] then begin
     ignore (advance st);
     ignore (ident_list st);
-    ignore (sym st ")")
+    ignore (sym st Sym.Rparen)
   end;
-  ignore (sym st ";");
-  let uses = if at_kw st [ "uses" ] then uses_clause st else [] in
+  ignore (sym st Sym.Semi);
+  let uses = if at_kw st [ Kw.Uses ] then uses_clause st else [] in
   let b = block st in
-  ignore (sym st ".");
+  ignore (sym st Sym.Dot);
   eof st;
   { ppos_ = p; pname = name.text; uses; block = b }
 
 (* The interface: constants, types, variables and routine headings. *)
 let interface_decls st =
-  let out = ref [] in
-  let rec go () =
-    if at_kw st [ "const" ] then begin
-      ignore (advance st);
-      out := const_decl st :: !out;
-      while at_ident st do out := const_decl st :: !out done;
-      go ()
-    end
-    else if at_kw st [ "type" ] then begin
-      ignore (advance st);
-      out := type_decl st :: !out;
-      while at_ident st do out := type_decl st :: !out done;
-      go ()
-    end
-    else if at_kw st [ "var" ] then begin
-      ignore (advance st);
-      out := var_decl st :: !out;
-      while at_ident st do out := var_decl st :: !out done;
-      go ()
-    end
-    else if at_kw st [ "procedure"; "function" ] then begin
+  decl_part st (fun st ->
       let name, params, result = heading st in
-      ignore (sym st ";");
-      out := Routine { rpos = name.npos; rname = name; params; result; rbody = None } :: !out;
-      go ()
-    end
-  in
-  go ();
-  List.rev !out
+      ignore (sym st Sym.Semi);
+      Routine { rpos = name.npos; rname = name; params; result; rbody = None })
 
 (* With [iface_only] the parse stops at "implementation": a user of the
    unit reads no further (Python's iface_only). *)
 let unit_ ?(iface_only = false) st : unit_ =
-  let p = (kw st "unit").pos in
+  let p = (kw st Kw.Unit).pos in
   let name = ident st in
-  ignore (sym st ";");
-  ignore (kw st "interface");
-  let iuses = if at_kw st [ "uses" ] then uses_clause st else [] in
+  ignore (sym st Sym.Semi);
+  ignore (kw st Kw.Interface);
+  let iuses = if at_kw st [ Kw.Uses ] then uses_clause st else [] in
   let intf = interface_decls st in
-  ignore (kw st "implementation");
+  ignore (kw st Kw.Implementation);
   if iface_only then { upos = p; uname = name; iuses; intf; impl = []; init = None } else
   let impl = decls st in
   let init =
-    if at_kw st [ "begin" ] then Some (compound st)
-    else (ignore (kw st "end"); None)
+    if at_kw st [ Kw.Begin ] then Some (compound st)
+    else (ignore (kw st Kw.End); None)
   in
-  ignore (sym st ".");
+  ignore (sym st Sym.Dot);
   eof st;
   { upos = p; uname = name; iuses; intf; impl; init }
 
@@ -724,4 +657,4 @@ let parse (text : string) : program = program (make text)
 
 let parse_comp_unit ?(iface_only = false) (text : string) : comp_unit =
   let st = make text in
-  if at_kw st [ "unit" ] then Unit (unit_ ~iface_only st) else Program (program st)
+  if at_kw st [ Kw.Unit ] then Unit (unit_ ~iface_only st) else Program (program st)

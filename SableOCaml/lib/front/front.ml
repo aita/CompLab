@@ -72,8 +72,15 @@ type part = {
   is_unit : bool;
   uses : string list;            (* the units it uses (a unit: its interface's), in order *)
   info : Semant.info;
-  mutable lowered : Lower.lowered option;
+  lowered : Lower.lowered;
 }
+
+(* A part checked but not lowered yet: every part is checked before any is
+   lowered, as in Python. *)
+type checked = { cinfo : Semant.info; finish : Lower.lowered -> part }
+
+let checked ~name ~path ~is_unit ~uses info =
+  { cinfo = info; finish = (fun lowered -> { name; path; is_unit; uses; info; lowered }) }
 
 (* The units of one compilation, each read once (appendix B §1.2-1.3). *)
 type units = {
@@ -132,9 +139,9 @@ let uses_of us (names : Ast.name list) =
     (fun (n : Ast.name) -> Option.map (fun u -> u.sym.Semant.uname) (Hashtbl.find_opt us.loaded n.id))
     names
 
-let implementation us (u : unit_state) : part =
+let implementation us (u : unit_state) : checked =
   let info = at u.upath (fun () -> Semant.unit_implementation u.checker u.ast) in
-  { name = u.ast.uname.text; path = u.upath; is_unit = true; uses = uses_of us u.ast.iuses; info; lowered = None }
+  checked ~name:u.ast.uname.text ~path:u.upath ~is_unit:true ~uses:(uses_of us u.ast.iuses) info
 
 (* Check and lower a source file: a program with every unit it uses, directly
    or not, or a unit. The first part is the file's own; the units follow,
@@ -157,11 +164,10 @@ let front_file ?(search = []) ?(full = true) (path : string) : part list =
     | Ast.Program p ->
         let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
         let info = at path (fun () -> Semant.program_with ch p) in
-        let root = { name = p.pname; path; is_unit = false; uses = uses_of us p.uses; info; lowered = None } in
+        let root = checked ~name:p.pname ~path ~is_unit:false ~uses:(uses_of us p.uses) info in
         root :: List.map (implementation us) (if full then List.rev us.order else [])
   in
-  List.iter (fun p -> p.lowered <- Some (Lower.lower_ex p.info)) parts;
-  parts
+  List.map (fun c -> c.finish (Lower.lower_ex c.cinfo)) parts
 
 let format_located path ds =
   String.concat "\n" (List.map (fun (p, m) -> Printf.sprintf "%s:%s: %s" path (show_pos p) m) ds)
@@ -178,7 +184,7 @@ let compile_program_ex ?(full = true) ~(search : string list) (path : string) : 
   | exception (Stack_overflow | Out_of_memory as e) -> raise e
   | exception e -> Error (internal e)
 
-let lowered p = match p.lowered with Some l -> l | None -> assert false
+let lowered p = p.lowered
 
 let compile_program ~(search : string list) (path : string) : ((string * Q.module_) list, string) result =
   Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
@@ -191,32 +197,25 @@ let exports (p : part) = (lowered p).exports
    Labels are already distinct; frame slots are numbered per module, so each
    module's are moved past the previous ones'. The input modules are changed. *)
 let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
-  let base = ref 0 in
-  let funcs = ref [] and data = ref [] in
-  List.iter
-    (fun (m : Q.module_) ->
-      let top = ref 0 in
+  let module OT = Sable_ir.Ordered_table in
+  let move b (f : Q.function_) =
+    if b = 0 then f
+    else begin
+      let slots = OT.create () in
+      OT.iter (fun s v -> OT.replace slots (s + b) v) f.slots;
       List.iter
-        (fun (f : Q.function_) ->
-          top := List.fold_left max !top (Sable_ir.Ordered_table.keys f.slots);
-          let f =
-            if !base = 0 then f
-            else begin
-              let b = !base in
-              let slots = Sable_ir.Ordered_table.create () in
-              Sable_ir.Ordered_table.iter (fun s v -> Sable_ir.Ordered_table.replace slots (s + b) v) f.slots;
-              List.iter
-                (fun (blk : Q.block) ->
-                  List.iter
-                    (function Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + b) | _ -> ())
-                    blk.body)
-                (Q.blocks f);
-              { f with slots }
-            end
-          in
-          funcs := f :: !funcs)
-        m.functions;
-      data := List.rev_append m.data !data;
-      base := !base + !top)
-    modules;
-  { Q.functions = List.rev !funcs; data = List.rev !data; main; exports = [] }
+        (fun (blk : Q.block) ->
+          List.iter (function Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + b) | _ -> ()) blk.body)
+        (Q.blocks f);
+      { f with slots }
+    end
+  in
+  (* base: the slots of the modules before; top: the highest slot of this one *)
+  let _, parts =
+    List.fold_left_map
+      (fun base (m : Q.module_) ->
+        let top = List.fold_left (fun top (f : Q.function_) -> List.fold_left max top (OT.keys f.slots)) 0 m.functions in
+        (base + top, (List.map (move base) m.functions, m.data)))
+      0 modules
+  in
+  { Q.functions = List.concat_map fst parts; data = List.concat_map snd parts; main; exports = [] }

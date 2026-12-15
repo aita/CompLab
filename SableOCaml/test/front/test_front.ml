@@ -28,13 +28,13 @@ let gen_token st : gtok =
           let c = rint (if k = 0 then 53 else 63) in
           if c < 26 then Char.chr (97 + c) else if c < 52 then Char.chr (65 + c - 26) else if c = 52 then '_'
           else Char.chr (48 + c - 53)) in
-        if Lexer.is_keyword (String.lowercase_ascii s) then ident () else s
+        if Lexer.Kw.of_string (String.lowercase_ascii s) <> None then ident () else s
       in
       let s = ident () in
       { want = Lexer.IDENT (String.lowercase_ascii s); text = s }
   | 1 ->
-      let k = List.nth Lexer.keywords (rint (List.length Lexer.keywords)) in
-      let s = String.map (fun c -> if rint 2 = 0 then Char.uppercase_ascii c else c) k in
+      let k = List.nth Lexer.Kw.all (rint (List.length Lexer.Kw.all)) in
+      let s = String.map (fun c -> if rint 2 = 0 then Char.uppercase_ascii c else c) (Lexer.Kw.to_string k) in
       { want = Lexer.KEYWORD k; text = s }
   | 2 -> (
       let v = if rint 2 = 0 then Int64.of_int (rint 1000) else Random.State.int64 st Int64.max_int in
@@ -53,8 +53,8 @@ let gen_token st : gtok =
       in
       { want = Lexer.STRING s; text }
   | 4 | 5 ->
-      let s = List.nth Lexer.symbols (rint (List.length Lexer.symbols)) in
-      { want = Lexer.SYM s; text = s }
+      let s = List.nth Lexer.Sym.all (rint (List.length Lexer.Sym.all)) in
+      { want = Lexer.SYM s; text = Lexer.Sym.to_string s }
   | _ ->
       let d = List.nth [ "R+"; "R-"; "I+"; "R+,Q-"; "" ] (rint 5) in
       { want = Lexer.DIRECTIVE d; text = "{$" ^ d ^ "}" }
@@ -150,7 +150,7 @@ let garbage_bytes =
       | exception e -> QCheck.Test.fail_reportf "raised %s" (Printexc.to_string e))
 
 let vocabulary =
-  Lexer.keywords @ Lexer.symbols @ [ "x"; "y"; "Integer"; "Char"; "string"; "1"; "$ff"; "'s'"; "#65"; "WriteLn"; "{$R+}"; "nil"; "true" ]
+  List.map Lexer.Kw.to_string Lexer.Kw.all @ List.map Lexer.Sym.to_string Lexer.Sym.all @ [ "x"; "y"; "Integer"; "Char"; "string"; "1"; "$ff"; "'s'"; "#65"; "WriteLn"; "{$R+}"; "nil"; "true" ]
 
 let garbage_tokens =
   let gen st = String.concat " " (List.init (Random.State.int st 60) (fun _ -> List.nth vocabulary (Random.State.int st (List.length vocabulary)))) in
