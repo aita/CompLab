@@ -88,6 +88,7 @@ def mem(draw: st.DrawFn, size: str = "") -> str:
         parts.append(idx if sc == 1 else f"{idx}*{sc}")
     d = draw(disp)
     if draw(st.integers(0, 5)) == 0:
+        d = d % (1 << 20) - (1 << 19)   # label + d must stay within rel32 of the instruction
         inner = f"rip + {draw(st.sampled_from(LABELS))}" + (f" + {d}" if d > 0 else f" - {-d}" if d < 0 else "")
     else:
         inner = " + ".join(parts) + (f" + {d}" if d > 0 else f" - {-d}" if d < 0 else "")
