@@ -55,82 +55,125 @@ let error msg =
   Printf.eprintf "%s: error: %s\n" prog msg;
   exit 2
 
-type args = {
-  mutable source : string option;
-  mutable output : string option;
-  mutable compile_only : bool;
-  mutable include_ : string list;
-  mutable optimize : bool;
-  mutable regalloc : string;
-  mutable k : int option;
-  mutable target : string;
-  mutable dump : string;
-  mutable stats : bool;
-  mutable run : bool;
-  mutable exe : string option;
-  mutable toolchain : string option;
-  mutable dynamic : bool;
-  mutable dynamic_linker : string option;
-  mutable rpath : string list;
-  mutable interp : bool;
-  mutable emit_quad : string option;
-}
-
 (* Python's options, in the order its argparse knows them: prefix matching
    and "ambiguous option" depend on all of them, so the ones sablec does not
    implement (--viz, --cert, --verify, --serve) are here too. *)
-let options : Pyargparse.option_spec array =
-  Array.map (fun (names, takes_arg) -> { Pyargparse.names; takes_arg })
-    [| [ "-h"; "--help" ], false; [ "-o" ], true; [ "-c" ], false; [ "-I" ], true; [ "-O" ], false;
-       [ "-O0" ], false; [ "--regalloc" ], true; [ "--target" ], true; [ "--k" ], true; [ "--dump" ], true;
-       [ "--stats" ], false; [ "--viz" ], true; [ "--cert" ], true; [ "--verify" ], false; [ "--run" ], false;
-       [ "--exe" ], true; [ "--toolchain" ], true; [ "--dynamic" ], false; [ "--dynamic-linker" ], true;
-       [ "-rpath" ], true; [ "--interp" ], false; [ "--emit-quad" ], true; [ "--serve" ], false;
-       [ "--port" ], true |]
+type opt =
+  | Help | Output | Compile_only | Include | O | O0 | Regalloc | Target_ | K | Dump | Stats | Viz | Cert
+  | Verify | Run | Exe | Toolchain_ | Dynamic | Dynamic_linker | Rpath | Interp | Emit_quad | Serve | Port
 
-let parse_args argv =
-  let a = { source = None; output = None; compile_only = false; include_ = []; optimize = true;
-            regalloc = "irc"; k = None; target = "riscv64"; dump = ""; stats = false; run = false; exe = None; toolchain = None;
-            dynamic = false; dynamic_linker = None; rpath = []; interp = false; emit_quad = None } in
-  let unsupported = ref [] in
+let table =
+  [| Help, [ "-h"; "--help" ], false; Output, [ "-o" ], true; Compile_only, [ "-c" ], false;
+     Include, [ "-I" ], true; O, [ "-O" ], false; O0, [ "-O0" ], false; Regalloc, [ "--regalloc" ], true;
+     Target_, [ "--target" ], true; K, [ "--k" ], true; Dump, [ "--dump" ], true; Stats, [ "--stats" ], false;
+     Viz, [ "--viz" ], true; Cert, [ "--cert" ], true; Verify, [ "--verify" ], false; Run, [ "--run" ], false;
+     Exe, [ "--exe" ], true; Toolchain_, [ "--toolchain" ], true; Dynamic, [ "--dynamic" ], false;
+     Dynamic_linker, [ "--dynamic-linker" ], true; Rpath, [ "-rpath" ], true; Interp, [ "--interp" ], false;
+     Emit_quad, [ "--emit-quad" ], true; Serve, [ "--serve" ], false; Port, [ "--port" ], true |]
+
+let options : Pyargparse.option_spec array =
+  Array.map (fun (_, names, takes_arg) -> { Pyargparse.names; takes_arg }) table
+
+let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then Some i else None) (Array.to_seqi table))
+
+type machine = Riscv64 | Aarch64 | X86_64
+
+(* the --target spelling, which Targets and Toolchain take *)
+let machine_name = function Riscv64 -> "riscv64" | Aarch64 -> "aarch64" | X86_64 -> "x86_64"
+
+let machine_of_name = function
+  | "aarch64" -> Aarch64
+  | "x86_64" -> X86_64
+  | _ -> Riscv64
+
+type toolchain = Sable | Gnu
+
+(* The command line, as argparse leaves it. *)
+type args = {
+  source : string option;
+  output : string option;
+  compile_only : bool;
+  include_ : string list;
+  optimize : bool;
+  regalloc : [ `Irc | `Naive ];
+  k : int option;
+  target : machine;
+  dump : string;
+  stats : bool;
+  run : bool;
+  exe : string option;
+  toolchain : toolchain option;
+  dynamic : bool;
+  dynamic_linker : string option;
+  rpath : string list;
+  interp : bool;
+  emit_quad : string option;
+}
+
+let defaults =
+  { source = None; output = None; compile_only = false; include_ = []; optimize = true; regalloc = `Irc; k = None;
+    target = Riscv64; dump = ""; stats = false; run = false; exe = None; toolchain = None; dynamic = false;
+    dynamic_linker = None; rpath = []; interp = false; emit_quad = None }
+
+(* What one option on the command line does. Its value is checked as
+   argparse checks it, while parsing (-h exits there and then). *)
+type setting = Set of (args -> args) | Unsupported of string | Nothing
+
+let setting i v : setting =
+  let v' () = Option.get v in
   let choice = Pyargparse.choice ~options and int_value = Pyargparse.int_value ~options in
-  let take i v =
-    let v' () = Option.get v in
-    match options.(i).names with
-    | "-h" :: _ -> print_string help; exit 0
-    | [ "-o" ] -> a.output <- v
-    | [ "-c" ] -> a.compile_only <- true
-    | [ "-I" ] -> a.include_ <- a.include_ @ [ v' () ]
-    | [ "-O" ] -> a.optimize <- true
-    | [ "-O0" ] -> a.optimize <- false
-    | [ "--regalloc" ] -> choice i (v' ()) [ "irc"; "naive" ]; a.regalloc <- v' ()
-    | [ "--target" ] -> choice i (v' ()) Sable_back.Targets.names; a.target <- v' ()
-    | [ "--k" ] -> a.k <- Some (int_value i (v' ()))
-    | [ "--dump" ] -> a.dump <- v' ()
-    | [ "--stats" ] -> a.stats <- true
-    | [ "--run" ] -> a.run <- true
-    | [ "--exe" ] -> a.exe <- v
-    | [ "--toolchain" ] -> choice i (v' ()) [ "sable"; "gnu" ]; a.toolchain <- v
-    | [ "--dynamic" ] -> a.dynamic <- true
-    | [ "--dynamic-linker" ] -> a.dynamic_linker <- v
-    | [ "-rpath" ] -> a.rpath <- a.rpath @ [ v' () ]
-    | [ "--interp" ] -> a.interp <- true
-    | [ "--emit-quad" ] -> a.emit_quad <- v
-    | [ "--port" ] -> ignore (int_value i (v' ()))       (* Python's --serve port: without --serve, nothing *)
-    | o :: _ -> unsupported := !unsupported @ [ o ]
-    | [] -> () in
-  (match Pyargparse.parse ~options ~groups:[ [ 4; 5 ] ] ~positional:(Optional, "source") ~take
-           ~take_positional:(function [ s ] -> a.source <- Some s | _ -> ()) argv with
+  let opt, names, _ = table.(i) in
+  match opt with
+  | Help -> print_string help; exit 0
+  | Output -> Set (fun a -> { a with output = v })
+  | Compile_only -> Set (fun a -> { a with compile_only = true })
+  | Include -> Set (fun a -> { a with include_ = a.include_ @ [ v' () ] })
+  | O -> Set (fun a -> { a with optimize = true })
+  | O0 -> Set (fun a -> { a with optimize = false })
+  | Regalloc ->
+      choice i (v' ()) [ "irc"; "naive" ];
+      let r = if v' () = "naive" then `Naive else `Irc in
+      Set (fun a -> { a with regalloc = r })
+  | Target_ ->
+      choice i (v' ()) Sable_back.Targets.names;
+      let t = machine_of_name (v' ()) in
+      Set (fun a -> { a with target = t })
+  | K ->
+      let k = int_value i (v' ()) in
+      Set (fun a -> { a with k = Some k })
+  | Dump -> Set (fun a -> { a with dump = v' () })
+  | Stats -> Set (fun a -> { a with stats = true })
+  | Run -> Set (fun a -> { a with run = true })
+  | Exe -> Set (fun a -> { a with exe = v })
+  | Toolchain_ ->
+      choice i (v' ()) [ "sable"; "gnu" ];
+      let t = if v' () = "gnu" then Gnu else Sable in
+      Set (fun a -> { a with toolchain = Some t })
+  | Dynamic -> Set (fun a -> { a with dynamic = true })
+  | Dynamic_linker -> Set (fun a -> { a with dynamic_linker = v })
+  | Rpath -> Set (fun a -> { a with rpath = a.rpath @ [ v' () ] })
+  | Interp -> Set (fun a -> { a with interp = true })
+  | Emit_quad -> Set (fun a -> { a with emit_quad = v })
+  | Port -> ignore (int_value i (v' ())); Nothing       (* Python's --serve port: without --serve, nothing *)
+  | Viz | Cert | Verify | Serve -> Unsupported (List.hd names)
+
+(* The settings in order, folded over the defaults. *)
+let parse_args argv =
+  let settings = ref [] (* newest first *) and source = ref None in
+  (match Pyargparse.parse ~options ~groups:[ [ index O; index O0 ] ] ~positional:(Optional, "source")
+           ~take:(fun i v -> settings := setting i v :: !settings)
+           ~take_positional:(function [ s ] -> source := Some s | _ -> ()) argv with
    | [] -> ()
    | extras -> error ("unrecognized arguments: " ^ String.concat " " extras)
    | exception Pyargparse.Arg_error msg -> error msg);
-  (match !unsupported with
-   | o :: _ -> error (Printf.sprintf "%s is Python Sable's only (python3 -m sable %s)" o o)
-   | [] -> ());
+  let settings = List.rev !settings in
+  Option.iter
+    (fun o -> error (Printf.sprintf "%s is Python Sable's only (python3 -m sable %s)" o o))
+    (List.find_map (function Unsupported o -> Some o | _ -> None) settings);
+  let a = List.fold_left (fun a -> function Set f -> f a | Unsupported _ | Nothing -> a) defaults settings in
   (* Python tests these for truth: an empty string is no file *)
   let nonempty = function Some "" -> None | x -> x in
-  a.output <- nonempty a.output; a.exe <- nonempty a.exe; a.emit_quad <- nonempty a.emit_quad;
-  a
+  { a with source = !source; output = nonempty a.output; exe = nonempty a.exe; emit_quad = nonempty a.emit_quad }
 
 (* ---------------------------------------------------------------- helpers *)
 
@@ -179,20 +222,21 @@ type part = { pname : string; is_unit : bool; uses : string list; m : Quad.modul
 
 let main () =
   let a = parse_args (List.tl (Array.to_list Sys.argv)) in
-  let tg = Sable_back.Targets.get a.target in
+  let target = machine_name a.target in
+  let tg = Sable_back.Targets.get target in
   let k = match a.k with Some k -> k | None -> Sable_back.Target.kmax tg in
   if k < tg.kmin || k > Sable_back.Target.kmax tg then error (Sable_back.Target.k_error tg);
-  let riscv = a.target = "riscv64" in
+  let riscv = a.target = Riscv64 in
   if not riscv then begin
-    if a.toolchain = Some "sable" then
-      error (Printf.sprintf "--toolchain sable assembles RISC-V only; %s uses GNU as and ld" a.target);
+    if a.toolchain = Some Sable then
+      error (Printf.sprintf "--toolchain sable assembles RISC-V only; %s uses GNU as and ld" target);
     if a.dynamic then error "--dynamic is RISC-V only (Sable's own linker and ld-sable.so)"
   end;
-  let toolchain = match a.toolchain with Some t -> t | None -> if riscv then "sable" else "gnu" in
+  let toolchain = match a.toolchain with Some t -> t | None -> if riscv then Sable else Gnu in
   (* Path(a.source): messages name the source as pathlib prints it *)
   let src = match a.source with Some s -> pure_path s | None -> error "a source file is required" in
   if a.compile_only && (a.run || a.exe <> None || a.interp) then error "-c compiles to assembly only";
-  if a.dynamic && toolchain = "gnu" then error "--dynamic needs Sable's own linker (--toolchain sable)";
+  if a.dynamic && toolchain = Gnu then error "--dynamic needs Sable's own linker (--toolchain sable)";
   let text =
     match read_file src with
     | t when String.is_valid_utf_8 t -> t
@@ -253,8 +297,7 @@ let main () =
                    (List.filteri (fun i _ -> i < List.length parts) ps)
       | Error msg -> prerr_endline msg; exit 1
     else parts in
-  let regalloc = if a.regalloc = "naive" then `Naive else `Irc in
-  let compile m = Sable_back.Back.compile ~target:tg ~optimize:a.optimize ~regalloc ~k m in
+  let compile m = Sable_back.Back.compile ~target:tg ~optimize:a.optimize ~regalloc:a.regalloc ~k m in
   let outs =
     if parts <> [] then
       List.map (fun p -> compile p.m) parts
@@ -266,7 +309,7 @@ let main () =
     Sable_back.Back.stages;
   if a.stats then List.iter (fun o -> prerr_string (Sable_back.Back.show_stats o)) outs;
   let asm_path = match a.output with Some o -> o | None -> with_suffix src ".s" in
-  let full_asm = out.program ^ Toolchain.target_runtime a.target in
+  let full_asm = out.program ^ Toolchain.target_runtime target in
   write_file asm_path (if alone then out.program else full_asm);
   List.iteri (fun i (p, (o : Sable_back.Back.output)) ->
       if i > 0 then write_file (Filename.concat (Filename.dirname asm_path) (String.lowercase_ascii p.pname ^ ".s")) o.program)
@@ -279,17 +322,17 @@ let main () =
   Option.iter (fun exe ->
       try
         if not riscv then
-          Toolchain.link_target a.target (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
+          Toolchain.link_target target (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
         else if a.dynamic then begin
           let units = List.filteri (fun i _ -> i > 0) (List.combine parts outs) in
           ignore (Toolchain.link_dynamic ?interp:a.dynamic_linker ~rpath:a.rpath ~program:out.program ~exe
                     ~uses:(match parts with p :: _ -> p.uses | [] -> [])
                     ~units:(List.map (fun (p, (o : Sable_back.Back.output)) -> (p.pname, o.program, p.uses)) units) ())
-        end else if List.length outs > 1 && toolchain = "gnu" then
+        end else if List.length outs > 1 && toolchain = Gnu then
           Toolchain.gnu_link_riscv (full_asm :: List.map (fun (o : Sable_back.Back.output) -> o.program) (List.tl outs)) exe
         else if List.length outs > 1 then
           write_file exe (Toolchain.link_units (List.map (fun (o : Sable_back.Back.output) -> o.program) outs))
-        else if toolchain = "gnu" then Toolchain.gnu_link_riscv [ full_asm ] exe
+        else if toolchain = Gnu then Toolchain.gnu_link_riscv [ full_asm ] exe
         else write_file exe (Toolchain.link_own out.program);
         Toolchain.chmod exe 0o755
       with
@@ -301,7 +344,7 @@ let main () =
   if a.run then begin
     let exe = Option.get exe_path in
     let stdin = read_stdin () in
-    match if riscv then Toolchain.run_exe ~stdin exe else Toolchain.run_target ~stdin a.target exe with
+    match if riscv then Toolchain.run_exe ~stdin exe else Toolchain.run_target ~stdin target exe with
     | stdout_s, code -> print_string stdout_s; exit code
     | exception Toolchain.Timeout (out, err, t) ->
         (* what the program wrote before the limit, then why it stopped *)
