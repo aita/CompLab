@@ -675,7 +675,7 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
   ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー ─ addrfold ─ dce
   ─（検査器：支配木、厳格な SSA）─ SSA から出る（検査器：並列コピーごと）─ tidy
   ─ ラッチの写しの融合 ─ shrink-wrapping（peel_entry）─ 命令選択（回転した配置、定数の前出し、jal）
-  ─ IRC（callee-saved の費用、検査器）─ emit（軽いフレーム）
+  ─ IRC（callee-saved の費用、再実体化と偏りのある彩色、検査器）─ emit（軽いフレーム）
 ```
 
 スカラーは `sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce` を、何も変わらなく
@@ -698,7 +698,7 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 後半の -O の分は、既存のファイルに引数を足しました。`Select.select` は `Tuning`（ブロックの順、
 then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ手続き、フレームを作るブロック）を、
 `Regalloc.allocate` は `tuned`（callee-saved の保存とスピルの比較、どの周回も自分を呼ぶ
-ループは深くしない）を、`Emit.emitModule` は `light`（2 KiB 未満のフレームを sp 相対で）を
+ループは深くしない、定数と番地の再実体化、move の相手の色に寄せる彩色。[8 章 §12](08-regalloc.md)）を、`Emit.emitModule` は `light`（2 KiB 未満のフレームを sp 相対で）を
 受け取ります。-O0 ではどれも渡さないので、-O0 の出力は変わりません。
 
 ### 9.1 同じにするために写したもの
@@ -714,6 +714,11 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
   shrink_wrap（と peel_entry）の前の形に戻して選び直します（`dessa` のダンプもその形に差し替える）。
   temp の番号は戻した形の続きから、スピルのスロットの番号は続きから取ります。分岐が届かないときの
   長い形での選び直しは -O0 と同じです。
+- **再実体化の費用の足し算の順**（[8 章 §12](08-regalloc.md)）。消える定義の重みを、Python は
+  `saved` の再帰で w₁ + (w₂ + (… + w·大きさ)) と右から足します。`Regalloc.rematCosts` は鎖をたどって項を
+  集め、`foldr` で同じ順に足します（浮動小数点なので、順が違えば値が変わりえます）。作り直せるかの判定
+  （`isRemat`）は RISC-V の `li`・`la`・fp からの `addi` だけを見ます（sablec は RISC-V だけなので）。
+  `biased` は Python の集合 `move_list` を昇順に回すので、重複のない配列を整列して回ります。
 
 ### 9.2 検査器の関門
 

@@ -155,9 +155,13 @@ type irc = {
   tuned : bool;  (* -O: loops that recurse on every iteration add no depth *)
   saves : (int * int) list;  (* callee-saved register -> the temp that keeps it, in the code's order *)
   order : int list;  (* the colours in the order AssignColors tries them *)
+  remat : (int, int) Hashtbl.t;
+      (* -O: temps that can be computed again at each use -> how many instructions that
+         takes (doc/08-regalloc.md §12) *)
+  mutable cheap : IS.t;  (* those for which that costs no more than a slot *)
 }
 
-let create ?(tuned = false) ?(saves = []) ?(opened = []) code colours no_spill =
+let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.create 1) code colours no_spill =
   (* callee-saved registers saved by an earlier round cost no more: the first of them *)
   let saved r = List.mem_assoc r saves in
   let order =
@@ -165,7 +169,7 @@ let create ?(tuned = false) ?(saves = []) ?(opened = []) code colours no_spill =
     @ List.filter (fun c -> List.mem c opened) colours
     @ List.filter (fun c -> saved c && not (List.mem c opened)) colours
   in
-  { tuned; saves; order;
+  { tuned; saves; order; remat; cheap = IS.empty;
     code; k = List.length colours; no_spill; mergeable = colours; precolored = Hashtbl.create 32;
     initial = IS.empty; simplify_wl = IS.empty; freeze_wl = IS.empty; spill_wl = IS.empty; spill_heap = PQ.empty;
     spilled = []; coalesced = IS.empty; colored = IS.empty; stack = []; on_stack = IS.empty;
@@ -210,14 +214,42 @@ let add_edge g u v =
 
 let build g (live_out : IS.t array) =
   let depth = loop_depth ~recursion:g.tuned g.code in
+  let used = Hashtbl.create 16 and count = Hashtbl.create 256 and made = Hashtbl.create 16 in
   Array.iteri
     (fun k i ->
+      let w = 10.0 ** Float.of_int (min depth.(k) 300) in
       List.iter
         (fun n ->
           node g n;
-          if n >= 32 then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. (10.0 ** Float.of_int (min depth.(k) 300))))
-        (defs i @ uses i))
+          if n >= 32 then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. w))
+        (defs i @ uses i);
+      List.iter
+        (fun n ->
+          Hashtbl.replace count n (1 + Option.value ~default:0 (Hashtbl.find_opt count n));
+          if Hashtbl.mem g.remat n then
+            Hashtbl.replace used n (Option.value ~default:0.0 (Hashtbl.find_opt used n) +. w))
+        (uses i);
+      List.iter (fun n -> if Hashtbl.mem g.remat n then Hashtbl.replace made n (i, w)) (defs i))
     g.code;
+  (* what goes with n's definition: the instruction, and for a move from a temp
+     used nowhere else, what goes with that temp's (dead_defs) *)
+  let rec saved n =
+    match Hashtbl.find made n with
+    | Move { src; _ }, w -> w +. (if Hashtbl.find count src = 1 then saved src else 0.0)
+    | _, w -> w *. Float.of_int (Hashtbl.find g.remat n)
+  in
+  (* spilled, a temp in remat costs its instruction before each use, no store, and
+     its definition goes: when that is no more than a store and the loads, that is
+     its cost (regalloc.py IRC.build) *)
+  Hashtbl.iter
+    (fun n size ->
+      let x = (Option.value ~default:0.0 (Hashtbl.find_opt used n) *. Float.of_int size) -. saved n in
+      let again = if 0.0 > x then 0.0 else x in
+      if again <= Hashtbl.find g.cost n then begin
+        Hashtbl.replace g.cost n again;
+        g.cheap <- IS.add n g.cheap
+      end)
+    g.remat;
   (* the moves are numbered in the order of the code *)
   let moves =
     Array.fold_left
@@ -379,6 +411,50 @@ let select_spill g =
   g.simplify_wl <- IS.add m g.simplify_wl;
   freeze_moves g m
 
+(* -O: a colour that makes one of n's moves (those not coalesced) go: the colour
+   of the other end, when that is coloured; else one of the colours of the other
+   ends of that end's moves (regalloc.py IRC.biased).  Never a callee-saved
+   register that would have to be saved; without any, the first colour. *)
+let biased g n ok c0 =
+  let usable c = List.mem c ok && not (List.mem_assoc c g.saves) in
+  let coloured a = IS.mem a g.colored || is_pre g a in
+  let ends m = let d, s = g.moves.(m) in [ d; s ] in
+  let exception Found of int in
+  try
+    let later =
+      IS.fold
+        (fun m later ->
+          List.fold_left
+            (fun later x ->
+              let a = get_alias g x in
+              if a = n then later
+              else if coloured a then begin
+                let c = Hashtbl.find g.color a in
+                if usable c then raise (Found c);
+                later
+              end
+              else if List.mem a later then later
+              else later @ [ a ])
+            later (ends m))
+        (move_list g n) []
+    in
+    List.iter
+      (fun a ->
+        IS.iter
+          (fun m ->
+            List.iter
+              (fun x ->
+                let b = get_alias g x in
+                if b <> a && b <> n && coloured b then begin
+                  let c = Hashtbl.find g.color b in
+                  if usable c then raise (Found c)
+                end)
+              (ends m))
+          (move_list g a))
+      later;
+    c0
+  with Found c -> c
+
 let rec assign_colors g =
   match g.stack with
   | n :: rest ->
@@ -397,7 +473,7 @@ let rec assign_colors g =
        (* a temp that keeps a callee-saved register takes that register when it is free *)
        let c = match List.find_opt (fun (_, t) -> t = n) g.saves with
          | Some (r, _) when List.mem r ok -> r
-         | _ -> c0
+         | _ -> if g.tuned then biased g n ok c0 else c0
        in
        g.colored <- IS.add n g.colored;
        Hashtbl.replace g.color n c);
@@ -440,14 +516,82 @@ let run g =
   loop ();
   assign_colors g
 
+(* The virtual temps whose value an instruction can compute again anywhere
+   (regalloc.py remat_values): one definition that is [target.remat], or a move
+   from such a temp.  Each maps to that instruction. *)
+let remat_values (tg : Target.t) (code : instr list) =
+  let count = Hashtbl.create 256 and where = Hashtbl.create 256 in
+  List.iter
+    (fun i ->
+      List.iter
+        (fun t ->
+          Hashtbl.replace count t (1 + Option.value ~default:0 (Hashtbl.find_opt count t));
+          Hashtbl.replace where t i)
+        (defs i))
+    code;
+  let v = Hashtbl.create 16 in
+  Hashtbl.iter (fun t i -> if Hashtbl.find count t = 1 && tg.remat i then Hashtbl.replace v t i) where;
+  let rec fix () =
+    let changed = ref false in
+    List.iter
+      (function
+        | Move { dst; src; _ }
+          when dst >= 32 && Hashtbl.find count dst = 1 && (not (Hashtbl.mem v dst)) && Hashtbl.mem v src ->
+          Hashtbl.replace v dst (Hashtbl.find v src);
+          changed := true
+        | _ -> ())
+      code;
+    if !changed then fix ()
+  in
+  fix ();
+  v
+
+(* The positions of the definitions that a rematerialised spill removes
+   (regalloc.py dead_defs). *)
+let dead_defs (code : instr array) spilled remat =
+  let uses_n = Hashtbl.create 256 and where = Hashtbl.create 256 in
+  Array.iteri
+    (fun k i ->
+      List.iter (fun t -> Hashtbl.replace uses_n t (1 + Option.value ~default:0 (Hashtbl.find_opt uses_n t))) (uses i);
+      List.iter (fun t -> Hashtbl.replace where t k) (defs i))
+    code;
+  let gone = Hashtbl.create 16 in
+  let rec go = function
+    | [] -> ()
+    | t :: todo ->
+      let k = Hashtbl.find where t in
+      if Hashtbl.mem gone k then go todo
+      else begin
+        Hashtbl.replace gone k ();
+        match code.(k) with
+        | Move { src; _ } when Hashtbl.mem remat src ->
+          let u = Hashtbl.find uses_n src - 1 in
+          Hashtbl.replace uses_n src u;
+          go (if u = 0 then src :: todo else todo)
+        | _ -> go todo
+      end
+  in
+  go (List.rev (List.filter (fun t -> Hashtbl.mem remat t) spilled));
+  gone
+
 (* Load each spilled source into a new temp before the instruction, store
-   each spilled destination from a new temp after it. *)
-let rewrite (tg : Target.t) (f : Quad.function_) (code : instr list) (spilled : int list) (fresh : (int, unit) Hashtbl.t) =
+   each spilled destination from a new temp after it.  A spilled temp in
+   [remat] (-O) has no slot: its definition goes, and its instruction is done
+   again before each use. *)
+let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f : Quad.function_) (code : instr list) (spilled : int list)
+    (fresh : (int, unit) Hashtbl.t) =
+  let again = Hashtbl.create 16 in
+  let cheap_spilled = List.filter (fun t -> IS.mem t cheap && Hashtbl.mem remat t) spilled in
+  List.iter (fun t -> Hashtbl.replace again t (Hashtbl.find remat t)) cheap_spilled;
+  let gone = if cheap_spilled <> [] then dead_defs (Array.of_list code) cheap_spilled remat else Hashtbl.create 1 in
   let slot = Hashtbl.create 16 in
-  List.iter (fun t -> if not (Hashtbl.mem slot t) then Hashtbl.replace slot t (Naive.new_spill_slot f)) spilled;
-  let rewrite_instr i =
+  List.iter
+    (fun t -> if not (Hashtbl.mem slot t || Hashtbl.mem again t) then Hashtbl.replace slot t (Naive.new_spill_slot f))
+    spilled;
+  let rewrite_instr k i =
     match i with
     | Label _ -> [ i ]
+    | _ when Hashtbl.mem gone k -> []
     | Oper _ | Move _ ->
       let ren = Hashtbl.create 4 in
       let nw t =
@@ -459,22 +603,29 @@ let rewrite (tg : Target.t) (f : Quad.function_) (code : instr list) (spilled : 
           Hashtbl.replace fresh r ();
           r
       in
-      let rename t = if Hashtbl.mem slot t then nw t else t in
-      let spilled_of mk ts =
-        List.filter_map (fun t -> if Hashtbl.mem slot t then Some (mk (Hashtbl.find ren t) (Hashtbl.find slot t)) else None) ts
+      let src = List.map (fun t -> if Hashtbl.mem slot t || Hashtbl.mem again t then nw t else t) (uses i) in
+      let loads =
+        List.filter_map
+          (fun t ->
+            match Hashtbl.find_opt slot t, Hashtbl.find_opt again t with
+            | Some s, _ -> Some (tg.spill_load (Hashtbl.find ren t) s)
+            | None, Some (Oper o) -> Some (Oper { o with dst = [ Hashtbl.find ren t ]; jumps = None })
+            | _ -> None)
+          (uses i)
       in
-      let src = List.map rename (uses i) in
-      let loads = spilled_of tg.spill_load (uses i) in
-      let dst = List.map rename (defs i) in
+      let dst = List.map (fun t -> if Hashtbl.mem slot t then nw t else t) (defs i) in
       let i' =
         match i with
         | Move m -> Move { m with dst = List.hd dst; src = List.hd src }
         | Oper o -> Oper { o with dst; src }
         | Label _ -> i
       in
-      loads @ (i' :: spilled_of tg.spill_store (defs i))
+      let stores =
+        List.filter_map (fun t -> Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s) (Hashtbl.find_opt slot t)) (defs i)
+      in
+      loads @ (i' :: stores)
   in
-  List.concat_map rewrite_instr code
+  List.concat (List.mapi rewrite_instr code)
 
 type result = {
   code : instr list;
@@ -507,7 +658,10 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
     let opened =
       List.filter_map (fun i -> match callee_move i with Some (r, t) when Hashtbl.mem fresh t -> Some r | _ -> None) code
     in
-    let g = create ~tuned ~saves ~opened (Array.of_list code) colours (Hashtbl.copy fresh) in
+    let remat = if tuned then remat_values target code else Hashtbl.create 1 in
+    let sizes = Hashtbl.create 16 in
+    Hashtbl.iter (fun t i -> Hashtbl.replace sizes t (target.Target.remat_size i)) remat;
+    let g = create ~tuned ~saves ~opened ~remat:sizes (Array.of_list code) colours (Hashtbl.copy fresh) in
     run g;
     if g.spilled = [] then begin
       let colour = Hashtbl.create 256 in
@@ -516,7 +670,7 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
     end else begin
       if rounds > 20 then failwith (f.Quad.name ^ ": register allocation does not converge");
       let sp = List.rev g.spilled in
-      go (rewrite target f code sp fresh) (rounds + 1) (spilled_all @ sp)
+      go (rewrite ~remat ~cheap:g.cheap target f code sp fresh) (rounds + 1) (spilled_all @ sp)
     end
   in
   go code 1 []

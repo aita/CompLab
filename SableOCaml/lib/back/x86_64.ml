@@ -236,6 +236,8 @@ let rec target : Target.t =
                 pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 }));
                 call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch });
     out_of_reach = (fun _ _ _ -> false);
+    remat = Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea" ] ~frame_ops:[ "lea" ];
+    remat_size = Target.lines_size;
     spill_load = (fun r slot -> oper ~slot "mov `d0, qword ptr [`s0{off}]" [ r ] [ rbp ]);
     spill_store = (fun r slot -> oper ~slot "mov qword ptr [`s1{off}], `s0" [] [ r; rbp ]);
     emit_function =

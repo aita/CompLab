@@ -23,6 +23,11 @@ Machine registers are precoloured nodes of infinite degree. The callee-saved
 registers are moved into temps at entry and back at exit by instruction
 selection, so this allocator decides by itself whether saving one is worth
 it: coalesced, the moves vanish; spilled, they become a save and a restore.
+
+At -O (``tuned``), a spilled temp that holds a constant or an address is built
+again before each use instead of going to a frame slot (rematerialisation,
+Chaitin and Briggs), when that costs no more, and AssignColors prefers the
+colour at the other end of a move (biased colouring): doc/08-regalloc.md §12.
 """
 
 from __future__ import annotations
@@ -528,8 +533,8 @@ class IRC:
                 self.ev.append(Event("actual-spill", n))
             else:
                 # a temp that keeps a callee-saved register takes that register when it is free
-                c = self.keeps.get(n, ok[0])
-                c = c if c in ok else ok[0]
+                c = self.keeps.get(n, -1)
+                c = c if c in ok else self.biased(n, ok) if self.tuned else ok[0]
                 self.colored.add(n)
                 self.color[n] = c
                 self.ev.append(Event("select", n, c))
@@ -538,6 +543,36 @@ class IRC:
             if a in self.color:
                 self.color[n] = self.color[a]
         self.weigh_callee_saved()
+
+    def biased(self, n: int, ok: list[int]) -> int:
+        """-O: a colour that makes one of n's moves (those not coalesced) go: the
+        colour of the other end, when that is coloured; else one of the colours of
+        the other ends of that end's moves (Briggs's biased colouring, with one step
+        of look-ahead, doc/08-regalloc.md §12). Never a callee-saved register that
+        would have to be saved; without any, the first colour."""
+        later: list[int] = []
+        for m in sorted(self.move_list[n]):
+            mv = self.moves[m]
+            for x in (mv.dst, mv.src):
+                a = self.get_alias(x)
+                if a == n:
+                    continue
+                if a in self.colored or a in self.precolored:
+                    c = self.color[a]
+                    if c in ok and c not in self.saves:
+                        return c
+                elif a not in later:
+                    later.append(a)
+        for a in later:
+            for m in sorted(self.move_list[a]):
+                mv = self.moves[m]
+                for x in (mv.dst, mv.src):
+                    b = self.get_alias(x)
+                    if b != a and b != n and (b in self.colored or b in self.precolored):
+                        c = self.color[b]
+                        if c in ok and c not in self.saves:
+                            return c
+        return ok[0]
 
     def weigh_callee_saved(self) -> None:
         """Spill the temps of a callee-saved colour instead of saving the register
@@ -646,13 +681,17 @@ def dead_defs(code: list[Instr], spilled: list[int], remat: dict[int, Oper]) -> 
 
 
 def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int],
-            target: Target | None = None, remat: dict[int, Oper] | None = None) -> list[Instr]:
+            target: Target | None = None, remat: dict[int, Oper] | None = None,
+            cheap: set[int] | None = None) -> list[Instr]:
     """Spill code: a load before each use and a store after each definition, in
-    fresh temps. A spilled temp in ``remat`` (-O) has no slot: its definition
-    goes, and the instruction that computes it is done again before each use."""
+    fresh temps. A spilled temp in ``cheap`` (-O; ``remat`` gives its instruction)
+    has no slot: its definition goes, and the instruction that computes it is done
+    again before each use."""
     t_ = target or default_target()
-    gone = dead_defs(code, spilled, remat) if remat else set()
-    remat = {t: remat[t] for t in spilled if t in remat} if remat else {}
+    remat = remat or {}
+    again = {t: remat[t] for t in spilled if cheap and t in cheap}
+    gone = dead_defs(code, list(again), remat) if again else set()
+    remat = again
     slot = {t: new_spill_slot(f) for t in spilled if t not in remat}
     out: list[Instr] = []
     for k, i in enumerate(code):
@@ -692,8 +731,9 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
     """Colour ``code`` with ``k`` registers of ``target`` (RISC-V by default);
     ``snapshots`` keeps each round's graph for the visualiser. ``tuned`` (-O)
     weighs the save of a callee-saved register against spilling the temps that
-    would use it, and counts a loop that recurses on every iteration as no loop
-    (doc/08-regalloc.md §6, §9)."""
+    would use it, counts a loop that recurses on every iteration as no loop,
+    rematerialises constants and addresses, and biases colours towards moves
+    (doc/08-regalloc.md §6, §9, §12)."""
     target = target or default_target()
     colours = target.colours(k)
     fresh: set[int] = set()
@@ -718,7 +758,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         if rounds > 20:
             raise RuntimeError(f"{f.name}: register allocation does not converge")
         spilled_all += irc.spilled
-        code = rewrite(f, code, irc.spilled, fresh, target, {t: i for t, i in remat.items() if t in irc.cheap})
+        code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
     res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
     res.cert = certificate(code, colour, colours, target.name)

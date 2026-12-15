@@ -52,6 +52,11 @@ type t = {
   out_of_reach : Quad.function_ -> instr list -> colour -> bool;
       (** whether a short conditional branch in the allocated code may not reach
           its target: then the function is selected again with long branches *)
+  remat : instr -> bool;
+      (** -O's rematerialisation (doc/08-regalloc.md §12): whether the instruction
+          computes its one virtual temp from nothing that changes (a constant, a
+          symbol's address, a frame address) *)
+  remat_size : instr -> int;  (** how many machine instructions such an instruction is *)
   spill_load : int -> int -> instr;  (** [spill_load r slot] *)
   spill_store : int -> int -> instr;
   emit_function : bool -> bool -> Quad.function_ -> instr list -> colour -> (int, int) Hashtbl.t -> string list;
@@ -131,3 +136,30 @@ let replace_first s sub by =
     else go (i + 1)
   in
   go 0
+
+(* Python's str.split(): the words between runs of white space *)
+let words s =
+  String.split_on_char ' ' (String.map (function '\n' | '\t' | '\r' -> ' ' | c -> c) s)
+  |> List.filter (fun w -> w <> "")
+
+let contains s sub =
+  let n = String.length s and m = String.length sub in
+  let rec go i = i + m <= n && (String.sub s i m = sub || go (i + 1)) in
+  go 0
+
+(** Target.remat (target/__init__.py): an instruction with one virtual
+    destination and no jumps that builds a constant or an address from nothing
+    ([remat_ops], no source) or a frame address from fp alone ([frame_ops]). *)
+let remat_with ~fp ~remat_ops ~frame_ops = function
+  | Oper { asm; dst = [ d ]; src; jumps = None; _ } when d >= 32 -> (
+    let op = match words asm with w :: _ -> w | [] -> "" in
+    match src with
+    | [] -> List.mem op remat_ops && not (contains asm " ptr [")  (* x86-64: not a load *)
+    | [ s ] -> s = fp && List.mem op frame_ops
+    | _ -> false)
+  | _ -> false
+
+(** One machine instruction per line of the text. *)
+let lines_size i =
+  let a = asm_text i in
+  1 + String.fold_left (fun n c -> if c = '\n' then n + 1 else n) 0 a

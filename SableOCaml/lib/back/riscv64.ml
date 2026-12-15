@@ -48,6 +48,16 @@ let out_of_reach f code colour =
   in
   short && max_size f code colour > 1024
 
+(** la is auipc and addi; li one instruction to 8, as max_size counts them
+    (target/riscv64.py RiscV64.remat_size). *)
+let remat_size i =
+  match Target.words (asm_text i) with
+  | "la" :: _ -> 2
+  | "li" :: rest ->
+    let v = Int64.of_string (List.nth rest (List.length rest - 1)) in
+    if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8
+  | _ -> 1
+
 let target : Target.t =
   { name = "riscv64";
     regs = names;
@@ -67,6 +77,8 @@ let target : Target.t =
     format = (fun colour i -> format_instr ?colour i);
     select = (fun f callee_saved long tune -> if long then Select.select_long f callee_saved tune else Select.select f callee_saved tune);
     out_of_reach;
+    remat = Target.remat_with ~fp ~remat_ops:[ "li"; "la" ] ~frame_ops:[ "addi" ];
+    remat_size;
     spill_load = (fun r slot -> oper ~slot "ld `d0, {off}(`s0)" [ r ] [ fp ]);
     spill_store = (fun r slot -> oper ~slot "sd `s0, {off}(`s1)" [] [ r; fp ]);
     emit_function = (fun globl light f code colour offsets -> Emit.emit_function ~globl ~light f code colour offsets) }
