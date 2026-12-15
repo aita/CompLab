@@ -263,7 +263,7 @@ def compileO0 (m : Module) (c : Config) (runtime : Bool := true) : Except String
       let f ← lift (Cfg.tidy f0)
       let quadShown := showFn (Fn.ofFunction f)
       dump c "quad" quadShown
-      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify))
+      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify) (tidied := true))
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code

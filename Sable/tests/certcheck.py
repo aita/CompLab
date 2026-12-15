@@ -7,11 +7,11 @@ from typing import Any
 
 def check_regalloc(c: dict[str, Any]) -> None:
     ins = c["instrs"]
-    where = {}
+    where: dict[str, int] = {}
     for k, i in enumerate(ins):
         if i["kind"] == "label":
             where.setdefault(i["label"], k)
-    colour = {t: r for t, r in c["color"]}
+    colour: dict[int, int] = {t: r for t, r in c["color"]}
 
     def col(t: int) -> int:
         if t < 32:
@@ -135,7 +135,8 @@ REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
 
 def cert_asm(i: dict[str, Any]) -> str:
     """The asm the Lean checker reads: with the slot, if any (Cert.lean)."""
-    return i["asm"] + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
+    asm: str = i["asm"]
+    return asm + (f" @slot {i['slot']}" if i.get("slot") is not None else "")
 
 
 def _int(s: str) -> str | None:
