@@ -27,9 +27,6 @@ def passNames : List String :=
   ["inplace", "inline", "promote", "sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "addrfold", "loops", "licm",
    "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light"]
 
-/-- まだ Lean に写していないパス。-O はこれらを `--skip` で外したときだけ走る。 -/
-def unported : List String := []
-
 /-- ダンプの段（Python の `STAGES`）。 -/
 def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
 
@@ -181,6 +178,28 @@ def compile (m : Module) (c : Config) : Except String Output := do
       fs := fs.push f'
       codes := codes.push code
     lift (Emit.emitModule { m with functions := fs } codes (light := !c.skip.contains "light"))
+  let (asm, ds) ← go.run {}
+  return { asm, dumps := stages.filterMap fun s => (ds[s]?).map (s, ·) }
+
+/-- モジュール全体を -O0 でコンパイルする（`Back.compile` と同じ .s）。ダンプは Python の -O0 と同じく
+    quad・asm・alloc の段だけ。 -/
+def compileO0 (m : Module) (c : Config) (runtime : Bool := true) : Except String Output := do
+  let go : OptM String := do
+    let maxSlot := m.functions.foldl (fun a f => f.slots.foldl (fun a s => max a (s.id + 1)) a) 0
+    let mut nextSlot := max 1000000 maxSlot
+    let mut fs : Array Function := #[]
+    let mut codes : Array (Array Assem.Instr) := #[]
+    for f0 in m.functions do
+      let f ← lift (Cfg.tidy f0)
+      dump c "quad" (showFn (Fn.ofFunction f))
+      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot)
+      nextSlot := ns
+      fs := fs.push f'
+      codes := codes.push code
+      let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, x) => m.insert t x) {}
+      dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
+      dump c "alloc" ("\n".intercalate (r.code.toList.map (Assem.formatInstr · (cm[·]?))))
+    lift (Emit.emitModule { m with functions := fs } codes runtime)
   let (asm, ds) ← go.run {}
   return { asm, dumps := stages.filterMap fun s => (ds[s]?).map (s, ·) }
 

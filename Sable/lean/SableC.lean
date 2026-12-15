@@ -1,4 +1,5 @@
 -- ライブラリ SableC の根：全てのモジュールを読み込む（`lake build` の既定の対象）。
+import SableC.ArgParse
 import SableC.Assem
 import SableC.Ast
 import SableC.Back

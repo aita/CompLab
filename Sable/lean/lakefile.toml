@@ -8,7 +8,7 @@ name = "SableProof"
 name = "sable-check"
 root = "Main"
 
-# Lean だけで書いたコンパイラ（Python 版の -O0 の構成と同じ段を持つ）
+# Lean だけで書いたコンパイラ（Python 版の -O と -O0 と同じ段を持ち、同じ .s を書く。既定は -O）
 [[lean_lib]]
 name = "SableC"
 
