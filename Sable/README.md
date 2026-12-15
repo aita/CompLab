@@ -144,6 +144,7 @@ configurations and send every certificate to the Lean checker.
 | `sable/opt/promote.py` | register promotion of the variables nested routines share |
 | `sable/opt/inplace.py` | in-place updates of strings and sets (-O) |
 | `sable/opt/inline.py` | tail recursion to loops and inlining, nested routines included (-O) |
+| `sable/opt/loads.py`, `opt/arith.py` | redundant loads; division by constants, zero checks proved away (-O) |
 | `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
 | `sable/target/`, `runtime/aarch64/`, `runtime/x86_64/` | the machines: RISC-V, AArch64, x86-64 |
