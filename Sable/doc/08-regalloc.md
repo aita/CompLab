@@ -882,8 +882,11 @@ return {
     "color": sorted([t, r] for t, r in colour.items()),
     "result": [instr_json(i) for i in apply_colour(code, colour)],
     "target": target,
-} | ({"remat": remat} if remat else {})
+} | ({"remat": remat} if remat else {}) | ({"removed": sorted(removed)} if removed else {}) \
+  | ({"input": [instr_json(i, slots) for i in given]} if given is not None else {})
 ```
+
+（`remat`・`removed`・`input` と、スロットの番号 `slots` は §12 の「証明書」で説明します。）
 
 `instrs` は**最後の回の**命令列（スピルの書き換えを含む）、`live_out` はその生存集合、`color` は
 仮想 temp から物理レジスタへの写像、`result` は色を代入して両端が同じ色の move を消した列です。
@@ -1035,30 +1038,70 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
 `ld` も受け付けるように変えると、`queens` は `-O --k 9` で誤った出力を出しますが、彩色の検査は全ての
 行で通ります（メモリを読む `ld` を、そのメモリを書き換えた後でもう一度やるため）。
 
-そこで証明書の `regalloc` に **`remat`** を足しました（作り直した temp がなければ書きません）。作り直した
-temp ごとに、その temp（`temp`）、元の命令（`def`、`instr_json` の形）、最後の命令列に残っている
-コピーの temp（`copies`）を書きます。`rewrite` が作り直すたびに `rebuilt` に記録し、`remat_json` が
-最後の命令列でまだ定義されているコピーだけを残します（後の回で、コピーの唯一の使用だった move を
-作り直すと、コピーも消えるため）。フレームの番地の `{off}` はスロットで値が決まるので、`instr_json` は
-スロットのある命令に `slot` も書きます（検査器は asm の一部として読みます）。番号は関数ごとに、
-`instrs` が最初に名指す順の 0, 1, …（`slot_numbers`）です。検査器に要るのはどの命令が同じスロットかだけで、
-スロットそのものの番号はモジュールをまたいで続くため、そのままでは Lean の `sablec` の証明書と一致しません。
+#### 割り付けがする作り直しの全て
+
+割り付け（Python の `regalloc.py`、OCaml 版の `regalloc.ml`、Lean の `sablec` の `Regalloc.lean` は同じ
+手順です）が作り直すのは、次の 4 通りです。形は機械ごとに `Target.remat` が受け付けるもので、
+`examples/` の全ての例を 3 つの機械と K = 25・9 で割り付けて数えると、RISC-V は `li`・`la`・
+`addi`（fp から。`{off}` と数）、AArch64 は `mov #`・`movz`/`movn`（と `movk` の行）・`adrp`+`add`・
+`add`（fp から）、x86-64 は `xor`・`mov`（64 と 32 ビット）・`movabs`・`lea [rip + 記号]`・`lea`（fp から）で、
+どれも下の表（`rematArchOf`）の形に合いました。
+
+1. **直接。** 定義が 1 つで、それが作り直せる形の temp をスピルするとき、定義を消し、使う命令ごとに
+   その直前に同じ命令（コピー）を置く。
+2. **move の鎖。** 作り直せる temp からの move で定義された temp（`mv %75, %56`）は、move を消し、
+   鎖の根の命令（`la %56, S.1`）をコピーとして置く。
+3. **使われなくなった元の定義。** 消した move の元の temp がほかで使われていなければ、その定義も消す
+   （`dead_defs`。鎖をさかのぼって繰り返す）。
+4. **後の回。** 前の回のコピーを元に持つ move を後の回で作り直すと、その move と前の回のコピーも消える
+   （前の回の temp のコピーは 1 つ減り、0 になることもある）。
+
+以前の証明書の `remat` は、作り直した temp ごとに、その temp（`temp`）、元の命令（`def`、`instr_json` の
+形）、最後の命令列に残っているコピー（`copies`）だけを書き、コピーが 1 つも残っていない temp は
+書きませんでした。そのため、次のことは書かれず、検査されていませんでした。
+
+- 2〜4 で消した定義（どの定義を消したか）。move の鎖（`temp` と `def` のつながり）。コピーが残って
+  いない temp（4）。
+- `def` が、作り直した temp の本当の定義であること。コピーと `def` をそろって別の定数（`li 5` を `li 6`）
+  に偽った証明書は受け付けられました。
+- 作り直しが全て書かれていること。`remat` の項やコピーを 1 つ消すと、そのコピーはただの命令として
+  扱われ、証明書は受け付けられました。
+
+#### いまの証明書
+
+そこで証明書の `regalloc` に次を書きます（`certificate`、`remat_json`）。
+
+- **`input`**：割り付けに渡された命令列（命令選択の出力）。IRC の証明書にはいつもあり（`-O0` でも）、
+  素朴な割り付け（`--regalloc naive`）の証明書にはありません。
+- **`remat`**：作り直した temp ごとに `temp`・`def`・`copies`。コピーが残っていない temp も書きます。
+  `rewrite` が作り直すたびに `rebuilt` に記録し、`remat_json` が最後の命令列でまだ定義されている
+  コピーだけを `copies` に残します。
+- **`removed`**：定義を消した temp（1〜4 で消した命令の定義先のうち、スピルで作った temp でないもの、
+  つまり `input` の temp）。`rewrite` が回ごとに集めます。なければ書きません。
+
+フレームの番地の `{off}` はスロットで値が決まるので、`instr_json` はスロットのある命令に `slot` も書きます
+（検査器は asm の一部として読みます）。番号は関数ごとに、`instrs`、続けて `input` が最初に名指す順の
+0, 1, …（`slot_numbers`）です。検査器に要るのはどの命令が同じスロットかだけで、スロットそのものの番号は
+モジュールをまたいで続くため、そのままでは Lean の `sablec` の証明書と一致しません。
 
 ```json
 "remat": [ { "temp": 59,
              "def": { "kind": "oper", "asm": "addi `d0, `s0, {off}", "defs": [59], "uses": [8],
                       "jumps": null, "slot": 0 },
-             "copies": [71, 74] } ]
+             "copies": [71, 74] } ],
+"removed": [59],
+"input": [ ... ]
 ```
 
 検査器（[11 章 §3](11-lean.md)、`SableProof/Remat.lean`）は、作り直した temp ごとに次を確かめます。
+(a)〜(d) は最後の命令列だけで、(e)〜(h) は `input` と照らして確かめます。
 
 - (a) **元の命令は作り直せる。** `jumps` のない `oper` で、定義は 1 つ、読むのは無しか fp だけ、asm は
   機械ごとの「作り直せる形」の表（`rematArchOf`。RISC-V は `li `d0, 数`・`la `d0, 記号`・
   `addi `d0, `s0, 数`・`addi `d0, `s0, {off}`、AArch64 は `mov`・`movz`/`movn` と `movk` の行・
   `adrp`+`add`・`add`、x86-64 は `xor`・`mov`・`movabs`・`lea`）のどれかに合います。表はデータで、
-  どれもメモリを読みません。`ld` はどの形にも合わないので、上の誤った `Target.remat` の証明書は
-  `rematerialised instruction is not a pure shape of the target` で拒否されます。
+  どれもメモリを読みません。表にない形は拒否します。`ld` はどの形にも合わないので、上の誤った
+  `Target.remat` の証明書は `rematerialised instruction is not a pure shape of the target` で拒否されます。
 - (b) **コピーは元の命令と同じ。** コピーの temp を定義する命令は全て、定義先だけが違う同じ命令
   （asm・スロット・使用・`jumps` が同じ）です。
 - (c) **書き換えの規律。** コピーの temp を使う命令はちょうど 1 つで、コピーより後ろにあり、コピーから
@@ -1066,25 +1109,61 @@ temp ごとに、その temp（`temp`）、元の命令（`def`、`instr_json` �
   ための他の load とコピー、後の回のものだけです）。作り直した temp そのものは最後の命令列に現れません
   （全ての使用が置き換わっています）。
 - (d) **fp は変わらない。** 元の命令が読む temp（fp）を定義する命令が、関数のどこにもありません。
+- (e) **元の命令は `input` での定義。** 作り直した temp の**鎖**（`rematChain`：その temp と、鎖の temp を
+  `input` で定義する move の元を繰り返し足したもの）の temp を `input` で定義する命令は、鎖の中からの
+  move か、元の命令（定義先だけ違う）だけです。作り直した temp の定義と、鎖のどれかを元の命令で定義する
+  命令が `input` にあります。上のそろえて偽った証明書は
+  `rematerialised temp is not defined in input by its original` で拒否されます。`input` で読み出し
+  （`ld`）や足し算が定義する temp を「作り直した」と書いた証明書も同じです。
+- (f) **`input` でも fp は変わらず、コピーは新しい temp。** 元の命令の使用を `input` も定義せず、コピーの
+  temp は `input` に現れません。
+- (g) **消した定義は鎖のもの。** `removed` の temp はどれかの鎖の temp で、最後の命令列に現れません。
+- (h) **ほかに何もしていない**（`alignGo`）。最後の命令列 `instrs` を `input` と先頭から照らし、`instrs` が
+  `input` から次のことだけでできていることを確かめます：定義が `removed` の temp 1 つだけの命令を除く。
+  コピー（`remat` のコピーを定義する命令）と、スピルのコード（`input` が名指さないスロットの命令）を
+  入れる。残す命令は同じ命令（asm・スロット・`jumps`）で、定義はスピルのコードが読み書きする新しい
+  temp に、使用はそれか、**使用していた temp を鎖に持つ** `remat` のコピーに付け替えてよい。
+  `remat` の項やコピーを書き落とすと、そのコピーはどれにも当たらず
+  `instrs is not input with rematerialisation and spill code` で拒否されます。
 
-定理（`remat_sound`）：検査を通れば、最後の命令列を入口の環境から実行したとき、コピーを読む全ての命令が
-読む値は、元の命令を入口の環境で実行した値です（(a) の形の命令の値がメモリによらないことは仮定）。
-彩色の定理で `result` の観測は `instrs` と同じなので、割り付け後のプログラムでも同じです
-（`remat_sound_result`）。
+定理は 3 つです（[11 章 §3](11-lean.md)）。
 
-検査が言わないこともあります。証明書には選択直後の命令列がないので、「消した元の定義がそこにあった」
-「作り直したのが全ての使用だった」ことは、証明書の `remat` と最後の命令列の言うことを信じています
-（`remat` を書かなければ、コピーはただの命令として扱われます）。枠に置くスピル（§5）の書き換えも、
-今までどおり検査していません。x86-64 の `xor` がフラグを書くことも、値の検査とは別の話です（下）。
+- `remat_sound`：検査を通れば、最後の命令列を入口の環境から実行したとき、コピーを読む全ての命令が
+  読む値は、元の命令を入口の環境で実行した値です（(a) の形の命令の値がメモリによらないことは仮定。
+  `RematPure`）。彩色の定理で `result` の観測は `instrs` と同じなので、割り付け後のプログラムでも同じです
+  （`remat_sound_result`）。
+- `remat_origin`：`input` を同じ入口の環境から実行したとき、鎖の temp を読む全ての命令が読む値は、
+  元の命令を入口の環境で実行した値（コピーが運ぶのと同じ値）か、まだ定義していない鎖の temp の入口の
+  値です。作り直した temp は鎖に入っています。
+- `remat_aligned`：`instrs` は `input` と (h) の関係（`Aligned`：入れる・除く・付け替えて残すの 3 つの
+  規則で作る関係）にあります。
+
+合わせると、`instrs` でコピーを使う所は `input` で鎖の temp を使っていた所で、そこで読む値は `input` が
+読む値と同じ（その temp を定義した後なら）です。
+
+検査が言わないこともあります。`input` は割り付けに渡された命令列だと信じています（`input` と `instrs` を
+そろえて偽れば、別のプログラムの証明書になります。命令選択の出力そのものは誰も検査していません）。
+`remat_aligned` は命令の対応を言うだけで、`input` と `instrs` が同じ値を計算することを 1 つの定理として
+示してはいません。枠に置くスピル（§5）の書き換えも、スロットとスピルの temp が対応していること
+（store したスロットから load していること）は検査していません。素朴な割り付けの証明書には `input` が
+なく、そこに `remat` や `removed` があれば `rematerialisation without input` で拒否します。
+x86-64 の `xor` がフラグを書くことも、値の検査とは別の話です（下）。
 
 再実体化の裏付けには、ほかに次の試験があります。
 
 - `tests/test_lean_certs.py` の `test_bad_remat_is_rejected` は、上の誤った `Target.remat`（`ld` も受け付ける）で
   `queens` を `-O --k 9` で翻訳し、出力が変わること、Lean の検査器と Python の写し（`tests/certcheck.py`）の
   両方が証明書を拒否すること、正しい翻訳の証明書は `remat` を持って受け付けられることを確かめます。
-  `test_forged_remat` は本物の証明書のコピーや元の命令を 1 か所ずつ偽り、`lean/tests/` の `remat_ok.json` と
-  `bad_remat_*.json`（読み出し、asm やスロットの違うコピー、間のラベル、fp の再定義）は手書きの証明書で、
-  (a)〜(d) のそれぞれが期待どおりの理由で拒否されることを確かめます。
+  `test_forged_remat` は本物の証明書（`remat.pas`、K = 9）のコピーや元の命令を 1 か所ずつ偽ります：
+  asm の違うコピー、読み出しの元の命令、残っている元の temp、2 度使うコピー、そして `input` と照らすもの
+  として、そろえて別の値にしたコピーと元の命令、`input` が計算する temp を作り直したと書いたもの、
+  `remat` の項・コピー・`removed` の書き落とし。`lean/tests/` の `remat_ok.json`（`input` つき）と
+  `bad_remat_*.json`（読み出し、asm やスロットの違うコピー、間のラベル、fp の再定義、別の値
+  `value`、作り直せない値 `notremat`、項の書き落とし `missing`、コピーの書き落とし `copies`）は手書きの
+  証明書で、(a)〜(h) のそれぞれが期待どおりの理由で、Lean の検査器と Python の写しの両方に拒否される
+  ことを確かめます。`test_every_remat_is_recorded` は、3 つの機械で全ての例を最大と最小の K で翻訳し、
+  `rewrite` が作り直した temp が全て `remat` に、消した `input` の定義の temp が全て `removed` にあり、
+  両方の検査器が受け付けることを確かめます。
 - `tests/test_props_regalloc.py` は、でたらめな命令列を `-O` の割り付け（`tuned=True`）でも塗り、`li`・`la`・
   フレームの番地（`addi %t, s0, {off}`）の定義と、それらの temp の写しを足して、色が正しいこと、Lean の
   検査器が受け付けること、割り付けの前後で同じ値を計算することを確かめます。AArch64 と x86-64 の定数の

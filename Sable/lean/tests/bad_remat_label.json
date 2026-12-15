@@ -209,6 +209,65 @@
        41
       ]
      }
+    ],
+    "removed": [
+     33,
+     34
+    ],
+    "input": [
+     {
+      "kind": "oper",
+      "asm": "li `d0, 5",
+      "defs": [
+       33
+      ],
+      "uses": [],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "add `d0, `s0, `s1",
+      "defs": [
+       10
+      ],
+      "uses": [
+       33,
+       10
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "addi `d0, `s0, {off}",
+      "defs": [
+       34
+      ],
+      "uses": [
+       8
+      ],
+      "jumps": null,
+      "slot": 0
+     },
+     {
+      "kind": "oper",
+      "asm": "sd `s0, 0(`s1)",
+      "defs": [],
+      "uses": [
+       10,
+       34
+      ],
+      "jumps": null
+     },
+     {
+      "kind": "oper",
+      "asm": "ret",
+      "defs": [],
+      "uses": [
+       10,
+       8
+      ],
+      "jumps": []
+     }
     ]
    }
   }
