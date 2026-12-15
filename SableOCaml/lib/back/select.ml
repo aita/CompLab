@@ -20,7 +20,6 @@ let alu_imm = function
   | SHR -> Some "srli" | SAR -> Some "srai" | _ -> None
 
 let fits12 v = Int64.compare v (-2048L) >= 0 && Int64.compare v 2048L < 0
-let fits12i v = -2048 <= v && v < 2048
 let fits12l v = Int64.compare (-2048L) v <= 0 && Int64.compare v 2048L < 0
 let block_label (f : function_) b = Printf.sprintf ".L%s.B%d" f.name b
 let i64 = Int64.to_string
@@ -53,7 +52,7 @@ let const s v =
     match Hashtbl.find_opt s.homes s.cur with
     | Some pre when not (Hashtbl.mem s.consts (pre, v)) -> (
       match Hashtbl.find s.room pre with
-      | Some room when List.length (try Hashtbl.find s.pending pre with Not_found -> []) >= room -> None
+      | Some room when List.length (Tbl.list s.pending pre) >= room -> None
       | _ -> Some pre)
     | x -> x
   in
@@ -65,7 +64,7 @@ let const s v =
      | None ->
        let t = tmp s in
        Hashtbl.replace s.consts (pre, v) t;
-       Hashtbl.replace s.pending pre ((v, t) :: (try Hashtbl.find s.pending pre with Not_found -> []));
+       Tbl.push s.pending pre (v, t);
        t)
 
 let reg s = function
@@ -178,19 +177,14 @@ let rec quad s q =
   | Call { dst; fn; args = xs; link } ->
     (* past the eighth: at sp, sp+8, ..., before a0..a7 are filled *)
     List.iteri (fun i a -> if i >= 8 then quad s (Store { base = sp; off = Int64.of_int (8 * (i - 8)); src = a; width = 8 })) xs;
-    let used = ref [] in
-    List.iteri
-      (fun i a ->
-        if i < 8 then begin
-          let r = List.nth args i in
-          to_ s r a;
-          used := !used @ [ r ]
-        end)
-      xs;
-    (match link with Some lk -> to_ s t2 lk; used := !used @ [ t2 ] | None -> ());
+    (* the first eight into a0.., in order, then the static link into t2 *)
+    let in_regs = List.filteri (fun i _ -> i < 8) xs in
+    let regs = List.filteri (fun i _ -> i < List.length in_regs) args in
+    List.iter2 (to_ s) regs in_regs;
+    let used = regs @ (match link with Some lk -> to_ s t2 lk; [ t2 ] | None -> []) in
     (* -O: jal (±1 MiB) to a routine of this module that is not exported *)
     let near = match s.tune with Some t -> List.mem fn t.near | None -> false in
-    op s ((if near then "jal " else "call ") ^ fn) caller !used;
+    op s ((if near then "jal " else "call ") ^ fn) caller used;
     Option.iter (fun d -> mv s d (List.hd args)) dst
   | Check { code; rel; a; b } ->
     let ra = reg s a in
@@ -265,8 +259,7 @@ let run s =
   (* the caller stored the ninth and later at its sp: our fp *)
   List.iteri (fun i p -> if i >= 8 then quad s (Load { dst = p; base = fp; off = Int64.of_int (8 * (i - 8)); width = 8 })) f.params;
   Option.iter (fun l -> mv s l t2) f.link;
-  let pres = Hashtbl.create 8 in
-  Hashtbl.iter (fun _ p -> Hashtbl.replace pres p ()) s.homes;
+  let pres = Hashtbl.fold (fun _ p acc -> Layout.IS.add p acc) s.homes Layout.IS.empty in
   let at = Hashtbl.create 8 in
   let rec go = function
     | [] -> ()
@@ -284,7 +277,7 @@ let run s =
       end;
       s.cur <- b;
       List.iter (quad s) blk.body;
-      if Hashtbl.mem pres b then Hashtbl.replace at s.count b;
+      if Layout.IS.mem b pres then Hashtbl.replace at s.count b;
       term s blk.term nxt b;
       go rest
   in
@@ -293,20 +286,22 @@ let run s =
   let out = List.rev s.out in
   let ins k =
     match Hashtbl.find_opt at k with
-    | Some p -> List.rev_map (fun (v, t) -> oper ("li `d0, " ^ i64 v) [ t ] []) (try Hashtbl.find s.pending p with Not_found -> [])
+    | Some p -> List.rev_map (fun (v, t) -> oper ("li `d0, " ^ i64 v) [ t ] []) (Tbl.list s.pending p)
     | None -> []
   in
   List.concat (List.mapi (fun k i -> ins k @ [ i ]) out) @ ins (List.length out)
 
+let selector ~long (f : function_) callee_saved tune =
+  { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Layout.IS.empty;
+    homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1;
+    framed = (match tune with Some t -> t.Target.wrap = None | None -> true);
+    consts = Hashtbl.create 8; pending = Hashtbl.create 8 }
+
+(** Short conditional branches, unless that gives more than 900 instructions. *)
 let select (f : function_) (callee_saved : int list) tune : instr list =
-  let mk long = { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Layout.IS.empty;
-                  homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
-                  pending = Hashtbl.create 8 } in
-  let out = run (mk false) in
-  if List.length out > 900 then run (mk true) else out
+  let out = run (selector ~long:false f callee_saved tune) in
+  if List.length out > 900 then run (selector ~long:true f callee_saved tune) else out
 
 (** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
 let select_long (f : function_) (callee_saved : int list) tune : instr list =
-  run { f; out = []; count = 0; callee_saved; saves = []; long = true; tune; flip = Layout.IS.empty;
-        homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
-        pending = Hashtbl.create 8 }
+  run (selector ~long:true f callee_saved tune)
