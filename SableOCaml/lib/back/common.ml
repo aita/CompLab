@@ -31,7 +31,7 @@ type sel = {
   callee_saved : int list;
   mutable saves : (int * int) list;
   tune : Target.tuning option;
-  mutable flip : (block_id, unit) Hashtbl.t;  (** -O: branches to their else, jumping to their then *)
+  mutable flip : Layout.IS.t;  (** -O: branches to their else, jumping to their then *)
   mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
   mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
   mutable cur : block_id;  (** the block being selected *)
@@ -104,7 +104,7 @@ let term s tm nxt here =
   | Branch { rel; a; b; then_; else_ } ->
     let rel, th, el =
       (* fall into then, or (-O) jump to the colder then: branch on the negation *)
-      if Some then_ = nxt || (Some else_ <> nxt && Hashtbl.mem s.flip here) then (negate rel, else_, then_)
+      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then (negate rel, else_, then_)
       else (rel, then_, else_)
     in
     let lt = block_label f th and le = block_label f el in

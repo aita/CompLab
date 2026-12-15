@@ -248,7 +248,7 @@ let rec target : Target.t =
     format = (fun colour i -> Target.generic_format target colour i);
     select =
       (fun f callee_saved _long tune ->
-        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Hashtbl.create 1;
+        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch });
