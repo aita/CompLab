@@ -1,0 +1,174 @@
+(** Quad IR: three-address code in a control-flow graph of basic blocks
+    (Sable/sable/quad.py).
+
+    Every operand is an atom, a temp or an immediate.  Every block ends in
+    exactly one terminator, and a [Branch] names both of its targets.
+    Immediates and load/store offsets are [int64] (values are 64-bit two's
+    complement, as on RV64; Python's offsets are unbounded); temps, block
+    ids, slot ids and sizes are [int]s.
+
+    Instructions are variants with inline records whose fields are mutable:
+    the passes rewrite instructions in place, as Python's do, and compare
+    them by physical identity ([==]; Python's are [eq=False] dataclasses). *)
+
+type temp = int
+type block_id = int
+type slot_id = int
+
+type operand = Temp of temp | Imm of int64
+
+(** The constructors are in the order of Python's [Op] enum: polymorphic
+    comparison of ops orders them as Python's enum does, so do not reorder. *)
+type op =
+  | ADD | SUB | MUL | DIV | REM | AND | OR | XOR | SHL | SHR | SAR
+  | EQ | NE | LT | LE | GT | GE | LTU | LEU | GTU | GEU
+
+val all_ops : op list
+
+(** How the op is written in dumps and in the Quad JSON: [+], [div], [<=u]... *)
+val spelling : op -> string
+
+val op_of_spelling : string -> op option
+
+(** The comparisons, EQ to GEU. *)
+val rels : op list
+
+val is_rel : op -> bool
+
+(** The opposite comparison ([a < b] becomes [a >= b]); [Invalid_argument]
+    for an arithmetic op. *)
+val negate : op -> op
+
+(** The comparison with its operands exchanged ([a < b] becomes [b > a]). *)
+val swap : op -> op
+
+val of_bool : bool -> int64
+
+(** The meaning of every binary operator, as RV64 computes it: division by
+    zero gives -1, the remainder of a division by zero the dividend, shifts
+    use the low 6 bits. *)
+val evaluate : op -> int64 -> int64 -> int64
+
+(** {1 Instructions and functions} *)
+
+(** A φ: its arguments are ordered like a Python dict (predecessor -> value). *)
+type phi = { mutable pdst : temp; mutable pargs : (block_id * operand) list }
+
+type quad =
+  | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
+  | Copy of { mutable dst : temp; mutable src : operand }
+  | Load of { mutable dst : temp; mutable base : temp; mutable off : int64; mutable width : int }
+  | Store of { mutable base : temp; mutable off : int64; mutable src : operand; mutable width : int }
+  (** The address of a frame slot.  With [base] None, of the current frame;
+      otherwise [base] holds the frame pointer of an enclosing routine.
+      With [slot] None, the frame pointer itself. *)
+  | FrameAddr of { mutable dst : temp; mutable slot : slot_id option; mutable base : temp option }
+  | Addr of { mutable dst : temp; mutable sym : string }
+  | Call of { mutable dst : temp option; mutable fn : string; mutable args : operand list;
+              mutable link : operand option }
+  (** Trap with run-time error [code] unless [a rel b]. *)
+  | Check of { mutable code : int; mutable rel : op; mutable a : operand; mutable b : operand }
+  | Phi of phi
+
+type term =
+  | Branch of { mutable rel : op; mutable a : operand; mutable b : operand;
+                mutable then_ : block_id; mutable else_ : block_id }
+  | Jump of { mutable target : block_id }
+  | Ret of { mutable value : operand option }
+
+type block = {
+  id : block_id;
+  mutable phis : phi list;
+  mutable body : quad list;
+  mutable term : term;
+}
+
+type slot = { size : int; align : int; name : string }
+
+type function_ = {
+  name : string;
+  mutable params : temp list;
+  mutable link : temp option;
+  mutable entry : block_id;
+  blocks : (block_id, block) Ordered_table.t;
+  slots : (slot_id, slot) Ordered_table.t;
+  mutable next_temp : int;
+  mutable next_block : int;
+  mutable has_calls : bool;
+  loop_depth : (block_id, int) Hashtbl.t;
+}
+
+type data = {
+  label : string;
+  dsize : int;
+  dalign : int;
+  init : string option;  (** None: zero-initialised (.bss) *)
+  readonly : bool;
+}
+
+type module_ = {
+  mutable functions : function_ list;
+  data : data list;
+  main : string;
+  exports : string list;  (** labels made .globl (a unit's interface and its init), in order *)
+}
+
+(** {1 Constructors} *)
+
+val mk_function :
+  ?link:temp option -> ?has_calls:bool -> name:string -> params:temp list -> entry:block_id ->
+  next_temp:int -> next_block:int -> unit -> function_
+
+val new_temp : function_ -> temp
+
+(** A new empty block (ending in [ret]), added last to [f.blocks]. *)
+val new_block : function_ -> block
+
+val block : function_ -> block_id -> block
+
+(** The blocks, in the order of [f.blocks]. *)
+val blocks : function_ -> block list
+
+(** {1 Utilities} *)
+
+(** The distinct targets of a terminator, then first. *)
+val successors : term -> block_id list
+
+(** Predecessors of every block, in the order of [f.blocks]. *)
+val predecessors : function_ -> (block_id, block_id list) Hashtbl.t
+
+val operands : quad -> operand list
+val term_operands : term -> operand list
+val uses : quad -> temp list
+val term_uses : term -> temp list
+val defs : quad -> temp list
+
+(** Replace every operand x by f x, in place.  A base address must stay a
+    temp: where f gives an immediate for one, the base is left as it was. *)
+val map_operands : (operand -> operand) -> quad -> unit
+
+val map_term_operands : (operand -> operand) -> term -> unit
+
+(** A fresh instruction with the same fields, to be changed apart from the
+    original.  Calls and φs, which the passes that copy blocks never copy,
+    are returned as they are. *)
+val copy_quad : quad -> quad
+
+(** No effect but defining its destination: may be removed if unused, moved if invariant. *)
+val is_pure : quad -> bool
+
+(** {1 φ arguments, ordered like a Python dict} *)
+
+val phi_get : phi -> block_id -> operand
+
+(** [p.args[k] = v]: a new predecessor goes last. *)
+val phi_set : phi -> block_id -> operand -> unit
+
+val phi_remove : phi -> block_id -> unit
+
+(** {1 Printing, as Python's [str]} *)
+
+val show_operand : operand -> string
+val show_quad : quad -> string
+val show_term : term -> string
+val show_function : function_ -> string

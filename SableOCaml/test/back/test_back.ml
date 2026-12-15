@@ -135,7 +135,9 @@ let test_dominators =
 
 let run m =
   let r = Quadinterp.run ~fuel:1_000_000 m in
-  (r.output, r.code)
+  match r.ending with
+  | Out_of_fuel -> failwith "out of fuel"
+  | e -> (r.output, Quadinterp.exit_code e)
 
 let module_arb = QCheck.make ~print:Quadgen.show Quadgen.module_gen
 

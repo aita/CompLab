@@ -36,11 +36,6 @@ let spelling = function
 
 let op_of_spelling s = List.find_opt (fun o -> spelling o = s) all_ops
 
-(* The position of the op in Python's [Op] enum, used where Python orders by it. *)
-let op_index o =
-  let rec go i = function [] -> assert false | x :: r -> if x = o then i else go (i + 1) r in
-  go 0 all_ops
-
 let rels = [ EQ; NE; LT; LE; GT; GE; LTU; LEU; GTU; GEU ]
 let is_rel o = List.mem o rels
 
@@ -186,12 +181,7 @@ let predecessors f : (block_id, block_id list) Hashtbl.t =
   let preds = Hashtbl.create 16 in
   let bs = blocks f in
   List.iter (fun b -> Hashtbl.replace preds b.id []) bs;
-  List.iter
-    (fun b ->
-      List.iter
-        (fun s -> Hashtbl.replace preds s (b.id :: (try Hashtbl.find preds s with Not_found -> [])))
-        (successors b.term))
-    bs;
+  List.iter (fun b -> List.iter (fun s -> Tbl.push preds s b.id) (successors b.term)) bs;
   Hashtbl.filter_map_inplace (fun _ l -> Some (List.rev l)) preds;
   preds
 
@@ -221,8 +211,6 @@ let defs = function
   | Call { dst; _ } -> (match dst with None -> [] | Some d -> [ d ])
   | Store _ | Check _ -> []
 
-let def q = match defs q with [ d ] -> Some d | _ -> None
-
 (** Replace every operand x by f x, in place.  A base address must stay a
     temp: where f gives an immediate for one, the base is left as it was. *)
 let map_operands f q =
@@ -247,6 +235,19 @@ let map_term_operands f t =
   | Ret ({ value = Some v } as r) -> r.value <- Some (f v)
   | Ret _ -> ()
 
+(** A fresh instruction with the same fields, to be changed apart from the
+    original.  Calls and φs, which the passes that copy blocks never copy,
+    are returned as they are. *)
+let copy_quad = function
+  | Bin r -> Bin { r with dst = r.dst }
+  | Copy r -> Copy { r with dst = r.dst }
+  | Load r -> Load { r with dst = r.dst }
+  | Store r -> Store { r with base = r.base }
+  | Check r -> Check { r with code = r.code }
+  | Addr r -> Addr { r with dst = r.dst }
+  | FrameAddr r -> FrameAddr { r with dst = r.dst }
+  | (Call _ | Phi _) as q -> q
+
 (** No effect but defining its destination: may be removed if unused, moved if invariant. *)
 let is_pure = function
   | Bin _ | Copy _ | FrameAddr _ | Addr _ | Phi _ -> true
@@ -255,7 +256,7 @@ let is_pure = function
 (* Small helpers on φ arguments (ordered like a Python dict). *)
 let phi_get p k = List.assoc k p.pargs
 let phi_set p k v =
-  if List.mem_assoc k p.pargs then p.pargs <- List.map (fun (k', v') -> if k' = k then (k, v) else (k', v')) p.pargs
+  if List.mem_assoc k p.pargs then p.pargs <- List.map (fun (k', v') -> (k', if k' = k then v else v')) p.pargs
   else p.pargs <- p.pargs @ [ (k, v) ]
 let phi_remove p k = p.pargs <- List.remove_assoc k p.pargs
 
@@ -295,14 +296,13 @@ let show_term t =
 
 let show_function f =
   let buf = Buffer.create 1024 in
-  Buffer.add_string buf
-    (Printf.sprintf "function %s(%s)" f.name
-       (String.concat ", " (List.map (fun p -> "%" ^ string_of_int p) f.params)));
-  (match f.link with None -> () | Some l -> Buffer.add_string buf (Printf.sprintf " link %%%d" l));
+  let temp t = "%" ^ string_of_int t in
+  Printf.bprintf buf "function %s(%s)" f.name (String.concat ", " (List.map temp f.params));
+  Option.iter (Printf.bprintf buf " link %%%d") f.link;
   List.iter
     (fun b ->
-      Buffer.add_string buf (Printf.sprintf "\nB%d:" b.id);
-      let line x = Buffer.add_string buf ("\n    " ^ x) in
+      Printf.bprintf buf "\nB%d:" b.id;
+      let line x = Printf.bprintf buf "\n    %s" x in
       List.iter (fun p -> line (show_quad (Phi p))) b.phis;
       List.iter (fun q -> line (show_quad q)) b.body;
       line (show_term b.term))
