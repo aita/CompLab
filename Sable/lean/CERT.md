@@ -21,6 +21,10 @@ Lean 側の実装（`SableProof/`）に合わせて、次のとおり精密化�
   - `target`（`"riscv64"`・`"aarch64"`・`"x86_64"`。省略すると `"riscv64"`）を読む。知らない名前なら拒否する。
   - **命令のメタデータ**（asm の文字列と `defs`・`uses`・`jumps`・種類の対応）を対象の機械ごとに検査する。
     下の「regalloc」の節の (5)〜(10)。
+  - `oper` は省略可能な `slot`（自然数）を持つ。フレームのスロットで、asm の `{off}` の値を決める。Python と sablec は
+    関数ごとに `instrs` が最初に名指す順に 0, 1, … と番号を付け直して書く。検査器は
+    asm の後ろに ` @slot N` を付けた文字列として読む（`Sable.slotAsm`）。スロットの違う命令は違う命令になる。
+  - 省略可能な `remat`（`-O` の再実体化）を読む。下の「remat」の節の (11)〜(14)。
   - 実行の意味（定理の前提）：一般命令の意味は「アセンブリ文字列・メモリ・使用値の列」の任意の決定的な関数で、
     新しいメモリ・定義値の列・`jumps` の添字を返す。`jumps` が `[]` か、添字が範囲外なら停止する。
     最後の命令から落ちた場合も停止する。
@@ -137,3 +141,27 @@ Python 側は信用しない。Lean の検査器は、この JSON が言うこ�
   認識は `.L` の字面による。呼ばれた手続きが callee-saved レジスタと sp を保存すること、(6) の表が ABI どおりで
   あることも信用している。
   命令の意味（move 以外）は使用値とメモリだけに依存する、という抽象的な命令意味論の上で示す。
+
+### remat — 再実体化（省略可。-O で作り直した temp があるときだけ）
+
+```json
+"remat": [ { "temp": 33,
+             "def": { "kind": "oper", "asm": "li `d0, 5", "defs": [33], "uses": [], "jumps": null },
+             "copies": [40] },
+           { "temp": 34,
+             "def": { "kind": "oper", "asm": "addi `d0, `s0, {off}", "defs": [34], "uses": [8],
+                      "jumps": null, "slot": 0 },
+             "copies": [41] } ]
+```
+
+作り直した temp ごとに、その temp、元の命令（`instrs` と同じ形）、`instrs` に残っているコピーの temp（昇順）。
+temp の番号の順。検査（`SableProof/Remat.lean`、`rematChecks`）：
+(11) `def` は `jumps` が `null` の `oper` で、`defs` は 1 つ、`uses` は `[]` か `[fp]`（riscv64 は 8、aarch64 は 30、
+x86_64 は 6）、asm（スロットつき）は `rematArchOf` の形のどれか（`[]` なら定数・記号の番地、`[fp]` なら
+フレームの番地。Python の写しは `tests/certcheck.py` の `REMAT`）。
+(12) コピーの temp を定義する `instrs` の命令は全て、`def` と `defs` だけが違う（`[コピー]`）`oper`。
+(13) コピーの temp を使う命令はちょうど 1 つで、全ての定義より後ろ。最初の定義の次からその命令までにラベルがない。
+`temp` は `instrs` のどこにも現れない。
+(14) `def` の `uses` の temp を定義する命令が `instrs` にない。
+定理（`remat_sound`、`remat_sound_result`）：受理されれば、`instrs`（と `result`）を実行したとき、一般命令が
+コピーから読む値は、元の命令を入口の環境で実行した値。(11) の形の命令の値がメモリによらないこと（`RematPure`）を仮定する。

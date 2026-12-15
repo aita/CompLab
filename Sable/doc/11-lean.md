@@ -12,7 +12,8 @@ Python で書いたコンパイラの中身を、Lean で証明することは�
 |---|---|
 | `SableProof/Mach.lean` | 抽象的な命令意味論（割付の前後で共通） |
 | `SableProof/Liveness.lean` | 後継の計算と、生存集合の後不動点の検査 |
-| `SableProof/Coloring.lean` | 干渉・彩色・割付後の命令列・命令のメタデータの検査と、模倣の定理。末尾に速い実装 |
+| `SableProof/Remat.lean` | 再実体化（`-O`）の検査：作り直せる形の表、コピーと元の命令の対応、到達できる状態（`Reach`）とコピーの値の定理 |
+| `SableProof/Coloring.lean` | 干渉・彩色・割付後の命令列・命令のメタデータの検査と、模倣の定理、再実体化の定理。末尾に速い実装 |
 | `SableProof/Dom.lean` | 支配木の検査と、「木の祖先は支配者」の定理 |
 | `SableProof/Fast.lean` | 速い実装の部品（HashMap・HashSet）と、支配木の検査の速い実装 |
 | `SableProof/SSA.lean` | 厳格 SSA の検査（支配は Dom を再利用） |
@@ -158,6 +159,21 @@ inductive Event (V M : Type) where
 
 どれも 1 命令ずつ見るだけの検査で、証明は変わりません（定理には余分な前提として入るだけです）。
 
+**再実体化。**`-O` の割付は、定数・記号の番地・フレームの番地を持つ temp をスピルするとき、定義を消して
+使う命令の直前で同じ命令をやり直します（[8 章 §12](08-regalloc.md)）。`instrs` は書き換えた後の命令列
+なので、上の検査はコピーが元と同じ値を作ることを見ません。証明書の `remat`（作り直した temp ごとに、
+元の命令 `def` と、`instrs` に残るコピーの temp `copies`）があれば、`Remat.lean` の `rematChecks` で
+次も確かめます（`remat` がなければ何もしません）。
+
+15. 元の命令は `jumps` のない `oper` で、定義は 1 つ、使用は無しか fp だけ、asm は機械ごとの作り直せる形
+    の表（`rematArchOf`：fp の番号と、何も読まない形・fp だけを読む形の並び。形は文字列の断片と
+    「整数」「記号」の穴でできたデータ）のどれかに合う。どの形もメモリを読みません。
+16. コピーの temp を定義する命令は全て、元の命令と定義先だけが違う `oper`。スロット（`{off}` の値を決める）
+    も asm の一部として比べます（`Cert.lean` は `slot` を asm の後ろに ` @slot N` として読みます）。
+17. コピーの temp を使う命令はちょうど 1 つで、どの定義よりも後ろにあり、最初の定義の次からその命令までに
+    ラベルがない（よそから飛び込めない）。作り直した temp そのものは `instrs` に現れない。
+18. 元の命令の使用（fp）を定義する命令が `instrs` にない。
+
 ### 定理
 
 ```lean
@@ -188,6 +204,30 @@ theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true)
       ∃ u ∈ allTemps cert.instrs, t = colorOf cert.color u ∧ t < 32 ∧
         (32 ≤ u → t ∈ cert.allocatable ∧ 0 < t)
 ```
+
+再実体化については、`run` が通る状態を帰納的に定めた `Reach`（ラベル・move・一般命令の 1 歩。
+`run_reach` で `run` の出す出来事は全て `Reach` の状態から出ることを示します）の上で、次を示しました。
+
+```lean
+theorem remat_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M)
+    (hpure : ∀ ra, rematArchOf cert.target = some ra → RematPure sem ra)
+    (fuel : Nat) (e0 : Temp → V) (m0 : M) {a : String} {args : List V}
+    (hev : Event.op a args ∈ run sem cert.instrs fuel 0 e0 m0) :
+    ∃ (ds us : List Temp) (js : Option (List String)),
+      (∃ q : Nat, cert.instrs[q]? = some (Instr.oper a ds us js)) ∧ args.length = us.length ∧
+      ∀ r ∈ cert.remat, ∀ c ∈ r.copies, ∀ k : Nat, us[k]? = some c →
+        ∀ m, args[k]? = some (rematValue sem r.orig e0 m)
+```
+
+`instrs` を入口の環境 `e0` から実行したとき、出てくる一般命令の出来事のうちコピーの temp を読む引数は、
+元の命令を `e0` で（どのメモリででも）実行した値です。前提 `RematPure` は「表の形の asm の値はメモリに
+よらない」で、表が正しいことを信用している部分です。証明の中心は 1 つのコピーについての不変条件
+（`copy_inv`）：「元の命令の使用は入口の値のまま（検査 18）、最初の定義の後から使用までは、コピーの値が
+元の命令の値」。コピーの定義は元と同じ命令なので同じ値を書き（検査 16、`RematPure`）、ほかの命令は
+コピーを書かず、区間の中にはラベルがないので飛び込めず（検査 17）、位置 0 は区間に入りません。
+`regalloc_sound_regs` で `result` の出来事の列は `instrs` と同じなので、割付後のプログラムについても
+同じことが言えます（`remat_sound_result`）。
 
 ### 証明の形
 
@@ -233,7 +273,10 @@ def Agree (p : Prog) (lo : List (List Temp)) (c : Temp → Temp) (i : Nat) (e e'
 - **x0**：実機では x0 への書込みは捨てられ、読むと常に 0 ですが、モデルでは普通の temp です。
   x0 を色に使わないこと（検査 7）と、命令選択が x0 を定義に置かないことで食い違いを避けています。
 - **メモリ**：スタックの枠は抽象的なメモリの中にあり、割付はそれに触れません。スピル書換えは
-  別の検査器の仕事で、まだありません。
+  別の検査器の仕事で、まだありません（`-O` の再実体化だけは検査 15〜18 で確かめます）。
+- **再実体化の元の定義**：証明書には選択直後の命令列がないので、`remat` の言う元の命令が本当に
+  消した定義だったこと、作り直したのがその temp の全ての使用だったことは信用しています。`remat` を
+  書かなければ、コピーはただの命令として扱われます。
 
 ---
 
@@ -419,6 +462,9 @@ theorem sable_conflicts :
   `defs` に書いていないレジスタを壊す命令（呼出し以外）や、`.L` で始まらない名前への分岐は
   見逃します。また `archOf` の表（move の書き方、呼出しの命令名、caller-saved の集合）が Python の
   `sable/target/*.py` と ABI に合っていることも信用しています。
+- **作り直せる形の表**（`rematArchOf`）。表の形の命令の値がメモリによらないこと（`RematPure`）は
+  定理の前提で、表が Python の `remat_ops`・`frame_ops` と命令選択の形、そして実機に合っていることは
+  信用しています。x86-64 の `xor` がフラグを書くことは値の話ではないので、この定理の外です。
 - `decide +kernel` はカーネルの評価に頼るだけで、`native_decide` は使っていません（`Lean.ofReduceBool`
   は入りません）。
 
@@ -432,7 +478,7 @@ theorem sable_conflicts :
 
 | 仕様 | 速い実装 | 仕様との関係 |
 |---|---|---|
-| `regallocChecks`・`checkRegalloc`（`Coloring.lean`） | `regallocChecksF`・`checkRegallocF` | 等しい（`regallocChecksF_eq`）。`@[csimp]` で置き換え |
+| `regallocChecks`・`checkRegalloc`（`Coloring.lean`） | `regallocChecksF`・`checkRegallocF` | 等しい（`regallocChecksF_eq`）。`@[csimp]` で置き換え。再実体化の検査 `rematChecks` は両方に同じ式で入る |
 | `domChecks`・`checkDom`（`Dom.lean`） | `domChecksF`・`checkDomF`（`Fast.lean`） | 等しい（`domChecksF_eq`）。`@[csimp]` で置き換え |
 | `checkSSA`（`SSA.lean`） | `checkSSAF`（`SSAFast.lean`） | 速い実装が受理すれば仕様も受理する（`checkSSAF_sound`） |
 

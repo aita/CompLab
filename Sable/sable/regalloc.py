@@ -717,11 +717,13 @@ def dead_defs(code: list[Instr], spilled: list[int], remat: dict[int, Oper]) -> 
 
 def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int],
             target: Target | None = None, remat: dict[int, Oper] | None = None,
-            cheap: set[int] | None = None) -> list[Instr]:
+            cheap: set[int] | None = None,
+            rebuilt: dict[int, tuple[Oper, list[int]]] | None = None) -> list[Instr]:
     """Spill code: a load before each use and a store after each definition, in
     fresh temps. A spilled temp in ``cheap`` (-O; ``remat`` gives its instruction)
     has no slot: its definition goes, and the instruction that computes it is done
-    again before each use."""
+    again before each use. ``rebuilt`` collects, for the certificate, each such
+    temp's instruction and the temps of its copies."""
     t_ = target or default_target()
     remat = remat or {}
     again = {t: remat[t] for t in spilled if cheap and t in cheap}
@@ -749,10 +751,11 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
                 out.append(t_.spill_load(ren[t], slot[t]))
             elif t in remat:
                 c = remat[t]
-                # what the certificate cannot see (doc/08-regalloc.md §12): the copy
-                # must depend on nothing that changes, and define one temp alone
-                assert len(c.dst) == 1 and c.jumps is None and c.src in ([], [t_.fp]), c.asm
+                # the certificate's "remat" (doc/08-regalloc.md §12) shows the copy and
+                # its original: the checker sees that it depends on nothing that changes
                 out.append(Oper(c.asm, [ren[t]], list(c.src), None, c.slot))
+                if rebuilt is not None:
+                    rebuilt.setdefault(t, (c, []))[1].append(ren[t])
         dst = [new(t) if t in slot else t for t in R.defs(i)]
         if isinstance(i, MoveI):
             out.append(MoveI(i.asm, dst[0], src[0]))
@@ -778,6 +781,7 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
     events: list[Event] = []
     spilled_all: list[int] = []
     graphs: list[dict[str, Any]] = []
+    rebuilt: dict[int, tuple[Oper, list[int]]] = {}
     rounds = 0
     while True:
         rounds += 1
@@ -796,21 +800,36 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         if rounds > 20:
             raise RuntimeError(f"{f.name}: register allocation does not converge")
         spilled_all += irc.spilled
-        code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap)
+        code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap, rebuilt)
     colour = {t: c for t, c in irc.color.items() if t >= 32}
     res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs)
-    res.cert = certificate(code, colour, colours, target.name)
+    res.cert = certificate(code, colour, colours, target.name, rebuilt)
     return res
 
 
 # ------------------------------------------------------------------ certificate
 
-def instr_json(i: Instr) -> dict[str, Any]:
+def instr_json(i: Instr, slots: dict[int, int] | None = None) -> dict[str, Any]:
     if isinstance(i, LabelI):
         return {"kind": "label", "label": i.label}
     if isinstance(i, MoveI):
         return {"kind": "move", "asm": i.asm, "defs": [i.dst], "uses": [i.src], "jumps": None}
-    return {"kind": "oper", "asm": i.asm, "defs": list(i.dst), "uses": list(i.src), "jumps": i.jumps}
+    j: dict[str, Any] = {"kind": "oper", "asm": i.asm, "defs": list(i.dst), "uses": list(i.src), "jumps": i.jumps}
+    if i.slot is not None:          # the frame slot whose offset replaces {off}
+        j["slot"] = i.slot if slots is None else slots.setdefault(i.slot, len(slots))
+    return j
+
+
+def slot_numbers(code: list[Instr]) -> dict[int, int]:
+    """The certificate numbers the frame slots of a routine 0, 1, ... in the order
+    in which ``code`` first names them: only which instructions share a slot
+    matters to the checker, and the slots' own numbers run on across the modules
+    of a program (Lean's sablec starts them again in each)."""
+    slots: dict[int, int] = {}
+    for i in code:
+        if isinstance(i, Oper) and i.slot is not None:
+            slots.setdefault(i.slot, len(slots))
+    return slots
 
 
 def apply_colour(code: list[Instr], colour: dict[int, int]) -> list[Instr]:
@@ -828,17 +847,36 @@ def apply_colour(code: list[Instr], colour: dict[int, int]) -> list[Instr]:
     return out
 
 
+def remat_json(code: list[Instr], rebuilt: dict[int, tuple[Oper, list[int]]],
+               slots: dict[int, int] | None = None) -> list[dict[str, Any]]:
+    """The rematerialised temps (doc/08-regalloc.md §12), in the order of their
+    numbers: each one's instruction (``def``) and the copies of it that are still
+    in ``code`` (a later round removes a copy whose one use was a move it
+    rematerialised in turn)."""
+    defined = {t for i in code for t in R.defs(i)}
+    out: list[dict[str, Any]] = []
+    for t in sorted(rebuilt):
+        c, copies = rebuilt[t]
+        left = sorted({x for x in copies if x in defined})
+        if left:
+            out.append({"temp": t, "def": instr_json(c, slots), "copies": left})
+    return out
+
+
 def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
-                target: str = "riscv64") -> dict[str, Any]:
+                target: str = "riscv64",
+                rebuilt: dict[int, tuple[Oper, list[int]]] | None = None) -> dict[str, Any]:
     live = liveness(code)
     assert len(successors(code)) == len(code)
+    slots = slot_numbers(code)
+    remat = remat_json(code, rebuilt or {}, slots)
     return {
         "allocatable": colours,
-        "instrs": [instr_json(i) for i in code],
+        "instrs": [instr_json(i, slots) for i in code],
         "live_out": [sorted(s) for s in live],
         "color": sorted([t, r] for t, r in colour.items()),
-        "result": [instr_json(i) for i in apply_colour(code, colour)],
+        "result": [instr_json(i, slots) for i in apply_colour(code, colour)],
         # the Lean checker matches each instruction's asm against its defs, uses and
         # jumps with this machine's move, call and caller-saved registers
         "target": target,
-    }
+    } | ({"remat": remat} if remat else {})

@@ -52,7 +52,11 @@ def instr (j : Json) : P Instr := do
   match kind with
   | "label" => return .label (← (← field j "label").getStr?)
   | "oper" =>
-    let asm ← (← field j "asm").getStr?
+    let slot ← match optField j "slot" with
+      | none => pure none
+      | some v => do pure (some (← nat v))
+    -- スロットは asm の一部として読む（`Sable.slotAsm`）
+    let asm := Sable.slotAsm (← (← field j "asm").getStr?) slot
     let jumps ← match optField j "jumps" with
       | none => pure none
       | some v => do
@@ -66,6 +70,12 @@ def instr (j : Json) : P Instr := do
     | _, _ => throw "move must have exactly one def and one use"
   | k => throw s!"unknown instruction kind '{k}'"
 
+def rematEntry (j : Json) : P RematEntry := do
+  return {
+    temp := ← nat (← field j "temp")
+    orig := ← instr (← field j "def")
+    copies := ← nats (← field j "copies") }
+
 def regalloc (j : Json) : P RegallocCert := do
   return {
     allocatable := ← nats (← field j "allocatable")
@@ -75,7 +85,10 @@ def regalloc (j : Json) : P RegallocCert := do
     result := ← (← arr (← field j "result")).mapM instr
     target := ← match optField j "target" with
       | some t => t.getStr?
-      | none => pure "riscv64" }
+      | none => pure "riscv64"
+    remat := ← match optField j "remat" with
+      | some v => do (← arr v).mapM rematEntry
+      | none => pure [] }
 
 def succEntry (j : Json) : P (Nat × List Nat) := do
   let (a, b) ← pair j

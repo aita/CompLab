@@ -3,6 +3,7 @@
 -/
 import SableProof.Liveness
 import SableProof.Fast
+import SableProof.Remat
 
 namespace Sable
 
@@ -54,6 +55,8 @@ structure RegallocCert where
   result : Prog
   /-- 対象の機械（`riscv64`・`aarch64`・`x86_64`）。命令のメタデータの検査に使う。 -/
   target : String := "riscv64"
+  /-- 作り直した temp（-O の再実体化）：元の命令とコピー。検査は `Remat.lean`。 -/
+  remat : List RematEntry := []
   deriving Repr
 
 /-! ## 命令のメタデータの検査
@@ -159,7 +162,7 @@ def regallocChecks (c : RegallocCert) : List (String × Bool) :=
     ("allocatable contains zero or a non-physical register",
       c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
     ("result differs from colored program", decide (c.result = allocate (colorOf c.color) c.instrs)) ]
-    ++ metaChecks c
+    ++ metaChecks c ++ rematChecks c.target c.instrs c.remat
 
 /-- 割付けの検査器：`regallocChecks` が全て通るか。定理 `regalloc_sound` の前提。 -/
 def checkRegalloc (c : RegallocCert) : Bool := (regallocChecks c).all (·.2)
@@ -531,6 +534,48 @@ theorem regalloc_sound_regs {V M : Type} [Inhabited V] (cert : RegallocCert)
     simp only [colorOf, h32, if_true]
     exact hentry x h32
 
+/-! ## 再実体化：コピーは元の命令の値を運ぶ
+
+  `regalloc_sound` は `result` が `instrs` を模倣することを言うが、`instrs` の中の再実体化のコピーが
+  正しいこと（消した元の定義と同じ値を作ること）は言わない。検査器はそれを `rematChecks`
+  （`Remat.lean`）で確かめる。受理されれば、`instrs` を入口の環境 `e0` から走らせたとき、
+  一般命令がコピーを読む所では、読む値は元の命令を `e0` で実行した値（`rematValue`）になる。
+  `regalloc_sound` により `result` の出来事の列は `instrs` のものと同じなので、割付後の
+  プログラムについても同じことが言える（`remat_sound_result`）。 -/
+
+/-- `run` の出す全ての一般命令の出来事で、コピーの temp から読んだ引数は、元の命令を入口の環境で
+    実行した値（どのメモリでも同じ）。(a) の形の命令の値がメモリによらないこと（`RematPure`）が前提。 -/
+theorem remat_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M)
+    (hpure : ∀ ra, rematArchOf cert.target = some ra → RematPure sem ra)
+    (fuel : Nat) (e0 : Temp → V) (m0 : M) {a : String} {args : List V}
+    (hev : Event.op a args ∈ run sem cert.instrs fuel 0 e0 m0) :
+    ∃ (ds us : List Temp) (js : Option (List String)), (∃ q : Nat, cert.instrs[q]? = some (Instr.oper a ds us js)) ∧ args.length = us.length ∧
+      ∀ r ∈ cert.remat, ∀ c ∈ r.copies, ∀ k : Nat, us[k]? = some c →
+        ∀ m, args[k]? = some (rematValue sem r.orig e0 m) := by
+  have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
+    unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
+  have hrm : (rematChecks cert.target cert.instrs cert.remat).all (·.2) = true := by
+    rw [List.all_eq_true]; intro q hq; exact hall q (by simp [regallocChecks, hq])
+  obtain ⟨q, e1, m1, ds, us, js, hreach, hq, rfl⟩ := run_reach sem cert.instrs e0 m0 fuel 0 e0 m0 .start a args hev
+  refine ⟨ds, us, js, ⟨q, hq⟩, by simp, fun r hr c hcp k hk m => ?_⟩
+  have hcu : c ∈ (Instr.oper a ds us js).uses := by simpa [Instr.uses] using List.mem_of_getElem? hk
+  rw [List.getElem?_map, hk]
+  simp only [Option.map_some']
+  rw [copy_value hrm hpure hr hcp hreach hq hcu m]
+
+/-- 同じことを割付後の命令列 `result` について（入口の前提は `regalloc_sound_regs` と同じ）。 -/
+theorem remat_sound_result {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M)
+    (hpure : ∀ ra, rematArchOf cert.target = some ra → RematPure sem ra)
+    (fuel : Nat) (e e' : Temp → V) (m0 : M) (hentry : ∀ x, x < 32 → e' x = e x)
+    {a : String} {args : List V} (hev : Event.op a args ∈ run sem cert.result fuel 0 e' m0) :
+    ∃ (ds us : List Temp) (js : Option (List String)), (∃ q : Nat, cert.instrs[q]? = some (Instr.oper a ds us js)) ∧ args.length = us.length ∧
+      ∀ r ∈ cert.remat, ∀ c ∈ r.copies, ∀ k : Nat, us[k]? = some c →
+        ∀ m, args[k]? = some (rematValue sem r.orig e m) := by
+  rw [regalloc_sound_regs cert hc sem fuel e e' m0 hentry] at hev
+  exact remat_sound cert hc sem hpure fuel e m0 hev
+
 /-! ## 速い実装
 
   上の検査は、証明しやすいように命令列も生存集合も色の表も `List` で持ち、`p[i]?`・`lo.getD i`・
@@ -592,7 +637,7 @@ def regallocChecksF (c : RegallocCert) : List (String × Bool) :=
     ("allocatable contains zero or a non-physical register",
       c.allocatable.all fun r => decide (0 < r ∧ r < 32)),
     ("result differs from colored program", decide (c.result = allocate (colorFast cm) c.instrs)) ]
-    ++ metaChecks c
+    ++ metaChecks c ++ rematChecks c.target c.instrs c.remat
 
 /-- `checkRegalloc` の速い実装。`@[csimp]` でこちらが実行される。 -/
 def checkRegallocF (c : RegallocCert) : Bool := (regallocChecksF c).all (·.2)

@@ -847,7 +847,7 @@ certificate accepted
 | オプション | 書くもの | Lean の側 |
 |---|---|---|
 | `--stats` | 関数ごとに 1 行、標準エラーへ。`-O` はその場の更新（`inplace`）・末尾再帰・展開・ループの各パスの数、`quads=(SSA 直後, 最適化後)`、ラッチの写しの融合、割り付けの回数・スピル・融合した move。`-O0` は割り付けの 3 つだけ | 各パスが数も返す（`inplaceModule`・`inlineModule`・`loops`・`mergeLatchCopies`）。`Opt.FnReport.stats` |
-| `--cert JSON` | 検査器の読む証明書（[11 章](11-lean.md)）。`-O` は関数ごとに `dom`・`ssa`・`pcopies`・`regalloc`、`-O0` は `regalloc` だけ。`regalloc` には `"target": "riscv64"` | sablec が関門で検査したのと同じ証明書の値（`Sable.DomCert` など）を `Opt.Report` が JSON に |
+| `--cert JSON` | 検査器の読む証明書（[11 章](11-lean.md)）。`-O` は関数ごとに `dom`・`ssa`・`pcopies`・`regalloc`、`-O0` は `regalloc` だけ。`regalloc` には `"target": "riscv64"`、スロットのある命令には `slot`、`-O` で作り直した temp があれば `remat`（[8 章 §12](08-regalloc.md)） | sablec が関門で検査したのと同じ証明書の値（`Sable.DomCert` など）を `Opt.Report` が JSON に。`regalloc` だけは、スロットを書くために割り付けの結果（`Regalloc.Result` の命令列と `remat`）から直接書く |
 | `--verify` | 証明書を検査して、検査器の行と `certificate accepted`（拒否なら `certificate REJECTED` で終了コード 3）を標準エラーへ | `sable-check` の検査を `SableProof/Check.lean` の `Sable.Check.run` に移し、`sable-check` と sablec の両方がそれを呼ぶ。sablec は別のプロセスを起こさず、書いた証明書の文字列をその場で検査する。証明書に書く関門（§9.2）では止まらず、拒否はここで出す |
 | `--viz HTML` | アルゴリズムを再生するページ（[10 章](10-viz.md)） | `Regalloc` が出来事（`Event`）と Build 直後のグラフ（`Snapshot`）を記録し、`Opt.Report` が `trace.py` と同じ形に |
 
@@ -866,6 +866,14 @@ certificate accepted
 - **dict の順**。JSON のオブジェクトのキーは Python の辞書の挿入順です。割り付けの記録の `colour` は
   `irc.color` の順で、それは「色を選んだ順、次に融合された temp を `set` の反復の順に」です。後者は
   §9 の `ProbeSet`（CPython の `set` の写し）で並べます。
+- **再実体化の記録**。`Regalloc.rewrite` は、作り直すたびに「temp・元の命令・コピーの temp」を返し、
+  `allocate` が回をまたいで集めます。`rematOf` が Python の `remat_json` と同じく、temp の番号の順に、
+  最後の命令列でまだ定義されているコピーだけを昇順に残します（後の回で、コピーの唯一の使用だった move を
+  作り直すとコピーも消えるため）。関門（§9.2）の `Regalloc.certificate` も同じ `remat` を持ち、
+  スロットは `Assem.Instr.toMach` が `Sable.slotAsm` で asm の後ろに付けます（`Cert.lean` が JSON の
+  `slot` を読むのと同じ形）。スロットの番号は Python の `slot_numbers` と同じく関数ごとに付け直します（`Regalloc.slotNumbers`）。
+  スロットそのものの ID は、Python ではユニットのモジュールをまたいで続き、sablec ではモジュールごとに
+  始まるので、そのまま書くと `-O0 --k 9` のユニットの証明書が食い違いました。
 - **段の値を取る時**。証明書の `dom` は、最適化の直後に作った値です。後で SSA から出た関数で作り直すと、
   後継が変わって違うものになります（最初の比較で見つかった食い違い）。記録の `quad`・`ssa`・`opt` も
   その段の直後の文字列です。選び直し（§3、§9）があれば、`select`・`regalloc`・証明書の `regalloc`・

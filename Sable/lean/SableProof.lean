@@ -1,5 +1,6 @@
 import SableProof.Mach
 import SableProof.Liveness
+import SableProof.Remat
 import SableProof.Coloring
 import SableProof.Dom
 import SableProof.Fast
