@@ -2,7 +2,7 @@
 
 An independent OCaml implementation of [Sable](../Sable), a Turbo-Pascal-like
 language compiled to RISC-V (RV64IM, Linux user mode), and also to AArch64 and
-x86-64 (`--target`, assembled and linked with GNU as and ld). The Python Sable is the
+x86-64 (`--target`). The Python Sable is the
 reference: given the same source, SableOCaml is meant to write the same bytes —
 the same assembly, the same executables, the same shared libraries. It shares no
 code with Sable or with the other OCaml compilers in this repository, and needs
@@ -20,9 +20,15 @@ linkers of its own:
   compiler and the runtime use, the standard `li` expansion — that leaves every
   reference to a symbol as a relocation (branch, `jal`, `call`, `la`, 64-bit
   absolute);
-- **a static linker** that writes an ELF64 executable at `0x10000`, with
-  section headers and a symbol table so that `objdump` can read it;
-- **a dynamic linker**: `ET_DYN` shared libraries and dynamically linked
+- **assemblers for AArch64 and x86-64** (`lib/asm/a64.ml`, `x64.ml`,
+  `twopass.ml`): table-driven encoders for what the back ends and runtimes
+  write, x86-64 jumps relaxed from rel8 to rel32 until every short one
+  reaches, every symbol left to the linker (`PC8`/`PC32`, `JUMP26`,
+  `CONDBR19`, `ADR_PAGE`/`ADD_LO12`);
+- **a static linker** that writes an ELF64 executable (at `0x10000` on RISC-V,
+  `0x400000` on AArch64 and x86-64), with section headers and a symbol table
+  so that `objdump` can read it;
+- **a dynamic linker** (RISC-V only): `ET_DYN` shared libraries and dynamically linked
   executables with GOT and PLT (a `la` of another file's symbol becomes an
   `auipc`/`ld` through the GOT), `DT_NEEDED`, `DT_RUNPATH` with `$ORIGIN`,
   `DT_SONAME`, a SysV hash table and `BIND_NOW`. The loader is Sable's own
@@ -37,8 +43,8 @@ one module each: `--exe` links them statically, `--dynamic` makes each unit a
 ## Building and running
 
 OCaml 4.14, dune 3, qcheck-core; `qemu-riscv64` to run what it compiles, and
-the GNU RISC-V binutils for some cross-checks; for the other targets,
-`aarch64-linux-gnu-as`/`ld` with `qemu-aarch64`, and the host's `as`/`ld` on x86-64.
+the GNU binutils for some cross-checks; for the other targets, `qemu-aarch64`
+for AArch64, and an x86-64 host (GNU as/ld only with `--toolchain gnu`).
 
 ```
 dune build
@@ -48,6 +54,7 @@ dune build
 ./_build/default/bin/sablec.exe examples/gcd.pas --target x86_64 --run </dev/null    # natively on x86-64
 ./_build/default/bin/sablec.exe examples/queens.pas -O0 --regalloc naive --dump alloc
 ./_build/default/bin/sableas.exe prog.s -o prog         # the assembler and linker alone
+./_build/default/bin/sableas.exe --target x86_64 prog.s -o prog
 dune test
 ```
 
@@ -68,7 +75,9 @@ the same error messages and exit codes. `--viz`, `--cert`, `--verify` and
   what an old executable does; `readelf` reads every file without a warning.
 - **Property tests** (QCheck): `li` sequences compute their value in a small
   RV64 model; encoding and decoding are inverse; random instruction streams
-  assemble and link to the same `.text` as GNU as/ld; random multi-object
+  assemble and link to the same `.text` as GNU as/ld, for RISC-V, AArch64
+  and x86-64 (and the AArch64 and x86-64 runtimes assemble to GNU as's
+  bytes); random multi-object
   programs link with every relocation reaching its symbol and every segment
   aligned; and random sets of shared libraries calling one another through PLT,
   GOT and data pointers run under qemu, which shows the loader resolved every
@@ -78,7 +87,8 @@ the same error messages and exit codes. `--viz`, `--cert`, `--verify` and
   run against its expected output (skipped when the tools are missing).
 - **Against Python**: `test/identity/compare.sh` compares the assembly,
   executables and shared libraries byte for byte, and for AArch64 and x86-64
-  the assembly, every dump and the GNU-linked executables; `test_interop` runs
+  the assembly, every dump and the executables, and `sableas --target` on
+  each example's assembly; `test_interop` runs
   Python-built libraries under SableOCaml-built executables and the other way
   round. `test/identity/driver.sh` (run at the end of `compare.sh`) compares
   standard output, standard error, exit codes and every file written for a

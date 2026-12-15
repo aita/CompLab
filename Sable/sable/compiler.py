@@ -208,23 +208,23 @@ def toolchain() -> tuple[str, str, str]:
     return prefix + "as", prefix + "ld", run
 
 
-_runtime_objects: "dict[str, Object]" = {}
+_runtime_objects: "dict[tuple[str, str], Object]" = {}
 _runtime_libs: dict[str, bytes] = {}
 
 
-def runtime_object(name: str) -> "Object":
-    """``runtime/<name>`` (crt0.s, rt.s, ldsable.s), assembled once per process."""
+def runtime_object(name: str, target: str = "riscv64") -> "Object":
+    """``runtime/<name>`` (crt0.s, rt.s, ldsable.s; ``runtime/<target>/`` for AArch64
+    and x86-64), assembled once per process."""
     from .asm import assemble
-    from .emit import runtime_source
-    if name not in _runtime_objects:
-        _runtime_objects[name] = assemble(runtime_source(name))
-    return _runtime_objects[name]
+    if (target, name) not in _runtime_objects:
+        from .target import get
+        _runtime_objects[target, name] = assemble(get(target).runtime_source(name), target)
+    return _runtime_objects[target, name]
 
 
-def link_own(program: str) -> bytes:
+def link_own(program: str, target: str = "riscv64") -> bytes:
     """Our assembler and linker: the program, crt0.s and rt.s as three objects."""
-    from .asm import assemble, link as link_objects
-    return link_objects([assemble(program), runtime_object("crt0.s"), runtime_object("rt.s")])
+    return link_units([program], target)
 
 
 def shared_runtime(name: str) -> bytes:
@@ -283,11 +283,12 @@ def link_dynamic(program: str, exe: Path, uses: Sequence[str] = (),
     return written
 
 
-def link_units(programs: list[str]) -> bytes:
+def link_units(programs: list[str], target: str = "riscv64") -> bytes:
     """Our assembler and linker, statically: each module (the program and its
     units, without the runtime) assembled on its own, then crt0.s and rt.s."""
     from .asm import assemble, link as link_objects
-    return link_objects([assemble(p) for p in programs] + [runtime_object("crt0.s"), runtime_object("rt.s")])
+    return link_objects([assemble(p, target) for p in programs]
+                        + [runtime_object("crt0.s", target), runtime_object("rt.s", target)])
 
 
 def link_many(asms: list[str], exe: Path) -> None:

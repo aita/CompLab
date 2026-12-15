@@ -75,11 +75,13 @@ mypy                                                # --strict, see pyproject.to
 with Sable's own tools; `--toolchain gnu` uses `riscv64-linux-gnu-as` and
 `riscv64-linux-gnu-ld` instead. Without qemu, `--interp` runs the
 intermediate code in Python. `--verify` needs the checker built with
-`lake build` in `lean/` (Lean 4.15, no Mathlib). `--target aarch64` needs
-`aarch64-linux-gnu-as`/`-ld` (`apt install binutils-aarch64-linux-gnu`) and
-`qemu-aarch64`; `--target x86_64` uses the host's `as` and `ld`. `--k`
-ranges over 9..25 on RISC-V, 9..27 on AArch64 and 9..14 on x86-64; `--dynamic`,
-`--toolchain sable` and `--serve` are RISC-V only.
+`lake build` in `lean/` (Lean 4.15, no Mathlib). `--target aarch64` and
+`--target x86_64` are assembled and linked with Sable's own tools too
+(`--toolchain gnu`: `aarch64-linux-gnu-as`/`-ld` from
+`apt install binutils-aarch64-linux-gnu`, or the host's `as` and `ld`);
+AArch64 programs run under `qemu-aarch64`, x86-64 ones natively. `--k`
+ranges over 9..25 on RISC-V, 9..27 on AArch64 and 9..14 on x86-64; `--dynamic`
+and `--serve` are RISC-V only.
 
 ## The language
 

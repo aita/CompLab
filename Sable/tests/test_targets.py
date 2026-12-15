@@ -3,9 +3,11 @@
 Every example, and every program in examples/units/ with its units, is
 compiled for each target at -O and -O0, with IRC at every register (the
 target's largest K) and at the smallest K, and with the naive allocator; it
-is assembled and linked with GNU as and ld, run (under qemu-aarch64, and
-directly on an x86-64 host), and must print the expected .out and exit with
-the expected .code. Every certificate goes through the Python checks, and
+is assembled and linked with Sable's own assembler and linker (sable/asm, the
+program, each unit, crt0.s and rt.s as separate objects, as ``--exe`` does),
+and at -O also with GNU as and ld; it is run (under qemu-aarch64, and directly
+on an x86-64 host), and must print the expected .out and exit with the
+expected .code. (tests/test_asm_targets.py compares the encodings with GNU as.) Every certificate goes through the Python checks, and
 through the Lean checker when it is built: the checker knows registers only
 as numbers below 32, so it checks every target.
 
@@ -72,10 +74,15 @@ def test_examples(target: str, name: str, config: str, tmp_path: Path) -> None:
     if config.endswith("Kmin") or config == "O":
         lean_accepts({**res[0].cert, "functions": [f for o in res for f in o.cert["functions"]]}, tmp_path)
     if not tg.available():
-        pytest.skip(f"no {target} toolchain")
+        pytest.skip(f"cannot run {target} executables")
+    from sable.compiler import link_units
     exe = tmp_path / "prog"
-    tg.link_exe([res[0].asm] + [o.program for o in res[1:]], exe)
+    exe.write_bytes(link_units([o.program for o in res], target))
+    exe.chmod(0o755)
     assert tg.run(exe, stdin) == (out, code)
+    if config == "O" and tg.available("gnu"):
+        tg.link_exe([res[0].asm] + [o.program for o in res[1:]], exe, "gnu")
+        assert tg.run(exe, stdin) == (out, code)
 
 
 # ------------------------------------------------------------ the targets alone
@@ -148,8 +155,8 @@ end."""
 
 
 def run_everywhere(src: str, opts: dict[str, object]) -> list[tuple[str, tuple[bytes, int]]]:
-    """``src`` compiled for each target that has its tools (``opts`` for Options),
-    linked with Sable's own linker on RISC-V and GNU ld elsewhere, run."""
+    """``src`` compiled for each target that can run here (``opts`` for Options),
+    linked with Sable's own assembler and linker, run."""
     from sable.compiler import link_own, run_exe
     from sable.driver import front
     got = []
