@@ -7,32 +7,78 @@ import SableC.Source
 
 namespace SableC
 
-inductive K where
-  | ident | int | string | directive | keyword | sym | eof
+/-- 予約語。Lean の予約語と重なるものは `_` を付ける。綴りは `Kw.spelling`。 -/
+inductive Kw where
+  | and | array | begin | case | const | div | do_ | downto | else_ | end_ | for_ | forward
+  | function | if_ | in_ | mod | nil | not | of | or | packed | procedure | program | record
+  | repeat_ | set | shl | shr | string | then_ | to | type_ | until | uses | var | while_ | with_
+  | xor
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace Kw
+
+/-- ソースでの綴り（小文字）。 -/
+def spelling : Kw → String
+  | .and => "and" | .array => "array" | .begin => "begin" | .case => "case" | .const => "const"
+  | .div => "div" | .do_ => "do" | .downto => "downto" | .else_ => "else" | .end_ => "end"
+  | .for_ => "for" | .forward => "forward" | .function => "function" | .if_ => "if" | .in_ => "in"
+  | .mod => "mod" | .nil => "nil" | .not => "not" | .of => "of" | .or => "or" | .packed => "packed"
+  | .procedure => "procedure" | .program => "program" | .record => "record" | .repeat_ => "repeat"
+  | .set => "set" | .shl => "shl" | .shr => "shr" | .string => "string" | .then_ => "then"
+  | .to => "to" | .type_ => "type" | .until => "until" | .uses => "uses" | .var => "var"
+  | .while_ => "while" | .with_ => "with" | .xor => "xor"
+
+/-- 全ての予約語。 -/
+def all : List Kw :=
+  [.and, .array, .begin, .case, .const, .div, .do_, .downto, .else_, .end_, .for_, .forward,
+   .function, .if_, .in_, .mod, .nil, .not, .of, .or, .packed, .procedure, .program, .record,
+   .repeat_, .set, .shl, .shr, .string, .then_, .to, .type_, .until, .uses, .var, .while_, .with_,
+   .xor]
+
+/-- 小文字の綴りから予約語へ。 -/
+def ofString? (s : String) : Option Kw := all.find? (·.spelling == s)
+
+end Kw
+
+/-- 記号。綴りは `Sym.spelling`。 -/
+inductive Sym where
+  | assign | le | ge | ne | dotdot | plus | minus | star | slash | eq | lt | gt
+  | lparen | rparen | lbrack | rbrack | comma | semi | colon | dot | caret | at
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace Sym
+
+/-- ソースでの綴り。 -/
+def spelling : Sym → String
+  | .assign => ":=" | .le => "<=" | .ge => ">=" | .ne => "<>" | .dotdot => ".." | .plus => "+"
+  | .minus => "-" | .star => "*" | .slash => "/" | .eq => "=" | .lt => "<" | .gt => ">"
+  | .lparen => "(" | .rparen => ")" | .lbrack => "[" | .rbrack => "]" | .comma => ","
+  | .semi => ";" | .colon => ":" | .dot => "." | .caret => "^" | .at => "@"
+
+/-- 長いものから順に（最長一致がこの並びの素直な走査になる）。 -/
+def all : List Sym :=
+  [.assign, .le, .ge, .ne, .dotdot, .plus, .minus, .star, .slash, .eq, .lt, .gt,
+   .lparen, .rparen, .lbrack, .rbrack, .comma, .semi, .colon, .dot, .caret, .at]
+
+end Sym
+
+/-- 字句の種類と値。識別子は小文字に揃えた名前、文字列は解読後の中身、指令は `{$` と `}` の間。 -/
+inductive TokKind where
+  | ident (name : String)
+  | int (value : Int)
+  | string (value : String)
+  | directive (body : String)
+  | kw (k : Kw)
+  | sym (s : Sym)
+  | eof
   deriving Repr, BEq, Inhabited
 
-/-- 字句の値：整数か文字列（識別子・予約語は小文字、文字列は解読後の中身）。 -/
-inductive TokVal where
-  | int (v : Int)
-  | str (s : String)
-  deriving Repr, BEq, Inhabited
-
+/-- 字句：種類（と値）、書かれたとおりの綴り、位置。 -/
 structure Token where
-  kind : K
-  value : TokVal
+  kind : TokKind
   text : String
   pos : Pos
   deriving Repr, Inhabited
-
-def keywords : List String :=
-  ("and array begin case const div do downto else end for forward function if in " ++
-   "mod nil not of or packed procedure program record repeat set shl shr string " ++
-   "then to type until uses var while with xor").splitOn " "
-
-/-- 長いものから順に（最長一致がこの並びの素直な走査になる）。 -/
-def symbols : List String :=
-  [":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
-   "(", ")", "[", "]", ",", ";", ":", ".", "^", "@"]
 
 /-- 2 桁か 4 桁か 8 桁の 16 進（小文字）。 -/
 def hexDigits (width n : Nat) : String :=
@@ -70,30 +116,36 @@ def showChar (c : Char) : String :=
   else "U+" ++ (hexDigits 4 c.toNat).toUpper
 
 namespace Token
-def strVal (t : Token) : String := match t.value with | .str s => s | .int v => toString v
-def isKw (t : Token) (w : String) : Bool := t.kind == .keyword && t.value == .str w
-def isSym (t : Token) (s : String) : Bool := t.kind == .sym && t.value == .str s
+def isKw (t : Token) (k : Kw) : Bool := t.kind == .kw k
+def isSym (t : Token) (s : Sym) : Bool := t.kind == .sym s
 /-- メッセージでの字句の表し方。 -/
 def describe (t : Token) : String := if t.kind == .eof then "end of file" else pyRepr t.text
 end Token
 
+/-- 字句解析の状態：文字の配列と、いまの添字・行・桁。 -/
 structure LexState where
   s : Array Char
   i : Nat := 0
   line : Nat := 1
   col : Nat := 1
 
+/-- 字句解析のモナド：状態と、最初の誤りで止まる `Except Diag`。 -/
 abbrev LexM := StateT LexState (Except Diag)
 
 namespace Lexer
 
-def pos : LexM Pos := do let st ← get; return ⟨st.line, st.col⟩
+private def pos : LexM Pos := do let st ← get; return ⟨st.line, st.col⟩
 
-def peek (k : Nat := 0) : LexM (Option Char) := do
+private def peek (k : Nat := 0) : LexM (Option Char) := do
   let st ← get
   return st.s[st.i + k]?
 
-def advance (n : Nat := 1) : LexM Unit := do
+/-- いまの文字の終わりか。 -/
+private def atEnd : LexM Bool := do
+  let st ← get
+  return st.i ≥ st.s.size
+
+private def advance (n : Nat := 1) : LexM Unit := do
   for _ in [0:n] do
     let st ← get
     match st.s[st.i]? with
@@ -101,62 +153,62 @@ def advance (n : Nat := 1) : LexM Unit := do
     | some _ => set { st with i := st.i + 1, col := st.col + 1 }
     | none => set { st with i := st.i + 1 }
 
-def fail {α} (p : Pos) (msg : String) : LexM α := throw (p, msg)
+private def fail {α} (p : Pos) (msg : String) : LexM α := throw ⟨p, msg⟩
 
 /-- s[a:b] -/
-def slice (a b : Nat) : LexM String := do
+private def slice (a b : Nat) : LexM String := do
   let st ← get
   return String.mk (st.s.extract a b).toList
 
-def startsWith (lit : String) : LexM Bool := do
+private def startsWith (lit : String) : LexM Bool := do
   let st ← get
   let cs := lit.toList
   return (List.range cs.length).all fun k => st.s[st.i + k]? == some cs[k]!
 
-def isHex (c : Char) : Bool := c.isDigit || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
+private def isHex (c : Char) : Bool := c.isDigit || ('a' ≤ c && c ≤ 'f') || ('A' ≤ c && c ≤ 'F')
 
-def hexVal (s : String) : Nat :=
+private def hexVal (s : String) : Nat :=
   s.foldl (fun acc c =>
     let d := if c.isDigit then c.toNat - '0'.toNat
       else if 'a' ≤ c && c ≤ 'f' then c.toNat - 'a'.toNat + 10 else c.toNat - 'A'.toNat + 10
     acc * 16 + d) 0
 
-def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_'
+private def isIdentChar (c : Char) : Bool := c.isAlphanum || c == '_'
 
-partial def skipSpace : LexM Unit := do
-  match ← peek with
-  | some c => if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\x0c' then advance; skipSpace
-  | none => pure ()
+private def isSpace (c : Char) : Bool :=
+  c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\x0c'
+
+/-- `f` を満たす文字を読み飛ばす（残りの文字数で抑えた繰り返し）。 -/
+private def readWhile (f : Char → Bool) : LexM Unit := do
+  let st ← get
+  for _ in [st.i:st.s.size] do
+    match ← peek with
+    | some c => if f c then advance else break
+    | none => break
 
 /-- 注釈を読み飛ばす。指令ならその中身を返す。 -/
-partial def comment : LexM (Option String) := do
+private def comment : LexM (Option String) := do
   let p ← pos
   let close ← if (← peek) == some '{' then advance; pure "}" else advance 2; pure "*)"
   let body := (← get).i
-  let rec loop : LexM Unit := do
-    if ← startsWith close then return
-    if (← get).i ≥ (← get).s.size then fail p "unterminated comment"
-    advance; loop
-  loop
+  let st ← get
+  for _ in [st.i:st.s.size + 1] do
+    if ← startsWith close then break
+    if ← atEnd then fail p "unterminated comment"
+    advance
   let text ← slice body (← get).i
   advance close.length
   if text.startsWith "$" then return some (text.drop 1).trim
   return none
 
-partial def readWhile (f : Char → Bool) : LexM Unit := do
-  match ← peek with
-  | some c => if f c then advance; readWhile f
-  | none => pure ()
-
 /-- 'it''s' と #13#10 を並べて書いたものは一つの文字列になる。 -/
-partial def string (p : Pos) : LexM String := do
+private def string (p : Pos) : LexM String := do
   let mut out := ""
   repeat
     if (← peek) == some '\'' then
       advance
       repeat
-        let ch ← peek
-        match ch with
+        match ← peek with
         | none | some '\n' => fail p "unterminated string"
         | some c =>
           if c.toNat > 255 then fail p s!"character {showChar c} cannot be in a string (codes 0..255 only)"
@@ -186,44 +238,44 @@ partial def string (p : Pos) : LexM String := do
   if out.length > 255 then fail p "string constant longer than 255 characters"
   return out
 
-partial def next : LexM Token := do
-  skipSpace
+/-- 次の字句。空白と注釈を飛ばし、指令は字句として返す。 -/
+def next : LexM Token := do
+  repeat
+    readWhile isSpace
+    let c ← peek
+    unless c == some '{' || (c == some '(' && (← peek 1) == some '*') do break
+    let p ← pos
+    if let some d ← comment then return ⟨.directive d, "{$" ++ d ++ "}", p⟩
   let p ← pos
-  let c ← peek
-  if c == some '{' || (c == some '(' && (← peek 1) == some '*') then
-    match ← comment with
-    | some d => return ⟨.directive, .str d, "{$" ++ d ++ "}", p⟩
-    | none => return ← next
   let start := (← get).i
-  match c with
-  | none => return ⟨.eof, .str "", "", p⟩
-  | some c =>
-    if c.isAlpha || c == '_' then
-      readWhile isIdentChar
-      let text ← slice start (← get).i
-      let low := text.toLower
-      return ⟨if keywords.contains low then .keyword else .ident, .str low, text, p⟩
-    if c.isDigit then
-      -- "1..10" の最初の点を食べないように数字だけ読む
-      readWhile Char.isDigit
-      let text ← slice start (← get).i
-      return ⟨.int, .int text.toNat!, text, p⟩
-    if c == '$' then
-      advance
-      let h := (← get).i
-      readWhile isHex
-      if h == (← get).i then fail p "hexadecimal digits expected after '$'"
-      return ⟨.int, .int (hexVal (← slice h (← get).i)), ← slice start (← get).i, p⟩
-    if c == '\'' || c == '#' then
-      let v ← string p
-      return ⟨.string, .str v, ← slice start (← get).i, p⟩
-    for sym in symbols do
-      if ← startsWith sym then
-        advance sym.length
-        return ⟨.sym, .str sym, sym, p⟩
-    fail p s!"unexpected character {showChar c}"
+  let some c ← peek | return ⟨.eof, "", p⟩
+  if c.isAlpha || c == '_' then
+    readWhile isIdentChar
+    let text ← slice start (← get).i
+    let low := text.toLower
+    return ⟨(Kw.ofString? low).elim (.ident low) .kw, text, p⟩
+  if c.isDigit then
+    -- "1..10" の最初の点を食べないように数字だけ読む
+    readWhile Char.isDigit
+    let text ← slice start (← get).i
+    return ⟨.int text.toNat!, text, p⟩
+  if c == '$' then
+    advance
+    let h := (← get).i
+    readWhile isHex
+    if h == (← get).i then fail p "hexadecimal digits expected after '$'"
+    return ⟨.int (hexVal (← slice h (← get).i)), ← slice start (← get).i, p⟩
+  if c == '\'' || c == '#' then
+    let v ← string p
+    return ⟨.string v, ← slice start (← get).i, p⟩
+  for s in Sym.all do
+    if ← startsWith s.spelling then
+      advance s.spelling.length
+      return ⟨.sym s, s.spelling, p⟩
+  fail p s!"unexpected character {showChar c}"
 
-partial def tokens : LexM (Array Token) := do
+/-- 全ての字句（最後は `eof`）。 -/
+def tokens : LexM (Array Token) := do
   let mut out := #[]
   repeat
     let t ← next
@@ -237,6 +289,7 @@ end Lexer
 def normalizeNewlines (text : String) : String :=
   (text.replace "\r\n" "\n").replace "\r" "\n"
 
+/-- 字句解析：ソースの文字列から字句の配列へ。 -/
 def lex (text : String) : Except Diag (Array Token) :=
   (Lexer.tokens.run { s := (normalizeNewlines text).toList.toArray }).map (·.1)
 

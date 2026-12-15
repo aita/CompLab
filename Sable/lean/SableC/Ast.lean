@@ -7,6 +7,53 @@ import SableC.Source
 
 namespace SableC.A
 
+/-- 単項演算子。 -/
+inductive UnOp where
+  | neg | pos | not
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- ソースでの綴り（メッセージに出る）。 -/
+def UnOp.spelling : UnOp → String
+  | .neg => "-" | .pos => "+" | .not => "not"
+
+/-- 二項演算子（関係・加法・乗法の 3 段）。 -/
+inductive BinOp where
+  | eq | ne | lt | le | gt | ge | in_
+  | add | sub | or | xor
+  | mul | div | mod | and | shl | shr
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+namespace BinOp
+
+/-- ソースでの綴り（メッセージに出る）。 -/
+def spelling : BinOp → String
+  | .eq => "=" | .ne => "<>" | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">=" | .in_ => "in"
+  | .add => "+" | .sub => "-" | .or => "or" | .xor => "xor"
+  | .mul => "*" | .div => "div" | .mod => "mod" | .and => "and" | .shl => "shl" | .shr => "shr"
+
+/-- 比較（`in` を除く）。 -/
+def isRel : BinOp → Bool
+  | .eq | .ne | .lt | .le | .gt | .ge => true
+  | _ => false
+
+/-- 論理にも整数のビット演算にもなるもの。 -/
+def isLogic : BinOp → Bool
+  | .and | .or | .xor => true
+  | _ => false
+
+/-- 集合にも使える算術（和・差・積）。 -/
+def isSetArith : BinOp → Bool
+  | .add | .sub | .mul => true
+  | _ => false
+
+end BinOp
+
+/-- 引数の渡し方。 -/
+inductive ParamMode where
+  | val | var | const
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+/-- 名前：位置、小文字に揃えた綴り（`id`）、書かれたとおりの綴り。 -/
 structure Name where
   pos : Pos
   id : String        -- 小文字
@@ -24,8 +71,8 @@ inductive Expr where
   | index (n : Nat) (pos : Pos) (base : Expr) (index : Expr) (rcheck : Bool)  -- a[i, j] は Index(Index(a, i), j)
   | deref (n : Nat) (pos : Pos) (base : Expr) (rcheck : Bool)
   | call (n : Nat) (pos : Pos) (fn : Expr) (args : List Arg)
-  | unary (n : Nat) (pos : Pos) (op : String) (operand : Expr)          -- "-", "+", "not"
-  | binary (n : Nat) (pos : Pos) (op : String) (left right : Expr)
+  | unary (n : Nat) (pos : Pos) (op : UnOp) (operand : Expr)
+  | binary (n : Nat) (pos : Pos) (op : BinOp) (left right : Expr)
   | setCons (n : Nat) (pos : Pos) (elems : List (Expr × Option Expr))
   | addrOf (n : Nat) (pos : Pos) (operand : Expr)
   | initList (n : Nat) (pos : Pos) (items : List Expr)                  -- 集成体 (e, e, ...)
@@ -42,6 +89,7 @@ namespace Expr
 def nid : Expr → Nat
   | intLit n .. | strLit n .. | nilLit n .. | name n .. | field n .. | index n .. | deref n ..
   | call n .. | unary n .. | binary n .. | setCons n .. | addrOf n .. | initList n .. => n
+/-- 節の位置。 -/
 def pos : Expr → Pos
   | intLit _ p .. | strLit _ p .. | nilLit _ p .. | name _ p .. | field _ p .. | index _ p ..
   | deref _ p .. | call _ p .. | unary _ p .. | binary _ p .. | setCons _ p .. | addrOf _ p ..
@@ -57,6 +105,7 @@ end Arg
 -- ------------------------------------------------------------------ 文
 
 mutual
+/-- 文。`for` と `with` は意味解析の表のキーになる通し番号を持つ。 -/
 inductive Stmt where
   | assign (pos : Pos) (target value : Expr) (rcheck : Bool)
   | callStmt (pos : Pos) (call : Expr)         -- Name（引数なし）か Call
@@ -69,6 +118,7 @@ inductive Stmt where
   | for_ (n : Nat) (pos : Pos) (var : Expr) (lo hi : Expr) (down : Bool) (body : Stmt)
   | with_ (n : Nat) (pos : Pos) (records : List Expr) (body : Stmt)
   | empty (pos : Pos)
+/-- case の腕：ラベル（値か範囲）の並びと本体。 -/
 inductive CaseArm where
   | mk (pos : Pos) (labels : List (Expr × Option Expr)) (body : Stmt)
 end
@@ -77,6 +127,7 @@ instance : Inhabited Stmt := ⟨.empty default⟩
 
 -- ------------------------------------------------------------------ 型
 
+/-- 型の式（宣言に書いたとおり）。 -/
 inductive TypeExpr where
   | tname (pos : Pos) (name : String)
   | tstring (pos : Pos) (length : Option Expr)
@@ -88,15 +139,17 @@ inductive TypeExpr where
   | tpointer (pos : Pos) (target : String)
   deriving Inhabited
 
+/-- 型の式の位置。 -/
 def TypeExpr.pos : TypeExpr → Pos
   | tname p _ | tstring p _ | tenum p _ | tsubrange p _ _ | tarray p _ _ | trecord p _
   | tset p _ | tpointer p _ => p
 
 -- ------------------------------------------------------------------ 宣言
 
+/-- 引数の一群：`var a, b: T` など。 -/
 structure Param where
   pos : Pos
-  mode : String              -- "val", "var", "const"
+  mode : ParamMode
   names : List Name
   type : TypeExpr            -- TName か長さのない TString
 
@@ -115,6 +168,7 @@ end
 
 instance : Inhabited Block := ⟨.mk default [] []⟩
 
+/-- プログラム全体。 -/
 structure Program where
   pos : Pos
   name : String
