@@ -10,7 +10,7 @@ cd "$(dirname "$0")/../.."
 BIN=lean/.lake/build/bin/sablec
 [ -x "$BIN" ] || { echo "build it first: (cd lean && lake build sablec)"; exit 2; }
 # まだ写していないパス（sablec -O はこれらを --skip で外したときだけ走る）
-SKIP=inplace,inline,promote,merge,wrap,rotate,hoist,near,light
+SKIP=merge,wrap,rotate,hoist,near,light
 # 比べる段（写し終えた段まで）
 DUMPS=quad,ssa,opt,dessa
 CMP_ASM=0

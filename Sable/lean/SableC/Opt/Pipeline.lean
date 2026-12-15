@@ -11,6 +11,9 @@
 import SableC.Back
 import SableC.Opt.Ssa
 import SableC.Opt.Loops
+import SableC.Opt.Promote
+import SableC.Opt.Inline
+import SableC.Opt.Inplace
 
 namespace SableC.Opt
 
@@ -23,7 +26,7 @@ def passNames : List String :=
 
 /-- まだ Lean に写していないパス。-O はこれらを `--skip` で外したときだけ走る。 -/
 def unported : List String :=
-  ["inplace", "inline", "promote", "merge", "wrap", "rotate", "hoist", "near", "light"]
+  ["merge", "wrap", "rotate", "hoist", "near", "light"]
 
 /-- ダンプの段（Python の `STAGES`）。 -/
 def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc"]
@@ -84,10 +87,11 @@ def optimize (c : Config) (f : Fn) : Fn :=
   (c.run "dce" dce f).1
 
 /-- 1 関数を割付けまで（Python の compile_module の、関数ごとの -O の部分）。 -/
-def compileFunction (c : Config) (f0 : Fn) (nextSlot : Nat) :
+def compileFunction (c : Config) (promo : Promotion) (f0 : Fn) (nextSlot : Nat) :
     OptM (Function × Array Assem.Instr × Nat) := do
   let f := f0.tidy
   dump c "quad" (showFn f)
+  let f := if c.skip.contains "promote" then f else promo.rewrite f
   let (f, _) := build f
   dump c "ssa" (showFn f)
   let f := optimize c f
@@ -135,9 +139,13 @@ def compile (m : Module) (c : Config) : Except String Output := do
     let mut codes : Array (Array Assem.Instr) := #[]
     -- モジュール全体のパス：in-place の更新、tidy、末尾再帰と展開（Python の compile_module の頭）
     let mut fns := m.functions.map Fn.ofFunction
+    if !c.skip.contains "inplace" then fns := inplaceModule fns m.data
     fns := fns.map Fn.tidy
+    if !c.skip.contains "inline" then fns := inlineModule fns #[] m.main
+    -- モジュール全体の事実（どの関数も変える前に。19 章）
+    let promo := Promotion.make fns
     for f in fns do
-      let (f', code, ns) ← compileFunction c f nextSlot
+      let (f', code, ns) ← compileFunction c promo f nextSlot
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code
