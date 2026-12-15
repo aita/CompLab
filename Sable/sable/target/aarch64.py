@@ -277,6 +277,8 @@ class AArch64(Target):
     k_reason = "x0..x7 are needed for every call"
     naive_scratch = [X(9), X(10), X(11)]
     move_asm = "mov `d0, `s0"
+    remat_ops = frozenset({"mov", "movz", "movn", "adrp"})
+    frame_ops = frozenset({"add"})
     comment = "//"
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,

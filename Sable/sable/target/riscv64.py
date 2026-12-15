@@ -64,6 +64,8 @@ class RiscV64(Target):
     k_reason = "a0..a7 are needed for every call"
     naive_scratch = [R.NUM["t0"], R.NUM["t1"], R.NUM["t2"]]
     move_asm = "mv `d0, `s0"
+    remat_ops = frozenset({"li", "la"})
+    frame_ops = frozenset({"addi"})
     ld_flags = ["--no-relax"]      # the runtime never sets gp, so the linker must not use it
 
     def k_error(self) -> str:
@@ -86,6 +88,17 @@ class RiscV64(Target):
         them, with the naive allocator) can make it much longer."""
         short = any(isinstance(i, Oper) and i.jumps and i.asm[:1] == "b" and "\n" not in i.asm for i in code)
         return short and max_size(f, code, colour) > 1024
+
+    def remat_size(self, i: Oper) -> int:
+        """``la`` is auipc and addi; ``li`` one instruction to 8, as max_size counts them."""
+        from ..emit import fits12
+        w = i.asm.split()
+        if w[0] == "la":
+            return 2
+        if w[0] == "li":
+            v = int(w[-1])
+            return 1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8
+        return 1
 
     def spill_load(self, r: int, slot: int) -> Oper:
         return Oper("ld `d0, {off}(`s0)", [r], [R.FP], slot=slot)

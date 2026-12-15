@@ -73,6 +73,11 @@ class Target:
     naive_scratch: list[int]        # the naive allocator's three registers
     move_asm: str
     comment: str = "#"
+    # -O's rematerialisation (doc/08-regalloc.md §12): the mnemonics of the
+    # instructions that build a constant or a symbol's address from nothing, and
+    # of the one that builds a frame address from fp alone
+    remat_ops: frozenset[str] = frozenset()
+    frame_ops: frozenset[str] = frozenset()
 
     # ------------------------------------------------------------- registers
 
@@ -142,6 +147,22 @@ class Target:
         reach its target: then the function is selected again with long branches.
         AArch64's b.cond reaches ±1 MiB and x86-64's jcc ±2 GiB: never."""
         return False
+
+    def remat(self, i: Instr) -> bool:
+        """Whether ``i`` computes its one virtual temp from nothing that changes:
+        a constant, a symbol's address, or a frame address (fp plus a slot's
+        offset). Such an instruction can be done again anywhere, and does
+        nothing else (doc/08-regalloc.md §12)."""
+        if not isinstance(i, Oper) or i.jumps is not None or len(i.dst) != 1 or i.dst[0] < 32:
+            return False
+        op = i.asm.split()[0]
+        if not i.src:
+            return op in self.remat_ops and "ptr" not in i.asm
+        return i.src == [self.fp] and op in self.frame_ops
+
+    def remat_size(self, i: Oper) -> int:
+        """How many machine instructions ``i`` (``remat``) is: one per line."""
+        return i.asm.count("\n") + 1
 
     def spill_load(self, r: int, slot: int) -> Oper:
         raise NotImplementedError
