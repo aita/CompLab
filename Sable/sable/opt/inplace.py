@@ -48,6 +48,7 @@ pass takes time about linear in the size of the routine.
 from __future__ import annotations
 
 from collections import Counter, deque
+from enum import Enum, auto
 
 from .. import quad as Q
 from ..quad import Imm, Op
@@ -55,7 +56,19 @@ from ..quad import Imm, Op
 SETOPS = ("__rt_set_union", "__rt_set_inter", "__rt_set_diff")
 
 
+class PlaceKind(Enum):
+    """Where an address points: at a global symbol or at a frame slot."""
+    ADDR = auto()
+    SLOT = auto()
+
+
+# An address known in a block: its kind and the symbol or slot.
+type Place = tuple[PlaceKind, object]
+
+
 class _Pass:
+    """The rewrites of one routine, with use and definition counts kept up to date."""
+
     def __init__(self, m: Q.Module, f: Q.Function, refs: dict[int, int]) -> None:
         self.m, self.f, self.refs = m, f, refs
         self.aligned = {d.label for d in m.data if d.align >= 8}
@@ -67,12 +80,14 @@ class _Pass:
             self.add_counts(*b.phis)
             self.add_counts(*b.body, b.term)
 
-    # ------------------------------------------------------------- helpers
+    # Questions about a block, and small pieces of code.
 
     def tmp(self) -> int:
+        """A new temp."""
         return self.f.new_temp()
 
     def add_counts(self, *qs: Q.Quad | Q.Term, by: int = 1) -> None:
+        """Count the uses and definitions of quads added to the routine."""
         for q in qs:
             for u in Q.uses(q):
                 self.nuses[u] += by
@@ -81,9 +96,11 @@ class _Pass:
                     self.ndefs[d] += by
 
     def drop_counts(self, *qs: Q.Quad | Q.Term) -> None:
+        """Uncount the uses and definitions of quads removed from the routine."""
         self.add_counts(*qs, by=-1)
 
     def uses(self, t: int) -> int:
+        """How many times t is used in the routine."""
         return self.nuses[t]
 
     def sites_before(self, body: list[Q.Quad], t: int, j: int) -> list[int]:
@@ -103,6 +120,7 @@ class _Pass:
 
     @staticmethod
     def def_before(body: list[Q.Quad], t: int, i: int) -> tuple[int, Q.Quad] | None:
+        """The last quad before body[i] that defines t, with its index; None if none in the block."""
         for k in range(i - 1, -1, -1):
             if t in Q.defs(body[k]):
                 return k, body[k]
@@ -110,18 +128,19 @@ class _Pass:
 
     @staticmethod
     def defined_in(body: list[Q.Quad], t: int, i: int, j: int) -> bool:
+        """Does a quad in body[i:j] define t?"""
         return any(t in Q.defs(q) for q in body[i:j])
 
-    def place(self, body: list[Q.Quad], t: int, i: int) -> tuple[str, object] | None:
+    def place(self, body: list[Q.Quad], t: int, i: int) -> Place | None:
         """What address temp ``t`` holds at ``body[i]``, if it was made in this block."""
         d = self.def_before(body, t, i)
         if d is None:
             return None
         q = d[1]
         if isinstance(q, Q.Addr):
-            return ("addr", q.sym)
+            return (PlaceKind.ADDR, q.sym)
         if isinstance(q, Q.FrameAddr) and q.base is None and q.slot is not None:
-            return ("slot", q.slot)
+            return (PlaceKind.SLOT, q.slot)
         return None
 
     def same_place(self, body: list[Q.Quad], a: Q.Operand, i: int, b: Q.Operand, j: int) -> bool:
@@ -165,6 +184,7 @@ class _Pass:
         return None
 
     def materialise(self, how: Q.Operand | Q.Quad) -> tuple[list[Q.Quad], int]:
+        """The quads that make a value ``available`` found, and the temp that holds it."""
         if isinstance(how, int):
             return [], how
         n = self.tmp()
@@ -173,7 +193,7 @@ class _Pass:
         assert isinstance(how, Q.FrameAddr)
         return [Q.FrameAddr(n, how.slot)], n
 
-    def quiet(self, body: list[Q.Quad], i: int, j: int, dest: tuple[str, object] | None,
+    def quiet(self, body: list[Q.Quad], i: int, j: int, dest: Place | None,
               allow: Q.Operand | None = None) -> bool:
         """Whether ``body[i:j]`` neither writes memory nor may read the place
         ``dest`` (None: unknown, so no load at all); calls of ``set_range`` on
@@ -227,6 +247,7 @@ class _Pass:
         return qs, p, b, lo, inr
 
     def set_bit(self, s: Q.Operand, x: Q.Operand, on: bool, byte: bool) -> list[Q.Quad]:
+        """Quads that set (on) or clear element x of the set at s."""
         qs, p, b, lo, inr = self.bit(s, x, byte)
         m, nb = self.tmp(), self.tmp()
         qs.append(Q.Bin(m, Op.SHL, inr, lo))      # 0 when x is outside 0..255
@@ -239,19 +260,20 @@ class _Pass:
         return qs
 
     def known_aligned(self, body: list[Q.Quad], t: Q.Operand, i: int) -> bool:
+        """Is the address t at body[i] known to be 8-byte aligned?"""
         if not isinstance(t, int):
             return False
         p = self.place(body, t, i)
         if p is None:
             return False
         kind, what = p
-        if kind == "addr":
+        if kind is PlaceKind.ADDR:
             return what in self.aligned
         assert isinstance(what, int)
         s = self.f.slots.get(what)
         return s is not None and s.align >= 8
 
-    # ------------------------------------------------------------ rewrites
+    # The rewrites.
 
     def block(self, blk: Q.Block) -> Q.Block | None:
         """The rewrites of ``blk``: first the whole statements (``shape``), then
@@ -269,6 +291,7 @@ class _Pass:
                     j = self.resume
                     continue
             j += 1
+
         j = 0
         while j < len(blk.body):
             q = blk.body[j]
@@ -296,6 +319,7 @@ class _Pass:
         return None
 
     def replace(self, body: list[Q.Quad], j: int, qs: list[Q.Quad]) -> int:
+        """Replace body[j] by qs; returns how many quads they are."""
         self.drop_counts(body[j])
         self.add_counts(*qs)
         body[j:j + 1] = qs
@@ -319,6 +343,7 @@ class _Pass:
         return None
 
     def append(self, blk: Q.Block, j: int, q: Q.Call) -> Q.Block | None:
+        """The append shape, ending at the str_assign q = body[j]; returns the block after the split."""
         body = blk.body
         dst, mx, r = q.args
         if not isinstance(mx, Imm) or not isinstance(dst, int):
@@ -349,6 +374,8 @@ class _Pass:
             return None
         if not self.same_place(body, a, k, dst, j) or not self.quiet(body, k + 1, j, None):
             return None
+
+        # The block is split: n := length; if n >= max then full else app; both go on to after.
         f = self.f
         app, full, after = f.new_block(), f.new_block(), f.new_block()
         after.body, after.term = body[j + 1:], blk.term
@@ -367,6 +394,7 @@ class _Pass:
         return after
 
     def direct(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
+        """The direct shape, ending at the memcpy q = body[j]."""
         dst, r, _ = q.args
         if not isinstance(r, int) or self.private(body, r, j, "set", 32) is None or self.uses(r) != 2:
             return False
@@ -382,6 +410,7 @@ class _Pass:
         how = self.available(body, dst, k, j)
         if how is None or isinstance(how, Q.Imm):
             return False
+
         pend, b = self.materialise(how)
         self.drop_counts(op, q)
         op.args = [b, op.args[1], op.args[2]]
@@ -392,6 +421,7 @@ class _Pass:
         return True
 
     def build(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
+        """The build shape, ending at the memcpy q = body[j]."""
         dst, r, _ = q.args
         if not isinstance(r, int) or self.private(body, r, j, "set", 32) is None:
             return False
@@ -412,6 +442,7 @@ class _Pass:
             return False
         if not self.quiet(body, i0 + 1, j, self.place(body, dst, j), allow=r):
             return False
+
         pend, b = self.materialise(how)
         for i in sites[1:]:
             x = body[i]
@@ -426,6 +457,7 @@ class _Pass:
         return True
 
     def add(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
+        """The add shape, ending at the union or difference q = body[j]."""
         dst, a, t = q.args
         if not isinstance(t, int) or self.private(body, t, j, "set", 32) is None:
             return False
@@ -450,6 +482,7 @@ class _Pass:
             return False
         if not self.quiet(body, s1, j, self.place(body, a, j), allow=t):
             return False
+
         pend, b = self.materialise(how)
         on = q.fn == "__rt_set_union"
         i0, ranges = sites[0], set(sites[1:])
@@ -480,12 +513,13 @@ class _Pass:
 def inplace_module(m: Q.Module) -> dict[str, int]:
     """Rewrite every routine of ``m`` (at -O, before inlining); returns the
     number of rewrites in each."""
-    refs: dict[int, int] = {}
+    refs: dict[int, int] = {}           # slot -> how many FrameAddrs name it
     for f in m.functions:
         for b in f.blocks.values():
             for q in b.body:
                 if isinstance(q, Q.FrameAddr) and q.slot is not None:
                     refs[q.slot] = refs.get(q.slot, 0) + 1
+
     out: dict[str, int] = {}
     for f in m.functions:
         p = _Pass(m, f, refs)
@@ -495,6 +529,8 @@ def inplace_module(m: Q.Module) -> dict[str, int]:
             if nxt is not None:
                 work.appendleft(nxt)
         out[f.name] = p.count
+
+    # Drop the FrameAddrs no longer used, then the slots no FrameAddr names.
     used: set[int] = set()
     for f in m.functions:
         if not out[f.name]:

@@ -16,6 +16,7 @@ from .source import CompileError, Pos
 
 
 class K(Enum):
+    """The kind of a token."""
     IDENT = auto()
     INT = auto()
     REAL = auto()        # 1.5, 2e10, 1.0E-3 — the value is the nearest double
@@ -36,6 +37,8 @@ repeat set shl shr string then to type unit until uses var while with xor
 # (not of all of Unicode's white space, which str.strip would take).
 BLANKS = " \t\r\n\f"
 
+HEX_DIGITS = "0123456789abcdefABCDEF"
+
 # Longest first, so that maximal munch is a plain scan of this list.
 SYMBOLS = (":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
            "(", ")", "[", "]", ",", ";", ":", ".", "^", "@")
@@ -43,12 +46,14 @@ SYMBOLS = (":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
 
 @dataclass(frozen=True, slots=True)
 class Token:
+    """One token: its kind, its value, the text it was read from, and where."""
     kind: K
     value: str | int | float
     text: str
     pos: Pos
 
     def is_(self, kind: K, value: str | int | float | None = None) -> bool:
+        """Is this a token of this kind (and, if given, with this value)?"""
         return self.kind is kind and (value is None or self.value == value)
 
     def __str__(self) -> str:
@@ -56,6 +61,8 @@ class Token:
 
 
 class Lexer:
+    """Reads the source text one character at a time, tracking line and column."""
+
     def __init__(self, text: str) -> None:
         # Universal newlines: CR LF and a lone CR end a line as LF does.
         self.s = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -64,13 +71,16 @@ class Lexer:
         self.col = 1
 
     def pos(self) -> Pos:
+        """The position of the next character."""
         return Pos(self.line, self.col)
 
     def peek(self, k: int = 0) -> str:
+        """The character k places ahead, or "" past the end."""
         j = self.i + k
         return self.s[j] if j < len(self.s) else ""
 
     def advance(self, n: int = 1) -> str:
+        """Consume n characters and return them, keeping line and column up to date."""
         out = self.s[self.i:self.i + n]
         for ch in out:
             if ch == "\n":
@@ -82,9 +92,11 @@ class Lexer:
         return out
 
     def fail(self, pos: Pos, msg: str) -> CompileError:
+        """An error at pos, for the caller to raise."""
         return CompileError([(pos, msg)])
 
     def tokens(self) -> list[Token]:
+        """Every token of the text, ending with one EOF token."""
         out: list[Token] = []
         while True:
             t = self.next()
@@ -93,62 +105,85 @@ class Lexer:
                 return out
 
     def next(self) -> Token:
+        """The next token, after any blanks and comments."""
+        # Skip blanks and comments; a directive comment is a token itself.
         while True:
             self.skip_space()
             p = self.pos()
             c = self.peek()
             if c == "{" or (c == "(" and self.peek(1) == "*"):
-                d = self.comment()
-                if d is not None:
-                    return Token(K.DIRECTIVE, d, "{$" + d + "}", p)
+                directive = self.comment()
+                if directive is not None:
+                    return Token(K.DIRECTIVE, directive, "{$" + directive + "}", p)
                 continue
             break
+
         start = self.i
         if c == "":
             return Token(K.EOF, "", "", p)
+
         if is_letter(c) or c == "_":
             while is_letter(self.peek()) or is_digit(self.peek()) or self.peek() == "_":
                 self.advance()
             text = self.s[start:self.i]
             low = text.lower()
-            return Token(K.KEYWORD if low in KEYWORDS else K.IDENT, low, text, p)
+            kind = K.KEYWORD if low in KEYWORDS else K.IDENT
+            return Token(kind, low, text, p)
+
         if is_digit(c):
-            while is_digit(self.peek()):
-                self.advance()
-            real = False
-            # "1..10" must not swallow the first dot: a real has a digit after it
-            if self.peek() == "." and is_digit(self.peek(1)):
-                real = True
-                self.advance()
-                while is_digit(self.peek()):
-                    self.advance()
-            if self.peek() in ("e", "E") and (is_digit(self.peek(1)) or (
-                    self.peek(1) in ("+", "-") and is_digit(self.peek(2)))):
-                real = True
-                self.advance(2)
-                while is_digit(self.peek()):
-                    self.advance()
-            text = self.s[start:self.i]
-            if real:
-                return Token(K.REAL, real_value(text, p), text, p)
-            return Token(K.INT, decimal_int(text), text, p)
+            return self.number(start, p)
+
         if c == "$":
             self.advance()
-            h = self.i
-            while self.peek() and self.peek() in "0123456789abcdefABCDEF":
+            hex_start = self.i
+            while self.peek() and self.peek() in HEX_DIGITS:
                 self.advance()
-            if h == self.i:
+            if hex_start == self.i:
                 raise self.fail(p, "hexadecimal digits expected after '$'")
-            return Token(K.INT, int(self.s[h:self.i], 16), self.s[start:self.i], p)
+            return Token(K.INT, int(self.s[hex_start:self.i], 16), self.s[start:self.i], p)
+
         if c == "'" or c == "#":
             return Token(K.STRING, self.string(p), self.s[start:self.i], p)
+
         for sym in SYMBOLS:
             if self.s.startswith(sym, self.i):
                 self.advance(len(sym))
                 return Token(K.SYM, sym, sym, p)
         raise self.fail(p, f"unexpected character {show_char(c)}")
 
+    def number(self, start: int, p: Pos) -> Token:
+        """An integer or a real literal; ``start`` is the index of its first digit."""
+        while is_digit(self.peek()):
+            self.advance()
+        real = False
+
+        # "1..10" must not swallow the first dot: a real has a digit after it.
+        if self.peek() == "." and is_digit(self.peek(1)):
+            real = True
+            self.advance()
+            while is_digit(self.peek()):
+                self.advance()
+
+        # An exponent needs a digit, after an optional sign.
+        if self.peek() in ("e", "E") and self.exponent_follows():
+            real = True
+            self.advance(2)
+            while is_digit(self.peek()):
+                self.advance()
+
+        text = self.s[start:self.i]
+        if real:
+            return Token(K.REAL, real_value(text, p), text, p)
+        return Token(K.INT, decimal_int(text), text, p)
+
+    def exponent_follows(self) -> bool:
+        """Does an exponent's digit (after an optional sign) follow the 'e'?"""
+        if is_digit(self.peek(1)):
+            return True
+        return self.peek(1) in ("+", "-") and is_digit(self.peek(2))
+
     def skip_space(self) -> None:
+        """Skip blanks and line ends."""
         while self.peek() and self.peek() in BLANKS:
             self.advance()
 
@@ -161,6 +196,7 @@ class Lexer:
         else:
             self.advance(2)
             close = "*)"
+
         body = self.i
         while not self.s.startswith(close, self.i):
             if self.i >= len(self.s):
@@ -168,6 +204,7 @@ class Lexer:
             self.advance()
         text = self.s[body:self.i]
         self.advance(len(close))
+
         if text.startswith("$"):
             return text[1:].strip(BLANKS)
         return None
@@ -177,6 +214,7 @@ class Lexer:
         out: list[str] = []
         while True:
             if self.peek() == "'":
+                # A quoted piece; '' inside it is one quote.
                 self.advance()
                 while True:
                     ch = self.peek()
@@ -193,28 +231,33 @@ class Lexer:
                         break
                     out.append(ch)
             elif self.peek() == "#":
-                self.advance()
-                d = self.i
-                if self.peek() == "$":
-                    self.advance()
-                    while self.peek() and self.peek() in "0123456789abcdefABCDEF":
-                        self.advance()
-                    if d + 1 == self.i:
-                        raise self.fail(p, "hexadecimal digits expected after '#$'")
-                    code = int(self.s[d + 1:self.i], 16)
-                else:
-                    while is_digit(self.peek()):
-                        self.advance()
-                    if d == self.i:
-                        raise self.fail(p, "character code expected after '#'")
-                    code = decimal_int(self.s[d:self.i])
-                if code > 255:
-                    raise self.fail(p, f"character code {big_str(self.s[d:self.i])} is out of range")
-                out.append(chr(code))
+                out.append(self.char_code(p))
             else:
                 if len(out) > 255:
                     raise self.fail(p, "string constant longer than 255 characters")
                 return "".join(out)
+
+    def char_code(self, p: Pos) -> str:
+        """#65 or #$41: one character given by its code."""
+        self.advance()
+        digits = self.i
+        if self.peek() == "$":
+            self.advance()
+            while self.peek() and self.peek() in HEX_DIGITS:
+                self.advance()
+            if digits + 1 == self.i:
+                raise self.fail(p, "hexadecimal digits expected after '#$'")
+            code = int(self.s[digits + 1:self.i], 16)
+        else:
+            while is_digit(self.peek()):
+                self.advance()
+            if digits == self.i:
+                raise self.fail(p, "character code expected after '#'")
+            code = decimal_int(self.s[digits:self.i])
+
+        if code > 255:
+            raise self.fail(p, f"character code {big_str(self.s[digits:self.i])} is out of range")
+        return chr(code)
 
 
 # Python's int() and str() refuse more than 4300 decimal digits; a literal
@@ -259,6 +302,7 @@ def is_letter(c: str) -> bool:
 
 
 def is_digit(c: str) -> bool:
+    """An ASCII decimal digit."""
     return c != "" and "0" <= c <= "9"
 
 
@@ -268,4 +312,5 @@ def show_char(c: str) -> str:
 
 
 def lex(text: str) -> list[Token]:
+    """The tokens of a source text, ending with EOF."""
     return Lexer(text).tokens()

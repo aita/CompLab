@@ -21,6 +21,8 @@ from ..cfg import split_critical_edges
 
 
 def sequentialize(par: list[tuple[int, Q.Operand]], fresh: int) -> list[tuple[int, Q.Operand]]:
+    """Moves, in order, that do what the parallel copy ``par`` does; ``fresh``
+    is a spare temp for breaking cycles."""
     pending = [(d, s) for d, s in par if d != s]
     out: list[tuple[int, Q.Operand]] = []
     while pending:
@@ -38,14 +40,19 @@ def sequentialize(par: list[tuple[int, Q.Operand]], fresh: int) -> list[tuple[in
 
 
 def destruct(f: Q.Function) -> list[dict[str, Any]]:
+    """Take f out of SSA, in place. Returns a certificate for each parallel
+    copy: the copy, the spare temp, and the moves that implement it."""
     split_critical_edges(f)
-    certs: list[dict[str, Any]] = []
+
+    # The parallel copy at the end of each predecessor of a block with φs.
     copies: dict[int, list[tuple[int, Q.Operand]]] = {}
     for b in f.blocks.values():
         for p in b.phis:
             for pred, a in p.args.items():
                 copies.setdefault(pred, []).append((p.dst, a))
         b.phis = []
+
+    certs: list[dict[str, Any]] = []
     for pred, par in copies.items():
         blk = f.blocks[pred]
         if not isinstance(blk.term, Q.Jump):
@@ -53,22 +60,29 @@ def destruct(f: Q.Function) -> list[dict[str, Any]]:
         fresh = f.new_temp()
         seq = sequentialize(par, fresh)
         blk.body += [Q.Copy(d, s) for d, s in seq]
-        if all(isinstance(s, int) for _, s in par):
-            certs.append({"parallel": [[d, s] for d, s in par], "fresh": fresh,
-                          "seq": [[d, s] for d, s in seq]})
-        else:
-            # Immediates are not temps in the certificate: give each a name of
-            # its own that no copy writes, which keeps the meaning.
-            names: dict[int, int] = {}
-            base = fresh + 1_000_000
-
-            def nm(o: Q.Operand) -> int:
-                if isinstance(o, int):
-                    return o
-                return names.setdefault(o.value, base + len(names))
-            certs.append({"parallel": [[d, nm(s)] for d, s in par], "fresh": fresh,
-                          "seq": [[d, nm(s)] for d, s in seq]})
+        certs.append(copy_cert(par, fresh, seq))
     return certs
+
+
+def copy_cert(par: list[tuple[int, Q.Operand]], fresh: int,
+              seq: list[tuple[int, Q.Operand]]) -> dict[str, Any]:
+    """The certificate of one parallel copy and its sequence of moves."""
+    if all(isinstance(s, int) for _, s in par):
+        return {"parallel": [[d, s] for d, s in par], "fresh": fresh,
+                "seq": [[d, s] for d, s in seq]}
+
+    # Immediates are not temps in the certificate: give each a name of
+    # its own that no copy writes, which keeps the meaning.
+    names: dict[int, int] = {}
+    base = fresh + 1_000_000
+
+    def nm(o: Q.Operand) -> int:
+        if isinstance(o, int):
+            return o
+        return names.setdefault(o.value, base + len(names))
+
+    return {"parallel": [[d, nm(s)] for d, s in par], "fresh": fresh,
+            "seq": [[d, nm(s)] for d, s in seq]}
 
 
 def merge_latch_copies(f: Q.Function) -> int:
@@ -104,6 +118,7 @@ def merge_latch_copies(f: Q.Function) -> int:
             return live
 
         def mergeable(d: int, v: int) -> bool:
+            """May v be renamed d? (v has one definition, and they do not interfere.)"""
             if v in f.params or v == f.link or len(defs.get(v, [])) != 1:
                 return False
             vb, vk = defs[v][0]
@@ -117,6 +132,7 @@ def merge_latch_copies(f: Q.Function) -> int:
                     return False
             return True
 
+        # The first such copy at the end of a latch (a block that jumps back to a dominator).
         found: tuple[int, int] | None = None
         for b in f.blocks.values():
             t = b.term
@@ -135,8 +151,10 @@ def merge_latch_copies(f: Q.Function) -> int:
             break
         d, v = found
 
+        # v becomes d everywhere; the copy d := d that is left goes.
         def ren(o: Q.Operand) -> Q.Operand:
             return d if o == v else o
+
         for b in f.blocks.values():
             for q in b.body:
                 Q.map_operands(q, ren)

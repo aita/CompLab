@@ -13,6 +13,7 @@ copies on edges, so every critical edge gets a block of its own.
 from __future__ import annotations
 
 import copy
+from collections.abc import Callable
 
 from . import quad as Q
 
@@ -38,6 +39,7 @@ def reachable(f: Q.Function) -> list[int]:
 
 
 def remove_unreachable(f: Q.Function) -> list[int]:
+    """Delete the blocks the entry cannot reach, and their φ arguments; return them."""
     keep = set(reachable(f))
     gone = [b for b in f.blocks if b not in keep]
     for b in gone:
@@ -61,6 +63,7 @@ def thread_jumps(f: Q.Function) -> None:
             if f.blocks[nxt].phis:
                 return b
             b = nxt
+
     for blk in f.blocks.values():
         t = blk.term
         if isinstance(t, Q.Jump):
@@ -72,6 +75,7 @@ def thread_jumps(f: Q.Function) -> None:
 
 
 def split_critical_edges(f: Q.Function) -> list[tuple[int, int, int]]:
+    """Put a new block on every critical edge; return each as (from, to, new block)."""
     preds = Q.predecessors(f)
     made: list[tuple[int, int, int]] = []
     for b in list(f.blocks.values()):
@@ -81,6 +85,7 @@ def split_critical_edges(f: Q.Function) -> list[tuple[int, int, int]]:
         for attr in ("then", "else_"):
             s = getattr(t, attr)
             if len(preds[s]) > 1:
+                # b -> s becomes b -> m -> s; s's φs now name m.
                 m = f.new_block()
                 m.term = Q.Jump(s)
                 setattr(t, attr, m.id)
@@ -93,6 +98,7 @@ def split_critical_edges(f: Q.Function) -> list[tuple[int, int, int]]:
 
 
 def tidy(f: Q.Function) -> None:
+    """Bypass empty jump blocks, then drop what became unreachable."""
     thread_jumps(f)
     remove_unreachable(f)
 
@@ -122,7 +128,8 @@ def layout(f: Q.Function) -> list[int]:
     return order
 
 
-# ------------------------------------------------- -O: loops rotated in the order
+# What follows is used at -O only: block orders that rotate loops, shrink-wrapping,
+# and where to build constants used in loops.
 
 def natural_loops(f: Q.Function) -> list[tuple[int, set[int]]]:
     """Every natural loop as (header, blocks), innermost (smallest) first.
@@ -188,6 +195,7 @@ def frame_label(f: Q.Function) -> str:
 
 
 def frameless(b: Q.Block) -> bool:
+    """The block makes no call and takes no frame address: it can run without a frame."""
     return not any(isinstance(q, (Q.Call, Q.FrameAddr)) for q in b.body)
 
 
@@ -284,6 +292,7 @@ def shrink_wrap(f: Q.Function) -> int | None:
     """
     if isinstance(f.blocks[f.entry].term, Q.Jump) and not peel_entry(f):
         return None
+
     preds = Q.predecessors(f)
     entry = f.blocks[f.entry]
     t = entry.term
@@ -305,9 +314,12 @@ def shrink_wrap(f: Q.Function) -> int | None:
         rest = [b for b in reachable(f) if b not in (f.entry, x)]
         if all(frameless(f.blocks[b]) for b in rest):
             return None
+
         xb.term = ret
         remove_unreachable(f)
         rest = [b for b in reachable(f) if b not in (f.entry, x)]
+
+        # F copies every temp live into Y to a new temp; the rest of the routine uses the new ones.
         live = sorted(liveness(f)[0][y])
         new = {v: f.new_temp() for v in live}
         fb = f.new_block()
@@ -320,6 +332,7 @@ def shrink_wrap(f: Q.Function) -> int | None:
 
         def ren(o: Q.Operand) -> Q.Operand:
             return new.get(o, o) if isinstance(o, int) else o
+
         for b in rest:
             blk = f.blocks[b]
             for q in [*blk.body, blk.term]:
@@ -373,6 +386,7 @@ def hoist_homes(f: Q.Function, saved: int) -> tuple[dict[int, int], dict[int, in
 
 
 def jumps_to(t: Q.Term, h: int) -> bool:
+    """Is t an unconditional jump to h?"""
     return isinstance(t, Q.Jump) and t.target == h
 
 
@@ -396,15 +410,32 @@ def rotated_layout(f: Q.Function) -> tuple[list[int], set[int]]:
     colder successor (the one outside more loops).
     """
     loops = natural_loops(f)
-    inner: dict[int, int] = {}
-    for h, body in loops:
-        for b in body:
-            inner.setdefault(b, h)
 
-    def weight(a: int, b: int) -> int:                    # capped, as the OCaml port's ints are
+    def weight(a: int, b: int) -> int:
+        """10^d for an edge a -> b inside d loops; capped, as the OCaml port's ints are."""
         n = min(9, sum(1 for _, body in loops if a in body and b in body))
         return int(10 ** n)
 
+    order = weighted_trace(f, weight)
+    if not loops:
+        return order, set()
+    order = rotate_loops(f, loops, order, weight)
+
+    # A branch with neither successor next: jump to the colder one.
+    flip: set[int] = set()
+    for k, b in enumerate(order):
+        t = f.blocks[b].term
+        nxt = order[k + 1] if k + 1 < len(order) else None
+        if isinstance(t, Q.Branch) and nxt not in (t.then, t.else_) \
+                and weight(b, t.else_) > weight(b, t.then):
+            flip.add(b)
+    return order, flip
+
+
+def weighted_trace(f: Q.Function, weight: Callable[[int, int], int]) -> list[int]:
+    """The greedy trace of ``layout``, but a branch continues into the successor
+    whose edge weighs more (the else on a tie), or into the other if that one
+    is placed already."""
     order: list[int] = []
     placed: set[int] = set()
     for start in reachable(f):
@@ -414,18 +445,28 @@ def rotated_layout(f: Q.Function) -> tuple[list[int], set[int]]:
             placed.add(b)
             t = f.blocks[b].term
             if isinstance(t, Q.Branch):
-                # the successor that stays in more loops first, the else on a tie
-                first, second = ((t.else_, t.then) if weight(b, t.else_) >= weight(b, t.then)
-                                 else (t.then, t.else_))
+                if weight(b, t.else_) >= weight(b, t.then):
+                    first, second = t.else_, t.then
+                else:
+                    first, second = t.then, t.else_
                 b = first if first not in placed else second
             elif isinstance(t, Q.Jump):
                 b = t.target
             else:
                 break
-    if not loops:
-        return order, set()
+    return order
+
+
+def rotate_loops(f: Q.Function, loops: list[tuple[int, set[int]]], order: list[int],
+                 weight: Callable[[int, int], int]) -> list[int]:
+    """Rotate each loop in ``order`` whose rotation lowers the cost (see ``rotated_layout``)."""
+    inner: dict[int, int] = {}            # the innermost loop of each block
+    for h, body in loops:
+        for b in body:
+            inner.setdefault(b, h)
 
     def cost(order: list[int]) -> int:
+        """The jumps an order leaves, each weighted by its edge."""
         total = 0
         for k, b in enumerate(order):
             nxt = order[k + 1] if k + 1 < len(order) else None
@@ -437,6 +478,7 @@ def rotated_layout(f: Q.Function) -> tuple[list[int], set[int]]:
         return total
 
     for h, body in loops:
+        # The run of the loop's blocks that starts at H, entered from outside the loop.
         pos = order.index(h)
         if pos == 0 or order[pos - 1] in body:
             continue
@@ -444,27 +486,29 @@ def rotated_layout(f: Q.Function) -> tuple[list[int], set[int]]:
         while end < len(order) and order[end] in body:
             end += 1
         run = order[pos:end]
+
+        # L: the first block of the run that jumps back to H.
         latch = next((k for k, b in enumerate(run) if jumps_to(f.blocks[b].term, h)), None)
         if latch is None:
             continue
         top, rest = run[:latch + 1], run[latch + 1:]
+
+        # E: the last branch before L, in this loop, whose other successor leaves the loop.
         for e in range(len(top) - 2, -1, -1):
             t = f.blocks[top[e]].term
             if not isinstance(t, Q.Branch) or inner[top[e]] != h:
                 continue
             nxt = top[e + 1]
-            other = t.then if t.else_ == nxt else t.else_ if t.then == nxt else None
+            if t.else_ == nxt:
+                other: int | None = t.then
+            elif t.then == nxt:
+                other = t.else_
+            else:
+                other = None
             if other is None or other in body:
                 continue
-            cand = order[:pos] + rest + top[e + 1:] + top[:e + 1] + order[end:]
-            if cost(cand) < cost(order):
-                order = cand
+            candidate = order[:pos] + rest + top[e + 1:] + top[:e + 1] + order[end:]
+            if cost(candidate) < cost(order):
+                order = candidate
             break
-    flip: set[int] = set()
-    for k, b in enumerate(order):
-        t = f.blocks[b].term
-        nxt = order[k + 1] if k + 1 < len(order) else None
-        if isinstance(t, Q.Branch) and nxt not in (t.then, t.else_) \
-                and weight(b, t.else_) > weight(b, t.then):
-            flip.add(b)
-    return order, flip
+    return order

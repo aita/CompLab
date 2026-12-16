@@ -39,6 +39,8 @@ def block_liveness(f: Q.Function) -> dict[int, set[int]]:
                     u.add(t)
             d |= set(Q.defs(q))
         use[b.id], dfn[b.id] = u, d
+
+    # Iterate to a fixed point, visiting blocks backwards (liveness flows against the edges).
     live_in: dict[int, set[int]] = {b: set() for b in f.blocks}
     changed = True
     while changed:
@@ -60,6 +62,8 @@ def block_liveness(f: Q.Function) -> dict[int, set[int]]:
 
 
 def ensure_entry_has_no_preds(f: Q.Function) -> None:
+    """If a jump enters the entry block, put a new entry block before it.
+    (The entry must have no predecessors, so that a φ never goes there.)"""
     if any(f.entry in Q.successors(b.term) for b in f.blocks.values()):
         e = f.new_block()
         e.term = Q.Jump(f.entry)
@@ -67,6 +71,7 @@ def ensure_entry_has_no_preds(f: Q.Function) -> None:
 
 
 def build(f: Q.Function) -> DomInfo:
+    """Put f into strict SSA form, in place; return its dominator information."""
     remove_unreachable(f)
     ensure_entry_has_no_preds(f)
     d = dominators(f)
@@ -77,8 +82,15 @@ def build(f: Q.Function) -> DomInfo:
     undefined = sorted(live[f.entry] - params)
     f.blocks[f.entry].body[:0] = [Q.Copy(t, Q.Imm(0)) for t in undefined]
 
-    # φ placement on the iterated dominance frontier.
-    defsites: dict[int, set[int]] = {}
+    place_phis(f, d, live, params)
+    rename(f, d, params)
+    return d
+
+
+def place_phis(f: Q.Function, d: DomInfo, live: dict[int, set[int]], params: set[int]) -> None:
+    """A φ for each temp in each block of the iterated dominance frontier of
+    its definitions where it is live on entry."""
+    defsites: dict[int, set[int]] = {}      # temp -> the blocks that define it
     for b in f.blocks.values():
         for q in b.body:
             for t in Q.defs(q):
@@ -95,9 +107,12 @@ def build(f: Q.Function) -> DomInfo:
                     has_phi.add(y)
                     f.blocks[y].phis.append(Q.Phi(v, {}))
                     if y not in sites:
-                        pending.append(y)
+                        pending.append(y)    # the φ is a new definition of v
 
-    # Renaming along the dominator tree.
+
+def rename(f: Q.Function, d: DomInfo, params: set[int]) -> None:
+    """Give every definition a fresh temp and every use the name that reaches it,
+    walking the dominator tree."""
     stacks: dict[int, list[int]] = {t: [t] for t in params}
     phi_var: dict[int, int] = {}           # φ (by id) -> the temp it was placed for
     for b in f.blocks.values():
@@ -105,6 +120,7 @@ def build(f: Q.Function) -> DomInfo:
             phi_var[id(p)] = p.dst
 
     def top(t: int) -> int:
+        """The name of t that reaches this point."""
         s = stacks.get(t)
         if not s:
             raise AssertionError(f"%{t} used before any definition in {f.name}")
@@ -114,11 +130,13 @@ def build(f: Q.Function) -> DomInfo:
         return top(o) if isinstance(o, int) else o
 
     def fresh(t: int, pushed: list[int]) -> int:
+        """A new name for t, pushed (and recorded in pushed, to pop on leaving)."""
         n = f.new_temp()
         stacks.setdefault(t, []).append(n)
         pushed.append(t)
         return n
 
+    # An explicit stack instead of recursion: (block, leaving it?, what it pushed).
     work: list[tuple[int, bool, list[int]]] = [(f.entry, False, [])]
     while work:
         b, leaving, pushed = work.pop()
@@ -126,6 +144,7 @@ def build(f: Q.Function) -> DomInfo:
             for t in pushed:
                 stacks[t].pop()
             continue
+
         blk = f.blocks[b]
         for p in blk.phis:
             p.dst = fresh(phi_var[id(p)], pushed)
@@ -137,18 +156,19 @@ def build(f: Q.Function) -> DomInfo:
                 case Q.Call() if q.dst is not None:
                     q.dst = fresh(q.dst, pushed)
         Q.map_operands(blk.term, rename_use)
+
+        # The successors' φs get their argument for the edge from b.
         for s in Q.successors(blk.term):
             for p in f.blocks[s].phis:
                 p.args[b] = top(phi_var[id(p)])
         work.append((b, True, pushed))
         for c in reversed(d.children[b]):
             work.append((c, False, []))
-    return d
 
-
-# ----------------------------------------------------------------- certificate
 
 def ssa_cert(f: Q.Function, d: DomInfo) -> dict[str, Any]:
+    """The SSA form of f as the Lean checker reads it: each block's φs, the
+    temps each instruction defines and uses, successors, and immediate dominators."""
     blocks = []
     for b in d.rpo:
         blk = f.blocks[b]

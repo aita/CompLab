@@ -19,33 +19,44 @@ import tempfile
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from . import assem as R
 from . import quad as Q
-from .cfg import tidy
+from .cfg import Snapshot, tidy
 from .driver import Part, front, front_file
 from .emit import emit_module
 from .select import select
 
 if TYPE_CHECKING:
     from .asm import Object
+    from .opt.promote import Promotion
+    from .regalloc import Result as AllocResult
+    from .target import Tuning
 
+# The stages --dump can print, in the order they run.
 STAGES = ["quad", "ssa", "opt", "dessa", "asm", "alloc", "peep", "sched"]
+
+# The register allocators, and the machines (sable/target/). These names are
+# also the command line's.
+type Allocator = Literal["irc", "naive"]
+type TargetName = Literal["riscv64", "aarch64", "x86_64"]
 
 
 @dataclass(slots=True)
 class Options:
+    """How to compile: the command line's choices."""
     optimize: bool = True
-    regalloc: str = "irc"           # or "naive"
-    k: int = 25
+    regalloc: Allocator = "irc"
+    k: int = 25                     # the number of registers the allocator may use
     dumps: set[str] = field(default_factory=set)
-    trace: bool = False
-    target: str = "riscv64"         # or "aarch64", "x86_64" (sable/target/)
+    trace: bool = False             # record the trace for --viz
+    target: TargetName = "riscv64"
 
 
 @dataclass(slots=True)
 class Output:
+    """A compiled module: its assembly, certificate, dumps, statistics and trace."""
     asm: str                        # the program and the runtime: one file for GNU as and ld
     program: str                    # the program alone, for our assembler and linker
     cert: dict[str, Any]
@@ -55,6 +66,7 @@ class Output:
 
 
 def compile_source(text: str, opt: Options) -> Output:
+    """Compile a program given as text (without units)."""
     _, m = front(text)
     return compile_module(m, opt)
 
@@ -68,146 +80,224 @@ def compile_program(path: Path, opt: Options, include: Sequence[Path] = (),
 
 
 def compile_module(m: Q.Module, opt: Options) -> Output:
-    dumps: dict[str, list[str]] = {s: [] for s in STAGES}
-    stats: dict[str, dict[str, Any]] = {}
-    certs: list[dict[str, Any]] = []
-    code: dict[str, list[R.Instr]] = {}
-    colours: dict[str, dict[int, int]] = {}
-    trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
-    from .target import get as get_target
-    tg = get_target(opt.target)
-    from .target import Tuning
-    callee = [r for r in tg.callee if r in tg.colours(opt.k)] if opt.regalloc == "irc" else []
-    fcallee = [r for r in tg.fcallee if r in tg.fcolours(opt.k)] if opt.regalloc == "irc" else []
-    calls: dict[str, tuple[int, int]] = {}
-    places: dict[str, int] = {}
-    if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
-        from .opt.inline import inline_module
-        from .opt.inplace import inplace_module
-        places = inplace_module(m)
-        for f in m.functions:
-            tidy(f)
-        calls = inline_module(m)
-    tune = Tuning(near=near_routines(m), saved=len(callee)) if opt.optimize else None
-    if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
-        from .opt.promote import Promotion
-        promotion = Promotion(m)
+    """Compile one module from Quad IR to assembly, with its dumps, statistics,
+    certificate and (with ``opt.trace``) the trace for the visualiser."""
+    return ModuleCompiler(m, opt).run()
 
-    for f in m.functions:
-        wrap: int | None = None
-        st: dict[str, Any] = {}
-        cert: dict[str, Any] = {"name": f.name}
-        ftrace: dict[str, Any] = {"name": f.name}
+
+@dataclass(slots=True)
+class _Routine:
+    """What the compilation of one routine collects."""
+    stats: dict[str, Any]
+    cert: dict[str, Any]
+    trace: dict[str, Any]
+    wrap: int | None = None             # the frame block made by shrink_wrap, if any
+    unwrapped: Snapshot | None = None   # the routine before shrink_wrap, to go back to
+
+
+class ModuleCompiler:
+    """compile_module's state: the options, the target, and what the routines'
+    compilation collects for the Output."""
+
+    def __init__(self, m: Q.Module, opt: Options) -> None:
+        self.m = m
+        self.opt = opt
+        self.dumps: dict[str, list[str]] = {s: [] for s in STAGES}
+        self.stats: dict[str, dict[str, Any]] = {}
+        self.certs: list[dict[str, Any]] = []
+        self.code: dict[str, list[R.Instr]] = {}
+        self.colours: dict[str, dict[int, int]] = {}
+        self.trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
+        from .target import get as get_target
+        self.tg = get_target(opt.target)
+
+        # The callee-saved registers the allocator may use, of both classes.
+        if opt.regalloc == "irc":
+            self.callee = [r for r in self.tg.callee if r in self.tg.colours(opt.k)]
+            self.fcallee = [r for r in self.tg.fcallee if r in self.tg.fcolours(opt.k)]
+        else:
+            self.callee = []
+            self.fcallee = []
+
+    def run(self) -> Output:
+        """Compile every routine, then emit the module."""
+        from .target import Tuning
+        m, opt = self.m, self.opt
+        self.calls: dict[str, tuple[int, int]] = {}
+        self.places: dict[str, int] = {}
+        self.tune: Tuning | None
+        self.promotion: Promotion
+        if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
+            from .opt.inline import inline_module
+            from .opt.inplace import inplace_module
+            self.places = inplace_module(m)
+            for f in m.functions:
+                tidy(f)
+            self.calls = inline_module(m)
+        self.tune = Tuning(near=near_routines(m), saved=len(self.callee)) if opt.optimize else None
+        if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
+            from .opt.promote import Promotion
+            self.promotion = Promotion(m)
+
+        for f in m.functions:
+            self.routine(f)
+
+        program = emit_module(m, self.code, self.colours, runtime=False, target=self.tg, light=opt.optimize)
+        asm = program + self.tg.runtime_source()
+        return Output(asm, program, {"version": 1, "functions": self.certs},
+                      {k: "\n\n".join(v) for k, v in self.dumps.items() if v}, self.stats, self.trace)
+
+    def routine(self, f: Q.Function) -> None:
+        """Compile one routine: optimise it (at -O), select, allocate, and at -O
+        with IRC run the peephole optimiser and the scheduler."""
+        opt, tg = self.opt, self.tg
+        r = _Routine({}, {"name": f.name}, {"name": f.name})
         tidy(f)
-        if "quad" in dumps:
-            dumps["quad"].append(Q.show_function(f, m.fsig))
-        if trace is not None:
-            ftrace["quad"] = Q.show_function(f, m.fsig)
+        self.dumps["quad"].append(self.show(f))
+        if self.trace is not None:
+            r.trace["quad"] = self.show(f)
         if opt.optimize:
-            from .pipeline import optimize
-            from .ssa.build import build, ssa_cert
-            from .ssa.destruct import destruct
-            from .ssa.dom import dom_cert, dominators
-            promotion.rewrite(f)
-            d = build(f)
-            if trace is not None:
-                from .trace import dom_trace
-                ftrace["dom"] = dom_trace(f, d)
-                ftrace["ssa"] = Q.show_function(f, m.fsig)
-            dumps["ssa"].append(Q.show_function(f, m.fsig))
-            before = sum(len(b.body) + len(b.phis) for b in f.blocks.values())
-            st["inplace"] = places[f.name]
-            st["tail"], st["inlined"] = calls[f.name]
-            st.update(optimize(f))
-            st["quads"] = (before, sum(len(b.body) + len(b.phis) for b in f.blocks.values()))
-            dumps["opt"].append(Q.show_function(f, m.fsig))
-            if trace is not None:
-                ftrace["opt"] = Q.show_function(f, m.fsig)
-            d = dominators(f)
-            cert["dom"] = dom_cert(f, d)
-            cert["ssa"] = ssa_cert(f, d)
-            cert["pcopies"] = destruct(f)
-            tidy(f)
-            from .ssa.destruct import merge_latch_copies
-            st["merged"] = merge_latch_copies(f)
-            if opt.regalloc == "irc":
-                from .cfg import restore, shrink_wrap, snapshot
-                unwrapped = snapshot(f)
-                wrap = shrink_wrap(f)
-                if wrap is None:
-                    restore(f, unwrapped)       # what peel_entry did, if it led nowhere
-            dumps["dessa"].append(Q.show_function(f, m.fsig))
+            self.optimise(f, r)
+
         slots = dict(f.slots)
-        # Short conditional branches unless the code, allocated, is too long for
-        # them (RISC-V's reach ±4 KiB): then select again with long ones, and
-        # allocate again, without the spill slots of the first try. A routine
-        # shrink-wrapped (-O) whose frameless part, allocated, uses the frame
-        # after all (a spill) is selected and allocated again as it was before
-        # shrink_wrap (and peel_entry).
+        instrs, res = self.select_and_allocate(f, r, slots)
+        self.dumps["asm"].append("\n".join(tg.format_instr(i, None, f.phys) for i in instrs))
+        colours = self.colours[f.name]
+        self.dumps["alloc"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
+        if opt.optimize and opt.regalloc == "irc":
+            assert res is not None
+            self.peephole_and_schedule(f, r, res, slots)
+
+        self.stats[f.name] = r.stats
+        self.certs.append(r.cert)
+        if self.trace is not None:
+            self.trace["functions"].append(r.trace)
+
+    def show(self, f: Q.Function) -> str:
+        """A routine as its dumps print it, its real constants as reals."""
+        return Q.show_function(f, self.m.fsig)
+
+    def optimise(self, f: Q.Function, r: _Routine) -> None:
+        """-O: promotion, SSA, the optimisations, out of SSA, and shrink-wrapping."""
+        from .pipeline import optimize
+        from .ssa.build import build, ssa_cert
+        from .ssa.destruct import destruct, merge_latch_copies
+        from .ssa.dom import dom_cert, dominators
+        st = r.stats
+        self.promotion.rewrite(f)
+        d = build(f)
+        if self.trace is not None:
+            from .trace import dom_trace
+            r.trace["dom"] = dom_trace(f, d)
+            r.trace["ssa"] = self.show(f)
+        self.dumps["ssa"].append(self.show(f))
+
+        before = sum(len(b.body) + len(b.phis) for b in f.blocks.values())
+        st["inplace"] = self.places[f.name]
+        st["tail"], st["inlined"] = self.calls[f.name]
+        st.update(optimize(f))
+        st["quads"] = (before, sum(len(b.body) + len(b.phis) for b in f.blocks.values()))
+        self.dumps["opt"].append(self.show(f))
+        if self.trace is not None:
+            r.trace["opt"] = self.show(f)
+
+        d = dominators(f)
+        r.cert["dom"] = dom_cert(f, d)
+        r.cert["ssa"] = ssa_cert(f, d)
+        r.cert["pcopies"] = destruct(f)
+        tidy(f)
+        st["merged"] = merge_latch_copies(f)
+        if self.opt.regalloc == "irc":
+            from .cfg import restore, shrink_wrap, snapshot
+            r.unwrapped = snapshot(f)
+            r.wrap = shrink_wrap(f)
+            if r.wrap is None:
+                restore(f, r.unwrapped)       # what peel_entry did, if it led nowhere
+        self.dumps["dessa"].append(self.show(f))
+
+    def select_and_allocate(self, f: Q.Function, r: _Routine,
+                            slots: dict[int, Q.Slot]) -> tuple[list[R.Instr], AllocResult | None]:
+        """Select instructions and allocate registers; returns the selected
+        instructions and, with IRC, the allocator's result.
+
+        Short conditional branches unless the code, allocated, is too long for
+        them (RISC-V's reach ±4 KiB): then select again with long ones, and
+        allocate again, without the spill slots of the first try. A routine
+        shrink-wrapped (-O) whose frameless part, allocated, uses the frame
+        after all (a spill) is selected and allocated again as it was before
+        shrink_wrap (and peel_entry)."""
+        from .cfg import restore
+        opt, tg = self.opt, self.tg
+        res: AllocResult | None = None
         long_branches = False
         while True:
-            ftune = None if tune is None else replace(tune, wrap=wrap)
-            instrs = tg.select(f, callee + fcallee if f.fregs else callee, long_branches, ftune, m.fsig)
+            ftune = None if self.tune is None else replace(self.tune, wrap=r.wrap)
+            callee = self.callee + self.fcallee if f.fregs else self.callee
+            instrs = tg.select(f, callee, long_branches, ftune, self.m.fsig)
             if opt.regalloc == "naive":
                 from . import naive
-                code[f.name] = naive.allocate(f, instrs, tg)
-                colours[f.name] = {}
-                from .regalloc import certificate
-                real = f.fregs and any(32 <= t < 64 or t in f.freal for i in code[f.name]
-                                       for t in (*R.defs(i), *R.uses(i)))
-                cert["regalloc"] = certificate(code[f.name], {}, tg.colours(tg.kmax), tg.name, None,
-                                               classes=[tg.colours(tg.kmax), tg.fallocatable] if real else None,
-                                               phys=f.phys)
+                self.code[f.name] = naive.allocate(f, instrs, tg)
+                self.colours[f.name] = {}
+                r.cert["regalloc"] = self.naive_certificate(f)
             else:
                 from .regalloc import allocate
-                if trace is not None:
-                    ftrace["select"] = [tg.format_instr(i, None, f.phys) for i in instrs]
+                if self.trace is not None:
+                    r.trace["select"] = [tg.format_instr(i, None, f.phys) for i in instrs]
                 res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg, tuned=opt.optimize)
-                code[f.name], colours[f.name] = res.code, res.colour
-                cert["regalloc"] = res.cert
-                st.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
-                if trace is not None:
+                self.code[f.name], self.colours[f.name] = res.code, res.colour
+                r.cert["regalloc"] = res.cert
+                r.stats.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
+                if self.trace is not None:
                     from .trace import regalloc_trace
-                    ftrace["regalloc"] = regalloc_trace(instrs, res, tg, f.phys)
-            if wrap is not None and not wrap_ok(f, code[f.name], tg.fp):
-                wrap = None             # the routine as it was before shrink_wrap
-                restore(f, unwrapped)
-                dumps["dessa"][-1] = Q.show_function(f, m.fsig)
-            elif long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
-                break
+                    r.trace["regalloc"] = regalloc_trace(instrs, res, tg, f.phys)
+
+            if r.wrap is not None and not wrap_ok(f, self.code[f.name], tg.fp):
+                r.wrap = None             # the routine as it was before shrink_wrap
+                assert r.unwrapped is not None
+                restore(f, r.unwrapped)
+                self.dumps["dessa"][-1] = self.show(f)
+            elif long_branches or not tg.out_of_reach(f, self.code[f.name], self.colours[f.name]):
+                return instrs, res
             else:
                 long_branches = True
             f.slots.clear()
             f.slots.update(slots)
-        dumps["asm"].append("\n".join(tg.format_instr(i, None, f.phys) for i in instrs))
-        dumps["alloc"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
-        if opt.optimize and opt.regalloc == "irc":
-            # the peephole optimiser, then scheduling, over the allocated code. The
-            # certificate stays the allocator's: these two are not in it (doc/21-backopt.md §19)
-            from .peephole import peephole
-            from .sched import schedule
-            copies = {t for _, cs in res.rebuilt.values() for t in cs}
-            spills = set(f.slots) - set(slots)
-            code[f.name], st["peephole"] = peephole(code[f.name], colours[f.name], tg, copies, spills)
-            dumps["peep"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
-            code[f.name], st["scheduled"] = schedule(code[f.name], tg, colours[f.name])
-            dumps["sched"].append("\n".join(tg.format_instr(i, colours[f.name], f.phys) for i in code[f.name]))
-            if trace is not None:
-                from .regalloc import apply_colour
-                ftrace["sched"] = [tg.format_instr(i, None, f.phys) for i in apply_colour(code[f.name], colours[f.name])]
-        stats[f.name] = st
-        certs.append(cert)
-        if trace is not None:
-            trace["functions"].append(ftrace)
-    program = emit_module(m, code, colours, runtime=False, target=tg, light=opt.optimize)
-    asm = program + tg.runtime_source()
-    return Output(asm, program, {"version": 1, "functions": certs},
-                  {k: "\n\n".join(v) for k, v in dumps.items() if v}, stats, trace)
+
+    def naive_certificate(self, f: Q.Function) -> dict[str, Any]:
+        """The certificate of the naive allocator's code. With reals in it, the
+        registers come in two classes (doc/23-real.md)."""
+        from .regalloc import certificate
+        tg = self.tg
+        code = self.code[f.name]
+        uses_fregs = f.fregs and any(32 <= t < 64 or t in f.freal
+                                     for i in code for t in (*R.defs(i), *R.uses(i)))
+        classes = [tg.colours(tg.kmax), tg.fallocatable] if uses_fregs else None
+        return certificate(code, {}, tg.colours(tg.kmax), tg.name, None, classes=classes, phys=f.phys)
+
+    def peephole_and_schedule(self, f: Q.Function, r: _Routine, res: AllocResult,
+                              slots: dict[int, Q.Slot]) -> None:
+        """The peephole optimiser, then scheduling, over the allocated code. The
+        certificate stays the allocator's: these two are not in it (doc/21-backopt.md §19)."""
+        from .peephole import peephole
+        from .sched import schedule
+        tg = self.tg
+        colours = self.colours[f.name]
+        copies = {t for _, cs in res.rebuilt.values() for t in cs}
+        spills = set(f.slots) - set(slots)
+        self.code[f.name], r.stats["peephole"] = peephole(self.code[f.name], colours, tg, copies, spills)
+        self.dumps["peep"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
+        self.code[f.name], r.stats["scheduled"] = schedule(self.code[f.name], tg, colours)
+        self.dumps["sched"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
+        if self.trace is not None:
+            from .regalloc import apply_colour
+            allocated = apply_colour(self.code[f.name], colours)
+            r.trace["sched"] = [tg.format_instr(i, None, f.phys) for i in allocated]
 
 
-# --------------------------------------------------------- assembling, running
+# Assembling, linking and running.
 
 def toolchain() -> tuple[str, str, str]:
+    """The GNU assembler, linker and qemu to use; SABLE_CROSS and SABLE_QEMU override them."""
     prefix = os.environ.get("SABLE_CROSS", "riscv64-linux-gnu-")
     run = os.environ.get("SABLE_QEMU", "qemu-riscv64")
     return prefix + "as", prefix + "ld", run
@@ -265,9 +355,11 @@ def link_dynamic(program: str, exe: Path, uses: Sequence[str] = (),
     written: list[Path] = []
 
     def write(path: Path, data: bytes) -> None:
+        """Write an executable file and remember it."""
         path.write_bytes(data)
         path.chmod(0o755)
         written.append(path)
+
     rt_bytes = shared_runtime("libsablert.so")
     write(out / "libsablert.so", rt_bytes)
     rt = read_shared(rt_bytes, "libsablert.so")
@@ -321,6 +413,7 @@ def link(asm: str, exe: Path) -> None:
 
 
 def run_exe(exe: Path, stdin: bytes) -> tuple[bytes, int]:
+    """Run a RISC-V executable (under qemu unless the host is RISC-V); its output and exit code."""
     _, _, qemu = toolchain()
     cmd = [str(exe)] if shutil.which(qemu) is None and os.uname().machine == "riscv64" else [qemu, str(exe)]
     p = subprocess.run(cmd, input=stdin, capture_output=True, timeout=60)
@@ -328,6 +421,7 @@ def run_exe(exe: Path, stdin: bytes) -> tuple[bytes, int]:
 
 
 def checker() -> Path | None:
+    """The Lean certificate checker: SABLE_CHECK, or the one built in lean/; None if neither."""
     env = os.environ.get("SABLE_CHECK")
     if env:
         return Path(env)
@@ -365,4 +459,5 @@ def near_routines(m: Q.Module) -> frozenset[str]:
 
 
 def deepcopy_module(m: Q.Module) -> Q.Module:
+    """An independent copy of a module."""
     return copy.deepcopy(m)

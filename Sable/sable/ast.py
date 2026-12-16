@@ -8,43 +8,60 @@ two nodes are the same key only if they are the same object.
 
 from __future__ import annotations
 
-from typing import dataclass_transform
+from typing import Literal, dataclass_transform
 from dataclasses import dataclass, field
 
 from .source import Pos
 
+# The operators as written (lower case). They appear in error messages, so
+# they are the source text itself rather than an Enum.
+type UnaryOp = Literal["-", "+", "not"]
+type RelOp = Literal["=", "<>", "<", "<=", ">", ">="]
+type BinaryOp = Literal["+", "-", "*", "/", "div", "mod", "and", "or", "xor", "shl", "shr",
+                        "=", "<>", "<", "<=", ">", ">=", "in"]
+
+# How a parameter is passed: by value, by reference (var), or read-only (const).
+type ParamMode = Literal["val", "var", "const"]
+
+
 @dataclass_transform(frozen_default=True, eq_default=False)
 def node[C](cls: type[C]) -> type[C]:
+    """Make an AST node class: a frozen dataclass compared by identity."""
     return dataclass(frozen=True, slots=True, eq=False)(cls)
 
 
-# ---------------------------------------------------------------- expressions
+# Expressions. Each has a position; its type is found by the semantic analysis.
 
 @node
 class IntLit:
+    """An integer literal."""
     pos: Pos
     value: int
 
 
 @node
 class RealLit:
+    """A real literal, such as 1.5 or 2e10."""
     pos: Pos
     value: float        # the double nearest to the literal
 
 
 @node
 class StrLit:
+    """A string literal; one character long, it is also a Char literal."""
     pos: Pos
     value: str          # a one-character literal is a Char where one is wanted
 
 
 @node
 class NilLit:
+    """The literal nil."""
     pos: Pos
 
 
 @node
 class Name:
+    """An identifier used as an expression."""
     pos: Pos
     id: str             # lower case
     text: str           # as written
@@ -52,6 +69,7 @@ class Name:
 
 @node
 class Field:
+    """A record field selection, base.name."""
     pos: Pos
     base: Expr
     name: str           # lower case
@@ -60,6 +78,7 @@ class Field:
 
 @node
 class Index:
+    """An array or string element, base[index]."""
     pos: Pos
     base: Expr
     index: Expr         # a[i, j] is parsed as Index(Index(a, i), j)
@@ -68,6 +87,7 @@ class Index:
 
 @node
 class Deref:
+    """A pointer dereference, base^."""
     pos: Pos
     base: Expr
     rcheck: bool
@@ -75,6 +95,7 @@ class Deref:
 
 @node
 class Call:
+    """A call with arguments: fn(args)."""
     pos: Pos
     fn: Expr
     args: tuple[Arg, ...]
@@ -82,6 +103,7 @@ class Call:
 
 @node
 class Arg:
+    """One argument of a call, with Write's optional field width."""
     pos: Pos
     expr: Expr
     width: Expr | None  # Write(x:5)
@@ -90,27 +112,31 @@ class Arg:
 
 @node
 class Unary:
+    """A unary operation: -x, +x or not x."""
     pos: Pos
-    op: str             # "-", "+", "not"
+    op: UnaryOp
     operand: Expr
 
 
 @node
 class Binary:
+    """A binary operation, left op right."""
     pos: Pos
-    op: str             # "+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr", "=", ... "in"
+    op: BinaryOp
     left: Expr
     right: Expr
 
 
 @node
 class SetCons:
+    """A set constructor such as [1, 3..5]; each element is a value or a range."""
     pos: Pos
     elems: tuple[tuple[Expr, Expr | None], ...]
 
 
 @node
 class AddrOf:
+    """The address of a variable, @x."""
     pos: Pos
     operand: Expr
 
@@ -118,10 +144,11 @@ class AddrOf:
 type Expr = IntLit | RealLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf | InitList
 
 
-# ----------------------------------------------------------------- statements
+# Statements.
 
 @node
 class Assign:
+    """An assignment, target := value."""
     pos: Pos
     target: Expr
     value: Expr
@@ -130,18 +157,21 @@ class Assign:
 
 @node
 class CallStmt:
+    """A procedure call used as a statement."""
     pos: Pos
     call: Expr          # a Name (no arguments) or a Call
 
 
 @node
 class Compound:
+    """begin ... end."""
     pos: Pos
     stmts: tuple[Stmt, ...]
 
 
 @node
 class If:
+    """if cond then ... [else ...]."""
     pos: Pos
     cond: Expr
     then: Stmt
@@ -150,6 +180,7 @@ class If:
 
 @node
 class CaseArm:
+    """One arm of a case statement: its labels (values or ranges) and its statement."""
     pos: Pos
     labels: tuple[tuple[Expr, Expr | None], ...]
     body: Stmt
@@ -157,6 +188,7 @@ class CaseArm:
 
 @node
 class Case:
+    """case expr of arms [else ...] end."""
     pos: Pos
     expr: Expr
     arms: tuple[CaseArm, ...]
@@ -165,6 +197,7 @@ class Case:
 
 @node
 class While:
+    """while cond do body."""
     pos: Pos
     cond: Expr
     body: Stmt
@@ -172,6 +205,7 @@ class While:
 
 @node
 class Repeat:
+    """repeat body until cond."""
     pos: Pos
     body: tuple[Stmt, ...]
     cond: Expr
@@ -179,6 +213,7 @@ class Repeat:
 
 @node
 class For:
+    """for var := lo to/downto hi do body."""
     pos: Pos
     var: Name
     lo: Expr
@@ -189,6 +224,7 @@ class For:
 
 @node
 class With:
+    """with records do body: the records' fields become visible as names."""
     pos: Pos
     records: tuple[Expr, ...]
     body: Stmt
@@ -196,16 +232,18 @@ class With:
 
 @node
 class Empty:
+    """The empty statement."""
     pos: Pos
 
 
 type Stmt = Assign | CallStmt | Compound | If | Case | While | Repeat | For | With | Empty
 
 
-# ---------------------------------------------------------------------- types
+# Type expressions, as written in declarations.
 
 @node
 class TName:
+    """A type named by an identifier, maybe qualified by a unit."""
     pos: Pos
     name: str
     unit: str | None = None     # U.T: the unit's name, lower case
@@ -213,18 +251,21 @@ class TName:
 
 @node
 class TString:
+    """string or string[length]."""
     pos: Pos
     length: Expr | None
 
 
 @node
 class TEnum:
+    """An enumeration, (a, b, c)."""
     pos: Pos
     names: tuple[Name, ...]
 
 
 @node
 class TSubrange:
+    """A subrange, lo..hi."""
     pos: Pos
     lo: Expr
     hi: Expr
@@ -232,6 +273,7 @@ class TSubrange:
 
 @node
 class TArray:
+    """array[index] of elem."""
     pos: Pos
     index: TypeExpr     # multi-dimensional arrays nest
     elem: TypeExpr
@@ -239,18 +281,21 @@ class TArray:
 
 @node
 class TRecord:
+    """record ... end: groups of field names with their type."""
     pos: Pos
     fields: tuple[tuple[tuple[Name, ...], TypeExpr], ...]
 
 
 @node
 class TSet:
+    """set of base."""
     pos: Pos
     base: TypeExpr
 
 
 @node
 class TPointer:
+    """^T, a pointer to a named type (maybe declared later)."""
     pos: Pos
     target: str
     unit: str | None = None     # ^U.T
@@ -259,10 +304,11 @@ class TPointer:
 type TypeExpr = TName | TString | TEnum | TSubrange | TArray | TRecord | TSet | TPointer
 
 
-# --------------------------------------------------------------- declarations
+# Declarations, blocks, and the two kinds of compilation unit.
 
 @node
 class ConstDecl:
+    """const name = value, or a typed constant name: type = value."""
     pos: Pos
     name: Name
     type: TypeExpr | None   # a typed constant is an initialised variable
@@ -271,6 +317,7 @@ class ConstDecl:
 
 @node
 class InitList:
+    """A parenthesised list of values, (1, 2, 3), that initialises an array."""
     pos: Pos
     items: tuple[Init, ...]
 
@@ -280,6 +327,7 @@ type Init = Expr | InitList
 
 @node
 class TypeDecl:
+    """type name = type."""
     pos: Pos
     name: Name
     type: TypeExpr
@@ -287,6 +335,7 @@ class TypeDecl:
 
 @node
 class VarDecl:
+    """var names: type."""
     pos: Pos
     names: tuple[Name, ...]
     type: TypeExpr
@@ -294,14 +343,16 @@ class VarDecl:
 
 @node
 class Param:
+    """A group of parameters that share a mode and a type."""
     pos: Pos
-    mode: str               # "val", "var", "const"
+    mode: ParamMode
     names: tuple[Name, ...]
     type: TypeExpr          # a TName or TString without a length
 
 
 @node
 class Routine:
+    """A procedure or function: its heading, and its body unless it is forward."""
     pos: Pos
     name: Name
     params: tuple[Param, ...]
@@ -314,6 +365,7 @@ type Decl = ConstDecl | TypeDecl | VarDecl | Routine
 
 @node
 class Block:
+    """The declarations and the statement part of a program or routine."""
     pos: Pos
     decls: tuple[Decl, ...]
     body: Compound
@@ -321,6 +373,7 @@ class Block:
 
 @node
 class Program:
+    """program name; [uses ...] block."""
     pos: Pos
     name: str
     block: Block

@@ -41,6 +41,7 @@ def real_temps(f: Q.Function, fsig: dict[str, Q.FSig]) -> set[int]:
             else:
                 parent[ra] = rb
 
+    # The evidence: temps made or used as reals.
     real: set[int] = set()
     sig = fsig.get(f.name)
     if sig is not None:
@@ -67,6 +68,8 @@ def real_temps(f: Q.Function, fsig: dict[str, Q.FSig]) -> set[int]:
                             real.add(d)
                 case Q.Ret(value=v) if isinstance(v, int) and sig is not None and sig[1]:
                     real.add(v)
+
+    # Every temp in a group with evidence is a real.
     groups = {find(t) for t in real}
     temps: set[int] = set()
     for b in f.blocks.values():
