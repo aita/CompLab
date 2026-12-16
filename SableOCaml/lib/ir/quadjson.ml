@@ -73,7 +73,7 @@ let module_json (m : module_) : Json.t =
 
 let to_string m = Json.to_string (module_json m)
 
-(* ----------------------------------------------------------- reading *)
+(* Reading the JSON back into a module. *)
 
 let read_opnd = function
   | Json.Int v -> Temp (Int64.to_int v)

@@ -12,8 +12,13 @@
 
 type t
 
+(** A new empty set. *)
 val create : unit -> t
+
+(** The number of elements. *)
 val length : t -> int
+
+(** Whether the int is an element. *)
 val mem : t -> int -> bool
 
 (** [s.add(k)]; raises [Invalid_argument] for a negative [k]. *)
@@ -27,6 +32,11 @@ val union : t -> t -> t
 
 (** {1 In CPython's iteration order} *)
 
+(** Apply a function to every element. *)
 val iter : (int -> unit) -> t -> unit
+
+(** Fold a function over the elements. *)
 val fold : (int -> 'acc -> 'acc) -> t -> 'acc -> 'acc
+
+(** The elements as a list. *)
 val elements : t -> int list
