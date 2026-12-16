@@ -23,9 +23,12 @@ An x86-64 instruction is a string of bytes, from 1 to 15 long::
 The encodings are a table (``FORMS``): for each mnemonic, its operand forms in
 the order GNU as prefers them; the first that matches the operands is used.
 For every form in the table the bytes are the ones GNU as 2.42 writes (the
-property tests check this). Inputs outside the table's forms are not all
-refused as GNU as refuses them: a memory operand with no size is taken as a
-qword, for one (doc/13-asm.md, section 8).
+property tests check this). What GNU as refuses, x64.py refuses too: a memory
+operand with no size where no register operand gives one (``inc [rax]``,
+``mov [rax], 1``) is ambiguous, and an immediate out of its field's range
+(``shl rax, -1``, ``ret 0x10000``) is an error. x64.py also refuses what GNU as
+quietly truncates, an 8- or 32-bit immediate out of range (``mov al, 256``),
+and the forms outside its table (doc/13-asm.md, section 8).
 
 Jumps to a label in the same section are *relaxed* by the assembler
 (twopass.py): two bytes (rel8) when the label is near, five or six (rel32)
@@ -259,12 +262,18 @@ def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: byt
 
 # The form table. An operand kind is checked by ``matches``:
 #   r64 r32 r8        a register of that width
-#   rm64 rm32 rm8     a register of that width, or memory of that width (or of no stated width)
+#   rm64 rm32 rm8     a register of that width, or memory of that width; memory of no stated
+#                     width only when an operand of kind r64 (r32, r8) gives it the width:
+#                     otherwise it is ambiguous, as GNU as says (``inc [rax]``, ``mov [rax], 1``)
+#   rm64u rm8u        the same, but memory of no stated width is that width: the instruction
+#                     has no other (jmp and call: 64; setcc: 8)
 #   m                 memory of any width (lea)
 #   rax eax al cl     that register
 #   i8 i32            an immediate that fits signed in 8 / 32 bits (as a 64-bit value)
 #   d8                a 32-bit immediate that is a sign-extended 8-bit one
-#   u8 u32            one that fits in 8 / 32 bits, signed or not
+#   u8 u16 u32        one that fits in 8 / 16 / 32 bits, signed or not
+#   c8                a shift count of shl, shr, sar: 0 to 255 (GNU as refuses a negative one;
+#                     rol and ror take -128 to 255, u8)
 #   i64               any 64-bit immediate
 #   one               the immediate 1
 #   rel               a symbol (a jump or call target)
@@ -343,19 +352,21 @@ FORMS["imul"] = [
     F("r64,rm64,i8", "RMI", "6b", True, imm=1), F("r64,rm64,i32", "RMI", "69", True, imm=4),
 ]
 for _name, _d in (("rol", 0), ("ror", 1), ("shl", 4), ("sal", 4), ("shr", 5), ("sar", 7)):
+    _c = "u8" if _name in ("rol", "ror") else "c8"
     FORMS[_name] = [
-        F("rm64,one", "M", "d1", True, _d), F("rm64,u8", "M", "c1", True, _d, 1), F("rm64,cl", "M", "d3", True, _d),
-        F("rm32,one", "M", "d1", False, _d), F("rm32,u8", "M", "c1", False, _d, 1), F("rm32,cl", "M", "d3", False, _d),
+        F("rm64,one", "M", "d1", True, _d), F(f"rm64,{_c}", "M", "c1", True, _d, 1), F("rm64,cl", "M", "d3", True, _d),
+        F("rm32,one", "M", "d1", False, _d), F(f"rm32,{_c}", "M", "c1", False, _d, 1), F("rm32,cl", "M", "d3", False, _d),
     ]
 FORMS["push"] = [F("r64", "O", "50")]
 FORMS["pop"] = [F("r64", "O", "58")]
 for _cc, _n in CC.items():
-    FORMS["set" + _cc] = [F("rm8", "M", f"0f{0x90 + _n:02x}")]
+    FORMS["set" + _cc] = [F("rm8u", "M", f"0f{0x90 + _n:02x}")]
     FORMS["j" + _cc] = [F("rel", "J", f"{0x70 + _n:02x}", near=f"0f{0x80 + _n:02x}")]
-FORMS["jmp"] = [F("rel", "J", "eb", near="e9"), F("rm64", "M", "ff", False, 4)]
-FORMS["call"] = [F("rel", "C", "e8"), F("rm64", "M", "ff", False, 2)]
-for _name, _op in (("ret", "c3"), ("cqo", "4899"), ("cdq", "99"), ("syscall", "0f05"), ("nop", "90"),
-                   ("leave", "c9"), ("ud2", "0f0b"), ("hlt", "f4")):
+FORMS["jmp"] = [F("rel", "J", "eb", near="e9"), F("rm64u", "M", "ff", False, 4)]
+FORMS["call"] = [F("rel", "C", "e8"), F("rm64u", "M", "ff", False, 2)]
+FORMS["ret"] = [F("", "Z", "c3"), F("u16", "I", "c2", imm=2)]
+for _name, _op in (("cqo", "4899"), ("cdq", "99"), ("syscall", "0f05"), ("nop", "90"),
+                    ("leave", "c9"), ("ud2", "0f0b"), ("hlt", "f4")):
     FORMS[_name] = [F("", "Z", _op)]
 # SSE2 scalar doubles (doc/23-real.md): xmm, xmm/m64 (RM), with a mandatory prefix
 for _name, _op in (("addsd", "0f58"), ("subsd", "0f5c"), ("mulsd", "0f59"), ("divsd", "0f5e"),
@@ -377,8 +388,8 @@ def matches(kind: str, o: Operand) -> bool:
     match kind:
         case "r64" | "r32" | "r8":
             return isinstance(o, Reg) and o.width == int(kind[1:])
-        case "rm64" | "rm32" | "rm8":
-            w = int(kind[2:])
+        case "rm64" | "rm32" | "rm8" | "rm64u" | "rm8u":       # no stated width: see ``sized``
+            w = int(kind[2:].rstrip("u"))
             return isinstance(o, Reg) and o.width == w or isinstance(o, Mem) and o.width in (None, w)
         case "x":
             return isinstance(o, Reg) and o.width == 128
@@ -392,9 +403,11 @@ def matches(kind: str, o: Operand) -> bool:
             return isinstance(o, Imm) and -(1 << 63) <= o.value < 1 << 64 and fits(sext(o.value, 64), int(kind[1:]))
         case "d8":                              # a 32-bit value that is a sign-extended 8-bit one
             return isinstance(o, Imm) and -(1 << 31) <= o.value < 1 << 32 and fits(sext(o.value, 32), 8)
-        case "u8" | "u32":
+        case "u8" | "u16" | "u32":
             n = int(kind[1:])
             return isinstance(o, Imm) and -(1 << (n - 1)) <= o.value < 1 << n
+        case "c8":
+            return isinstance(o, Imm) and 0 <= o.value < 1 << 8
         case "i64":
             return isinstance(o, Imm) and -(1 << 63) <= o.value < 1 << 64
         case "one":
@@ -402,6 +415,19 @@ def matches(kind: str, o: Operand) -> bool:
         case "rel":
             return isinstance(o, Sym)
     raise AssertionError(kind)
+
+
+# the kinds of immediates (``one`` aside: 1 fits every one of them)
+IMMEDIATES = frozenset({"i8", "i32", "d8", "u8", "u16", "u32", "c8", "i64"})
+
+
+def sized(f: Form, ops: tuple[Operand, ...]) -> bool:
+    """Whether every memory operand of no stated width that ``f`` takes as rm64
+    (rm32, rm8) gets its width from an r64 (r32, r8) operand, as in
+    ``mov [rax], rbx``; in ``inc [rax]``, ``mov [rax], 1``, ``movzx eax, [rax]``
+    or ``shl [rax], cl`` nothing does, and GNU as calls the size ambiguous."""
+    return all(not (isinstance(o, Mem) and o.width is None and k in ("rm64", "rm32", "rm8"))
+               or "r" + k[2:] in f.kinds for k, o in zip(f.kinds, ops))
 
 
 @dataclass(slots=True)
@@ -465,11 +491,21 @@ def parse(op: str, args: list[str]) -> Insn:
     if op not in FORMS:
         raise ValueError(f"unknown instruction {op}")
     ops = tuple(operand(a) for a in args)
-    for f in FORMS[op]:
-        if len(f.kinds) == len(ops) and all(matches(k, x) for k, x in zip(f.kinds, ops)):
+    forms = [f for f in FORMS[op] if len(f.kinds) == len(ops)]
+
+    def takes(f: Form, any_imm: bool = False) -> bool:
+        return all(matches(k, x) or any_imm and k in IMMEDIATES and isinstance(x, Imm) for k, x in zip(f.kinds, ops))
+    for f in forms:
+        if takes(f) and sized(f, ops):
             ins = Insn(op, f, ops)
             ins.encode(False)           # a displacement out of range: an error of this line, now
             return ins
+    if any(takes(f) for f in forms):
+        raise ValueError(f"ambiguous operand size for {op}: give the memory operand a size (byte ptr, dword ptr, "
+                         "qword ptr)")
+    if any(takes(f, True) for f in forms):
+        v = next(x.value for x in ops if isinstance(x, Imm))
+        raise ValueError(f"immediate {v} out of range for {op}")
     raise ValueError("no form of the instruction takes these operands")
 
 

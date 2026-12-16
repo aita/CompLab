@@ -312,6 +312,101 @@ let reproducers () =
          "br"; "blr"; "tst x0"; "add x0, x0, :lo12:foo, lsl #12"; "sub x0, x0, :lo12:foo"; "cset x0, al";
          "csetm x0, nv"; "ldur x0, [x1, x2]"; "ldur x0, [x1, #8]!"; "ldur x0, [x1], #8" ]
 
+(* x86-64 lines GNU as 2.42 assembles to these bytes, or refuses (None); the
+   same table as GNU_TABLE in Sable/tests/test_asm_targets.py *)
+let x86_gnu_table = [
+  "inc [rax]", None; "dec [rbx+8]", None; "neg [rax]", None; "not [rax]", None; "mul [rax]", None;
+  "div [rax]", None; "idiv [rax]", None; "imul [rax]", None; "mov [rax], 1", None; "add [rbx+8], 5", None;
+  "cmp [rax], -1", None; "test [rax], 5", None; "shl [rax], 1", None; "shr [rax], cl", None; "sar [rax], 3", None;
+  "movzx eax, [rax]", None; "movzx rax, [rax]", None; "cvtsi2sd xmm0, [rax]", None; "mov [rax], rbx", Some "488918";
+  "mov rbx, [rax]", Some "488b18"; "mov [rax], bl", Some "8818"; "mov [rax], ebx", Some "8918";
+  "add [rbx], rax", Some "480103"; "cmp [rbx], al", Some "3803"; "test [rax], rax", Some "488500";
+  "imul rax, [rbx], 5", Some "486b0305"; "imul rax, [rbx]", Some "480faf03"; "jmp [rax]", Some "ff20";
+  "call [rax]", Some "ff10"; "sete [rax]", Some "0f9400"; "movsd xmm0, [rax]", Some "f20f1000";
+  "movsd [rax], xmm0", Some "f20f1100"; "xorpd xmm0, [rax]", Some "660f5700";
+  "cvttsd2si rax, [rax]", Some "f2480f2c00"; "lea rax, [rax]", Some "488d00"; "inc qword ptr [rax]", Some "48ff00";
+  "inc byte ptr [rax]", Some "fe00"; "mov dword ptr [rax], 1", Some "c70001000000"; "shl rax, -1", None;
+  "shl rax, -128", None; "shr eax, -1", None; "sar qword ptr [rax], -1", None; "sal rax, -1", None;
+  "shl rax, 256", None; "rol rax, -129", None; "ror eax, 256", None; "shl rax, 255", Some "48c1e0ff";
+  "shr eax, 64", Some "c1e840"; "sar qword ptr [rax], 3", Some "48c13803"; "rol rax, -1", Some "48c1c0ff";
+  "ror eax, -128", Some "c1c880"; "rol qword ptr [rax], 255", Some "48c100ff"; "ret", Some "c3";
+  "ret 0", Some "c20000"; "ret 5", Some "c20500"; "ret 65535", Some "c2ffff"; "ret -1", Some "c2ffff";
+  "ret -32768", Some "c20080"; "ret 65536", None; "ret -32769", None; "add rax, 0x80000000", None;
+  "add rax, -0x80000001", None; "add rax, 0xffffffff80000000", Some "480500000080";
+  "add rax, 0xffffffff7fffffff", None; "imul rax, rbx, 0x80000000", None; "test rax, 0x80000000", None;
+  "mov qword ptr [rax], 0x80000000", None; "mov qword ptr [rax], -0x80000001", None;
+  "add eax, 0xffffffff", Some "83c0ff"; "mov rax, 0x10000000000000000", None; "mov rax, [rbx + 0x80000000]", None;
+  "mov rax, [rbx - 0x80000000]", Some "488b8300000080";
+]
+
+(* x86-64 lines refused, and a part of the message, as test_x86_errors *)
+let x86_errors = [
+  "mov rax, [rbx + rsp*2]", "bad memory"; "frob rax", "unknown instruction"; "add rax, ebx", "no form";
+  "mov eax, 0x100000000", "immediate 4294967296 out of range for mov"; "lea rax, [rip + 5]", "bad memory";
+  "addsd xmm0, rax", "no form"; "mov rax, xmm0", "no form"; "movsd xmm0, byte ptr [rax]", "no form";
+  "inc [rax]", "ambiguous operand size for inc: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "dec [rax]", "ambiguous operand size for dec: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "not [rax]", "ambiguous operand size for not: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "neg [rax]", "ambiguous operand size for neg: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "mul [rax]", "ambiguous operand size for mul: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "div [rax]", "ambiguous operand size for div: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "idiv [rax]", "ambiguous operand size for idiv: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "imul [rax]", "ambiguous operand size for imul: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "mov [rax], 1", "ambiguous operand size for mov: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "add [rbx+8], 5", "ambiguous operand size for add: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "mov [rax], 0x80000000", "ambiguous operand size for mov: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "test [rax], 5", "ambiguous operand size for test: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "shl [rax], 1", "ambiguous operand size for shl: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "sar [rax], cl", "ambiguous operand size for sar: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "movzx eax, [rax]", "ambiguous operand size for movzx: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "cvtsi2sd xmm0, [rax]", "ambiguous operand size for cvtsi2sd: give the memory operand a size (byte ptr, dword ptr, qword ptr)";
+  "shl rax, -1", "immediate -1 out of range for shl"; "shr eax, -128", "immediate -128 out of range for shr";
+  "sar qword ptr [rax], 256", "immediate 256 out of range for sar"; "rol rax, -129", "immediate -129";
+  "ret 65536", "immediate 65536 out of range for ret"; "ret -32769", "immediate -32769 out of range for ret";
+  "add rax, 0x80000000", "immediate 2147483648 out of range for add";
+  "imul rax, rbx, -0x80000001", "immediate -2147483649 out of range for imul";
+  "mov qword ptr [rax], 0x80000000", "immediate 2147483648 out of range for mov";
+  "mov al, 256", "immediate 256 out of range for mov"; "cmp byte ptr [rax], -129", "immediate -129";
+  "mov rax, 0x10000000000000000", "immediate 18446744073709551616 out of range for mov"; "call 5", "no form";
+  "push [rax]", "no form";
+]
+
+let has_sub s sub =
+  let n = String.length sub in
+  let rec go i = i + n <= String.length s && (String.sub s i n = sub || go (i + 1)) in
+  go 0
+
+(* the table's bytes, or an error where GNU as refuses the line; and the
+   errors' messages *)
+let x86_as_gnu () =
+  let asm l = match x86_text ("    " ^ l ^ "\n") with t -> Ok (hex t) | exception Assembler.Asm_error (_, m) -> Error m in
+  List.for_all (fun (l, want) ->
+      let r = asm l in
+      let ok = match want, r with None, Error _ -> true | Some h, Ok h' -> h = h' | _ -> false in
+      if not ok then Printf.printf "x86 table: %s\n" l;
+      ok) x86_gnu_table
+  && List.for_all (fun (l, msg) ->
+      let ok = match asm l with Error m -> has_sub m msg | Ok _ -> false in
+      if not ok then Printf.printf "x86 error: %s\n" l;
+      ok) x86_errors
+
+(* GNU as says what the table says (each line assembled alone) *)
+let x86_table_is_gnus () =
+  let dir = temp_dir () in
+  List.for_all (fun (l, want) ->
+      write_file (Filename.concat dir "a.s") ("    .intel_syntax noprefix\n    " ^ l ^ "\n");
+      let run c = Sys.command (c ^ " </dev/null >/dev/null 2>&1") = 0 in
+      let q = Filename.quote in
+      let o = Filename.concat dir "a.o" and b = Filename.concat dir "a.bin" in
+      let ok = match want with
+        | None -> not (run (Printf.sprintf "as -o %s %s" (q o) (q (Filename.concat dir "a.s"))))
+        | Some h ->
+            run (Printf.sprintf "as -o %s %s" (q o) (q (Filename.concat dir "a.s")))
+            && run (Printf.sprintf "objcopy -O binary -j .text %s %s" (q o) (q b))
+            && hex (read_file b) = h in
+      if not ok then Printf.printf "GNU disagrees with the table: %s\n" l;
+      ok) x86_gnu_table
+
 let refusals () =
   let x = Twopass.assemble "    .intel_syntax noprefix\n    .globl _start\n_start:\n    ret\n" Machine.X86_64 in
   let a = Twopass.assemble "    .globl _start\n_start:\n    ret\n" Machine.Aarch64 in
@@ -325,6 +420,8 @@ let () =
   check "x86-64 jumps relax at -128..127" (relaxation ());
   check "the reproducers of a review behave as GNU as and ld" (reproducers ());
   check "the linker refuses mixed machines and non-RISC-V dynamic linking" (refusals ());
+  check "x86-64: GNU's bytes, or an error where GNU as refuses the line" (x86_as_gnu ());
+  if have_gnu Machine.X86_64 then check "x86-64: the table is what GNU as says" (x86_table_is_gnus ());
   let tests =
     List.concat_map (fun (t, line, pad) ->
         if have_gnu t then begin

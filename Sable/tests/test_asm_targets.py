@@ -408,13 +408,90 @@ def test_x86_alignment_after_data_and_far(src: str, want: str) -> None:
     assert x86(src + "\nret\n").hex() == want + "c3"
 
 
+AMBIGUOUS = "ambiguous operand size for {}: give the memory operand a size (byte ptr, dword ptr, qword ptr)"
+
+
 @pytest.mark.parametrize("text, msg", [
     ("mov rax, [rbx + rsp*2]", "bad memory"), ("frob rax", "unknown instruction"), ("add rax, ebx", "no form"),
-    ("mov eax, 0x100000000", "no form"), ("lea rax, [rip + 5]", "bad memory"),
-    ("addsd xmm0, rax", "no form"), ("mov rax, xmm0", "no form"), ("movsd xmm0, byte ptr [rax]", "no form")])
+    ("mov eax, 0x100000000", "immediate 4294967296 out of range for mov"), ("lea rax, [rip + 5]", "bad memory"),
+    ("addsd xmm0, rax", "no form"), ("mov rax, xmm0", "no form"), ("movsd xmm0, byte ptr [rax]", "no form"),
+    # a memory operand with no size, and no register to give it one: ambiguous, as GNU as says
+    *((f"{op} [rax]", AMBIGUOUS.format(op)) for op in ("inc", "dec", "not", "neg", "mul", "div", "idiv", "imul")),
+    ("mov [rax], 1", AMBIGUOUS.format("mov")), ("add [rbx+8], 5", AMBIGUOUS.format("add")),
+    ("mov [rax], 0x80000000", AMBIGUOUS.format("mov")), ("test [rax], 5", AMBIGUOUS.format("test")),
+    ("shl [rax], 1", AMBIGUOUS.format("shl")), ("sar [rax], cl", AMBIGUOUS.format("sar")),
+    ("movzx eax, [rax]", AMBIGUOUS.format("movzx")), ("cvtsi2sd xmm0, [rax]", AMBIGUOUS.format("cvtsi2sd")),
+    # immediates out of their field's range
+    ("shl rax, -1", "immediate -1 out of range for shl"), ("shr eax, -128", "immediate -128 out of range for shr"),
+    ("sar qword ptr [rax], 256", "immediate 256 out of range for sar"), ("rol rax, -129", "immediate -129"),
+    ("ret 65536", "immediate 65536 out of range for ret"), ("ret -32769", "immediate -32769 out of range for ret"),
+    ("add rax, 0x80000000", "immediate 2147483648 out of range for add"),
+    ("imul rax, rbx, -0x80000001", "immediate -2147483649 out of range for imul"),
+    ("mov qword ptr [rax], 0x80000000", "immediate 2147483648 out of range for mov"),
+    ("mov al, 256", "immediate 256 out of range for mov"), ("cmp byte ptr [rax], -129", "immediate -129"),
+    ("mov rax, 0x10000000000000000", "immediate 18446744073709551616 out of range for mov"),
+    ("call 5", "no form"), ("push [rax]", "no form")])
 def test_x86_errors(text: str, msg: str) -> None:
-    with pytest.raises(AsmError, match=msg):
+    with pytest.raises(AsmError, match=re.escape(msg)):
         x86(f"    {text}\n")
+
+
+# Each line, with the bytes GNU as 2.42 writes for it, or None where it refuses
+# it (an error). Sable must give the same bytes, or refuse it too.
+GNU_TABLE: list[tuple[str, str | None]] = [
+    ("inc [rax]", None), ("dec [rbx+8]", None), ("neg [rax]", None), ("not [rax]", None), ("mul [rax]", None),
+    ("div [rax]", None), ("idiv [rax]", None), ("imul [rax]", None), ("mov [rax], 1", None),
+    ("add [rbx+8], 5", None), ("cmp [rax], -1", None), ("test [rax], 5", None), ("shl [rax], 1", None),
+    ("shr [rax], cl", None), ("sar [rax], 3", None), ("movzx eax, [rax]", None), ("movzx rax, [rax]", None),
+    ("cvtsi2sd xmm0, [rax]", None),
+    # the size from a register operand, or from the instruction
+    ("mov [rax], rbx", "488918"), ("mov rbx, [rax]", "488b18"), ("mov [rax], bl", "8818"), ("mov [rax], ebx", "8918"),
+    ("add [rbx], rax", "480103"), ("cmp [rbx], al", "3803"), ("test [rax], rax", "488500"),
+    ("imul rax, [rbx], 5", "486b0305"), ("imul rax, [rbx]", "480faf03"), ("jmp [rax]", "ff20"), ("call [rax]", "ff10"),
+    ("sete [rax]", "0f9400"), ("movsd xmm0, [rax]", "f20f1000"), ("movsd [rax], xmm0", "f20f1100"),
+    ("xorpd xmm0, [rax]", "660f5700"), ("cvttsd2si rax, [rax]", "f2480f2c00"), ("lea rax, [rax]", "488d00"),
+    ("inc qword ptr [rax]", "48ff00"), ("inc byte ptr [rax]", "fe00"), ("mov dword ptr [rax], 1", "c70001000000"),
+    # shift counts: shl, shr, sar 0 to 255; rol and ror -128 to 255
+    ("shl rax, -1", None), ("shl rax, -128", None), ("shr eax, -1", None), ("sar qword ptr [rax], -1", None),
+    ("sal rax, -1", None), ("shl rax, 256", None), ("rol rax, -129", None), ("ror eax, 256", None),
+    ("shl rax, 255", "48c1e0ff"), ("shr eax, 64", "c1e840"), ("sar qword ptr [rax], 3", "48c13803"),
+    ("rol rax, -1", "48c1c0ff"), ("ror eax, -128", "c1c880"), ("rol qword ptr [rax], 255", "48c100ff"),
+    # ret imm16
+    ("ret", "c3"), ("ret 0", "c20000"), ("ret 5", "c20500"), ("ret 65535", "c2ffff"), ("ret -1", "c2ffff"),
+    ("ret -32768", "c20080"), ("ret 65536", None), ("ret -32769", None),
+    # 32-bit and 64-bit immediates
+    ("add rax, 0x80000000", None), ("add rax, -0x80000001", None), ("add rax, 0xffffffff80000000", "480500000080"),
+    ("add rax, 0xffffffff7fffffff", None), ("imul rax, rbx, 0x80000000", None), ("test rax, 0x80000000", None),
+    ("mov qword ptr [rax], 0x80000000", None), ("mov qword ptr [rax], -0x80000001", None),
+    ("add eax, 0xffffffff", "83c0ff"), ("mov rax, 0x10000000000000000", None),
+    ("mov rax, [rbx + 0x80000000]", None), ("mov rax, [rbx - 0x80000000]", "488b8300000080"),
+]
+
+
+@pytest.mark.parametrize("text, want", GNU_TABLE)
+def test_x86_as_gnu_table(text: str, want: str | None) -> None:
+    """The bytes of the table, or an error where GNU as refuses the line."""
+    if want is None:
+        with pytest.raises(AsmError):
+            x86(f"    {text}\n")
+    else:
+        assert x86(f"    {text}\n").hex() == want
+
+
+@pytest.mark.skipif(not have_gnu("x86_64"), reason="no GNU binutils for x86-64")
+def test_x86_gnu_table_is_gnus(tmp_path: Path) -> None:
+    """GNU_TABLE is what GNU as says: each line assembled alone."""
+    for text, want in GNU_TABLE:
+        (tmp_path / "a.s").write_text(f"    .intel_syntax noprefix\n    {text}\n")
+        r = subprocess.run([gnu("x86_64", "as"), "-o", str(tmp_path / "a.o"), str(tmp_path / "a.s")],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        if want is None:
+            assert r.returncode != 0, text
+            continue
+        assert r.returncode == 0, (text, r.stderr)
+        subprocess.run([gnu("x86_64", "objcopy"), "-O", "binary", "-j", ".text", str(tmp_path / "a.o"),
+                        str(tmp_path / "a.bin")], check=True, stdin=subprocess.DEVNULL)
+        assert (tmp_path / "a.bin").read_bytes().hex() == want, text
 
 
 def test_x86_rip_relative_displacement() -> None:
