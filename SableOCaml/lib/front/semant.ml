@@ -229,15 +229,19 @@ let set_const c (e : expr) v = Hashtbl.replace c.info.consts e.eid v
 let get_const c (e : expr) = Hashtbl.find_opt c.info.consts e.eid
 
 (* A constant that is a number, as a real (Python's float(v) of an int or a float). *)
-let num = function Some (CInt v) -> Some (Int64.to_float v) | Some (CReal x) -> Some x | _ -> None
+let num = function
+  | Some (CInt v) -> Some (Int64.to_float v)
+  | Some (CReal x) -> Some x
+  | _ -> None
 
-(* A real constant expression's value: an infinity (or a NaN) is an error,
-   as a literal too large is. *)
 (* Int(x): x with its fraction cut off; the sign of a zero stays, and NaN,
    the infinities and every x of 2^52 or more are themselves. *)
 let real_int x =
   if not (Float.abs x < 4503599627370496.0) then x
-  else let r = Float.trunc x in if r <> 0.0 then r else Float.copy_sign 0.0 x
+  else begin
+    let r = Float.trunc x in
+    if r <> 0.0 then r else Float.copy_sign 0.0 x
+  end
 
 (* Trunc(x); None outside the Integer range (or for a NaN). *)
 let real_trunc x =
@@ -260,10 +264,13 @@ let rec has_real = function
   | TRecord { fields; _ } -> List.exists (fun (_, (_, ft)) -> has_real ft) fields
   | _ -> false
 
+(* A real constant expression's value: an infinity (or a NaN) is an error,
+   as a literal too large is. *)
 let real_const c (e : expr) x =
   if Float.is_nan x || Float.abs x = Float.infinity
   then err_ c e.epos "real constant out of range"
   else set_const c e (CReal x)
+
 let has_const c (e : expr) = Hashtbl.mem c.info.consts e.eid
 
 let declare c (n : name) sym =
@@ -454,9 +461,10 @@ and expr_ c e want stmt : ty =
             TInt
         | _ -> err c e.epos (Printf.sprintf "'not' on %s" (show xt))
       else if xt == TReal then begin
+        let sign v = if op = Neg then -.v else v in
         (match xv with
-         | Some (CReal v) -> set_const c e (CReal (if op = Neg then -.v else v))
-         | Some (CInt v) -> let v = Int64.to_float v in set_const c e (CReal (if op = Neg then -.v else v))
+         | Some (CReal v) -> set_const c e (CReal (sign v))
+         | Some (CInt v) -> set_const c e (CReal (sign (Int64.to_float v)))
          | _ -> ());
         TReal
       end
@@ -561,7 +569,12 @@ and binary c e op l r want : ty =
          | Some x, Some y ->
              let res =
                match op with
-               | Eq -> x = y | Ne -> x <> y | Lt -> x < y | Le -> x <= y | Gt -> x > y | _ -> x >= y
+               | Eq -> x = y
+               | Ne -> x <> y
+               | Lt -> x < y
+               | Le -> x <= y
+               | Gt -> x > y
+               | _ -> x >= y
              in
              set_const c e (CInt (if res then 1L else 0L))
          | _ -> ());
@@ -635,7 +648,13 @@ and binary c e op l r want : ty =
           (match num lv, num rv with
            | Some _, Some y when op = RDiv && y = 0.0 -> err c e.epos "division by zero in a constant expression"
            | Some x, Some y ->
-               real_const c e (match op with Add -> x +. y | Sub -> x -. y | Mul -> x *. y | _ -> x /. y);
+               let v =
+                 match op with
+                 | Add -> x +. y
+                 | Sub -> x -. y
+                 | Mul -> x *. y
+                 | _ -> x /. y in
+               real_const c e v;
                TReal
            | _ -> TReal)
       | _ when (op = Div || op = Mod) && (lt == TReal || rt == TReal) ->

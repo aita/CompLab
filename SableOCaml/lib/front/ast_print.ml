@@ -132,7 +132,16 @@ let rec stmt_rc (s : stmt) =
     | Call (f, args) -> (
         match e_rc f with
         | Some _ as r -> r
-        | None -> List.find_map (fun a -> match e_rc a.aexpr with Some _ as r -> r | None -> (match Option.bind a.width e_rc with Some _ as r -> r | None -> Option.bind a.decimals e_rc)) args)
+        | None ->
+            (* the first of each argument's value, width and decimals that has one *)
+            let in_arg a =
+              match e_rc a.aexpr with
+              | Some _ as r -> r
+              | None -> (
+                  match Option.bind a.width e_rc with
+                  | Some _ as r -> r
+                  | None -> Option.bind a.decimals e_rc) in
+            List.find_map in_arg args)
     | Unary (_, x) | AddrOf x -> e_rc x
     | Binary (_, l, r) -> (match e_rc l with Some _ as x -> x | None -> e_rc r)
     | SetCons el ->

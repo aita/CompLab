@@ -125,6 +125,12 @@ module Sysreal = struct
     | b -> invalid_arg ("Sysreal.of_builtin " ^ Builtin.to_string b)
 end
 
+(* A string or Char constant as a string (a Char is a code). *)
+let const_string = function
+  | CStr s -> s
+  | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255))
+  | CReal _ -> assert false
+
 let new_slot ms (owner : routine_sym) size align name =
   let s = ms.next_slot in
   ms.next_slot <- s + 1;
@@ -178,7 +184,7 @@ let rec encode_init (info : info) (init : expr) (t : ty) : string =
           let x = match v with CReal x -> x | CInt n -> Int64.to_float n | CStr _ -> assert false in
           le64 (Int64.bits_of_float x)
       | TString { maxlen } ->
-          let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) | CReal _ -> assert false in
+          let s = const_string v in
           let raw = if String.length s > maxlen then String.sub s 0 maxlen else s in
           let b = String.make 1 (Char.chr (String.length raw)) ^ raw in
           b ^ String.make (maxlen + 1 - String.length b) '\000'
@@ -591,7 +597,7 @@ and value ?(want_result = true) fl (e : expr) : Q.operand =
       let is_str = match t with TString _ -> true | _ -> false in
       if is_str || (match v with CStr s -> String.length s <> 1 | CInt _ | CReal _ -> false) then begin
         let a = tmp fl in
-        let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) | CReal _ -> assert false in
+        let s = const_string v in
         emit fl (Q.Addr { dst = a; sym = string_label fl.ms s });
         Q.Temp a
       end
