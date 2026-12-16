@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from . import a64, isa, x64
-from .assembler import SECTIONS, Object
+from .assembler import SECTIONS, Object, RelocKind
 
 if TYPE_CHECKING:
     from .dynamic import Dynamic
@@ -47,11 +47,12 @@ EM_RISCV, EM_AARCH64, EM_X86_64 = 243, 183, 62
 
 
 class LinkError(Exception):
-    pass
+    """An object that cannot be linked: an undefined symbol, a reference out of reach, ..."""
 
 
 @dataclass(frozen=True, slots=True)
 class Machine:
+    """What the linker needs to know of one machine."""
     name: str
     em: int                             # e_machine
     base: int                           # where the executable is loaded: GNU ld's default for RISC-V,
@@ -74,6 +75,7 @@ MACHINES = {
 
 
 def machine_of(objs: list[Object]) -> Machine:
+    """The one machine all of ``objs`` are for (RISC-V if there are none)."""
     names = {o.machine for o in objs}
     if len(names) > 1:
         raise LinkError(f"objects for different machines: {', '.join(sorted(names))}")
@@ -82,6 +84,7 @@ def machine_of(objs: list[Object]) -> Machine:
 
 @dataclass(slots=True)
 class Image:
+    """A linked static executable, before it is written as ELF."""
     entry: int
     addr: dict[str, int]                # section -> start address
     data: dict[str, bytearray]          # section contents (no .bss)
@@ -106,6 +109,7 @@ NEW_PAGE = "|"          # in a section order: the writable segment starts here, 
 
 @dataclass(slots=True)
 class Layout:
+    """Where ``place`` put the sections, and the objects' parts of them."""
     addr: dict[str, int]                # every section -> start address
     size: dict[str, int]                # every section -> size
     out: dict[str, bytearray]           # the objects' sections, concatenated (no .bss)
@@ -178,24 +182,24 @@ def lookup(objs: list[Object], part: list[dict[str, int]], exported: dict[str, i
     return exported.get(name)
 
 
-def patch(buf: bytearray, at: int, kind: str, place: int, target: int, symbol: str) -> None:
+def patch(buf: bytearray, at: int, kind: RelocKind, place: int, target: int, symbol: str) -> None:
     """Fill in one reference at ``buf[at]`` (address ``place``) to the address ``target``."""
     off = target - place
     word = int.from_bytes(buf[at:at + 4], "little")
     try:
-        if kind == "ABS64":
+        if kind == RelocKind.ABS64:
             buf[at:at + 8] = (target & ((1 << 64) - 1)).to_bytes(8, "little")
-        elif kind in (x64.PC8, x64.PC32):
+        elif kind in x64.RELOCATIONS:
             x64.patch(buf, at, kind, off)
-        elif kind in (a64.JUMP26, a64.CONDBR19, a64.ADR_PAGE, a64.ADD_LO12, a64.LDST64_LO12):
+        elif kind in a64.RELOCATIONS:
             a64.patch(buf, at, kind, place, target)
-        elif kind == "BRANCH":
+        elif kind == RelocKind.BRANCH:
             word = (word & 0x01FFF07F) | isa.b_type(0, 0, 0, 0, off)
             buf[at:at + 4] = word.to_bytes(4, "little")
-        elif kind == "JAL":
+        elif kind == RelocKind.JAL:
             word = (word & 0xFFF) | isa.j_type(0, 0, off)
             buf[at:at + 4] = word.to_bytes(4, "little")
-        elif kind in ("CALL", "PCREL"):
+        elif kind in (RelocKind.CALL, RelocKind.PCREL):       # auipc, then addi or jalr
             hi, lo = isa.hi_lo(off)
             w1 = (word & 0xFFF) | (hi << 12)
             w2 = int.from_bytes(buf[at + 4:at + 8], "little")
@@ -208,6 +212,7 @@ def patch(buf: bytearray, at: int, kind: str, place: int, target: int, symbol: s
 
 
 def layout_and_relocate(objs: list[Object], entry: str) -> Image:
+    """Place the sections after the headers, and fill in every reference."""
     ehdr, phdr = 64, 56
     text_off = (ehdr + 2 * phdr + 15) & ~15
     lay = place(objs, machine_of(objs).base + text_off, [".text", ".rodata", NEW_PAGE, ".data", ".bss"], {})
@@ -226,9 +231,9 @@ def layout_and_relocate(objs: list[Object], entry: str) -> Image:
     return Image(exported[entry], lay.addr, lay.out, lay.size[".bss"], table, text_off, machine_of(objs))
 
 
-# ---------------------------------------------------------------------- ELF
-
 def write_elf(im: Image) -> bytes:
+    """The ELF file of a static executable: the loaded image, then a symbol
+    table and section headers for objdump."""
     text, ro, data = im.data[".text"], im.data[".rodata"], im.data[".data"]
     mach = im.machine
     base = mach.base
@@ -256,14 +261,14 @@ def write_elf(im: Image) -> bytes:
             if a >= im.addr[s]:
                 return secidx[s]
         return 1
+
     for name, a in sorted(im.symbols.items(), key=lambda kv: kv[1]):
         n = len(strtab)
         strtab.extend(name.encode() + b"\0")
-        info = (1 << 4) | 0     # STB_GLOBAL? keep simple: global binding, no type
+        info = 1 << 4           # STB_GLOBAL binding, no type
         syms.append(struct.pack("<IBBHQQ", n, info, 0, section_of(a), a, 0))
     symtab = b"".join(syms)
 
-    sh_off_data = len(body)
     blob = bytearray(body)
     symtab_off = (len(blob) + 7) & ~7
     blob += bytes(symtab_off - len(blob)) + symtab
@@ -278,7 +283,8 @@ def write_elf(im: Image) -> bytes:
     def sh(name: int, typ: int, flags: int, addr: int, offset: int, size: int, link: int = 0,
            info: int = 0, align: int = 1, entsize: int = 0) -> bytes:
         return struct.pack("<IIQQQQIIQQ", name, typ, flags, addr, offset, size, link, info, align, entsize)
-    A, W, X = 2, 1, 4
+
+    A, W, X = 2, 1, 4                                     # SHF_ALLOC, SHF_WRITE, SHF_EXECINSTR
     shdrs = [bytes(64),
              sh(names[".text"], 1, A | X, im.addr[".text"], off[".text"], len(text), align=mach.code_align),
              sh(names[".rodata"], 1, A, im.addr[".rodata"], off[".rodata"], len(ro), align=8),
@@ -298,5 +304,4 @@ def write_elf(im: Image) -> bytes:
     ph += struct.pack("<IIQQQQQQ", 1, 4 | 2, off[".data"], im.addr[".data"], im.addr[".data"],
                       len(data), rw_mem, mach.page)
     blob[0:len(ehdr) + len(ph)] = ehdr + ph
-    del sh_off_data
     return bytes(blob)

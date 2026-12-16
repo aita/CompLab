@@ -37,37 +37,46 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from .assembler import ALIGNS, LABEL, MAX_BSS, MAX_P2ALIGN, MAX_ZERO, NUM, SECTIONS, AsmError, Object, Reloc, \
-    Symbol, number, parse_string
+    RelocKind, Symbol, number, parse_string, resolve_numeric_labels
 
 
 @dataclass(frozen=True, slots=True)
 class Fixup:
     """A reference to a symbol from inside an instruction: the linker fills it in."""
     offset: int         # from the start of the instruction
-    kind: str
+    kind: RelocKind
     symbol: str
     addend: int
 
 
 @dataclass(frozen=True, slots=True)
 class Code:
+    """An instruction's bytes, and the references in them."""
     data: bytes
     fixups: list[Fixup]
 
 
 class Insn(Protocol):
+    """An instruction, parsed: its size and its bytes, short or long."""
+
+
     @property
     def target(self) -> str | None:
         """The label of a jump whose size depends on how far the label is."""
         ...
 
-    def size(self, long: bool) -> int: ...
+    def size(self, long: bool) -> int:
+        """Its size in bytes, as a long jump or not."""
+        ...
 
-    def encode(self, long: bool) -> Code: ...
+    def encode(self, long: bool) -> Code:
+        """Its bytes, as a long jump or not."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
 class ISA:
+    """What the assembler needs to know of one machine."""
     machine: str
     comment: str                                    # what starts a comment
     split: Callable[[str], list[str]]               # operands
@@ -81,6 +90,7 @@ class ISA:
 
 
 def isa(machine: str) -> ISA:
+    """The ISA of ``machine`` (aarch64 or x86_64)."""
     from . import a64, x64
     if machine == "aarch64":
         return ISA("aarch64", "//", a64.split, a64.parse, lambda n, _: a64.fill(n),
@@ -112,6 +122,7 @@ def split_plain(s: str) -> list[str]:
 
 
 def strip_comment(s: str, start: str) -> str:
+    """The line up to the first ``start`` outside a string."""
     q = False
     for i, c in enumerate(s):
         if c == '"' and (i == 0 or s[i - 1] != "\\"):
@@ -121,31 +132,36 @@ def strip_comment(s: str, start: str) -> str:
     return s
 
 
-# ---------------------------------------------------------------------- items
+# The items a section is made of, in pass 1.
 
 @dataclass(slots=True)
 class Label:
+    """A label, at the offset of the next item."""
     name: str
 
 
 @dataclass(slots=True)
 class Data:
+    """Bytes of data, some of them addresses of symbols."""
     data: bytes
     refs: list[tuple[int, int, str]] = field(default_factory=list)    # (offset, width, symbol)
 
 
 @dataclass(slots=True)
 class Space:
+    """``n`` zero bytes."""
     n: int
 
 
 @dataclass(slots=True)
 class Align:
+    """Padding up to a multiple of ``n``."""
     n: int
 
 
 @dataclass(slots=True)
 class Line:
+    """An instruction: its text, and once the numeric labels are known, its parse."""
     no: int
     op: str
     args: list[str]
@@ -157,6 +173,7 @@ Item = Label | Data | Space | Align | Line
 
 @dataclass(slots=True)
 class Macro:
+    """A ``.macro``: its parameters and the lines of its body."""
     params: list[str]
     body: list[str]
 
@@ -165,6 +182,7 @@ MAX_EXPANSIONS = 10000
 
 
 def assemble(text: str, machine: str) -> Object:
+    """AArch64 or x86-64 assembly text to an object, in the passes of the module docstring."""
     m = isa(machine)
     obj = Object(machine=machine)
     items: dict[str, list[Item]] = {s: [] for s in SECTIONS}
@@ -180,7 +198,7 @@ def assemble(text: str, machine: str) -> Object:
     work.reverse()
     expansions = 0
 
-    # ---- pass 1: labels, directives, macros; instructions parsed later, once 1f and 1b are known
+    # Pass 1: labels, directives, macros; instructions are parsed later, once 1f and 1b are known.
     while work:
         no, raw = work.pop()
         s = strip_comment(raw, m.comment).strip()
@@ -288,21 +306,14 @@ def assemble(text: str, machine: str) -> Object:
     if recording is not None:
         raise AsmError(len(text.splitlines()), f".macro {recording[0]} without .endm")
 
-    # numeric labels: 1f is the next definition after the reference, 1b the last one before
-    for li, k, ref in refs:
-        name, d = ref[:-1], ref[-1]
-        defs = numeric.get(name, [])
-        cand = [u for at, u in defs if at > li] if d == "f" else [u for at, u in defs if at <= li]
-        if not cand:
-            raise AsmError(lines[li].no, f"no label {ref}")
-        lines[li].args[k] = cand[0] if d == "f" else cand[-1]
+    resolve_numeric_labels(refs, numeric, lines)
     for ln in lines:
         try:
             ln.insn = m.parse(ln.op, ln.args)
         except (ValueError, IndexError, KeyError) as e:
             raise AsmError(ln.no, f"{ln.op} {', '.join(ln.args)}: {e}") from None
 
-    # ---- pass 2: lay out (relaxing jumps), then encode
+    # Pass 2: lay out each section (relaxing jumps), then encode it.
     for s in SECTIONS:
         its = items[s]
         long = relax(its, where, s, m.short)
@@ -319,7 +330,7 @@ def assemble(text: str, machine: str) -> Object:
                         out += data
                     after_data = True          # even .ascii "", as GNU as
                     for off, _, sym in drefs:
-                        obj.relocs.append(Reloc(s, pos[k] + off, "ABS64", sym))
+                        obj.relocs.append(Reloc(s, pos[k] + off, RelocKind.ABS64, sym))
                 case Space(n):
                     if s != ".bss":
                         out += bytes(n)

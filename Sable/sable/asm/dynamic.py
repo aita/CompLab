@@ -47,7 +47,7 @@ import struct
 from dataclasses import dataclass, field
 
 from . import isa
-from .assembler import Object, Reloc
+from .assembler import Object, Reloc, RelocKind
 from .linker import BASE, EM_RISCV, NEW_PAGE, PAGE, LinkError, lookup, patch, place, symbols
 
 DEFAULT_INTERP = "/usr/lib/sable/ld-sable.so"
@@ -81,6 +81,7 @@ class SharedLib:
 
 @dataclass(slots=True)
 class Dynamic:
+    """What kind of dynamic file to link, and what it needs."""
     shared: bool = False                                # a shared library (ET_DYN), else an executable
     needed: list[SharedLib] = field(default_factory=list)   # DT_NEEDED, in this order
     interp: str = DEFAULT_INTERP                        # PT_INTERP (executables)
@@ -108,8 +109,6 @@ def nbucket_for(n: int) -> int:
     return k
 
 
-# ------------------------------------------------------------ reading a .so
-
 def read_shared(data: bytes, filename: str) -> SharedLib:
     """The SONAME (or else the file's name) and the defined dynamic symbols of a shared library."""
     if data[:4] != b"\x7fELF" or data[4] != 2 or struct.unpack_from("<HH", data, 16) != (ET_DYN, EM_RISCV):
@@ -122,6 +121,7 @@ def read_shared(data: bytes, filename: str) -> SharedLib:
     def cstr(sec: int, off: int) -> str:
         base = shdrs[sec][4] + off
         return data[base:data.index(b"\0", base)].decode()
+
     for _, typ, _, _, off, size, link, _, _, _ in shdrs:
         if typ == SHT_DYNSYM:
             for k in range(1, size // 24):
@@ -136,47 +136,63 @@ def read_shared(data: bytes, filename: str) -> SharedLib:
     return SharedLib(soname, defines)
 
 
-# ------------------------------------------------------------------ linking
-
 @dataclass(slots=True)
 class DynReloc:
+    """A relocation for the loader (an entry of .rela.dyn or .rela.plt)."""
     place: int          # address of the 8 bytes to fill
     kind: int           # R_RISCV_*
     symbol: str         # "" for R_RISCV_RELATIVE
     addend: int
 
 
-def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
-    base = 0 if dyn.shared else BASE
+CALLS = (RelocKind.CALL, RelocKind.JAL)
 
-    # ---- 1. which references go to another file, and what each needs
-    probe = place(objs, 0, [".text", ".rodata", ".data", ".bss"], {})   # addresses do not matter yet
-    exported, _ = symbols(objs, probe.part)
+
+@dataclass(slots=True)
+class External:
+    """The references of the objects to symbols in another file."""
+    plt: list[str]          # symbols called through the PLT, in order of first call
+    got: list[str]          # symbols whose address is loaded from the GOT
+    undefined: list[str]    # every external symbol, for .dynsym
+
+
+def external_references(objs: list[Object], dyn: Dynamic, part: list[dict[str, int]],
+                        exported: dict[str, int]) -> External:
+    """Step 1: which references go to another file, and what each needs."""
     provided = {s for lib in dyn.needed for s in lib.defines}
-    plt: list[str] = []                 # symbols called through the PLT, in order of first call
-    got: list[str] = []                 # symbols whose address is loaded from the GOT
-    undefined: list[str] = []           # every external symbol, for .dynsym
+    ext = External([], [], [])
     for i, o in enumerate(objs):
         for r in o.relocs:
-            if lookup(objs, probe.part, exported, i, r.symbol) is not None:
+            if lookup(objs, part, exported, i, r.symbol) is not None:
                 continue
             if not dyn.shared and r.symbol not in provided:
                 raise LinkError(f"undefined symbol {r.symbol}")
-            if r.kind == "BRANCH":
+            if r.kind == RelocKind.BRANCH:
                 raise LinkError(f"branch to symbol in another object: {r.symbol}")
-            if r.kind == "PCREL":
+            if r.kind == RelocKind.PCREL:
                 w2 = int.from_bytes(o.sections[r.section][r.offset + 4:r.offset + 8], "little")
                 if w2 & 0x707F != 0x0013:
                     raise LinkError(f"{r.symbol} is in another object: only la (auipc+addi) can refer to it")
-            table = plt if r.kind in ("CALL", "JAL") else got if r.kind == "PCREL" else None
+            table = ext.plt if r.kind in CALLS else ext.got if r.kind == RelocKind.PCREL else None
             if table is not None and r.symbol not in table:
                 table.append(r.symbol)
-            if r.symbol not in undefined:
-                undefined.append(r.symbol)
+            if r.symbol not in ext.undefined:
+                ext.undefined.append(r.symbol)
+    return ext
+
+
+def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
+    """A dynamic executable or a shared library, in the four steps below."""
+    base = 0 if dyn.shared else BASE
+
+    probe = place(objs, 0, [".text", ".rodata", ".data", ".bss"], {})   # addresses do not matter yet
+    exported, _ = symbols(objs, probe.part)
+    ext = external_references(objs, dyn, probe.part, exported)
+    plt, got = ext.plt, ext.got
     defined = sorted(exported, key=lambda n: (exported[n], n)) if dyn.shared else []
 
-    # ---- 2. the dynamic symbol table, its strings, the hash table: their sizes are known now
-    dynsyms = undefined + defined
+    # Step 2: the dynamic symbol table, its strings, the hash table: their sizes are known now.
+    dynsyms = ext.undefined + defined
     dynstr = bytearray(b"\0")
     stroff: dict[str, int] = {}
 
@@ -185,6 +201,7 @@ def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
             stroff[s] = len(dynstr)
             dynstr.extend(s.encode() + b"\0")
         return stroff[s]
+
     for s in dynsyms:
         intern(s)
     tags: list[tuple[int, int]] = [(DT_NEEDED, intern(lib.soname)) for lib in dyn.needed]
@@ -195,7 +212,7 @@ def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
     nchain = 1 + len(dynsyms)
     nbucket = nbucket_for(nchain)
     # .rela.dyn: one per GOT address slot, one per ABS64 that the loader must fill
-    abs_dyn = [(i, r) for i, o in enumerate(objs) for r in o.relocs if r.kind == "ABS64"
+    abs_dyn = [(i, r) for i, o in enumerate(objs) for r in o.relocs if r.kind == RelocKind.ABS64
                and (dyn.shared or lookup(objs, probe.part, exported, i, r.symbol) is None)]
     n_rela = len(got) + len(abs_dyn)
     n_dynamic = len(tags) + 14              # the fixed tags below, and DT_NULL
@@ -222,7 +239,7 @@ def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
     gslot = {s: addr[".got"] + 8 * (len(plt) + k) for k, s in enumerate(got)}
     stub = {s: addr[".plt"] + PLT_HEADER + PLT_STUB * k for k, s in enumerate(plt)}
 
-    # ---- 3. relocation
+    # Step 3: relocation.
     rela: list[DynReloc] = []
     for i, o in enumerate(objs):
         for r in o.relocs:
@@ -233,12 +250,12 @@ def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
             target = lookup(objs, lay.part, exported, i, r.symbol)
             if target is not None:                              # in this file: as in a static link
                 patch(buf, at, r.kind, p, target + r.addend, r.symbol)
-                if r.kind == "ABS64" and dyn.shared:            # ... but the library can be anywhere
+                if r.kind == RelocKind.ABS64 and dyn.shared:            # ... but the library can be anywhere
                     rela.append(DynReloc(p, R_RISCV_RELATIVE, "", target + r.addend))
                     writable(r, p)
-            elif r.kind in ("CALL", "JAL"):
+            elif r.kind in CALLS:
                 patch(buf, at, r.kind, p, stub[r.symbol], r.symbol)
-            elif r.kind == "PCREL":                             # addi -> ld: load the address
+            elif r.kind == RelocKind.PCREL:                     # addi -> ld: load the address
                 w2 = int.from_bytes(buf[at + 4:at + 8], "little")
                 buf[at + 4:at + 8] = ((w2 & ~0x707F) | 0x3003).to_bytes(4, "little")
                 patch(buf, at, r.kind, p, gslot[r.symbol], r.symbol)
@@ -250,39 +267,20 @@ def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
     assert len(rela) == n_rela
     jmprel = [DynReloc(slot[s], R_RISCV_JUMP_SLOT, s, 0) for s in plt]
 
-    # ---- 4. the linker's own sections
+    # Step 4: the linker's own sections.
     symidx = {s: k + 1 for k, s in enumerate(dynsyms)}
-    sec_index = section_indices(dyn.shared)
     content: dict[str, bytes] = {} if dyn.shared else {".interp": interp}
     content[".dynstr"] = bytes(dynstr)
-    syms = [bytes(24)]
-    for s in dynsyms:
-        if s in exported:
-            a = exported[s]
-            sec = next(o.symbols[s].section for o in objs if s in o.globals)
-            typ = STT_FUNC if sec == ".text" else STT_OBJECT
-            syms.append(struct.pack("<IBBHQQ", stroff[s], (STB_GLOBAL << 4) | typ, 0, sec_index[sec], a, 0))
-        else:
-            syms.append(struct.pack("<IBBHQQ", stroff[s], (STB_GLOBAL << 4) | STT_NOTYPE, 0, 0, 0, 0))
-    content[".dynsym"] = b"".join(syms)
-    bucket, chain = [0] * nbucket, [0] * nchain
-    for k in range(1, nchain):
-        h = elf_hash(dynsyms[k - 1].encode()) % nbucket
-        chain[k], bucket[h] = bucket[h], k
-    content[".hash"] = struct.pack(f"<{2 + nbucket + nchain}I", nbucket, nchain, *bucket, *chain)
+    content[".dynsym"] = dynsym_section(objs, dynsyms, stroff, exported, section_indices(dyn.shared))
+    content[".hash"] = hash_section(dynsyms, nbucket)
 
     def rela_bytes(rs: list[DynReloc]) -> bytes:
         return b"".join(struct.pack("<QQq", d.place, (symidx[d.symbol] << 32 if d.symbol else 0) | d.kind,
                                     d.addend) for d in rs)
+
     content[".rela.dyn"] = rela_bytes(rela)
     content[".rela.plt"] = rela_bytes(jmprel)
-    stubs = bytearray(EBREAK.to_bytes(4, "little") * (PLT_HEADER // 4) if plt else b"")
-    for s in plt:
-        hi, lo = isa.hi_lo(slot[s] - stub[s])
-        for w in (isa.u_type(0x17, T3, hi), isa.i_type(0x03, 3, T3, T3, lo),   # auipc t3 ; ld t3, lo(t3)
-                  isa.i_type(0x67, 0, T1, T3, 0), isa.i_type(0x13, 0, 0, 0, 0)):   # jalr t1, t3 ; nop
-            stubs += w.to_bytes(4, "little")
-    content[".plt"] = bytes(stubs)
+    content[".plt"] = plt_section(plt, slot, stub)
     content[".got"] = bytes(8 * (len(plt) + len(got)))
     tags += [(DT_HASH, addr[".hash"]), (DT_STRTAB, addr[".dynstr"]), (DT_SYMTAB, addr[".dynsym"]),
              (DT_STRSZ, len(dynstr)), (DT_SYMENT, 24),
@@ -305,6 +303,42 @@ def link_dynamic(objs: list[Object], entry: str, dyn: Dynamic) -> bytes:
     return write_dynamic_elf(dyn.shared, base, addr, lay.size, content, table, e_entry, phnum)
 
 
+def dynsym_section(objs: list[Object], dynsyms: list[str], stroff: dict[str, int], exported: dict[str, int],
+                   sec_index: dict[str, int]) -> bytes:
+    """.dynsym: the null symbol, then each of ``dynsyms``, defined here or not."""
+    syms = [bytes(24)]
+    for s in dynsyms:
+        if s in exported:
+            a = exported[s]
+            sec = next(o.symbols[s].section for o in objs if s in o.globals)
+            typ = STT_FUNC if sec == ".text" else STT_OBJECT
+            syms.append(struct.pack("<IBBHQQ", stroff[s], (STB_GLOBAL << 4) | typ, 0, sec_index[sec], a, 0))
+        else:
+            syms.append(struct.pack("<IBBHQQ", stroff[s], (STB_GLOBAL << 4) | STT_NOTYPE, 0, 0, 0, 0))
+    return b"".join(syms)
+
+
+def hash_section(dynsyms: list[str], nbucket: int) -> bytes:
+    """.hash: the SysV hash table of .dynsym (symbol k + 1 is dynsyms[k])."""
+    nchain = 1 + len(dynsyms)
+    bucket, chain = [0] * nbucket, [0] * nchain
+    for k in range(1, nchain):
+        h = elf_hash(dynsyms[k - 1].encode()) % nbucket
+        chain[k], bucket[h] = bucket[h], k          # k goes in front of the bucket's chain
+    return struct.pack(f"<{2 + nbucket + nchain}I", nbucket, nchain, *bucket, *chain)
+
+
+def plt_section(plt: list[str], slot: dict[str, int], stub: dict[str, int]) -> bytes:
+    """.plt: the unused header, then a stub per symbol that jumps through its GOT slot."""
+    stubs = bytearray(EBREAK.to_bytes(4, "little") * (PLT_HEADER // 4) if plt else b"")
+    for s in plt:
+        hi, lo = isa.hi_lo(slot[s] - stub[s])
+        for w in (isa.u_type(0x17, T3, hi), isa.i_type(0x03, 3, T3, T3, lo),   # auipc t3 ; ld t3, lo(t3)
+                  isa.i_type(0x67, 0, T1, T3, 0), isa.i_type(0x13, 0, 0, 0, 0)):   # jalr t1, t3 ; nop
+            stubs += w.to_bytes(4, "little")
+    return bytes(stubs)
+
+
 def writable(r: Reloc, place: int) -> None:
     """The loader writes only into the RW segment: a dynamic relocation must be in .data."""
     if r.section != ".data":
@@ -313,6 +347,7 @@ def writable(r: Reloc, place: int) -> None:
 
 
 def section_indices(shared: bool) -> dict[str, int]:
+    """The index of each section header, by name."""
     names = ([] if shared else [".interp"]) + [".dynsym", ".dynstr", ".hash", ".rela.dyn", ".rela.plt", ".plt",
                                                ".text", ".rodata", ".dynamic", ".got", ".data", ".bss",
                                                ".symtab", ".strtab", ".shstrtab"]
@@ -326,8 +361,6 @@ def section_at(addr: dict[str, int], a: int) -> str:
             return s
     return ".text"
 
-
-# ---------------------------------------------------------------------- ELF
 
 def write_dynamic_elf(shared: bool, base: int, addr: dict[str, int], size: dict[str, int],
                       content: dict[str, bytes], table: dict[str, int], entry: int, phnum: int) -> bytes:
@@ -402,6 +435,7 @@ def write_dynamic_elf(shared: bool, base: int, addr: dict[str, int], size: dict[
 
     def ph(typ: int, flags: int, offset: int, vaddr: int, filesz: int, memsz: int, align: int) -> bytes:
         return struct.pack("<IIQQQQQQ", typ, flags, offset, vaddr, vaddr, filesz, memsz, align)
+
     rx_end = off[".rodata"] + size[".rodata"]
     rw_file = end_data - off[".dynamic"]
     rw_mem = addr[".bss"] + size[".bss"] - addr[".dynamic"]
