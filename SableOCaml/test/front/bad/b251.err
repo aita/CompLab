@@ -1,1 +1,1 @@
-bad/b251.pas:1:47: 'end' expected but 'this' found
+bad/b251.pas:1:17: unit 'Y' not found

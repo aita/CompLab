@@ -1,1 +1,1 @@
-program M; uses Stack; begin end.
+unit Ok; interface implementation end.

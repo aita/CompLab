@@ -1,1 +1,1 @@
-unit Y; interface uses X; const w = X.v; implementation end.
+unit X; interface const v = 2; implementation end.

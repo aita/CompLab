@@ -1,1 +1,1 @@
-unit X; interface const v = 1; implementation end.
+program M; uses A; var A: Integer; begin A := 5; WriteLn(A) end.

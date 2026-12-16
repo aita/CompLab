@@ -1,2 +1,2 @@
-bad/b187.pas:1:50: 'div' is integer division; '/' divides reals
-bad/b187.pas:1:66: 'mod' is integer division; '/' divides reals
+bad/b187.pas:1:36: argument of type Real for Integer: use Trunc or Round
+bad/b187.pas:1:45: argument of type Real for Integer: use Trunc or Round

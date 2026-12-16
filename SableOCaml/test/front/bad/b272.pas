@@ -1,1 +1,1 @@
-program p; begin $(printf 'begin %.0s' $(seq 300))$(printf 'end %.0s' $(seq 300))end.
+program p; var x: Integer; begin x := $(printf '(%.0s' $(seq 300))1$(printf ')%.0s' $(seq 300)) end.

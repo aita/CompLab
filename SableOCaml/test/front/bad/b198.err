@@ -1,1 +1,1 @@
-bad/b198.pas:1:26: unterminated string
+bad/b198.pas:1:35: the control variable must be of an ordinal type

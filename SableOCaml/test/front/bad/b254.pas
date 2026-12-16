@@ -1,1 +1,1 @@
-program M; uses Stack; begin Push(1) end.
+unit Stack; interface procedure Push(x: Integer); implementation end.

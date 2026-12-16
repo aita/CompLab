@@ -345,6 +345,10 @@ done <<'EOF'
     .zero 1.5
     .bogus
     frob t0
+    fadd.d fa0, fa1, fa2, rtz
+    fadd.d fa0, fa1, fa2, xyz
+    fmv.d fa0, fa1, fa2
+    fsqrt.d fa0, fa1, rup, rtz
     li t0, -0x10
     addi t0, t0, 2048
     add t0, t1, t2\v    add t0, t1, t9

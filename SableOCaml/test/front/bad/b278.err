@@ -1,1 +1,1 @@
-bad/b278.pas:1:16: identifier expected but 'unit' found
+bad/b278.pas:1:17: hexadecimal digits expected after '$'

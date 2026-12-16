@@ -886,7 +886,12 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
       if let [_, step] := args then intArg step.expr step.pos "the step must be an integer"
     return ERROR
   | .halt =>
-    if (← arity 0 1) && !args.isEmpty then discard <| expr args[0]!.expr
+    if (← arity 0 1) && !args.isEmpty then
+      let t ← expr args[0]!.expr
+      let ts ← tys
+      -- 実数なら終了コードはそのビット列の下位 1 バイトになってしまう
+      if ts.isReal t then
+        err_ args[0]!.pos s!"argument of type {ts.showTy t} for {ts.showTy INTEGER}{truncHint ts INTEGER t}"
     return ERROR
   | .new | .dispose =>
     if ← arity 1 1 then

@@ -1,1 +1,1 @@
-unit U; interface const v = 7; implementation this is not Pascal
+program M; uses Y; begin WriteLn(w) end.

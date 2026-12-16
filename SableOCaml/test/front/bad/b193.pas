@@ -1,1 +1,1 @@
-program p; var x: Real; a: array[1..2] of Integer; begin x := 1; case x of 1: end; a[x] := 1; Inc(x) end.
+program p; var i: Integer; begin i := Round(1e19); i := Trunc(-1e30) end.

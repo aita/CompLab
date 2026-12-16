@@ -1,1 +1,1 @@
-bad/b279.pas:1:16: identifier expected but 'interface' found
+bad/b279.pas:1:16: identifier expected but 'unit' found

@@ -21,12 +21,13 @@ import pytest
 from hypothesis import given, note, reject, settings
 
 from sable.asm import LinkError
-from sable.compiler import Options, compile_module, link_own, run_exe
+from sable.compiler import Options, TargetName, compile_module, link_own, run_exe
 from sable.driver import front
 from sable.parser import parse
 from sable.target import get
 from tests.props import examples
 from tests.props.astprint import same, show
+from tests.props.build import executable, merged, parts_of, warm
 from tests.props.certs import check_lean, check_python
 from tests.props.gen import KNOWN_BUGS, Program, programs
 from tests.props.oracle import each_pass, interp, optimise, reference
@@ -87,35 +88,39 @@ def test_machine_code_agrees_with_interpreter(p: Program) -> None:
             assert run_exe(exe, b"") == want, name
 
 
+REAL_MACHINES: list[TargetName] = [t for t in ["riscv64", "aarch64", "x86_64"] if get(t).available()]
+
+
+def real_configs(target: TargetName) -> dict[str, Options]:
+    """-O, -O0 with the naive allocator, and -O at the smallest K."""
+    return {"O": Options(target=target), "O0-naive": Options(target=target, optimize=False, regalloc="naive"),
+            "O-Kmin": Options(target=target, k=get(target).kmin)}
+
+
+@pytest.fixture(scope="module")
+def real_unit_built() -> None:
+    """SysReal for every configuration, before the examples are timed (tests/props/build.py)."""
+    warm(opt for t in REAL_MACHINES for opt in real_configs(t).values())
+
+
 @pytest.mark.slow
+@pytest.mark.skipif(not REAL_MACHINES, reason="no toolchain")
 @settings(max_examples=examples(20))
 @given(programs(reals=True))
-def test_reals_agree_on_every_machine(p: Program) -> None:
+def test_reals_agree_on_every_machine(real_unit_built: None, p: Program) -> None:
     """Programs with reals: the interpreter, and -O, -O0/naive and -O at the
-    smallest K on RISC-V (Sable's linker), AArch64 and x86-64 (GNU as and ld)
-    where the tools are there, print the same bytes (doc/23-real.md §1)."""
-    src = p.pascal()
-    _, m = front(src)
-    want = reference(m)
-    live = [t for t in ["riscv64", "aarch64", "x86_64"] if get(t).available()]
-    if not live:
-        pytest.skip("no toolchain")
+    smallest K on RISC-V, AArch64 and x86-64 where the tools are there, print
+    the same bytes (doc/23-real.md §1). Built as the command line builds them:
+    the program and SysReal each assembled on its own, linked by Sable's linker."""
     with tempfile.TemporaryDirectory() as tmp:
-        for target in live:
+        parts = parts_of(p.pascal(), Path(tmp))
+        want = reference(merged(parts))
+        for target in REAL_MACHINES:
             tg = get(target)
-            for name, opt in {"O": Options(target=target), "O0-naive": Options(target=target, optimize=False,
-                                                                              regalloc="naive"),
-                              "O-Kmin": Options(target=target, k=tg.kmin)}.items():
-                _, m = front(src)
-                o = compile_module(m, opt)
+            for name, opt in real_configs(target).items():
                 exe = Path(tmp) / f"{target}-{name}"
-                if target == "riscv64":
-                    exe.write_bytes(link_own(o.program))
-                    exe.chmod(0o755)
-                    got = run_exe(exe, b"")
-                else:
-                    tg.link_exe([o.asm], exe)
-                    got = tg.run(exe, b"")
+                executable(parts, opt, exe)
+                got = run_exe(exe, b"") if target == "riscv64" else tg.run(exe, b"")
                 assert got == want, f"{target} {name}"
 
 

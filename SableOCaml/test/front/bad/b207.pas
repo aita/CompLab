@@ -1,6 +1,5 @@
-program T;
-var i, s: Integer;
+program q;
 begin
-  for i := 1 to 10 do s := s + i * i;
-  WriteLn(s)
+  { コメント </script>  😀 }
+  WriteLn(1)
 end.

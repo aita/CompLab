@@ -1,1 +1,1 @@
-bad/b277.pas:1:17: hexadecimal digits expected after '$'
+bad/b277.pas:1:29: 'end' expected but "'a\tbÂ\xa0cÃ©'" found

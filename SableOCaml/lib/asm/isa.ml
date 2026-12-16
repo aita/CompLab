@@ -45,7 +45,8 @@ let freg_table =
 let freg_of_name = Hashtbl.find_opt freg_table
 
 (* The D extension (OP-FP, 0x53): funct7 and funct3 of the instructions on two
-   doubles; with no rounding mode written, funct3 is 7 (dynamic), as GNU as has it. *)
+   doubles. A funct3 of 7 is a rounding mode (fadd.d rd, rs1, rs2, rtz): with
+   none written it stays 7 (dynamic), as GNU as has it. *)
 let op_fp = 0x53
 let fp_ops = [ "fadd.d", (0x01, 7); "fsub.d", (0x05, 7); "fmul.d", (0x09, 7); "fdiv.d", (0x0D, 7);
                "fsgnj.d", (0x11, 0); "fsgnjn.d", (0x11, 1); "fsgnjx.d", (0x11, 2) ]
@@ -53,6 +54,8 @@ let fp_cmps = [ "feq.d", 2; "flt.d", 1; "fle.d", 0 ]  (* funct7 0x51: x[rd] = f[
 let fp_sign = [ "fmv.d", 0; "fneg.d", 1; "fabs.d", 2 ]  (* fsgnj*.d rd, rs, rs *)
 let rounding = [ "rne", 0; "rtz", 1; "rdn", 2; "rup", 3; "rmm", 4; "dyn", 7 ]
 let fp_others = [ "fld"; "fsd"; "fsqrt.d"; "fcvt.d.l"; "fcvt.l.d"; "fmv.x.d"; "fmv.d.x" ]
+(* those of fp_others that round, and take a rounding mode after their two operands *)
+let fp_rounding = [ "fsqrt.d"; "fcvt.d.l"; "fcvt.l.d" ]
 
 (* the major opcodes *)
 let op_load = 0x03 and op_imm = 0x13 and op_auipc = 0x17 and op_imm32 = 0x1B and op_store = 0x23

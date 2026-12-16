@@ -341,6 +341,13 @@ def mem(s: str) -> tuple[int, int]:
     return (number(off) if off else 0), reg(m.group(2))
 
 
+def at_most(op: str, a: list[str], n: int, rounds: bool) -> None:
+    """GNU as takes no operand past the n of a D-extension instruction, but a
+    rounding mode if the instruction rounds (``rounds``)."""
+    if len(a) > n + rounds:
+        raise ValueError(f"too many operands: {op} takes {n}" + (" and a rounding mode" if rounds else ""))
+
+
 def rounding(a: list[str], k: int) -> int:
     """The rounding mode written as operand k, or dynamic."""
     if len(a) <= k:
@@ -381,11 +388,19 @@ def encode(ln: Line, obj: Object) -> list[int]:
         return [isa.s_type(0x23, isa.STORES[op], base, reg(a[0]), off)]
     if op in isa.FP_OPS:
         f7, f3 = isa.FP_OPS[op]
+        rounds = f3 == 7                  # fadd.d and the like; not the sign injections
+        at_most(op, a, 3, rounds)
+        if rounds:
+            f3 = rounding(a, 3)
         return [isa.r_type(0x53, f3, f7, freg(a[0]), freg(a[1]), freg(a[2]))]
     if op in isa.FP_SIGN:
+        at_most(op, a, 2, False)
         return [isa.r_type(0x53, isa.FP_SIGN[op], 0x11, freg(a[0]), freg(a[1]), freg(a[1]))]
     if op in isa.FP_CMPS:
+        at_most(op, a, 3, False)
         return [isa.r_type(0x53, isa.FP_CMPS[op], 0x51, reg(a[0]), freg(a[1]), freg(a[2]))]
+    if op in isa.FP_OTHERS:
+        at_most(op, a, 2, op in isa.FP_ROUNDING)
     match op:
         case "fld":
             off, base = mem(a[1])

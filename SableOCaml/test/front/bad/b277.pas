@@ -1,1 +1,1 @@
-program p; uses $(printf 'a%.0s' $(seq 300)); begin end.
+program p; begin WriteLn(1) 'a	bÂ cÃ©' end.

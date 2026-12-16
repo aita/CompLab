@@ -87,6 +87,8 @@ CASES = {
      '1:51: cannot assign Real to Integer: use Trunc or Round\n1:59: cannot assign Real to Integer: use Trunc or Round'),
  'realarg': ('program p; var x: Real;\nprocedure Q(n: Integer); begin end;\nprocedure V(var r: Real); begin end;\nvar i: Integer;\nbegin Q(x); V(i) end.',
      '5:9: argument of type Real for Integer: use Trunc or Round\n5:15: var argument of type Integer for Real'),
+ 'realhalt': ("program p; var x: Real; begin Halt(x); Halt(2.5); Halt(Trunc(x)) end.",
+     '1:36: argument of type Real for Integer: use Trunc or Round\n1:45: argument of type Real for Integer: use Trunc or Round'),
  'realdiv': ('program p; var x: Real; i: Integer; begin i := 7 div 2.0; i := x mod 2 end.',
      "1:50: 'div' is integer division; '/' divides reals\n1:66: 'mod' is integer division; '/' divides reals"),
  'realconst': ('program p; const A = 1e308 * 10; B = 1 / 0.0; begin end.',

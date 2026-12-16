@@ -1,1 +1,1 @@
-unit A; interface implementation begin Write('A') end.
+unit U; interface implementation begin WriteLn(U.z) end.

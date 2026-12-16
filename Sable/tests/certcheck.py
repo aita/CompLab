@@ -67,6 +67,53 @@ ARCH: dict[str, tuple[str, tuple[str, ...], list[int], str, list[int]]] = {
 }
 
 
+# The register classes of the places in an asm (operandClasses in Coloring.lean): for
+# each machine and mnemonic, the class of each register position, left to right and
+# outside an address ("i" integer, "f" floating-point, "a" either); past the string,
+# and for a mnemonic not listed, integer.
+CLASSES: dict[str, dict[str, str]] = {
+    "riscv64": {**dict.fromkeys(["fadd.d", "fsub.d", "fmul.d", "fdiv.d", "fsgnj.d", "fsgnjn.d", "fsgnjx.d",
+                                 "fsqrt.d", "fneg.d", "fabs.d", "fmv.d", "fld", "fsd"], "fff"),
+                **dict.fromkeys(["feq.d", "flt.d", "fle.d"], "iff"),
+                **dict.fromkeys(["fcvt.d.l", "fmv.d.x"], "fi"), **dict.fromkeys(["fcvt.l.d", "fmv.x.d"], "if")},
+    "aarch64": {**dict.fromkeys(["fadd", "fsub", "fmul", "fdiv", "fneg", "fabs", "fsqrt", "fcmp"], "fff"),
+                "scvtf": "fi", "fcvtzs": "if", **dict.fromkeys(["fmov", "ldr", "str", "ldur", "stur"], "aa")},
+    "x86_64": {**dict.fromkeys(["addsd", "subsd", "mulsd", "divsd", "sqrtsd", "cmpeqsd", "cmpltsd", "cmplesd",
+                                "movsd", "movapd", "xorpd", "andpd"], "ff"),
+               "cvtsi2sd": "fi", "cvttsd2si": "if", "movq": "aa"},
+}
+
+
+def places(target: str, asm: str) -> list[tuple[bool, int, str]]:
+    """(a definition?, index, class) of each `dK and `sK of an asm, line by line
+    (Coloring.lean's ``placesOf``): inside [...] or (...) an address, so integer."""
+    out = []
+    for ln in asm.split("\n"):
+        ln = ln.lstrip()
+        mnemonic, _, rest = ln.partition(" ")
+        cls = CLASSES[target].get(mnemonic, "")
+        depth = n = 0
+        for k, ch in enumerate(rest):
+            if ch == "`" and rest[k + 1:k + 2] in ("d", "s"):
+                digits = ""
+                for c in rest[k + 2:]:
+                    if not c.isdigit():
+                        break
+                    digits += c
+                out.append((rest[k + 1] == "d", int(digits or "0"), cls[n] if depth == 0 and n < len(cls) else "i"))
+                n += depth == 0
+            elif ch in "[(":
+                depth += 1
+            elif ch in "])":
+                depth = max(depth - 1, 0)
+    return out
+
+
+def in_class(cl: str, r: int) -> bool:
+    """Whether register r is of the class: the integer registers below 32, the others 32..63."""
+    return r < 32 if cl == "i" else 32 <= r < 64 if cl == "f" else True
+
+
 def asm_labels(asm: str) -> list[str]:
     """The `.L` labels in an asm string that do not sit in the middle of a name."""
     def name_char(ch: str) -> bool:
@@ -113,6 +160,10 @@ def check_metadata(c: dict[str, Any]) -> None:
                 assert 32 <= col(d[0]) < 64 and 32 <= col(u[0]) < 64, f"instr {k}: '{fmove}' of an integer register"
             continue
         asm = i["asm"]
+        for is_def, n, cl in places(c.get("target", "riscv64"), asm):
+            ops = d if is_def else u
+            r = col(ops[n]) if n < len(ops) else 0
+            assert in_class(cl, r), f"instr {k}: {asm!r} has register {r} where its class is {cl}"
         for piece in asm.split("`")[1:]:
             digits = ""
             for ch in piece[1:]:
@@ -139,7 +190,9 @@ def check_metadata(c: dict[str, Any]) -> None:
 # the frame pointer, and the shapes of an instruction that reads nothing ("plain") or
 # fp alone ("frame"). A shape is a list of pieces, and then the pieces that may repeat
 # after it: a literal, "int" (an optional '-' and digits), "sym" (name characters),
-# or ("opt", s): optionally s and an int. A slot is part of the asm (" @slot N").
+# ("opt", s): optionally s and an int, "pool": a label of the literal pool
+# (__sable_real_ and 16 hex digits, the value's bits), or ("same", s): a pool label,
+# s, and the same label again. A slot is part of the asm (" @slot N").
 LSL = ("opt", ", lsl #")
 Shape = tuple[list[Any], list[Any]]
 REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
@@ -150,11 +203,11 @@ REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
                      (["movz `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),
                      (["movn `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),
                      (["adrp `d0, ", "sym", "\n    add `d0, `d0, :lo12:", "sym"], []),
-                     (["adrp x16, ", "sym", "\n    ldr `d0, [x16, :lo12:", "sym", "]"], [])],
+                     (["adrp x16, ", ("same", "\n    ldr `d0, [x16, :lo12:"), "]"], [])],
                 [(["add `d0, `s0, #", "int"], []), (["add `d0, `s0, {off} @slot ", "int"], [])]),
     "x86_64": (6, [(["xor `d0.d, `d0.d"], []), (["mov `d0, ", "int"], []), (["mov `d0.d, ", "int"], []),
                    (["movabs `d0, ", "int"], []), (["lea `d0, [rip + ", "sym", "]"], []),
-                   (["xorpd `d0, `d0"], []), (["movsd `d0, qword ptr [rip + ", "sym", "]"], [])],
+                   (["xorpd `d0, `d0"], []), (["movsd `d0, qword ptr [rip + ", "pool", "]"], [])],
                [(["lea `d0, [`s0]"], []), (["lea `d0, [`s0{off}] @slot ", "int"], [])]),
 }
 
@@ -182,15 +235,36 @@ def _int(s: str) -> str | None:
     return None if n == 0 else t[n:]
 
 
+def _sym_char(ch: str) -> bool:
+    return ch.isascii() and ch.isalnum() or ch in "_.$"
+
+
+POOL = "__sable_real_"
+
+
+def _pool(s: str) -> str | None:
+    """The rest after a label of the literal pool (Remat.lean's ``matchPool``)."""
+    h = s[len(POOL):len(POOL) + 16]
+    rest = s[len(POOL) + 16:]
+    ok = s.startswith(POOL) and len(h) == 16 and all(ch in "0123456789abcdef" for ch in h)
+    return rest if ok and not (rest and _sym_char(rest[0])) else None
+
+
 def _pieces(ps: list[Any], s: str) -> str | None:
     for p in ps:
         if p == "int":
             r = _int(s)
         elif p == "sym":
             n = 0
-            while n < len(s) and (s[n].isascii() and s[n].isalnum() or s[n] in "_.$"):
+            while n < len(s) and _sym_char(s[n]):
                 n += 1
             r = s[n:] if n else None
+        elif p == "pool":
+            r = _pool(s)
+        elif isinstance(p, tuple) and p[0] == "same":
+            r = _pool(s)
+            label = s[:len(s) - len(r)] if r is not None else ""
+            r = r[len(p[1]) + len(label):] if r is not None and r.startswith(p[1] + label) else None
         elif isinstance(p, tuple):
             r = _int(s[len(p[1]):]) if s.startswith(p[1]) else s
         else:

@@ -52,6 +52,14 @@ expect bad_no_input.json        1 "regalloc FAIL: certificate without input name
 expect real_ok.json             0 "F regalloc ok"
 expect bad_real_move.json       1 "regalloc FAIL: move whose asm is not the target's register move of its class"
 expect bad_real_classes.json    1 "regalloc FAIL: classes are not the integer and the floating-point registers"
+# 第 7 回の見直し：浮動小数点の temp（fmul.d の定義）に整数のレジスタを塗る、整数だけの関数で physical を 64 と
+# 偽る（temp 32..34 がレジスタになる）、リテラルプールの形で大域変数を読む、AArch64 の adrp と :lo12: のラベルが違う
+expect bad_real_operclass.json  1 "regalloc FAIL: register of the wrong class in result$"
+expect bad_physical.json        1 "regalloc FAIL: .*register of the wrong class in result$"
+expect real_remat_ok.json       0 "P.Down regalloc ok"
+expect bad_remat_pool.json      1 "regalloc FAIL: rematerialised instruction is not a pure shape of the target$"
+expect real_remat_ok_aarch64.json 0 "P.Ten regalloc ok"
+expect bad_remat_pool_pair.json 1 "regalloc FAIL: rematerialised instruction is not a pure shape of the target$"
 expect mixed.json               1 "Gcd2 regalloc FAIL"
 expect mixed.json               1 "Gcd regalloc ok"
 echo "$pass passed, $fail failed"

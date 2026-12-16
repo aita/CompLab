@@ -321,6 +321,12 @@ let reg s = match Isa.reg_of_name s with Some r -> r | None -> fail "not a regis
 
 let freg s = match Isa.freg_of_name s with Some r -> r | None -> fail "not a floating-point register: %s" s
 
+(** GNU as takes no operand past the [n] of a D-extension instruction, but a
+    rounding mode if the instruction rounds ([rounds]). *)
+let at_most name args n rounds =
+  if Array.length args > n + Bool.to_int rounds then
+    fail "too many operands: %s takes %d%s" name n (if rounds then " and a rounding mode" else "")
+
 (* The rounding mode written as operand k, or dynamic. *)
 let rounding args k =
   if Array.length args <= k then 7
@@ -375,10 +381,16 @@ let encode mn args =
       let freg k = freg (arg k) in
       let r ~f3 ~f7 rd rs1 rs2 = none [ Isa.r_type ~op:Isa.op_fp ~f3 ~f7 ~rd ~rs1 ~rs2 ] in
       match List.assoc_opt name Isa.fp_ops, List.assoc_opt name Isa.fp_sign, List.assoc_opt name Isa.fp_cmps with
-      | Some (f7, f3), _, _ -> let rd = freg 0 in let rs1 = freg 1 in r ~f3 ~f7 rd rs1 (freg 2)
-      | _, Some f3, _ -> let rd = freg 0 in let rs = freg 1 in r ~f3 ~f7:0x11 rd rs rs
-      | _, _, Some f3 -> let rd = reg 0 in let rs1 = freg 1 in r ~f3 ~f7:0x51 rd rs1 (freg 2)
+      | Some (f7, f3), _, _ ->
+        (* fadd.d and the like round; the sign injections do not *)
+        let rounds = f3 = 7 in
+        at_most name args 3 rounds;
+        let f3 = if rounds then rounding args 3 else f3 in
+        let rd = freg 0 in let rs1 = freg 1 in r ~f3 ~f7 rd rs1 (freg 2)
+      | _, Some f3, _ -> at_most name args 2 false; let rd = freg 0 in let rs = freg 1 in r ~f3 ~f7:0x11 rd rs rs
+      | _, _, Some f3 -> at_most name args 3 false; let rd = reg 0 in let rs1 = freg 1 in r ~f3 ~f7:0x51 rd rs1 (freg 2)
       | _ -> (
+        at_most name args 2 (List.mem name Isa.fp_rounding);
         match name with
         | "fld" ->
           let off, rs1 = mem (arg 1) in
