@@ -21,6 +21,8 @@ test_props_programs.py's, on the same programs.
 
 from __future__ import annotations
 
+import copy
+import functools
 import subprocess
 import tempfile
 from pathlib import Path
@@ -29,8 +31,11 @@ import pytest
 from hypothesis import given, note, settings
 from hypothesis import strategies as st
 
-from sable.compiler import Options, compile_module, link_own, run_exe
-from sable.driver import front, front_file
+from sable import driver
+from sable.asm import Object, assemble, link
+from sable.compiler import Options, Output, TargetName, compile_module, run_exe, runtime_object
+from sable.driver import front_file
+from sable.semant import REAL_UNIT
 from sable.target import get
 from tests.props import PROFILE, examples
 from tests.props.gen import Program, programs
@@ -39,10 +44,11 @@ from tests.props.oracle import reference
 ROOT = Path(__file__).resolve().parent.parent
 OCAML = ROOT.parent / "SableOCaml" / "_build" / "default" / "bin" / "sablec.exe"
 LEAN = ROOT / "lean" / ".lake" / "build" / "bin" / "sablec"
-TARGETS = [t for t in ["riscv64", "aarch64", "x86_64"] if get(t).available()]
+MACHINES: list[TargetName] = ["riscv64", "aarch64", "x86_64"]
+TARGETS = [t for t in MACHINES if get(t).available()]
 
 
-def configs(target: str, k: int | None) -> dict[str, Options]:
+def configs(target: TargetName, k: int | None) -> dict[str, Options]:
     """-O and -O0 at the largest K and at K=9; at K=``k`` too, if given."""
     tg = get(target)
     ks = {tg.kmax, max(9, tg.kmin)} | ({min(max(k, tg.kmin), tg.kmax)} if k is not None else set())
@@ -54,29 +60,56 @@ def random_k() -> st.SearchStrategy[int | None]:
     return st.integers(9, 27) if PROFILE == "thorough" else st.none()
 
 
+@functools.cache
+def real_unit(target: TargetName, optimize: bool, k: int) -> tuple[Output, Object]:
+    """SysReal compiled and assembled at one configuration.
+
+    SysReal is the same unit in every compilation (lowered on its own, with
+    labels of its own: doc/23-real.md §3), so it is compiled once per run
+    rather than once per example and configuration. It is most of the code of
+    a small program that uses Real: compiled twelve times per example, as when
+    the program was merged with it, it alone put such an example past the 5 s
+    deadline."""
+    part = driver.real_unit(driver.Units())
+    out = compile_module(part.module, Options(optimize=optimize, k=k, target=target))
+    return out, assemble(out.program, target)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def compiled_real_unit() -> None:
+    """Fills ``real_unit`` before the properties run: the first example that
+    uses Real would otherwise pay for it inside its deadline."""
+    for t in MACHINES:
+        for opt in configs(t, None).values():
+            real_unit(t, opt.optimize, opt.k)
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(not TARGETS, reason="no toolchain")
 @settings(max_examples=examples(8))
 @given(programs(), random_k())
 def test_every_target_agrees_with_interpreter(p: Program, k: int | None) -> None:
-    src = p.pascal()
-    _, m = front(src)
-    want = reference(m)
-    note(f"interpreter: exit {want[1]}, output {want[0]!r}")
+    """As the command line builds it: the program's module and SysReal's
+    (when it uses Real) compiled and assembled each on its own, then linked
+    with the runtime by Sable's linker."""
     with tempfile.TemporaryDirectory() as tmp:
+        pas = Path(tmp) / "gen.pas"
+        pas.write_text(p.pascal())
+        parts = front_file(pas, [])
+        want = reference(driver.merge([q.module for q in parts]))
+        note(f"interpreter: exit {want[1]}, output {want[0]!r}")
         for t in TARGETS:
             tg = get(t)
             for name, opt in configs(t, k).items():
-                _, m = front(src)
-                o = compile_module(m, opt)
+                o = compile_module(copy.deepcopy(parts[0].module), opt)   # compiling changes the module
+                objs = [assemble(o.program, t)]
+                if len(parts) > 1:
+                    assert [q.name for q in parts[1:]] == [REAL_UNIT]
+                    objs.append(real_unit(t, opt.optimize, opt.k)[1])
                 exe = Path(tmp) / f"{t}-{name}"
-                if t == "riscv64":           # Sable's own linker
-                    exe.write_bytes(link_own(o.program))
-                    exe.chmod(0o755)
-                    got = run_exe(exe, b"")
-                else:
-                    tg.link_exe([o.asm], exe)
-                    got = tg.run(exe, b"")
+                exe.write_bytes(link(objs + [runtime_object("crt0.s", t), runtime_object("rt.s", t)]))
+                exe.chmod(0o755)
+                got = run_exe(exe, b"") if t == "riscv64" else tg.run(exe, b"")
                 assert got == want, f"{t} {name}"
                 exe.unlink()
 
@@ -94,16 +127,18 @@ def test_three_implementations_agree(p: Program) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         pas = Path(tmp) / "gen.pas"
         pas.write_text(src)
-        for t in ("riscv64", "aarch64", "x86_64"):
+        parts = front_file(pas, [])
+        assert [q.name for q in parts[1:]] in ([], [REAL_UNIT])
+        for t in MACHINES:
             for flag in ("-O", "-O0"):
                 impls = [(n, b) for n, b, ts in IMPLS if t in ts]
                 if not impls:
                     continue
                 # as the command line compiles it: a program that uses Real and SysReal
                 # (doc/23-real.md §3) each to its own .s
-                parts = front_file(pas, [])
                 opts = Options(optimize=flag == "-O", k=get(t).kmax, target=t)   # sablec's K
-                outs = [compile_module(q.module, opts) for q in parts]
+                outs = [compile_module(copy.deepcopy(parts[0].module), opts)]
+                outs += [real_unit(t, opts.optimize, opts.k)[0] for _ in parts[1:]]
                 for name, exe in impls:
                     out = Path(tmp) / name / "a.s"
                     out.parent.mkdir(exist_ok=True)
