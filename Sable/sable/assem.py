@@ -52,6 +52,7 @@ def colours(k: int) -> list[int]:
 
 @dataclass(eq=False, slots=True)
 class Oper:
+    """An ordinary instruction: its template and the temps it writes and reads."""
     asm: str
     dst: list[int]
     src: list[int]
@@ -61,6 +62,7 @@ class Oper:
 
 @dataclass(eq=False, slots=True)
 class MoveI:
+    """A register-to-register move, which the allocator may coalesce away."""
     asm: str
     dst: int
     src: int
@@ -68,6 +70,7 @@ class MoveI:
 
 @dataclass(eq=False, slots=True)
 class LabelI:
+    """A label: a place that jumps can name."""
     asm: str
     label: str
 
@@ -76,6 +79,7 @@ type Instr = Oper | MoveI | LabelI
 
 
 def defs(i: Instr) -> list[int]:
+    """The temps that ``i`` writes."""
     match i:
         case Oper(dst=d):
             return d
@@ -85,6 +89,7 @@ def defs(i: Instr) -> list[int]:
 
 
 def uses(i: Instr) -> list[int]:
+    """The temps that ``i`` reads."""
     match i:
         case Oper(src=s):
             return s
@@ -94,7 +99,10 @@ def uses(i: Instr) -> list[int]:
 
 
 def reg_name(t: int, colour: dict[int, int] | None = None, phys: int = 32) -> str:
-    """Temps below ``phys`` are registers (64: the routine has the D extension's too)."""
+    """The RISC-V name of temp ``t``, through ``colour`` if it is virtual.
+
+    Temps below ``phys`` are registers (64: the routine has the D extension's
+    too). A virtual temp without a colour prints as ``%t``."""
     if t >= phys:
         if colour is None or t not in colour:
             return f"%{t}"
@@ -102,16 +110,19 @@ def reg_name(t: int, colour: dict[int, int] | None = None, phys: int = 32) -> st
     return NAMES[t] if t < 32 else FNAMES[t - 32]
 
 
+# a `d0 or `s1 in a template
 _SUB = re.compile(r"`([sd])(\d+)")
 
 
 def format_instr(i: Instr, colour: dict[int, int] | None = None, phys: int = 32) -> str:
+    """An instruction as one line of RISC-V assembly, its `d0 and `s1 replaced
+    by register names."""
     if isinstance(i, LabelI):
         return f"{i.label}:"
-    d, s = defs(i), uses(i)
+    dsts, srcs = defs(i), uses(i)
 
     def sub(m: re.Match[str]) -> str:
-        lst = d if m.group(1) == "d" else s
-        return reg_name(lst[int(m.group(2))], colour, phys)
+        temps = dsts if m.group(1) == "d" else srcs
+        return reg_name(temps[int(m.group(2))], colour, phys)
 
     return "    " + _SUB.sub(sub, i.asm)
