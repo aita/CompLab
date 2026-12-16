@@ -5,6 +5,9 @@ open Sable_ir
 
 (** Whether n fits a signed 12-bit immediate (-2048..2047). *)
 val fits12 : int64 -> bool
+val pool_prefix : string
+val literal : int64 -> string
+val short_li : int64 -> bool
 
 (** Each argument's place by its class: [(on_stack, k)], the k-th register of
     its class, or the k-th stack word once the eight of a class are taken. *)

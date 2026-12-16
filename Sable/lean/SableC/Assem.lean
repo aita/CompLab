@@ -10,6 +10,15 @@ import SableProof.Remat
 
 namespace SableC.Assem
 
+/-- リテラルプール（実数の定数、`.rodata`）のラベルの接頭辞。 -/
+def poolPrefix : String := "__sable_real_"
+
+/-- 実数の定数 `v`（ビット）のプールのラベル：接頭辞と 16 桁の 16 進（小文字）。
+    Python の `target/common.literal`。 -/
+def literal (v : Int) : String :=
+  let ds := (Nat.toDigits 16 (v % 2 ^ 64).toNat).asString
+  poolPrefix ++ "".pushn '0' (16 - ds.length) ++ ds
+
 /-- レジスタ x0..x31 の ABI 名。 -/
 def NAMES : Array String :=
   #["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",

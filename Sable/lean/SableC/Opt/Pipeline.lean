@@ -14,6 +14,7 @@ import SableC.Opt.Loops
 import SableC.Opt.Promote
 import SableC.Opt.Inline
 import SableC.Opt.Inplace
+import SableC.Opt.SinCos
 import SableC.Opt.Loads
 import SableC.Opt.Arith
 import SableC.Opt.Backend
@@ -26,7 +27,8 @@ open Std
 
 /-- -O のパスの名前（`--skip` に書くもの）。 -/
 def passNames : List String :=
-  ["inplace", "inline", "promote", "sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "addrfold", "loops", "licm",
+  ["inplace", "inline", "sincos", "promote", "sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "deadslots",
+   "addrfold", "loops", "licm",
    "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light", "peephole", "sched"]
 
 /-- ダンプの段（Python の `STAGES`）。 -/
@@ -89,7 +91,8 @@ def scalar (c : Config) (f0 : Fn) : Fn := Id.run do
   for _ in [0:10] do
     let mut changed := false
     for (n, p) in [("sccp", sccp), ("copyprop", copyprop), ("dvnt", dvnt), ("loadvn", loadvn),
-        ("divconst", divconst), ("divchecks", divchecks), ("copyprop", copyprop), ("dce", dce)] do
+        ("divconst", divconst), ("divchecks", divchecks), ("copyprop", copyprop), ("dce", dce),
+        ("deadslots", deadslots)] do
       let (f', ch) := c.run n p f
       f := f'
       changed := changed || ch
@@ -263,18 +266,20 @@ def compile (m : Module) (c : Config) : Except String Output := do
     fns := fns.map Fn.tidy
     let mut calls : HashMap String (Nat × Nat) := {}
     if !c.skip.contains "inline" then (fns, calls) := inlineModule fns m.exports m.main
+    let mut fsig := m.fsig
+    if !c.skip.contains "sincos" then (fns, fsig) := sincosModule fns fsig
     let near := if c.skip.contains "near" then [] else nearRoutines fns m.exports.toList
     -- モジュール全体の事実（どの関数も変える前に。19 章）
     let promo := Promotion.make fns
     for f in fns do
       let (tail, inlined) := calls.getD f.name (0, 0)
       let pre := #[("inplace", toString (places.getD f.name 0)), ("tail", toString tail), ("inlined", toString inlined)]
-      let (f', code, ns, rep) ← compileFunction c promo near f nextSlot pre m.fsig
+      let (f', code, ns, rep) ← compileFunction c promo near f nextSlot pre fsig
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code
       reports := reports.push rep
-    return (← lift (Emit.emitModule { m with functions := fs } codes (light := !c.skip.contains "light")), reports)
+    return (← lift (Emit.emitModule { m with functions := fs, fsig } codes (light := !c.skip.contains "light")), reports)
   let ((asm, fns), ds) ← go.run {}
   return { asm, dumps := stages.filterMap fun s => (ds[s]?).map (s, ·), fns }
 

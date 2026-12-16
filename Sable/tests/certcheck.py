@@ -212,7 +212,8 @@ LSL = ("opt", ", lsl #")
 Shape = tuple[list[Any], list[Any]]
 REMAT: dict[str, tuple[int, list[Shape], list[Shape]]] = {
     "riscv64": (8, [(["li `d0, ", "int"], []), (["la `d0, ", "sym"], []),
-                    (["li t6, ", "int", "\n    fmv.d.x `d0, t6"], [])],
+                    (["li t6, ", "int", "\n    fmv.d.x `d0, t6"], []),
+                    (["la t6, ", "pool", "\n    fld `d0, 0(t6)"], [])],
                 [(["addi `d0, `s0, ", "int"], []), (["addi `d0, `s0, {off} @slot ", "int"], [])]),
     "aarch64": (30, [(["mov `d0, #", "int"], []),
                      (["movz `d0, #", "int", LSL], ["\n    movk `d0, #", "int", LSL]),

@@ -126,8 +126,23 @@ private def isf (t : Temp) : SelectM Bool := do
   let s ← get
   return s.freal.contains t || (s.fregs && 32 ≤ t && t < 64)
 
+/-- 64 ビットの `v` の `li` が 2 命令以下か（`lui` と `addiw`、または `addi` と `slli`）。
+    Python の `select.short_li`。`v` の後ろの 0 の数は `v ≠ 0` なので 64 未満。 -/
+def shortLi (v : Int) : Bool :=
+  let u := v % 2 ^ 64
+  let w : Int := if u ≥ 2 ^ 63 then u - 2 ^ 64 else u
+  if -(2 ^ 31 : Int) ≤ w && w < 2 ^ 31 then true
+  else
+    let s := (List.range 64).find? (fun k => u / 2 ^ k % 2 == 1) |>.getD 64
+    let c := w / 2 ^ s          -- 割り切れるので切り捨てと同じ（Python の算術右シフト）
+    12 ≤ s && -2048 ≤ c && c < 2048
+
+/-- 実数の定数を `d0 へ：0 は x0 から、短いものは t6 を通して、ほかはリテラルプールから
+    （doc/23-real.md §6）。 -/
 private def fconstAsm (v : Int) : String × List Temp :=
-  if v == 0 then ("fmv.d.x `d0, `s0", [ZERO]) else (s!"li t6, {v}\n    fmv.d.x `d0, t6", [])
+  if v == 0 then ("fmv.d.x `d0, `s0", [ZERO])
+  else if shortLi v then (s!"li t6, {v}\n    fmv.d.x `d0, t6", [])
+  else (s!"la t6, {literal v}\n    fld `d0, 0(t6)", [])
 
 private def mv (d s : Temp) : SelectM Unit := do
   if d != s then

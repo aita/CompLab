@@ -367,7 +367,8 @@ def test_rematerialisation_reaches_every_form(tmp_path: Path) -> None:
 SYM = r"[\w.$]+"
 # What builds a constant or a symbol's address from nothing, and a frame address from fp
 REMAT_SHAPES = {
-    "riscv64": ([r"li `d0, -?\d+", rf"la `d0, {SYM}", r"li t6, -?\d+\n    fmv\.d\.x `d0, t6"],
+    "riscv64": ([r"li `d0, -?\d+", rf"la `d0, {SYM}", r"li t6, -?\d+\n    fmv\.d\.x `d0, t6",
+                 r"la t6, __sable_real_[0-9a-f]{16}\n    fld `d0, 0\(t6\)"],
                 [r"addi `d0, `s0, (\{off\}|-?\d+)"]),
     "aarch64": ([r"(mov `d0, #-?\d+|movz `d0, #\d+(, lsl #\d+)?|movn `d0, #\d+(, lsl #\d+)?)"
                  r"(\n    movk `d0, #\d+, lsl #\d+)*",
