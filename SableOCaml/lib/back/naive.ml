@@ -22,7 +22,10 @@ let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list)
   let slot t =
     match Hashtbl.find_opt slots t with
     | Some s -> s
-    | None -> let s = new_spill_slot f in Hashtbl.replace slots t s; s
+    | None ->
+      let s = new_spill_slot f in
+      Hashtbl.replace slots t s;
+      s
   in
   let scratch = Array.of_list tg.naive_scratch in
   let fscratch = Array.of_list tg.fnaive_scratch in
@@ -58,7 +61,12 @@ let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list)
         | Oper o -> Oper { o with dst = new_dst; src = new_src }
         | Label _ -> i
       in
-      let stores = List.filter_map (fun d -> if d >= phys then Some (if real d then tg.spill_store fscratch.(0) (slot d) true else tg.spill_store scratch.(0) (slot d) false) else None) dst in
+      (* each temp written goes to its slot from the first scratch register of its class *)
+      let store d =
+        if d < phys then None
+        else if real d then Some (tg.spill_store fscratch.(0) (slot d) true)
+        else Some (tg.spill_store scratch.(0) (slot d) false) in
+      let stores = List.filter_map store dst in
       restore @ List.rev loads @ (i' :: stores)
   in
   List.concat_map rewrite code

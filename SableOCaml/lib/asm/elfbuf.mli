@@ -1,26 +1,43 @@
 (** Little-endian byte buffers for writing ELF64 files. *)
 
+(** A growing buffer of bytes. *)
 type t = Buffer.t
 
+(** An empty buffer. *)
 val create : unit -> t
 
 (** {1 Appending} *)
 
+(** Appends 4 bytes, little-endian. *)
 val u32 : t -> int -> unit
+
+(** Appends 8 bytes, little-endian. *)
 val u64 : t -> int -> unit
+
+(** Appends the string's bytes. *)
 val bytes : t -> string -> unit
+
+(** Appends [n] zero bytes. *)
 val zeros : t -> int -> unit
 
 (** [align b a] pads [b] with zeros to a multiple of [a]. *)
 val align : t -> int -> unit
 
+(** The number of bytes so far. *)
 val length : t -> int
 
 (** {1 In place} *)
 
+(** [put_u32 b at v] writes [v] as 4 little-endian bytes at [at]. *)
 val put_u32 : Bytes.t -> int -> int -> unit
+
+(** The 4 little-endian bytes at [at]. *)
 val get_u32 : Bytes.t -> int -> int
+
+(** [put_u64 b at v] writes [v] as 8 little-endian bytes at [at]. *)
 val put_u64 : Bytes.t -> int -> int -> unit
+
+(** [blit_string b at s] copies [s] into [b] at [at]. *)
 val blit_string : Bytes.t -> int -> string -> unit
 
 (** {1 ELF records} *)
@@ -49,6 +66,7 @@ val ehdr :
 (** A string table that hands out offsets; it starts with the empty string. *)
 type strtab
 
+(** A new string table, holding only the empty string. *)
 val strtab : unit -> strtab
 
 (** Appends the string, even if it is there already (as the Python writer does). *)
@@ -57,4 +75,5 @@ val add_str : strtab -> string -> int
 (** Appends the string once: the offset of its first copy. *)
 val intern : strtab -> string -> int
 
+(** The table's bytes. *)
 val contents : strtab -> string

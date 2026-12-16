@@ -19,10 +19,16 @@ let xmm = Array.init 16 (Printf.sprintf "xmm%d")
 
 (* a register name: (number, width) *)
 let reg_of s =
-  let find a w = Option.map (fun i -> (i, w)) (let r = ref None in Array.iteri (fun i x -> if x = s && !r = None then r := Some i) a; !r) in
-  match find reg64 64 with
-  | Some r -> Some r
-  | None -> (match find reg32 32 with Some r -> Some r | None -> (match find reg8 8 with Some r -> Some r | None -> find xmm 128))
+  (* the number of [s] among the names of one width *)
+  let find names width =
+    let rec go i =
+      if i >= Array.length names then None
+      else if names.(i) = s then Some (i, width)
+      else go (i + 1)
+    in
+    go 0
+  in
+  List.find_map (fun (names, width) -> find names width) [ (reg64, 64); (reg32, 32); (reg8, 8); (xmm, 128) ]
 
 (* condition codes, in Python's dict order *)
 let cc = [ "o", 0; "no", 1; "b", 2; "c", 2; "nae", 2; "ae", 3; "nb", 3; "nc", 3; "e", 4; "z", 4; "ne", 5; "nz", 5;
@@ -37,7 +43,13 @@ let nops = Array.map (fun h -> String.init (String.length h / 2) (fun k -> Char.
 (* n bytes of no-ops, [longest] at a time: 11 as GNU as pads code, 10 as GNU ld pads between objects *)
 let fill ?(longest = 11) n =
   let b = Buffer.create n in
-  let rec go n = if n > longest then (Buffer.add_string b nops.(longest); go (n - longest)) else Buffer.add_string b nops.(n) in
+  let rec go n =
+    if n > longest then begin
+      Buffer.add_string b nops.(longest);
+      go (n - longest)
+    end
+    else Buffer.add_string b nops.(n)
+  in
   go n;
   Buffer.contents b
 
@@ -54,7 +66,8 @@ let rec pad n after_data =
     Bytes.set_int32_le le 0 (Int32.of_int (n - 5));
     "\xe9" ^ Bytes.to_string le ^ fill (n - 5)
 
-(* ----------------------------------------------------------- operands *)
+(* Operands: registers, memory references, immediates and symbols, parsed
+   from the text. *)
 
 type mem = { base : int option; index : int option; scale : int; disp : int; msym : string option; width : int option }
 
@@ -77,8 +90,13 @@ let fits v bits = v >= - (1 lsl (bits - 1)) && v < 1 lsl (bits - 1)
 
 let rec operand s =
   let s = strip s in
-  let width_of w =
-    match w with "byte" -> Some 8 | "word" -> Some 16 | "dword" -> Some 32 | "qword" -> Some 64 | "xmmword" -> Some 128 | _ -> None in
+  let width_of = function
+    | "byte" -> Some 8
+    | "word" -> Some 16
+    | "dword" -> Some 32
+    | "qword" -> Some 64
+    | "xmmword" -> Some 128
+    | _ -> None in
   (* (byte|word|dword|qword|xmmword)\s+ptr\s*(\[.*\]) *)
   let ptr =
     match String.index_opt s ' ', String.index_opt s '\t' with
@@ -155,7 +173,7 @@ and memory s width =
     | _ -> bad ()
   end
 
-(* ----------------------------------------------------------- encoding *)
+(* Encoding: REX prefix, opcode, ModRM, SIB, displacement and immediate. *)
 
 let le v n = String.init n (fun k -> Char.chr ((v asr (8 * k)) land 0xFF))
 let le64 v n = String.init n (fun k -> Char.chr (Int64.to_int (Int64.logand (Int64.shift_right_logical v (8 * k)) 0xFFL)))
@@ -209,19 +227,71 @@ let instruction ?rm ?opreg ?(regs = []) ?(prefix = "") opcode w reg imm =
     | None -> [] in
   { data = head ^ !tail ^ imm; fixups = fix }
 
-(* ------------------------------------------------------ the form table *)
+(* The form table: every mnemonic's encodings, in GNU as's order of preference. *)
 
 type how = MR | RM | M | RMI | O | I | Z | J | C
 
-type form = { kinds : string list; how : how; opcode : string; w : bool; digit : int; isize : int; near : string;
-              prefix : string;  (* SSE2: the mandatory prefix (66, F2) *)
-              suffix : string }  (* cmpeqsd and the like: the predicate, an immediate byte *)
+(* What an operand of a form may be. The table below writes the kinds as
+   Intel's manual does ("rm64", "i8"...); [kind_of_string] reads them. *)
+type kind =
+  | Register of int        (* r64, r32, r8: a register of this width *)
+  | Reg_or_mem of int      (* rm64, rm32, rm8: a register or memory of this width *)
+  | Memory                 (* m: memory of any width (lea) *)
+  | Xmm                    (* x: an SSE2 register *)
+  | Xmm_or_mem of int      (* xm64, xm128: an SSE2 register or memory of this width *)
+  | Fixed of int * int     (* rax, eax, al, cl: this register (number, width) *)
+  | Signed of int          (* i8, i32: a signed immediate of this many bits *)
+  | Sext8                  (* d8: a 32-bit immediate whose sign extension fits 8 bits *)
+  | Unsigned of int        (* u8, u32: an immediate of this many bits, either sign *)
+  | Imm64                  (* i64: any 64-bit immediate *)
+  | One                    (* one: the immediate 1 *)
+  | Rel                    (* rel: a jump target *)
+
+let kind_of_string = function
+  | "r64" -> Register 64
+  | "r32" -> Register 32
+  | "r8" -> Register 8
+  | "rm64" -> Reg_or_mem 64
+  | "rm32" -> Reg_or_mem 32
+  | "rm8" -> Reg_or_mem 8
+  | "m" -> Memory
+  | "x" -> Xmm
+  | "xm64" -> Xmm_or_mem 64
+  | "xm128" -> Xmm_or_mem 128
+  | "rax" -> Fixed (0, 64)
+  | "eax" -> Fixed (0, 32)
+  | "al" -> Fixed (0, 8)
+  | "cl" -> Fixed (1, 8)
+  | "i8" -> Signed 8
+  | "i32" -> Signed 32
+  | "d8" -> Sext8
+  | "u8" -> Unsigned 8
+  | "u32" -> Unsigned 32
+  | "i64" -> Imm64
+  | "one" -> One
+  | "rel" -> Rel
+  | k -> invalid_arg ("X64.kind_of_string " ^ k)
+
+(* One encoding of a mnemonic: its operands' kinds, how the operands are
+   encoded, the opcode bytes, REX.W, the ModRM digit, the size of the
+   immediate, and for a jump the opcode of its long form. *)
+type form = {
+  kinds : kind list;
+  how : how;
+  opcode : string;
+  w : bool;
+  digit : int;
+  isize : int;
+  near : string;
+  prefix : string;  (* SSE2: the mandatory prefix (66, F2) *)
+  suffix : string;  (* cmpeqsd and the like: the predicate, an immediate byte *)
+}
 
 let hex h = String.init (String.length h / 2) (fun k -> Char.chr (int_of_string ("0x" ^ String.sub h (2 * k) 2)))
 
 let f ?(w = false) ?(digit = 0) ?(imm = 0) ?(near = "") ?(prefix = "") ?(suffix = "") kinds how opcode =
-  { kinds = (if kinds = "" then [] else String.split_on_char ',' kinds); how; opcode = hex opcode; w; digit;
-    isize = imm; near = hex near; prefix = hex prefix; suffix = hex suffix }
+  let kinds = if kinds = "" then [] else List.map kind_of_string (String.split_on_char ',' kinds) in
+  { kinds; how; opcode = hex opcode; w; digit; isize = imm; near = hex near; prefix = hex prefix; suffix = hex suffix }
 
 let h2 n = Printf.sprintf "%02x" n
 
@@ -294,24 +364,23 @@ let sext64 v b =
 let fits64 v bits = Int64.compare v (Int64.neg (Int64.shift_left 1L (bits - 1))) >= 0
                     && Int64.compare v (Int64.shift_left 1L (bits - 1)) < 0
 
+(* Whether an operand is of a kind. *)
 let matches kind o =
   match kind, o with
-  | ("r64" | "r32" | "r8"), Reg (_, w) -> w = int_of_string (String.sub kind 1 (String.length kind - 1))
-  | ("rm64" | "rm32" | "rm8"), Reg (_, w) -> w = int_of_string (String.sub kind 2 (String.length kind - 2))
-  | ("rm64" | "rm32" | "rm8"), Mem m ->
-      (match m.width with None -> true | Some w -> w = int_of_string (String.sub kind 2 (String.length kind - 2)))
-  | "m", Mem _ -> true
-  | "x", Reg (_, w) -> w = 128
-  | ("xm64" | "xm128"), Reg (_, w) -> w = 128
-  | ("xm64" | "xm128"), Mem m ->
-      (match m.width with None -> true | Some w -> w = int_of_string (String.sub kind 2 (String.length kind - 2)))
-  | "rax", Reg (0, 64) | "eax", Reg (0, 32) | "al", Reg (0, 8) | "cl", Reg (1, 8) -> true
-  | ("i8" | "i32"), Imm i -> in64 i && fits64 (bits i) (if kind = "i8" then 8 else 32)
-  | "d8", Imm i -> between i 32 && fits64 (sext64 (bits i) 32) 8
-  | ("u8" | "u32"), Imm i -> between i (if kind = "u8" then 8 else 32)
-  | "i64", Imm i -> in64 i
-  | "one", Imm i -> (not i.huge) && (not i.neg) && i.mag = 1L
-  | "rel", Sym _ -> true
+  | Register w, Reg (_, w') -> w = w'
+  | Reg_or_mem w, Reg (_, w') -> w = w'
+  | Reg_or_mem w, Mem m -> (match m.width with None -> true | Some w' -> w = w')
+  | Memory, Mem _ -> true
+  | Xmm, Reg (_, w) -> w = 128
+  | Xmm_or_mem _, Reg (_, w) -> w = 128
+  | Xmm_or_mem w, Mem m -> (match m.width with None -> true | Some w' -> w = w')
+  | Fixed (n, w), Reg (n', w') -> n = n' && w = w'
+  | Signed b, Imm i -> in64 i && fits64 (bits i) b
+  | Sext8, Imm i -> between i 32 && fits64 (sext64 (bits i) 32) 8
+  | Unsigned b, Imm i -> between i b
+  | Imm64, Imm i -> in64 i
+  | One, Imm i -> (not i.huge) && (not i.neg) && i.mag = 1L
+  | Rel, Sym _ -> true
   | _ -> false
 
 let encode form ops long =

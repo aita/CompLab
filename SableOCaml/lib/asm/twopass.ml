@@ -6,9 +6,10 @@
    then encode, every reference to a symbol a relocation. *)
 
 open Assembler
+module Machine = Sable_ir.Machine
 
 type isa = {
-  machine : string;
+  machine : Machine.t;
   comment : string;                       (* what starts a comment *)
   line_comment : string;                  (* starts a comment at the start of a line only *)
   split : string -> string list;          (* operands *)
@@ -22,28 +23,50 @@ type isa = {
 
 (* operands split at commas outside brackets and strings *)
 let split_plain s =
-  let out = ref [] and cur = Buffer.create 16 and depth = ref 0 and q = ref false in
+  let out = ref [] (* newest first *) in
+  let cur = Buffer.create 16 in
+  let depth = ref 0 in
+  let in_string = ref false in
+  let finish () =
+    out := strip (Buffer.contents cur) :: !out;
+    Buffer.clear cur in
   String.iteri (fun i c ->
-      if c = '"' && (i = 0 || s.[i - 1] <> '\\') then q := not !q;
-      if not !q then (if c = '[' then incr depth; if c = ']' then decr depth);
-      if c = ',' && !depth = 0 && not !q then (out := strip (Buffer.contents cur) :: !out; Buffer.clear cur)
+      if c = '"' && (i = 0 || s.[i - 1] <> '\\') then in_string := not !in_string;
+      if not !in_string then begin
+        if c = '[' then incr depth;
+        if c = ']' then decr depth
+      end;
+      if c = ',' && !depth = 0 && not !in_string then finish ()
       else Buffer.add_char cur c) s;
-  if strip (Buffer.contents cur) <> "" then out := strip (Buffer.contents cur) :: !out;
+  if strip (Buffer.contents cur) <> "" then finish ();
   List.rev !out
 
-let isa = function
-  | "aarch64" ->
-      { machine = "aarch64"; comment = "//"; line_comment = "#"; split = A64.split; parse = A64.parse; fill = (fun n _ -> A64.fill n);
+let isa : Machine.t -> isa = function
+  | Aarch64 ->
+      { machine = Aarch64;
+        comment = "//";
+        line_comment = "#";
+        split = A64.split;
+        parse = A64.parse;
+        fill = (fun n _ -> A64.fill n);
         widths = [ ".byte", 1; ".hword", 2; ".short", 2; ".half", 2; ".2byte", 2; ".word", 4; ".long", 4;
                    ".4byte", 4; ".dword", 8; ".xword", 8; ".quad", 8; ".8byte", 8 ];
-        align_is_p2 = true; ignored = []; short = 127 }
-  | "x86_64" ->
-      { machine = "x86_64"; comment = "#"; line_comment = ""; split = split_plain; parse = X64.parse;
+        align_is_p2 = true;
+        ignored = [];
+        short = 127 }
+  | X86_64 ->
+      { machine = X86_64;
+        comment = "#";
+        line_comment = "";
+        split = split_plain;
+        parse = X64.parse;
         fill = X64.pad;
         widths = [ ".byte", 1; ".word", 2; ".short", 2; ".value", 2; ".2byte", 2; ".long", 4; ".int", 4;
                    ".4byte", 4; ".quad", 8; ".8byte", 8 ];
-        align_is_p2 = false; ignored = [ ".intel_syntax" ]; short = 127 }
-  | m -> invalid_arg ("no assembler for " ^ m)
+        align_is_p2 = false;
+        ignored = [ ".intel_syntax" ];
+        short = 127 }
+  | Riscv64 -> invalid_arg "no assembler for riscv64"
 
 let strip_comment s start =
   let n = String.length s and k = String.length start in
@@ -57,7 +80,7 @@ let strip_comment s start =
 
 let starts_with s p = String.length s >= String.length p && String.sub s 0 (String.length p) = p
 
-(* ------------------------------------------------------------- items *)
+(* The lines of a program: what each holds and where it goes. *)
 
 type line = { no : int; op : string; mutable args : string array; mutable insn : Insn.t option }
 
@@ -245,7 +268,8 @@ let assemble src machine =
             end else if op = ".macro" then begin
               match split_words rest with
               | name :: params ->
-                  let ok = name <> "" && (let c = name.[0] in (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_' || c = '.')
+                  let starts_ok c = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c = '_' || c = '.' in
+                  let ok = name <> "" && starts_ok name.[0]
                            && String.for_all (fun c -> X64.is_word c && c <> '$') name in
                   if not ok then raise (Bad_line ("bad macro name " ^ name));
                   recording := Some (name, { params = List.filter (( <> ) "") params; body = [] })

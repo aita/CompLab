@@ -45,32 +45,36 @@ let number s =
     if !ok then int_of_string_opt s else None
   end
 
+(* The number after [prefix] in [asm], if that is all there is. *)
 let after asm prefix =
   let p = String.length prefix in
   if String.length asm >= p && String.sub asm 0 p = prefix then number (String.sub asm p (String.length asm - p)) else None
 
 let fits32 n = -(1 lsl 31) <= n && n < 1 lsl 31
 
+(* What the rules need: the target, the colours, the registers never
+   rewritten (fp, zero, sp), the spill slots and the spill instructions. *)
 type rules = { tg : Target.t; colour : colour; fixed : int list; spills : int list; load : string; store : string }
 
 let plain r ts = List.for_all (fun t -> not (List.mem (reg r.colour t) r.fixed)) ts
 (* of the floating-point registers' kind if d is in one: AArch64 spills both kinds with the same asm *)
 let move r d s = Move { asm = (if reg r.colour d >= 32 then r.tg.fmove_asm else r.tg.move_asm); dst = d; src = s }
 
-(* ------------------------------------------------------------- window 1 *)
+(* Rules on one instruction. *)
 
+(* An instruction that leaves its source unchanged (add 0, and -1...) becomes a move. *)
 let identity r i =
   match i with
   | Oper { asm; dst = [ d ]; src = [ s ]; jumps = None; slot = None } when plain r [ d; s ] ->
     let ok =
-      match r.tg.name with
-      | "riscv64" ->
+      match r.tg.machine with
+      | Riscv64 ->
         List.mem asm
           [ "addi `d0, `s0, 0"; "ori `d0, `s0, 0"; "xori `d0, `s0, 0"; "slli `d0, `s0, 0"; "srli `d0, `s0, 0";
             "srai `d0, `s0, 0"; "andi `d0, `s0, -1" ]
-      | "aarch64" ->
+      | Aarch64 ->
         List.mem asm [ "add `d0, `s0, #0"; "sub `d0, `s0, #0"; "lsl `d0, `s0, #0"; "lsr `d0, `s0, #0"; "asr `d0, `s0, #0" ]
-      | _ ->
+      | X86_64 ->
         List.mem asm
           [ "add `d0, 0"; "sub `d0, 0"; "or `d0, 0"; "xor `d0, 0"; "shl `d0, 0"; "shr `d0, 0"; "sar `d0, 0";
             "and `d0, -1"; "imul `d0, `s0, 1" ]
@@ -78,7 +82,7 @@ let identity r i =
     if ok then Some (move r d s) else None
   | _ -> None
 
-(* ------------------------------------------------------------- window 2 *)
+(* Rules on two neighbouring instructions. *)
 
 (** A spill slot read back right after it is written: the load becomes a move
     from the stored register; the store stays. *)
@@ -94,24 +98,33 @@ let neg = Option.map (fun n -> -n)
 (** [n] if the instruction adds the constant [n] to one register into one. *)
 let addend r = function
   | Oper { asm; dst = [ _ ]; src = [ _ ]; jumps = None; slot = None } -> (
-    match r.tg.name with
-    | "riscv64" -> after asm "addi `d0, `s0, "
-    | "aarch64" -> (
-      match after asm "add `d0, `s0, #" with Some n -> Some n | None -> neg (after asm "sub `d0, `s0, #"))
-    | _ -> ( match after asm "add `d0, " with Some n -> Some n | None -> neg (after asm "sub `d0, ")))
+    match r.tg.machine with
+    | Riscv64 -> after asm "addi `d0, `s0, "
+    | Aarch64 -> (
+      match after asm "add `d0, `s0, #" with
+      | Some n -> Some n
+      | None -> neg (after asm "sub `d0, `s0, #"))
+    | X86_64 -> (
+      match after asm "add `d0, " with
+      | Some n -> Some n
+      | None -> neg (after asm "sub `d0, ")))
   | _ -> None
 
 let add_imm r d s n =
   if n = 0 then Some (move r d s)
   else
-    match r.tg.name with
-    | "riscv64" -> if -2048 <= n && n < 2048 then Some (oper (Printf.sprintf "addi `d0, `s0, %d" n) [ d ] [ s ]) else None
-    | "aarch64" ->
-      if -4096 < n && n < 4096 then
-        Some (oper (if n > 0 then Printf.sprintf "add `d0, `s0, #%d" n else Printf.sprintf "sub `d0, `s0, #%d" (-n)) [ d ] [ s ])
+    match r.tg.machine with
+    | Riscv64 ->
+      if -2048 <= n && n < 2048 then Some (oper (Printf.sprintf "addi `d0, `s0, %d" n) [ d ] [ s ]) else None
+    | Aarch64 ->
+      if -4096 < n && n < 4096 then begin
+        let asm = if n > 0 then Printf.sprintf "add `d0, `s0, #%d" n else Printf.sprintf "sub `d0, `s0, #%d" (-n) in
+        Some (oper asm [ d ] [ s ])
+      end
       else None
-    | _ -> if fits32 n then Some (oper (Printf.sprintf "add `d0, %d" n) [ d ] [ s ]) else None
+    | X86_64 -> if fits32 n then Some (oper (Printf.sprintf "add `d0, %d" n) [ d ] [ s ]) else None
 
+(* Two additions of constants to one register become one. *)
 let fold r x y _live =
   match (addend r x, addend r y, x, y) with
   | Some a, Some b, Oper { dst = [ xd ]; src = [ xs ]; _ }, Oper { dst = [ yd ]; src = [ ys ]; _ } ->
@@ -119,10 +132,11 @@ let fold r x y _live =
     if reg r.colour ys <> c || reg r.colour yd <> c || not (plain r [ xd; xs ]) then None else add_imm r yd xs (a + b)
   | _ -> None
 
+(* x86-64: a move followed by an addition to its destination becomes a lea. *)
 let lea r x y _live =
   match (x, y) with
   | Move { dst = d; src = a; _ }, Oper { asm; dst = [ yd ]; src = ys :: rest; jumps = None; slot = None }
-    when r.tg.name = "x86_64" ->
+    when r.tg.machine = X86_64 ->
     let c = reg r.colour d in
     if reg r.colour a = c || reg r.colour yd <> c || reg r.colour ys <> c || not (plain r [ d; a ]) then None
     else if asm = "add `d0, `s1" && List.length rest = 1 then
@@ -154,7 +168,7 @@ let rec init = function [ _ ] | [] -> [] | x :: t -> x :: init t
 let address r x y live shape table =
   match (x, y) with
   | Oper { asm = xa; dst = [ p ]; src = xs; jumps = None; slot = None }, Oper { asm = ya; dst = yd; src = ys; jumps = None; slot = None }
-    when r.tg.name = "aarch64" && xa = shape && List.mem_assoc ya table ->
+    when r.tg.machine = Aarch64 && xa = shape && List.mem_assoc ya table ->
     let c = reg r.colour p in
     if not (plain r (p :: xs)) || reg r.colour (last ys) <> c then None
     else
@@ -166,11 +180,14 @@ let address r x y live shape table =
       if ok then Some (oper (List.assoc ya table) yd (init ys @ xs)) else None
   | _ -> None
 
+(* AArch64: an address computed by add, then used once, becomes a
+   register-offset load or store. *)
 let index r x y live =
   match y with
   | Oper { dst; src; _ } when List.length src = if dst <> [] then 1 else 2 -> address r x y live "add `d0, `s0, `s1" index_table
   | _ -> None
 
+(* AArch64: the same for an index shifted left by 3, with lsl #3. *)
 let scaled r x y live =
   match (x, y) with
   | Oper { dst = [ xd ]; _ }, Oper { dst; src; _ } when List.length src = if dst <> [] then 2 else 3 ->
@@ -181,8 +198,14 @@ let scaled r x y live =
 (** The rewritten code and the number of rewrites. *)
 let peephole (code : instr list) (colour : colour) (tg : Target.t) (spills : int list) : instr list * int =
   let code = Array.of_list (merge_moves code colour) in
-  let live = if tg.name = "aarch64" then Liveness.liveness code else [||] in
-  let sp = match tg.name with "riscv64" -> [ 2 ] | "x86_64" -> [ 5 ] | _ -> [] in
+  let live = if tg.machine = Aarch64 then Liveness.liveness code else [||] in
+  (* the stack pointer, where it is an ordinary register number *)
+  let sp =
+    match tg.machine with
+    | Riscv64 -> [ 2 ]
+    | X86_64 -> [ 5 ]
+    | Aarch64 -> []
+  in
   let asm_of = function Oper { asm; _ } -> asm | _ -> "" in
   let r =
     { tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills; load = asm_of (tg.spill_load 0 0 false);
@@ -194,7 +217,13 @@ let peephole (code : instr list) (colour : colour) (tg : Target.t) (spills : int
   let out = ref [] in
   Array.iteri
     (fun k i ->
-      let i = match identity r i with Some y -> incr n; y | None -> i in
+      let i =
+        match identity r i with
+        | Some y ->
+          incr n;
+          y
+        | None -> i
+      in
       out := i :: !out;
       let here = if Array.length live > 0 then live.(k) else Liveness.IS.empty in
       (* the last two of the output, as long as a rule joins them *)

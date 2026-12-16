@@ -1,6 +1,6 @@
 (library
  (name sable_asm)
- (libraries unix)
+ (libraries unix sable_ir)
  (flags (:standard -w +a-4-9-40-41-42-44-45-70)))
 
 ; The hand-written target code (runtime, start-up code, dynamic loader; the

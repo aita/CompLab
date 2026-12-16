@@ -26,6 +26,6 @@ let () =
     in
     write out r.program;
     (match rest with
-     | [ d ] -> write d (Sable_back.Back.show_dumps [ r ] Sable_back.Back.stages ^ "==== stats ====\n" ^ Sable_back.Back.show_stats r)
+     | [ d ] -> write d (Sable_back.Back.(show_dumps [ r ] Stage.all) ^ "==== stats ====\n" ^ Sable_back.Back.show_stats r)
      | _ -> ())
   | _ -> prerr_endline "usage: backc [--target T] FILE.json -O|-O0 irc|naive K OUT.s [OUT.dump]"; exit 2

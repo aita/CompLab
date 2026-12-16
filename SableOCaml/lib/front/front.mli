@@ -9,6 +9,7 @@ val compile_string : string -> (Sable_ir.Quad.module_, string) result
     trailing "/". *)
 val norm_path : string -> string
 
+(** The bytes of a file. *)
 val read_file : string -> string
 
 (** One module of a compilation: the program, or one unit. *)
@@ -27,6 +28,7 @@ type part = {
     read up to "implementation" only and the file's own part alone is returned. *)
 val compile_program_ex : ?full:bool -> search:string list -> string -> (part list, string) result
 
+(** The part's Quad module and the labels it exports. *)
 val lowered : part -> Lower.lowered
 
 (** Each module's name and Quad IR, in [compile_program_ex]'s order. *)

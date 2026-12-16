@@ -51,7 +51,7 @@ let index_of_def what t body =
   in
   index 0 body
 
-(* -------------------------------------------------------------- LICM *)
+(* Loop-invariant code motion: pure quads whose operands are defined outside the loop move to its preheader. *)
 
 let licm (f : function_) (loops : loop list) : int =
   let hoist_loop l =
@@ -83,7 +83,7 @@ let licm (f : function_) (loops : loop list) : int =
   in
   List.fold_left (fun n l -> n + hoist_loop l) 0 loops
 
-(* ----------------------------------------------- induction variables *)
+(* Induction variables, and the range checks they make redundant. *)
 
 (* Python's unbounded integers, as far as the ranges of checkelim need them:
    sums and differences of a few int64s, exact as 128-bit two's complement
@@ -226,7 +226,7 @@ let checkelim (f : function_) (loops : loop list) (d : Dom.t) : int =
   in
   List.fold_left (fun n l -> n + in_loop l) 0 loops
 
-(* ------------------------------------------------ strength reduction *)
+(* Strength reduction: i * c in a loop becomes a variable stepped by c. *)
 
 let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
   let count = ref 0 in
@@ -272,7 +272,7 @@ let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
     loops;
   !count
 
-(* ------------------------------------- induction variables as pointers *)
+(* Induction variables as pointers, and linear-function test replacement. *)
 
 type reader = RQ of quad | RP of phi | RT of block_id * term
 

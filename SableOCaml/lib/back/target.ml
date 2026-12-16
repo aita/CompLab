@@ -11,7 +11,7 @@
    register n-1).
 
    The instances are [Riscv64.target], [Aarch64.target] and [X86_64.target];
-   [Targets.get] finds one by name. *)
+   [Targets.of_machine] gives the one for a machine. *)
 
 open Sable_ir
 open Assem
@@ -31,7 +31,7 @@ type tuning = {
 let default_tuning = { rotate = true; hoist = true; near = []; saved = 0; wrap = None }
 
 type t = {
-  name : string;
+  machine : Machine.t;
   regs : string array;  (** 32 names: regs.(t) for temp t < 32 *)
   wide : (char * string array) list;  (** other widths: 'b' byte (x86), 'd' 32-bit (x86), 'w' 32-bit (AArch64) *)
   zero : int option;  (** a register that reads 0, if the machine has one *)
@@ -72,6 +72,9 @@ type t = {
       (** [emit_function globl light f code colour offsets]; [light]: -O's lighter frame, where the machine has one *)
 }
 
+(** The machine's name, as --target spells it. *)
+let name t = Machine.name t.machine
+
 (** The registers a call clobbers. *)
 let caller t = t.temps @ t.args
 
@@ -108,8 +111,9 @@ let colours t k =
 
 (** What the command line says when --k is out of range. *)
 let k_error t =
-  if t.name = "riscv64" then Printf.sprintf "--k must be between %d and %d: %s" t.kmin (kmax t) t.k_reason
-  else Printf.sprintf "--k must be between %d and %d on %s: %s" t.kmin (kmax t) t.name t.k_reason
+  match t.machine with
+  | Riscv64 -> Printf.sprintf "--k must be between %d and %d: %s" t.kmin (kmax t) t.k_reason
+  | Aarch64 | X86_64 -> Printf.sprintf "--k must be between %d and %d on %s: %s" t.kmin (kmax t) (name t) t.k_reason
 
 let format_instr ?colour ?(phys = 32) t i = t.format phys colour i
 

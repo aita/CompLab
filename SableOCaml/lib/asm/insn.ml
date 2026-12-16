@@ -15,7 +15,7 @@ exception Bad of string
 
 let fail fmt = Printf.ksprintf (fun m -> raise (Bad m)) fmt
 
-(* -------------------------------------------------- immediates of any size *)
+(* Immediates of any size, as the assembler reads them. *)
 
 (* A number literal as Python's int(s, 0) reads it: its sign and magnitude,
    which may not fit in 64 bits ([huge]). *)

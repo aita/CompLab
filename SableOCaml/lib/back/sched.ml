@@ -30,22 +30,29 @@ let contains s sub =
 let starts s p = String.length s >= String.length p && String.sub s 0 (String.length p) = p
 let ends s p = String.length s >= String.length p && String.sub s (String.length s - String.length p) (String.length p) = p
 
+(* An instruction no other moves across: a label, a jump, a call. *)
 let barrier = function
   | Label _ -> true
   | Move _ -> false
   | Oper { asm; jumps; _ } ->
     jumps <> None || contains asm "__rt_" || List.exists (fun w -> List.mem (List.hd w) stops || ends (List.hd w) ":") (lines asm)
 
-(** "store", "load" or "" (no memory). *)
+(* How an instruction touches memory. *)
+type access = No_memory | Load | Store
+
+(** Whether the instruction stores (that wins), loads, or neither. *)
 let memory (tg : Target.t) = function
   | Oper { asm; _ } ->
     let ops = List.map List.hd (lines asm) in
-    let load, store =
-      if tg.name = "riscv64" then (List.exists (fun op -> List.mem op riscv_loads) ops, List.exists (fun op -> List.mem op riscv_stores) ops)
-      else (List.exists (fun op -> starts op "ld") ops, List.exists (fun op -> starts op "st") ops)
+    let is_load, is_store =
+      match tg.machine with
+      | Riscv64 -> ((fun op -> List.mem op riscv_loads), fun op -> List.mem op riscv_stores)
+      | Aarch64 | X86_64 -> ((fun op -> starts op "ld"), fun op -> starts op "st")
     in
-    if store then "store" else if load then "load" else ""
-  | _ -> ""
+    if List.exists is_store ops then Store
+    else if List.exists is_load ops then Load
+    else No_memory
+  | _ -> No_memory
 
 let latency tg i =
   match i with
@@ -54,7 +61,7 @@ let latency tg i =
       (fun n w ->
         let op = List.hd w in
         max n (if List.mem op muls then mul_lat else if List.mem op divs then div_lat else 1))
-      (if memory tg i = "load" then load_lat else 1)
+      (if memory tg i = Load then load_lat else 1)
       (lines asm)
   | _ -> 1
 
@@ -75,13 +82,16 @@ let schedule_run (run : instr array) (tg : Target.t) colour : instr array * int 
       for k = 0 to j - 1 do
         let dk, uk = regs.(k) and dj, uj = regs.(j) in
         let meets a b = not (IS.is_empty (IS.inter a b)) in
+        (* two memory accesses, one a store, conflict unless they are to
+           two different spill slots *)
+        let memory_conflict =
+          mem.(k) <> No_memory && mem.(j) <> No_memory && (mem.(k) = Store || mem.(j) = Store)
+          && not (match (slot.(k), slot.(j)) with Some a, Some b -> a <> b | _ -> false)
+        in
+        (* j reads what k writes: k's latency; any other conflict: 1 *)
         let e =
           if meets dk uj then Some lat.(k)
-          else if
-            meets dk dj || meets uk dj
-            || mem.(k) <> "" && mem.(j) <> "" && (mem.(k) = "store" || mem.(j) = "store")
-               && not (match (slot.(k), slot.(j)) with Some a, Some b -> a <> b | _ -> false)
-          then Some 1
+          else if meets dk dj || meets uk dj || memory_conflict then Some 1
           else None
         in
         match e with
@@ -91,10 +101,14 @@ let schedule_run (run : instr array) (tg : Target.t) colour : instr array * int 
         | None -> ()
       done
     done;
+
+    (* priority: the longest path to the end of the run *)
     let prio = Array.make n 0 in
     for j = n - 1 downto 0 do
       prio.(j) <- List.fold_left (fun m (s, e) -> max m (e + prio.(s))) lat.(j) succ.(j)
     done;
+
+    (* how many cycles an order takes, in the model *)
     let length order =
       let start = Array.make n 0 in
       let t = ref 0 and fin = ref 0 in
@@ -107,6 +121,8 @@ let schedule_run (run : instr array) (tg : Target.t) colour : instr array * int 
         order;
       !fin
     in
+
+    (* list scheduling: each cycle, the ready instruction of highest priority *)
     let waiting = Array.map List.length pred and earliest = Array.make n 0 and fin = Array.make n false in
     let order = ref [] and count = ref 0 and cycle = ref 0 in
     while !count < n do
@@ -125,30 +141,36 @@ let schedule_run (run : instr array) (tg : Target.t) colour : instr array * int 
           succ.(pick);
         incr cycle
     done;
+
+    (* the new order, if it is faster *)
     let order = List.rev !order in
-    if length order < length (List.init n Fun.id) then
-      (Array.of_list (List.map (fun j -> run.(j)) order), List.length (List.filter (fun (p, j) -> p <> j) (List.mapi (fun p j -> (p, j)) order)))
+    if length order < length (List.init n Fun.id) then begin
+      let moved = List.length (List.filter (fun (p, j) -> p <> j) (List.mapi (fun p j -> (p, j)) order)) in
+      (Array.of_list (List.map (fun j -> run.(j)) order), moved)
+    end
     else (run, 0)
   end
 
 (** The scheduled code and the number of instructions that moved. Not on
     x86-64 (out-of-order cores; the measured time was no better). *)
 let schedule (code : instr list) (tg : Target.t) colour : instr list * int =
-  if tg.name <> "riscv64" && tg.name <> "aarch64" then (code, 0) else
-  let out = ref [] and run = ref [] and moved = ref 0 in
-  let flush () =
-    let nw, m = schedule_run (Array.of_list (List.rev !run)) tg colour in
-    moved := !moved + m;
-    out := List.rev_append (Array.to_list nw) !out;
-    run := []
-  in
-  List.iter
-    (fun i ->
-      if barrier i then begin
-        flush ();
-        out := i :: !out
-      end
-      else run := i :: !run)
-    code;
-  flush ();
-  (List.rev !out, !moved)
+  match tg.machine with
+  | X86_64 -> (code, 0)
+  | Riscv64 | Aarch64 ->
+      let out = ref [] and run = ref [] and moved = ref 0 in
+      let flush () =
+        let nw, m = schedule_run (Array.of_list (List.rev !run)) tg colour in
+        moved := !moved + m;
+        out := List.rev_append (Array.to_list nw) !out;
+        run := []
+      in
+      List.iter
+        (fun i ->
+          if barrier i then begin
+            flush ();
+            out := i :: !out
+          end
+          else run := i :: !run)
+        code;
+      flush ();
+      (List.rev !out, !moved)

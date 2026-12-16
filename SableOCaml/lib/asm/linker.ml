@@ -19,6 +19,7 @@
    linker (dynamic.ml). *)
 
 open Assembler
+module Machine = Sable_ir.Machine
 
 exception Link_error of string
 
@@ -28,7 +29,7 @@ let page = 0x1000
 let fail fmt = Printf.ksprintf (fun s -> raise (Link_error s)) fmt
 
 type machine = {
-  mname : string;
+  mname : Machine.t;
   em : int;                    (* e_machine *)
   mbase : int;                 (* the address of the image *)
   mpage : int;
@@ -40,19 +41,19 @@ type machine = {
 let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
 
 let machines = [
-  { mname = "riscv64"; em = 243; mbase = base; mpage = page; code_align = 4; insn_align = 4;
+  { mname = Riscv64; em = 243; mbase = base; mpage = page; code_align = 4; insn_align = 4;
     (* zeros up to the next word, then no-ops, as GNU as pads *)
     mfill = (fun n -> String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> nop_bytes))) };
-  { mname = "aarch64"; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4; mfill = A64.fill };
-  { mname = "x86_64"; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; insn_align = 1;
+  { mname = Aarch64; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4; mfill = A64.fill };
+  { mname = X86_64; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; insn_align = 1;
     mfill = X64.link_fill };
 ]
 
 let machine_of (objs : obj array) =
-  let names = List.sort_uniq compare (Array.to_list (Array.map (fun o -> o.machine) objs)) in
+  let names = List.sort_uniq compare (Array.to_list (Array.map (fun (o : obj) -> Machine.name o.machine) objs)) in
   match names with
   | [] -> List.hd machines
-  | [ n ] -> List.find (fun m -> m.mname = n) machines
+  | [ n ] -> List.find (fun m -> Machine.name m.mname = n) machines
   | _ -> fail "objects for different machines: %s" (String.concat ", " names)
 
 let round_up v a = (v + a - 1) / a * a
@@ -219,7 +220,7 @@ let layout_and_relocate ?(entry = "_start") objs =
   | None -> fail "no entry point: %s is not exported" entry
   | Some e -> { entry = e; lay; table; mach }
 
-(* ---------------------------------------------------------------- ELF *)
+(* Writing the ELF executable: headers, sections and the symbol table. *)
 
 let sht_progbits = 1 and sht_symtab = 2 and sht_strtab = 3 and sht_nobits = 8
 let shf_write = 1 and shf_alloc = 2 and shf_execinstr = 4

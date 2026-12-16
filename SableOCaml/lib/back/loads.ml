@@ -68,7 +68,10 @@ let copy t =
 let find_or_add tbl k mk =
   match Hashtbl.find_opt tbl k with
   | Some v -> v
-  | None -> let v = mk () in Hashtbl.replace tbl k v; v
+  | None ->
+    let v = mk () in
+    Hashtbl.replace tbl k v;
+    v
 
 let put t ((o, x, _) as k : loc) v =
   if not (Hashtbl.mem t.vals k) then begin
@@ -214,15 +217,23 @@ let loadvn (f : function_) : bool =
             | Load { dst; base; off; width } -> (
               let k = loc base off width in
               match Hashtbl.find_opt !table.vals k with
-              | Some v -> changed := true; Copy { dst; src = v }
-              | None -> put !table k (Temp dst); q)
+              | Some v ->
+                (* the value is known: the load becomes a copy *)
+                changed := true;
+                Copy { dst; src = v }
+              | None ->
+                put !table k (Temp dst);
+                q)
             | Store { base; off; src; width } ->
               let k = loc base off width in
               forget !table k;
               (if width = 8 then put !table k src
                else match src with Imm v -> put !table k (Imm (Int64.logand v 255L)) | Temp _ -> ());
               q
-            | Call _ -> table := empty (); q
+            | Call _ ->
+              (* a call may write any memory *)
+              table := empty ();
+              q
             | _ -> q)
           blk.body;
       Hashtbl.replace exit_tables y !table)

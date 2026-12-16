@@ -4,27 +4,30 @@
    The same steps as Sable/sable/compiler.py (link_own, link_units,
    shared_runtime, link_dynamic, run_exe). *)
 
+module Machine = Sable_ir.Machine
+
 (* Our assembler for a target: RISC-V's (Assembler) or AArch64's and x86-64's (Twopass) *)
-let assemble ?(target = "riscv64") text =
-  if target = "riscv64" then Assembler.assemble text else Twopass.assemble text target
+let assemble ?(target = Machine.Riscv64) text =
+  match target with
+  | Riscv64 -> Assembler.assemble text
+  | Aarch64 | X86_64 -> Twopass.assemble text target
 
 (* runtime/*.s, assembled once per process (the linker does not change objects) *)
 let crt0 = lazy (Assembler.assemble Runtime_files.crt0)
 let rt = lazy (Assembler.assemble Runtime_files.rt)
 let ldsable = lazy (Assembler.assemble Runtime_files.ldsable)
-let a64_crt0 = lazy (Twopass.assemble Runtime_files.aarch64_crt0 "aarch64")
-let a64_rt = lazy (Twopass.assemble Runtime_files.aarch64_rt "aarch64")
-let x64_crt0 = lazy (Twopass.assemble Runtime_files.x86_64_crt0 "x86_64")
-let x64_rt = lazy (Twopass.assemble Runtime_files.x86_64_rt "x86_64")
+let a64_crt0 = lazy (Twopass.assemble Runtime_files.aarch64_crt0 Aarch64)
+let a64_rt = lazy (Twopass.assemble Runtime_files.aarch64_rt Aarch64)
+let x64_crt0 = lazy (Twopass.assemble Runtime_files.x86_64_crt0 X86_64)
+let x64_rt = lazy (Twopass.assemble Runtime_files.x86_64_rt X86_64)
 
-let runtime_objects = function
-  | "riscv64" -> [ Lazy.force crt0; Lazy.force rt ]
-  | "aarch64" -> [ Lazy.force a64_crt0; Lazy.force a64_rt ]
-  | "x86_64" -> [ Lazy.force x64_crt0; Lazy.force x64_rt ]
-  | n -> invalid_arg ("Toolchain.runtime_objects: " ^ n)
+let runtime_objects : Machine.t -> Assembler.obj list = function
+  | Riscv64 -> [ Lazy.force crt0; Lazy.force rt ]
+  | Aarch64 -> [ Lazy.force a64_crt0; Lazy.force a64_rt ]
+  | X86_64 -> [ Lazy.force x64_crt0; Lazy.force x64_rt ]
 
 (* Statically: each module (the program and its units) on its own, then crt0.s and rt.s. *)
-let link_units ?(target = "riscv64") programs =
+let link_units ?(target = Machine.Riscv64) programs =
   Dynamic.link (List.map (assemble ~target) programs @ runtime_objects target)
 
 (* Our assembler and linker: the program, crt0.s and rt.s as three objects. *)
@@ -212,7 +215,7 @@ let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
   write exe (Dynamic.link ~dyn [ Assembler.assemble program; Lazy.force crt0 ]);
   List.rev !written
 
-(* --------------------------------------------------------------- running *)
+(* Running programs: the GNU tools, the emulators, the compiled program. *)
 
 (* Child processes as Python's subprocess runs them: argv without a shell,
    a signal as a negative return code, Python's messages for failures. *)
@@ -297,14 +300,13 @@ let qemu () = Option.value (Sys.getenv_opt "SABLE_QEMU") ~default:"qemu-riscv64"
    (minus the signal that killed it). Raises [Timeout] after 60 s. *)
 let run_exe ?(stdin = "") exe : string * int = run_captured ~stdin [ qemu (); exe ]
 
-(* ------------------------------------------- AArch64 and x86-64: GNU as/ld *)
+(* AArch64 and x86-64 with GNU as and ld. *)
 
 (* The runtime of [target], crt0.s and rt.s together (Target.runtime_source). *)
-let target_runtime = function
-  | "riscv64" -> Runtime_files.crt0 ^ Runtime_files.rt
-  | "aarch64" -> Runtime_files.aarch64_crt0 ^ Runtime_files.aarch64_rt
-  | "x86_64" -> Runtime_files.x86_64_crt0 ^ Runtime_files.x86_64_rt
-  | n -> invalid_arg ("Toolchain.target_runtime: " ^ n)
+let target_runtime : Machine.t -> string = function
+  | Riscv64 -> Runtime_files.crt0 ^ Runtime_files.rt
+  | Aarch64 -> Runtime_files.aarch64_crt0 ^ Runtime_files.aarch64_rt
+  | X86_64 -> Runtime_files.x86_64_crt0 ^ Runtime_files.x86_64_rt
 
 let host_machine =
   lazy
@@ -316,15 +318,15 @@ let host_machine =
      | exception _ -> "")
 
 (* Run directly on a [machine] host, under [qemu] elsewhere. *)
-let host_runs machine qemu = if Lazy.force host_machine = machine then [] else [ qemu ]
+let host_runs machine qemu = if Lazy.force host_machine = Machine.name machine then [] else [ qemu ]
 
 (* The assembler, the linker, and the command that runs an executable (empty: directly). *)
-let target_tools = function
-  | "aarch64" -> ("aarch64-linux-gnu-as", "aarch64-linux-gnu-ld", host_runs "aarch64" "qemu-aarch64")
-  | "x86_64" ->
+let target_tools : Machine.t -> string * string * string list = function
+  | Aarch64 -> ("aarch64-linux-gnu-as", "aarch64-linux-gnu-ld", host_runs Aarch64 "qemu-aarch64")
+  | X86_64 ->
     if Lazy.force host_machine = "x86_64" then ("as", "ld", [])
     else ("x86_64-linux-gnu-as", "x86_64-linux-gnu-ld", [ "qemu-x86_64" ])
-  | n -> invalid_arg ("Toolchain.target_tools: " ^ n)
+  | Riscv64 -> invalid_arg "Toolchain.target_tools: riscv64"
 
 (* GNU as on each file, ld on the objects; the first file holds the runtime.
    The temporaries are m<k>.s, or prog.s for Python's link() of one file
