@@ -1,1 +1,1 @@
-program M; uses B, D, A; begin WriteLn('M') end.
+program p; begin x := ² end.

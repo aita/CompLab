@@ -1,1 +1,1 @@
-program p; var é: Integer; begin end.
+program a; procedure p; forward; procedure p; begin end; begin p end.

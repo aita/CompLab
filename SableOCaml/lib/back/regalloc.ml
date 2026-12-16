@@ -162,9 +162,14 @@ type irc = {
       (* -O: temps that can be computed again at each use -> how many instructions that
          takes (doc/08-regalloc.md §12) *)
   mutable cheap : IS.t;  (* those for which that costs no more than a slot *)
+  member : IS.t option;
+      (* several register classes (doc/23-real.md §5): this graph has only these temps
+         (None: all of them) *)
+  phys : int;  (* the temps below it are registers *)
 }
 
-let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.create 1) code colours no_spill =
+let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.create 1) ?member ?(phys = 32) code colours
+    no_spill =
   (* callee-saved registers saved by an earlier round cost no more: the first of them *)
   let saved r = List.mem_assoc r saves in
   let order =
@@ -172,7 +177,7 @@ let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.creat
     @ List.filter (fun c -> List.mem c opened) colours
     @ List.filter (fun c -> saved c && not (List.mem c opened)) colours
   in
-  { tuned; saves; order; remat; cheap = IS.empty;
+  { tuned; saves; order; remat; cheap = IS.empty; member; phys;
     code; k = List.length colours; no_spill; mergeable = colours; precolored = Hashtbl.create 32;
     initial = IS.empty; simplify_wl = IS.empty; freeze_wl = IS.empty; spill_wl = IS.empty; spill_heap = PQ.empty;
     spilled = []; coalesced = IS.empty; colored = IS.empty; stack = []; on_stack = IS.empty;
@@ -190,7 +195,7 @@ let node g n =
   if not (Hashtbl.mem g.degree n) then begin
     Hashtbl.replace g.adj_list n IS.empty;
     Hashtbl.replace g.move_list n IS.empty;
-    if n < 32 then begin
+    if n < g.phys then begin
       Hashtbl.replace g.precolored n ();
       Hashtbl.replace g.degree n inf;
       Hashtbl.replace g.color n n
@@ -215,16 +220,19 @@ let add_edge g u v =
     end
   end
 
-let build g (live_out : IS.t array) =
-  let depth = loop_depth ~recursion:g.tuned g.code in
+let build ?depth g (live_out : IS.t array) =
+  let depth = match depth with Some d -> d | None -> loop_depth ~recursion:g.tuned g.code in
+  let mem n = match g.member with None -> true | Some m -> IS.mem n m in
   let used = Hashtbl.create 16 and count = Hashtbl.create 256 and made = Hashtbl.create 16 in
   Array.iteri
     (fun k i ->
       let w = 10.0 ** Float.of_int (min depth.(k) 300) in
       List.iter
         (fun n ->
-          node g n;
-          if n >= 32 then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. w))
+          if mem n then begin
+            node g n;
+            if n >= g.phys then Hashtbl.replace g.cost n (Hashtbl.find g.cost n +. w)
+          end)
         (defs i @ uses i);
       List.iter
         (fun n ->
@@ -253,6 +261,7 @@ let build g (live_out : IS.t array) =
      its cost (regalloc.py IRC.build) *)
   Hashtbl.iter
     (fun n size ->
+      if mem n then
       let x = (Option.value ~default:0.0 (Hashtbl.find_opt used n) *. Float.of_int size) -. saved n in
       let again = if 0.0 > x then 0.0 else x in
       if again <= Hashtbl.find g.cost n then begin
@@ -264,19 +273,23 @@ let build g (live_out : IS.t array) =
   let moves =
     Array.fold_left
       (fun (k, nmoves, moves) i ->
-        let d = defs i in
+        let d = List.filter mem (defs i) in
+        let live_k = match g.member with None -> live_out.(k) | Some m -> IS.inter live_out.(k) m in
+        match i with
+        | Move { dst; _ } when not (mem dst) -> (k + 1, nmoves, moves)
+        | _ ->
         let nmoves, moves, live =
           match i with
           | Move { dst; src; _ } ->
-            let ok = List.for_all (fun t -> t >= 32 || List.mem t g.mergeable) [ src; dst ] in
+            let ok = List.for_all (fun t -> t >= g.phys || List.mem t g.mergeable) [ src; dst ] in
             let m = nmoves in
             if ok && src <> dst then begin
               Hashtbl.replace g.move_list src (IS.add m (move_list g src));
               Hashtbl.replace g.move_list dst (IS.add m (move_list g dst));
               g.worklist_moves <- IS.add m g.worklist_moves
             end;
-            (m + 1, (dst, src) :: moves, IS.remove src live_out.(k))
-          | _ -> (nmoves, moves, live_out.(k))
+            (m + 1, (dst, src) :: moves, IS.remove src live_k)
+          | _ -> (nmoves, moves, live_k)
         in
         List.iter (fun x -> IS.iter (fun y -> add_edge g x y) live; List.iter (fun y -> add_edge g x y) d) d;
         (k + 1, nmoves, moves))
@@ -546,8 +559,8 @@ and weigh_callee_saved g =
       end)
     g.saves
 
-let run g =
-  build g (Liveness.liveness g.code);
+let run ?live ?depth g =
+  build ?depth g (match live with Some l -> l | None -> Liveness.liveness g.code);
   make_worklist g;
   let rec loop () =
     if not (IS.is_empty g.simplify_wl) then (simplify g; loop ())
@@ -561,7 +574,7 @@ let run g =
 (* The virtual temps whose value an instruction can compute again anywhere
    (regalloc.py remat_values): one definition that is [target.remat], or a move
    from such a temp.  Each maps to that instruction. *)
-let remat_values (tg : Target.t) (code : instr list) =
+let remat_values ?(phys = 32) (tg : Target.t) (code : instr list) =
   let count = Hashtbl.create 256 and where = Hashtbl.create 256 in
   List.iter
     (fun i ->
@@ -572,13 +585,13 @@ let remat_values (tg : Target.t) (code : instr list) =
         (defs i))
     code;
   let v = Hashtbl.create 16 in
-  Hashtbl.iter (fun t i -> if Hashtbl.find count t = 1 && tg.remat i then Hashtbl.replace v t i) where;
+  Hashtbl.iter (fun t i -> if Hashtbl.find count t = 1 && tg.remat phys i then Hashtbl.replace v t i) where;
   let rec fix () =
     let changed = ref false in
     List.iter
       (function
         | Move { dst; src; _ }
-          when dst >= 32 && Hashtbl.find count dst = 1 && (not (Hashtbl.mem v dst)) && Hashtbl.mem v src ->
+          when dst >= phys && Hashtbl.find count dst = 1 && (not (Hashtbl.mem v dst)) && Hashtbl.mem v src ->
           Hashtbl.replace v dst (Hashtbl.find v src);
           changed := true
         | _ -> ())
@@ -643,6 +656,7 @@ let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f :
           let r = Quad.new_temp f in
           Hashtbl.replace ren t r;
           Hashtbl.replace fresh r ();
+          if Hashtbl.mem f.freal t then Hashtbl.replace f.freal r ();
           r
       in
       let src = List.map (fun t -> if Hashtbl.mem slot t || Hashtbl.mem again t then nw t else t) (uses i) in
@@ -650,7 +664,7 @@ let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f :
         List.filter_map
           (fun t ->
             match Hashtbl.find_opt slot t, Hashtbl.find_opt again t with
-            | Some s, _ -> Some (tg.spill_load (Hashtbl.find ren t) s)
+            | Some s, _ -> Some (tg.spill_load (Hashtbl.find ren t) s (Hashtbl.mem f.freal t))
             | None, Some (Oper o) -> Some (Oper { o with dst = [ Hashtbl.find ren t ]; jumps = None })
             | _ -> None)
           (uses i)
@@ -663,7 +677,7 @@ let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f :
         | Label _ -> i
       in
       let stores =
-        List.filter_map (fun t -> Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s) (Hashtbl.find_opt slot t)) (defs i)
+        List.filter_map (fun t -> Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s (Hashtbl.mem f.freal t)) (Hashtbl.find_opt slot t)) (defs i)
       in
       loads @ (i' :: stores)
   in
@@ -680,10 +694,17 @@ type result = {
 (** Colour [code] with [k] registers of [target] (RISC-V by default). *)
 let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (code : instr list) (k : int) : result =
   let colours = Target.colours target k in
+  let phys = Quad.phys f in
+  let all_temps code = List.concat_map (fun i -> defs i @ uses i) code in
+  let real =
+    f.fregs && (Hashtbl.length f.freal > 0 || List.exists (fun t -> 32 <= t && t < 64) (all_temps code))
+  in
+  let fcolours = if real then Target.fcolours target k else [] in
+  let callee = target.Target.callee @ if real then target.fcallee else [] in
   let fresh = Hashtbl.create 16 in
   let rec go code rounds spilled_all =
     let callee_move = function
-      | Move { src; dst; _ } when tuned && List.mem src target.Target.callee -> Some (src, dst)
+      | Move { src; dst; _ } when tuned && List.mem src callee -> Some (src, dst)
       | _ -> None
     in
     (* the temps that keep the callee-saved registers, and the registers saved by an earlier round *)
@@ -691,7 +712,7 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
       List.fold_left
         (fun acc i ->
           match callee_move i with
-          | Some (r, t) when t >= 32 && not (Hashtbl.mem fresh t) ->
+          | Some (r, t) when t >= phys && not (Hashtbl.mem fresh t) ->
             if List.mem_assoc r acc then List.map (fun (r', t') -> if r' = r then (r, t) else (r', t')) acc
             else acc @ [ (r, t) ]
           | _ -> acc)
@@ -700,19 +721,40 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
     let opened =
       List.filter_map (fun i -> match callee_move i with Some (r, t) when Hashtbl.mem fresh t -> Some r | _ -> None) code
     in
-    let remat = if tuned then remat_values target code else Hashtbl.create 1 in
+    let remat = if tuned then remat_values ~phys target code else Hashtbl.create 1 in
     let sizes = Hashtbl.create 16 in
     Hashtbl.iter (fun t i -> Hashtbl.replace sizes t (target.Target.remat_size i)) remat;
-    let g = create ~tuned ~saves ~opened ~remat:sizes (Array.of_list code) colours (Hashtbl.copy fresh) in
-    run g;
-    if g.spilled = [] then begin
+    let arr = Array.of_list code in
+    let gs =
+      if not real then begin
+        let g = create ~tuned ~saves ~opened ~remat:sizes ~phys arr colours (Hashtbl.copy fresh) in
+        run g;
+        [ g ]
+      end
+      else begin
+        (* one graph per register class, each coloured on its own (doc/23-real.md §5) *)
+        let temps = IS.of_list (all_temps code) in
+        let freg = IS.filter (fun t -> (32 <= t && t < 64) || Hashtbl.mem f.freal t) temps in
+        let live = Liveness.liveness arr in
+        let depth = loop_depth ~recursion:tuned arr in
+        List.map
+          (fun (cs, member) ->
+            let g = create ~tuned ~saves ~opened ~remat:sizes ~member ~phys arr cs (Hashtbl.copy fresh) in
+            run ~live ~depth g;
+            g)
+          [ (colours, IS.diff temps freg); (fcolours, freg) ]
+      end
+    in
+    let spilled = List.concat_map (fun (g : irc) -> List.rev g.spilled) gs in
+    if spilled = [] then begin
       let colour = Hashtbl.create 256 in
-      Hashtbl.iter (fun t c -> if t >= 32 then Hashtbl.replace colour t c) g.color;
-      { code; colour; rounds; spilled = spilled_all; coalesced = IS.cardinal g.coalesced_moves }
+      List.iter (fun (g : irc) -> Hashtbl.iter (fun t c -> if t >= phys then Hashtbl.replace colour t c) g.color) gs;
+      { code; colour; rounds; spilled = spilled_all;
+        coalesced = List.fold_left (fun n (g : irc) -> n + IS.cardinal g.coalesced_moves) 0 gs }
     end else begin
       if rounds > 20 then failwith (f.Quad.name ^ ": register allocation does not converge");
-      let sp = List.rev g.spilled in
-      go (rewrite ~remat ~cheap:g.cheap target f code sp fresh) (rounds + 1) (spilled_all @ sp)
+      let cheap = List.fold_left (fun c (g : irc) -> IS.union c g.cheap) IS.empty gs in
+      go (rewrite ~remat ~cheap target f code spilled fresh) (rounds + 1) (spilled_all @ spilled)
     end
   in
   go code 1 []

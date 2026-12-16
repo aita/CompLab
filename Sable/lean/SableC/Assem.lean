@@ -17,6 +17,28 @@ def NAMES : Array String :=
     "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
     "t3", "t4", "t5", "t6"]
 
+/-- 実数を使うモジュールの手続き（`Function.fregs`）では D 拡張の f0..f31 が temp 32..63。ABI 名。 -/
+def FNAMES : Array String :=
+  #["ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1",
+    "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7",
+    "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11",
+    "ft8", "ft9", "ft10", "ft11"]
+/-- fa0..fa7 -/
+def FARGS : List Temp := [42, 43, 44, 45, 46, 47, 48, 49]
+/-- ft0..ft11 -/
+def FTEMPS : List Temp := [32, 33, 34, 35, 36, 37, 38, 39, 60, 61, 62, 63]
+/-- fs0..fs11 -/
+def FCALLEE : List Temp := [40, 41, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59]
+/-- 実数の色を試す順。 -/
+def FALLOCATABLE : List Temp := FTEMPS ++ FARGS.reverse ++ FCALLEE
+
+/-- 実数の最初の `k` 色（`colours` と同じ形。k は検査済み）。 -/
+def fcolours (k : Nat) : List Temp :=
+  if k ≥ FALLOCATABLE.length then FALLOCATABLE
+  else
+    let rest := (FTEMPS ++ FCALLEE).take (k - 8)
+    FALLOCATABLE.filter fun r => FARGS.contains r || rest.contains r
+
 /-- 固定の役目を持つレジスタ（zero、ra、sp、fp = s0、静的リンクの t2、予約の t6）。 -/
 def ZERO : Temp := 0
 def RA : Temp := 1
@@ -79,15 +101,20 @@ def toMach : Instr → Sable.Instr
 
 end Instr
 
-/-- temp の表示：物理レジスタはその名前、仮想は色があれば色の名前、なければ `%n`。 -/
-def regName (t : Temp) (colour : Temp → Option Temp := fun _ => none) : String :=
-  if t < 32 then NAMES[t]!
+/-- 物理レジスタ（0..63）の名前。 -/
+def physName (t : Temp) : String := if t < 32 then NAMES[t]! else FNAMES[t - 32]!
+
+/-- temp の表示：`phys` 未満は物理レジスタでその名前（64：D 拡張のレジスタもある手続き）、
+    仮想は色があれば色の名前、なければ `%n`。 -/
+def regName (t : Temp) (colour : Temp → Option Temp := fun _ => none) (phys : Nat := 32) : String :=
+  if t < phys then physName t
   else match colour t with
-    | some c => NAMES[c]!
+    | some c => physName c
     | none => s!"%{t}"
 
 /-- 書式の ``dN`` / ``sN`` を名前に置き換える。 -/
-def subst (asm : String) (d s : List Temp) (colour : Temp → Option Temp := fun _ => none) : String := Id.run do
+def subst (asm : String) (d s : List Temp) (colour : Temp → Option Temp := fun _ => none)
+    (phys : Nat := 32) : String := Id.run do
   let cs := asm.toList.toArray
   let mut out := ""
   let mut i := 0
@@ -101,7 +128,7 @@ def subst (asm : String) (d s : List Temp) (colour : Temp → Option Temp := fun
         n := n * 10 + (cs[j]!.toNat - '0'.toNat)
         j := j + 1
       let lst := if kind == 'd' then d else s
-      out := out ++ regName (lst.getD n 0) colour
+      out := out ++ regName (lst.getD n 0) colour phys
       i := j
     else
       out := out.push c
@@ -112,9 +139,9 @@ def subst (asm : String) (d s : List Temp) (colour : Temp → Option Temp := fun
 def frameLabel (name : String) : String := s!".L{name}.frame"
 
 /-- 命令 1 行の表示（ラベルは `l:`、ほかは字下げして書式を埋める）。 -/
-def formatInstr (i : Instr) (colour : Temp → Option Temp := fun _ => none) : String :=
+def formatInstr (i : Instr) (colour : Temp → Option Temp := fun _ => none) (phys : Nat := 32) : String :=
   match i with
   | .label _ l => s!"{l}:"
-  | _ => "    " ++ subst (match i with | .oper a .. => a | .move a .. => a | _ => "") i.defs i.uses colour
+  | _ => "    " ++ subst (match i with | .oper a .. => a | .move a .. => a | _ => "") i.defs i.uses colour phys
 
 end SableC.Assem

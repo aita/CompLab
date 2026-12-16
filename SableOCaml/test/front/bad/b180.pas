@@ -1,1 +1,2 @@
-program M; uses A; var A: Integer; begin A := 5; WriteLn(A) end.
+program p;var x: Integer;
+begin  x := 'a'end.

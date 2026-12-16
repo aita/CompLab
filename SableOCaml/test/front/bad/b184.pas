@@ -1,1 +1,1 @@
-program M; uses Y; begin WriteLn(w) end.
+program p; begin WriteLn(1) 'a	b cé' end.

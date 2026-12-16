@@ -185,7 +185,7 @@ let patch buf ~at kind ~place ~target sym =
         Elfbuf.put_u32 buf (at + 4) ((w2 land 0xFFFFF) lor ((lo land 0xFFF) lsl 20))
     | Abs64 -> Elfbuf.put_u64 buf at target
     | Pc8 | Pc32 -> X64.patch buf at kind off
-    | Jump26 | Condbr19 | Adr_page | Add_lo12 -> A64.patch buf at kind ~place ~target
+    | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12 -> A64.patch buf at kind ~place ~target
   with Isa.Encode_error e | Insn.Bad e -> fail "%s is out of reach from 0x%x: %s" sym place e
 
 (* the address of an object's reference, and where it is in [lay.out] *)

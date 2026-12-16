@@ -5,6 +5,7 @@
   temp は 0..31 が物理レジスタ、32 以上が仮想。前半は 32 から振る。
   演算は RV64 の 64 ビット 2 の補数。値は `Int` で持ち、`wrap` で 64 ビットに戻す。
 -/
+import Std.Data.HashMap
 namespace SableC
 
 /-- temp の番号（0..31 は物理レジスタ）。 -/
@@ -24,6 +25,8 @@ inductive Operand where
 inductive Op where
   | add | sub | mul | div | rem | and | or | xor | shl | shr | sar
   | eq | ne | lt | le | gt | ge | ltu | leu | gtu | geu
+  -- 実数（オペランドと結果は double のビット列、doc/23-real.md）
+  | fadd | fsub | fmul | fdiv | feq | flt | fle | fneg | fabs | fsqrt | i2f | f2i | f2b | b2f
   deriving Repr, Inhabited, DecidableEq
 
 namespace Op
@@ -33,10 +36,14 @@ def spelling : Op → String
   | and => "and" | or => "or" | xor => "xor" | shl => "shl" | shr => "shr" | sar => "sar"
   | eq => "==" | ne => "!=" | lt => "<" | le => "<=" | gt => ">" | ge => ">="
   | ltu => "<u" | leu => "<=u" | gtu => ">u" | geu => ">=u"
+  | fadd => "f+" | fsub => "f-" | fmul => "f*" | fdiv => "f/" | feq => "f==" | flt => "f<"
+  | fle => "f<=" | fneg => "fneg" | fabs => "fabs" | fsqrt => "fsqrt" | i2f => "i2f" | f2i => "f2i"
+  | f2b => "fbits" | b2f => "bitsf"
 
 /-- 全ての演算。 -/
 def all : List Op :=
-  [add, sub, mul, div, rem, and, or, xor, shl, shr, sar, eq, ne, lt, le, gt, ge, ltu, leu, gtu, geu]
+  [add, sub, mul, div, rem, and, or, xor, shl, shr, sar, eq, ne, lt, le, gt, ge, ltu, leu, gtu, geu,
+   fadd, fsub, fmul, fdiv, feq, flt, fle, fneg, fabs, fsqrt, i2f, f2i, f2b, b2f]
 
 /-- `all` に全ての演算がある。 -/
 theorem mem_all (o : Op) : o ∈ all := by cases o <;> decide
@@ -48,6 +55,24 @@ def ofSpelling? (s : String) : Option Op := all.find? (·.spelling == s)
 def isRel : Op → Bool
   | eq | ne | lt | le | gt | ge | ltu | leu | gtu | geu => true
   | _ => false
+
+/-- 1 つのオペランドの演算（2 つ目は即値 0）：Python の `UNARY`。 -/
+def isUnary : Op → Bool
+  | fneg | fabs | fsqrt | i2f | f2i | f2b | b2f => true
+  | _ => false
+
+/-- 結果が実数：`REAL_RESULT`。 -/
+def realResult : Op → Bool
+  | fadd | fsub | fmul | fdiv | fneg | fabs | fsqrt | i2f | b2f => true
+  | _ => false
+
+/-- オペランドが実数：`REAL_OPERANDS`。 -/
+def realOperands : Op → Bool
+  | fadd | fsub | fmul | fdiv | feq | flt | fle | fneg | fabs | fsqrt | f2i | f2b => true
+  | _ => false
+
+/-- 実数の演算か。 -/
+def isReal (o : Op) : Bool := o.realResult || o.realOperands
 
 /-- 比較の否定（`a < b` の否定は `a >= b`）。 -/
 def negate : Op → Op
@@ -106,7 +131,17 @@ structure Function where
   slots : Array Slot            -- スロット ID はモジュール全体で一意
   nextTemp : Nat
   nextBlock : Nat
+  /-- モジュールが実数を使う：temp 32..63 は浮動小数点レジスタで、仮想 temp は 64 から（doc/23-real.md）。 -/
+  fregs : Bool := false
   deriving Repr, Inhabited
+
+namespace Function
+/-- これより下の temp は機械のレジスタ。 -/
+def phys (f : Function) : Nat := if f.fregs then 64 else 32
+end Function
+
+/-- 実数の引数・結果を持つ手続きの型：どの引数が実数か（`Call.args` の順）と、結果が実数か。 -/
+abbrev FSig := List Bool × Bool
 
 /-- 静的データ。 -/
 structure Data where
@@ -123,6 +158,8 @@ structure Module where
   main : String := "sable_main"
   /-- 他のオブジェクトに見せるラベル（`.globl`）：ユニットの `U$.init` と interface の手続き・変数。 -/
   exports : Array String := #[]
+  /-- 実数の引数か結果を持つ手続き（ここで定義するものと、ここから呼ぶもの）：Python の `Module.fsig`。 -/
+  fsig : Std.HashMap String FSig := {}
 
 /-- 後半（tidy・命令選択・割付け・emit）の誤り。`toString` が表示する文（Python 版と同じ）。 -/
 inductive BackError where

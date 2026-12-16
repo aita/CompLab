@@ -1,1 +1,1 @@
-program T; begin x := 1 end.
+unit Sablert; interface const Y = 1; implementation end.

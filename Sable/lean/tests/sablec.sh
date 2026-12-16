@@ -13,8 +13,11 @@ pass=0; fail=0
 for k in 25 9; do
   for p in examples/*.pas; do
     n=$(basename "$p" .pas)
-    if "$BIN" "$p" -O0 -o "$TMP/$n.s" --k $k 2>"$TMP/err" && python3 -m sable.asm "$TMP/$n.s" -o "$TMP/$n" 2>>"$TMP/err"; then
-      if ! python3 -m sable "$p" -O0 --k $k -o "$TMP/$n.py.s" </dev/null 2>>"$TMP/err" || ! cmp -s "$TMP/$n.s" "$TMP/$n.py.s"; then
+    # Real を使うプログラムは SysReal の .s（sysreal.s）も隣に書く（doc/23-real.md §3）
+    rm -rf "$TMP/l" "$TMP/p"; mkdir "$TMP/l" "$TMP/p"
+    if "$BIN" "$p" -O0 -o "$TMP/l/$n.s" --k $k 2>"$TMP/err" &&
+       python3 -m sable.asm "$TMP/l/$n.s" $(ls "$TMP/l/sysreal.s" 2>/dev/null) -o "$TMP/$n" 2>>"$TMP/err"; then
+      if ! python3 -m sable "$p" -O0 --k $k -o "$TMP/p/$n.s" </dev/null 2>>"$TMP/err" || ! diff -r "$TMP/l" "$TMP/p" >/dev/null; then
         echo "FAIL $n (K=$k): .s differs from python3 -m sable -O0"
         fail=$((fail + 1)); continue
       fi

@@ -1,1 +1,1 @@
-bad/b164.pas:1:24: unit 'C' not found
+bad/b164.pas:1:41: case label of type string[2] for a Char selector

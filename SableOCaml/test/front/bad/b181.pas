@@ -1,1 +1,1 @@
-unit X; interface const v = 1; implementation end.
+program p; begin WriteLn('ab') end.

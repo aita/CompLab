@@ -36,7 +36,7 @@ let term_json (t : term) : Json.t =
 
 let module_json (m : module_) : Json.t =
   Json.Assoc
-    [ ("version", int 1);
+    ([ ("version", int 1);
       ("main", str m.main);
       ( "data",
         Json.List
@@ -53,8 +53,10 @@ let module_json (m : module_) : Json.t =
           (List.map
              (fun f ->
                Json.Assoc
-                 [ ("name", str f.name); ("params", Json.List (List.map int f.params)); ("link", opt int f.link);
-                   ("entry", int f.entry); ("next_temp", int f.next_temp); ("next_block", int f.next_block);
+                 ([ ("name", str f.name); ("params", Json.List (List.map int f.params)); ("link", opt int f.link);
+                   ("entry", int f.entry); ("next_temp", int f.next_temp); ("next_block", int f.next_block) ]
+                 @ (if f.fregs then [ ("fregs", Json.Bool true) ] else [])
+                 @ [
                    ( "slots",
                      Json.List
                        (List.map
@@ -68,8 +70,16 @@ let module_json (m : module_) : Json.t =
                               [ ("id", int b.id);
                                 ("phis", Json.List (List.map (fun p -> quad_json (Phi p)) b.phis));
                                 ("body", Json.List (List.map quad_json b.body)); ("term", term_json b.term) ])
-                          (blocks f)) ) ])
+                          (blocks f)) ) ]))
              m.functions) ) ]
+    (* reals (doc/23-real.md): the routines with real arguments or results; absent when none *)
+    @ (if m.fsig = [] then []
+       else
+         [ ( "fsig",
+             Json.Assoc
+               (List.map
+                  (fun (k, (a, r)) -> (k, Json.List [ Json.List (List.map (fun b -> Json.Bool b) a); Json.Bool r ]))
+                  (List.sort (fun (a, _) (b, _) -> compare a b) m.fsig)) ) ]))
 
 let to_string m = Json.to_string (module_json m)
 
@@ -144,7 +154,8 @@ let read_module (j : Json.t) : module_ =
         let f =
           mk_function ~name:(Json.to_string_v (m "name")) ~params:(List.map Json.to_int (Json.to_list (m "params")))
             ~link:(Json.to_option Json.to_int (m "link")) ~entry:(Json.to_int (m "entry"))
-            ~next_temp:(Json.to_int (m "next_temp")) ~next_block:(Json.to_int (m "next_block")) ()
+            ~next_temp:(Json.to_int (m "next_temp")) ~next_block:(Json.to_int (m "next_block"))
+            ~fregs:(match Json.member_opt "fregs" fj with Some v -> Json.to_bool v | None -> false) ()
         in
         List.iter
           (fun bj ->
@@ -167,6 +178,18 @@ let read_module (j : Json.t) : module_ =
         f)
       (Json.to_list (Json.member "functions" j))
   in
-  { functions; data; main = Json.to_string_v (Json.member "main" j); exports = [] }
+  let fsig =
+    match Json.member_opt "fsig" j with
+    | None -> []
+    | Some (Json.Assoc l) ->
+      List.map
+        (fun (k, v) ->
+          match Json.to_list v with
+          | [ a; r ] -> (k, (List.map Json.to_bool (Json.to_list a), Json.to_bool r))
+          | _ -> Json.error "bad fsig")
+        l
+    | Some _ -> Json.error "bad fsig"
+  in
+  { functions; data; main = Json.to_string_v (Json.member "main" j); exports = []; fsig }
 
 let of_string s = read_module (Json.parse s)

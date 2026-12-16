@@ -22,6 +22,8 @@ type operand = Temp of temp | Imm of int64
 type op =
   | ADD | SUB | MUL | DIV | REM | AND | OR | XOR | SHL | SHR | SAR
   | EQ | NE | LT | LE | GT | GE | LTU | LEU | GTU | GEU
+  (** reals: the operands and the result are bit patterns of doubles *)
+  | FADD | FSUB | FMUL | FDIV | FEQ | FLT | FLE | FNEG | FABS | FSQRT | I2F | F2I | F2B | B2F
 
 (** Every op, in the order of the type. *)
 val all_ops : op list
@@ -52,6 +54,24 @@ val of_bool : bool -> int64
     zero gives -1, the remainder of a division by zero the dividend, shifts
     use the low 6 bits. *)
 val evaluate : op -> int64 -> int64 -> int64
+
+(** {1 Reals} *)
+
+(** One operand (the second is [Imm 0]). *)
+val is_unary : op -> bool
+val real_result : op -> bool
+val real_operands : op -> bool
+
+(** Every NaN an operator makes. *)
+val nan_bits : int64
+val to_real : int64 -> float
+
+(** The bits of a double; every NaN is [nan_bits]. *)
+val real_bits : float -> int64
+val real_to_int : float -> int64
+
+(** A real constant as Python's repr writes the double. *)
+val show_real : int64 -> string
 
 (** {1 Instructions and functions} *)
 
@@ -100,7 +120,15 @@ type function_ = {
   mutable next_block : int;
   mutable has_calls : bool;
   loop_depth : (block_id, int) Hashtbl.t;
+  mutable fregs : bool;  (** the module uses reals: temps 32..63 are FP registers *)
+  mutable freal : (temp, unit) Hashtbl.t;  (** the virtual temps in FP registers *)
 }
+
+(** The temps below this are machine registers: 64 with [fregs], else 32. *)
+val phys : function_ -> int
+
+(** Which arguments are reals, and whether the result is one. *)
+type fsig = bool list * bool
 
 type data = {
   label : string;
@@ -115,13 +143,14 @@ type module_ = {
   data : data list;
   main : string;
   exports : string list;  (** labels made .globl (a unit's interface and its init), in order *)
+  mutable fsig : (string * fsig) list;  (** the routines with a real parameter or result *)
 }
 
 (** {1 Constructors} *)
 
 (** A function with no blocks and no slots yet. *)
 val mk_function :
-  ?link:temp option -> ?has_calls:bool -> name:string -> params:temp list -> entry:block_id ->
+  ?link:temp option -> ?has_calls:bool -> ?fregs:bool -> name:string -> params:temp list -> entry:block_id ->
   next_temp:int -> next_block:int -> unit -> function_
 
 (** A temp not used in the function yet. *)
@@ -192,11 +221,13 @@ val phi_remove : phi -> block_id -> unit
 (** A temp as %n, an immediate as its value. *)
 val show_operand : operand -> string
 
-(** One instruction, as the dumps print it. *)
-val show_quad : quad -> string
+(** One instruction, as the dumps print it. With [reals] (the temps that hold
+    reals) and [fsig], real constants are shown as reals. *)
+val show_quad : ?reals:(temp -> bool) -> ?fsig:(string * fsig) list -> quad -> string
 
-(** One terminator, as the dumps print it. *)
-val show_term : term -> string
+(** One terminator, as the dumps print it; [real_ret]: the value returned is a real. *)
+val show_term : ?real_ret:bool -> term -> string
 
 (** A whole function: its blocks, φs, instructions and terminators. *)
-val show_function : function_ -> string
+val show_function :
+  ?reals:(temp -> bool) -> ?fsig:(string * fsig) list -> ?real_ret:bool -> function_ -> string

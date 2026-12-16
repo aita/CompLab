@@ -65,7 +65,7 @@ def test_same_bytes_as_gnu(name: str, tmp_path: Path) -> None:
     asm = compile_source((EX / f"{name}.pas").read_text(), Options()).asm
     s, o, x, t = (tmp_path / n for n in ("p.s", "p.o", "p", "p.text"))
     s.write_text(asm)
-    subprocess.run(["riscv64-linux-gnu-as", "-march=rv64im", "-mno-relax", "-o", o, s], check=True)
+    subprocess.run(["riscv64-linux-gnu-as", "-march=rv64imd", "-mno-relax", "-o", o, s], check=True)
     subprocess.run(["riscv64-linux-gnu-ld", "--no-relax", "-o", x, o], check=True)
     subprocess.run(["riscv64-linux-gnu-objcopy", "-O", "binary", "--only-section=.text", x, t], check=True)
     obj = assemble(asm)

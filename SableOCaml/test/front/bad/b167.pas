@@ -1,12 +1,8 @@
-unit U;
-interface
-var x: Integer;
-function F(n: Integer): Integer;
-implementation
-const j: Integer = 3;
-var y: Integer;
-function F(n: Integer): Integer;
-  const k: Integer = 4;
-  function G: Integer; begin G := n * k end;
-begin F := G + j end;
-begin x := 1; y := 2 end.
+program p;
+procedure Q(x: Integer); forward;
+procedure Q(x: string; y: Integer); begin end;
+function F(n: Integer): Integer; forward;
+procedure F; begin end;
+function G(n: Integer): Integer; forward;
+function G: Char; begin end;
+begin end.

@@ -64,7 +64,10 @@ case " $targets " in *" riscv64 "*) riscv=1 ;; *) riscv=0 ;; esac
     d="$tmp/asm_$name"; mkdir -p "$d"
     s="$tmp/$(echo "$name-O" | tr -c 'a-zA-Z0-9\n' '_')/py/$name.s"
     [ -e "$s" ] || continue
-    (cd "$sable" && python3 -m sable.asm "$s" -o "$d/py") && "$sableas" "$s" -o "$d/ml" && same "sableas $name" "$d/py" "$d/ml"
+    # a program with reals comes with the SysReal unit's .s (doc/23-real.md)
+    r=$(dirname "$s")/sysreal.s; [ -e "$r" ] || r=
+    # shellcheck disable=SC2086
+    (cd "$sable" && python3 -m sable.asm "$s" $r -o "$d/py") && "$sableas" "$s" $r -o "$d/ml" && same "sableas $name" "$d/py" "$d/ml"
   done
 done
 [ $riscv = 1 ] && for rt in rt.s ldsable.s; do
@@ -96,8 +99,10 @@ for target in $targets; do
         done
         s="$tmp/$tag/py/$name.s"
         if [ "$cfg" = "-O" ] && [ "$dir" = "$here/examples" ] && [ -e "$s" ]; then
-          (cd "$sable" && python3 -m sable.asm --target "$target" "$s" -o "$tmp/$tag/asm_py") &&
-            "$sableas" --target "$target" "$s" -o "$tmp/$tag/asm_ml" &&
+          r=$(dirname "$s")/sysreal.s; [ -e "$r" ] || r=
+          # shellcheck disable=SC2086
+          (cd "$sable" && python3 -m sable.asm --target "$target" "$s" $r -o "$tmp/$tag/asm_py") &&
+            "$sableas" --target "$target" "$s" $r -o "$tmp/$tag/asm_ml" &&
             same "sableas --target $target $name" "$tmp/$tag/asm_py" "$tmp/$tag/asm_ml"
         fi
         rm -rf "${tmp:?}/$tag"

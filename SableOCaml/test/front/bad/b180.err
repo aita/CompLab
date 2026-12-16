@@ -1,1 +1,1 @@
-bad/b180.pas:1:17: unit 'A' not found
+bad/b180.pas:4:3: cannot assign Char to Integer

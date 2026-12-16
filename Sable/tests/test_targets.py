@@ -364,15 +364,18 @@ def test_rematerialisation_reaches_every_form(tmp_path: Path) -> None:
         assert forms <= got, (target, sorted(forms - got))
 
 
-SYM = r"[\w.]+"
+SYM = r"[\w.$]+"
 # What builds a constant or a symbol's address from nothing, and a frame address from fp
 REMAT_SHAPES = {
-    "riscv64": ([r"li `d0, -?\d+", rf"la `d0, {SYM}"], [r"addi `d0, `s0, (\{off\}|-?\d+)"]),
+    "riscv64": ([r"li `d0, -?\d+", rf"la `d0, {SYM}", r"li t6, -?\d+\n    fmv\.d\.x `d0, t6"],
+                [r"addi `d0, `s0, (\{off\}|-?\d+)"]),
     "aarch64": ([r"(mov `d0, #-?\d+|movz `d0, #\d+(, lsl #\d+)?|movn `d0, #\d+(, lsl #\d+)?)"
                  r"(\n    movk `d0, #\d+, lsl #\d+)*",
-                 rf"adrp `d0, ({SYM})\n    add `d0, `d0, :lo12:\1"],
+                 rf"adrp `d0, ({SYM})\n    add `d0, `d0, :lo12:\1",
+                 r"adrp x16, (__sable_real_[0-9a-f]+)\n    ldr `d0, \[x16, :lo12:\1\]"],
                 [r"add `d0, `s0, (\{off\}|#\d+)"]),
-    "x86_64": ([r"mov `d0(\.d)?, -?\d+", r"xor `d0\.d, `d0\.d", r"movabs `d0, -?\d+", rf"lea `d0, \[rip \+ {SYM}\]"],
+    "x86_64": ([r"mov `d0(\.d)?, -?\d+", r"xor `d0\.d, `d0\.d", r"movabs `d0, -?\d+", rf"lea `d0, \[rip \+ {SYM}\]",
+                r"xorpd `d0, `d0", r"movsd `d0, qword ptr \[rip \+ __sable_real_[0-9a-f]+\]"],
                [r"lea `d0, \[`s0(\{off\})?\]"]),
 }
 
@@ -391,7 +394,8 @@ def test_remat_accepts_exactly_constants_and_addresses(target: str) -> None:
     """``Target.remat`` accepts an instruction selection gives exactly when it builds
     one temp from a constant or a symbol's address alone, or a frame address from
     fp alone (the shapes above, written apart from the targets' own lists); never a
-    load (x86-64's ``mov .. ptr [rip + ..]`` has no register source either)."""
+    load (x86-64's ``mov .. ptr [rip + ..]`` has no register source either) except
+    of a real constant from the read-only literal pool (doc/23-real.md)."""
     import re
     tg = get(target)
     plain, framed = REMAT_SHAPES[target]

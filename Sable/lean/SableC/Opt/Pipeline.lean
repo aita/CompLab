@@ -125,7 +125,9 @@ private def allocStats (r : Regalloc.Result) : Array (String × String) :=
 /-- 1 関数を割付けまで（Python の compile_module の、関数ごとの -O の部分）。`pre` は関数より前の
     `--stats`（inplace・tail・inlined）。 -/
 def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : Fn) (nextSlot0 : Nat)
-    (pre : Array (String × String) := #[]) : OptM (Function × Array Assem.Instr × Nat × FnReport) := do
+    (pre : Array (String × String) := #[]) (fsig : HashMap String FSig := {}) :
+    OptM (Function × Array Assem.Instr × Nat × FnReport) := do
+  let showFn (f : Fn) := showFn f (some fsig)
   let f0 : Fn := if c.debugFuelOut then fuelOut "debug (SABLEC_DEBUG_FUEL_OUT)" else f0
   let f := f0.tidy
   dump c "quad" (showFn f)
@@ -170,6 +172,7 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   dump c "dessa" (showFn f)
   let colours ← lift (Assem.colours c.k)
   let callee := Assem.CALLEE.filter colours.contains
+  let fcallee := if f.fregs then Assem.FCALLEE.filter (Assem.fcolours c.k).contains else []
   -- 短い条件分岐で選び、割り付けた関数が届かなければ長い形で選び直す。shrink-wrap した手続きの
   -- フレームなしの部分が（spill で）フレームを使えば、shrink_wrap の前の形で選び直す（Python と同じ順）
   let mut f := f
@@ -187,11 +190,12 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
     let (homes, room) := if c.skip.contains "hoist" then ({}, {}) else hoistHomes f callee.length
     let tune : Select.Tuning := { order, flip, homes, room, near, wrap }
     let fn := f.toFunction
-    let (instrs, nt) ← lift (Select.select fn callee long (some tune))
-    let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true) (trace := c.trace))
+    let (instrs, nt, freal) ← lift (Select.select fn (callee ++ fcallee) long (some tune) fsig)
+    let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true) (trace := c.trace)
+      (fregs := fn.fregs) (freal0 := freal))
     let r := if c.debugBadColour then { r with colour := r.colour.map fun (t, _) => (t, colours.headD t) } else r
     let result := Regalloc.applyColour r.code r.colour
-    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed
+    let cert := Regalloc.certificate r.code r.colour colours result r.remat r.input r.removed r.phys r.classes
     if !c.verify && !Sable.checkRegalloc cert then
       throw (toString (BackError.rejected fn.name ((Sable.regallocChecks cert).filter (!·.2) |>.map (·.1))))
     let f' := { fn with slots := fn.slots ++ r.newSlots, nextTemp := r.nextTemp }
@@ -209,8 +213,9 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
       f := { f with nextTemp := r.nextTemp }
   let some (f', instrs, _, r0) := last | throw s!"{f.name}: no selection"
   let cm : HashMap Temp Temp := r0.colour.foldl (fun m (t, x) => m.insert t x) {}
-  let shown (code : Array Assem.Instr) := "\n".intercalate (code.toList.map (Assem.formatInstr · (cm[·]?)))
-  dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
+  let phys := f'.phys
+  let shown (code : Array Assem.Instr) := "\n".intercalate (code.toList.map (Assem.formatInstr · (cm[·]?) phys))
+  dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr · (phys := phys))))
   dump c "alloc" (shown r0.code)
   -- 覗き穴の最適化、そして命令のスケジューリング（21 章 §17、§18）。証明書は割付けの出力のもの（上で検査
   -- 済み）のままで、この 2 つは入らない。変形した後の命令は、色の塗り方が今も正しいこと（生存、干渉、
@@ -227,7 +232,7 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   -- (h) の対応は自明）。証明書（`--cert`、`--verify`）には入らないので、`--verify` でも止めずに確かめる
   -- （外の検査器はこれを見ないため）。外れれば内部の誤りで、終了コード 1。試験用に色を壊したとき
   -- （`debugBadColour`）だけは、`--verify` の道（証明書の拒否、終了コード 3）を見るために確かめない
-  let post := Regalloc.certificate r.code r.colour colours result #[] r.code
+  let post := Regalloc.certificate r.code r.colour colours result #[] r.code #[] r.phys r.classes
   if !c.debugBadColour && !Sable.checkRegalloc post then
     throw (toString (BackError.rejected f'.name ((Sable.regallocChecks post).filter (!·.2) |>.map (·.1))))
   let report : FnReport := {
@@ -238,8 +243,9 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
       ("pcopies", .arr (pcs.map Report.pcopy)), ("regalloc", Report.regallocOf r0 colours)]) else none
     trace := if c.trace then some (.obj #[("name", .str f'.name), ("quad", .str quadShown),
       ("dom", domTrace), ("ssa", .str ssaShown), ("opt", .str optShown),
-      ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i))), ("regalloc", Report.regallocTrace r0),
-      ("sched", .arr (result.map fun i => .str (Assem.formatInstr i)))])
+      ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i (phys := phys)))),
+      ("regalloc", Report.regallocTrace r0),
+      ("sched", .arr (result.map fun i => .str (Assem.formatInstr i (phys := phys))))])
       else none }
   return (f', result, r.nextSlot, report)
 
@@ -263,7 +269,7 @@ def compile (m : Module) (c : Config) : Except String Output := do
     for f in fns do
       let (tail, inlined) := calls.getD f.name (0, 0)
       let pre := #[("inplace", toString (places.getD f.name 0)), ("tail", toString tail), ("inlined", toString inlined)]
-      let (f', code, ns, rep) ← compileFunction c promo near f nextSlot pre
+      let (f', code, ns, rep) ← compileFunction c promo near f nextSlot pre m.fsig
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code
@@ -283,20 +289,23 @@ def compileO0 (m : Module) (c : Config) (runtime : Bool := true) : Except String
     let colours ← lift (Assem.colours c.k)
     for f0 in m.functions do
       let f ← lift (Cfg.tidy f0)
-      let quadShown := showFn (Fn.ofFunction f)
+      let quadShown := showFn (Fn.ofFunction f) (some m.fsig)
       dump c "quad" quadShown
-      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify) (tidied := true))
+      let (f', code, ns, instrs, r) ← lift (Back.compileFunction f c.k nextSlot (trace := c.trace) (check := !c.verify)
+        (tidied := true) (fsig := m.fsig))
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code
       let cm : HashMap Temp Temp := r.colour.foldl (fun m (t, x) => m.insert t x) {}
-      dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr ·)))
-      dump c "alloc" ("\n".intercalate (r.code.toList.map (Assem.formatInstr · (cm[·]?))))
+      let phys := f.phys
+      dump c "asm" ("\n".intercalate (instrs.toList.map (Assem.formatInstr · (phys := phys))))
+      dump c "alloc" ("\n".intercalate (r.code.toList.map (Assem.formatInstr · (cm[·]?) phys)))
       reports := reports.push {
         name := f.name, stats := allocStats r
         cert := if c.cert then some (.obj #[("name", .str f.name), ("regalloc", Report.regallocOf r colours)]) else none
         trace := if c.trace then some (.obj #[("name", .str f.name), ("quad", .str quadShown),
-          ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i))), ("regalloc", Report.regallocTrace r)])
+          ("select", .arr (instrs.map fun i => .str (Assem.formatInstr i (phys := phys)))),
+          ("regalloc", Report.regallocTrace r)])
           else none }
     return (← lift (Emit.emitModule { m with functions := fs } codes runtime), reports)
   let ((asm, fns), ds) ← go.run {}

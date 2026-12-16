@@ -33,12 +33,20 @@ let wreg s =
   | "wzr" -> Some zr | "wsp" -> Some sp
   | _ -> if String.length s >= 2 && s.[0] = 'w' then xreg ("x" ^ String.sub s 1 (String.length s - 1)) else None
 
-type reg = { num : int; w : bool }
+(* d: a d register, 0..31 (the reals' registers, doc/23-real.md) *)
+type reg = { num : int; w : bool; d : bool }
+
+let dreg s =
+  let n = String.length s in
+  if n >= 2 && n <= 3 && s.[0] = 'd' && String.for_all is_digit (String.sub s 1 (n - 1)) && not (n = 3 && s.[1] = '0')
+  then let v = int_of_string (String.sub s 1 (n - 1)) in if v <= 31 then Some v else None
+  else None
 
 type operand =
   | Reg of reg
   | Imm of imm
-  | Mem of int * [ `Imm of imm | `Reg of reg * int option ] * bool  (* base, offset (index, lsl #n), pre-index *)
+  | Mem of int * [ `Imm of imm | `Reg of reg * int option | `Lo12 of string ] * bool
+      (* base, offset (index, lsl #n; :lo12:sym), pre-index *)
   | Shift of int                                        (* lsl #n *)
   | Lo12 of string
   | Sym of string
@@ -61,10 +69,13 @@ let is_word c = X64.is_word c
 let rec operand s =
   let s = strip s in
   match xreg s with
-  | Some r -> Reg { num = r; w = false }
+  | Some r -> Reg { num = r; w = false; d = false }
   | None ->
       match wreg s with
-      | Some r -> Reg { num = r; w = true }
+      | Some r -> Reg { num = r; w = true; d = false }
+      | None ->
+      match dreg s with
+      | Some r -> Reg { num = r; w = false; d = true }
       | None ->
           let num = if s <> "" && s.[0] = '#' then String.sub s 1 (String.length s - 1) else s in
           if is_number num then begin
@@ -116,7 +127,7 @@ and memory s =
               if d <> "" && String.for_all is_digit d && not (String.length d > 1 && d.[0] = '0') then Some (l, d)
               else None
             else None in
-      let index r = (not r.w) && r.num <> sp && not pre in
+      let index r = (not r.w) && (not r.d) && r.num <> sp && not pre in
       match shifted with
       | Some (l, d) ->
           (match operand l, int_of_string_opt d with
@@ -125,6 +136,7 @@ and memory s =
       | None ->
           match operand o with
           | Imm i -> Mem (base, `Imm i, pre)
+          | Lo12 sym when not pre -> Mem (base, `Lo12 sym, false)
           | Reg r when index r -> Mem (base, `Reg (r, None), false)
           | _ -> bad ()
 
@@ -171,10 +183,11 @@ let wide (u : Int64.t) =
   go 0
 
 let rd ?(sp_ok = false) r =
+  if r.d then fail "a d register where an x register is wanted";
   if (r.num = sp && not sp_ok) || (r.num = zr && sp_ok) then fail "sp and xzr are not interchangeable here";
   if r.num = sp || r.num = zr then 31 else r.num
 
-let xr n = { num = n; w = false }
+let xr n = { num = n; w = false; d = false }
 
 let addsub = [ "add", 0x00000000; "adds", 0x20000000; "sub", 0x40000000; "subs", 0x60000000 ]
 let addsub_imm = 0x91000000 and addsub_shift = 0x8B000000 and addsub_ext = 0x8B206000
@@ -196,12 +209,23 @@ let branch = [ "b", 0x14000000; "bl", 0x94000000 ]
 let cbz = [ "cbz", 0xB4000000; "cbnz", 0xB5000000 ]
 let bcond = 0x54000000
 let br = [ "br", 0xD61F0000; "blr", 0xD63F0000; "ret", 0xD65F0000 ]
+(* the scalar double instructions (type 01): two sources, one source, compare, conversions *)
+let fp2 = [ "fmul", 0x1E600800; "fdiv", 0x1E601800; "fadd", 0x1E602800; "fsub", 0x1E603800 ]
+let fp1 = [ "fabs", 0x1E60C000; "fneg", 0x1E614000; "fsqrt", 0x1E61C000 ]
+let fcmp = 0x1E602000 and fmov_d = 0x1E604000 and scvtf = 0x9E620000 and fcvtzs = 0x9E780000
+and fmov_to_d = 0x9E670000 and fmov_to_x = 0x9E660000
+let ldst_fp = 1 lsl 26  (* V: a load or store of a SIMD&FP register *)
 
 let regs ops n =
   if List.length ops < n then fail "register operands expected";
   List.init n (fun k -> match List.nth ops k with Reg r -> r | _ -> fail "register operands expected")
 
-let x_only rs = if List.exists (fun r -> r.w) rs then fail "w registers are only for byte loads and stores"
+let x_only rs =
+  if List.exists (fun r -> r.w) rs then fail "w registers are only for byte loads and stores";
+  if List.exists (fun r -> r.d) rs then fail "a d register where an x register is wanted"
+
+(* a d register's number *)
+let fd r = if not r.d then fail "a d register expected" else r.num
 
 let shift_of ops k =
   if List.length ops = k then 0
@@ -298,13 +322,20 @@ let mov d o =
 
 let load_store name t ops =
   let size, opc = List.assoc name ldst in
-  if t.w <> (size < 3) || t.num = sp then fail "%s takes %s register" name (if size < 3 then "a w" else "an x");
+  (* a d register: the same, with V *)
+  let t, v =
+    if t.d && size = 3 then (xr t.num, ldst_fp)
+    else begin
+      if t.w <> (size < 3) || t.num = sp || t.d then fail "%s takes %s register" name (if size < 3 then "a w" else "an x");
+      (t, 0)
+    end in
   match ops with
   | Mem (base, off, pre) :: post ->
       let unscaled = String.length name >= 4 && (String.sub name 0 4 = "ldur" || String.sub name 0 4 = "stur") in
-      if unscaled && (post <> [] || pre || (match off with `Reg _ -> true | `Imm _ -> false)) then
+      if unscaled && (post <> [] || pre || (match off with `Imm _ -> false | _ -> true)) then
         fail "%s takes [base, #imm] only" name;
-      let common = (size lsl 30) lor (opc lsl 22) lor (rd ~sp_ok:true (xr base) lsl 5) lor rd t in
+      let common = v lor (size lsl 30) lor (opc lsl 22) lor (rd ~sp_ok:true (xr base) lsl 5) lor rd t in
+      (match off with `Lo12 _ -> fail ":lo12: in a load or store is for 8 bytes, as ldr and str" | _ -> ());
       (match post, off with
        | [ Imm p ], `Imm o when is_zero o && not pre ->
            ldst_imm9 lor common lor (field (small "offset" 9 p) 9 true "offset" lsl 12) lor (1 lsl 10)
@@ -315,6 +346,7 @@ let load_store name t ops =
             | _ -> ());
            (* an index written with lsl #0 on a byte access still sets S, as in GNU as *)
            ldst_reg lor common lor (rd m lsl 16) lor (if sh = Some size then 1 lsl 12 else 0)
+       | [], `Lo12 _ -> assert false
        | [], `Imm o ->
            let o = small "offset" 9 o in
            if pre then ldst_imm9 lor common lor (field o 9 true "offset" lsl 12) lor (3 lsl 10)
@@ -395,7 +427,31 @@ let encode op ops =
                lor (zr lsl 5) lor rd d)
      | _ -> assert false)
   else if List.mem_assoc op ldst && (n = 2 || n = 3) then
-    (match regs ops 1 with [ t ] -> code (load_store op t (drop 1)) | _ -> assert false)
+    (match regs ops 1, nth 1 with
+     | [ t ], Mem (base, `Lo12 sym, _) ->
+         if n <> 2 || (op <> "ldr" && op <> "str") || t.w || t.num = sp then
+           fail ":lo12: in a load or store is for 8 bytes, as ldr and str";
+         let w = ldst_uimm lor (if t.d then ldst_fp else 0) lor (3 lsl 30) lor (snd (List.assoc op ldst) lsl 22)
+                 lor (rd ~sp_ok:true (xr base) lsl 5) lor (if t.d then t.num else rd t) in
+         { data = word_bytes w; fixups = [ { foff = 0; fkind = Assembler.Ldst64_lo12; fsym = sym; faddend = 0 } ] }
+     | [ t ], _ -> code (load_store op t (drop 1))
+     | _ -> assert false)
+  else if List.mem_assoc op fp2 && n = 3 then
+    (match regs ops 3 with [ d; s; m ] -> code (List.assoc op fp2 lor (fd m lsl 16) lor (fd s lsl 5) lor fd d) | _ -> assert false)
+  else if List.mem_assoc op fp1 && n = 2 then
+    (match regs ops 2 with [ d; s ] -> code (List.assoc op fp1 lor (fd s lsl 5) lor fd d) | _ -> assert false)
+  else if op = "fcmp" && n = 2 then
+    (match regs ops 2 with [ s; m ] -> code (fcmp lor (fd m lsl 16) lor (fd s lsl 5)) | _ -> assert false)
+  else if op = "fmov" && n = 2 then  (* d <- d, d <- x (xzr too), x <- d *)
+    (match regs ops 2 with
+     | [ d; s ] when d.d && s.d -> code (fmov_d lor (fd s lsl 5) lor fd d)
+     | [ d; s ] when d.d -> x_only [ s ]; code (fmov_to_d lor (rd s lsl 5) lor fd d)
+     | [ d; s ] -> x_only [ d ]; code (fmov_to_x lor (fd s lsl 5) lor rd d)
+     | _ -> assert false)
+  else if op = "scvtf" && n = 2 then
+    (match regs ops 2 with [ d; s ] -> x_only [ s ]; code (scvtf lor (rd s lsl 5) lor fd d) | _ -> assert false)
+  else if op = "fcvtzs" && n = 2 then
+    (match regs ops 2 with [ d; s ] -> x_only [ d ]; code (fcvtzs lor (fd s lsl 5) lor rd d) | _ -> assert false)
   else if List.mem_assoc op pair_ops && (n = 3 || n = 4) then
     (match regs ops 2 with [ t1; t2 ] -> code (pair op t1 t2 (drop 2)) | _ -> assert false)
   else if op = "adrp" && n = 2 && (match nth 1 with Sym _ -> true | _ -> false) then
@@ -435,6 +491,9 @@ let patch buf at kind ~place ~target =
         let pages = field ((target asr 12) - (place asr 12)) 21 true "page offset" in
         (w land lnot ((3 lsl 29) lor (0x7FFFF lsl 5))) lor ((pages land 3) lsl 29) lor ((pages lsr 2) lsl 5)
     | Assembler.Add_lo12 -> (w land lnot (0xFFF lsl 10)) lor ((target land 0xFFF) lsl 10)
+    | Assembler.Ldst64_lo12 ->
+        if target land 7 <> 0 then fail "the target of an 8-byte :lo12: load or store is not 8-byte aligned";
+        (w land lnot (0xFFF lsl 10)) lor (((target land 0xFFF) lsr 3) lsl 10)
     | _ -> fail "unknown relocation"
   in
   Elfbuf.put_u32 buf at (w land 0xFFFFFFFF)

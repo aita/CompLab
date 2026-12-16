@@ -20,7 +20,7 @@ def UnOp.spelling : UnOp → String
 inductive BinOp where
   | eq | ne | lt | le | gt | ge | in_
   | add | sub | or | xor
-  | mul | div | mod | and | shl | shr
+  | mul | rdiv | div | mod | and | shl | shr
   deriving Repr, DecidableEq, Inhabited
 
 namespace BinOp
@@ -29,7 +29,7 @@ namespace BinOp
 def spelling : BinOp → String
   | .eq => "=" | .ne => "<>" | .lt => "<" | .le => "<=" | .gt => ">" | .ge => ">=" | .in_ => "in"
   | .add => "+" | .sub => "-" | .or => "or" | .xor => "xor"
-  | .mul => "*" | .div => "div" | .mod => "mod" | .and => "and" | .shl => "shl" | .shr => "shr"
+  | .mul => "*" | .rdiv => "/" | .div => "div" | .mod => "mod" | .and => "and" | .shl => "shl" | .shr => "shr"
 
 /-- 比較（`in` を除く）。 -/
 def isRel : BinOp → Bool
@@ -64,6 +64,8 @@ mutual
 /-- 式。最初の二つの引数はどれも通し番号と位置。 -/
 inductive Expr where
   | intLit (n : Nat) (pos : Pos) (value : Int)
+  /-- 実数の定数：最も近い double のビット列。 -/
+  | realLit (n : Nat) (pos : Pos) (bits : Int)
   | strLit (n : Nat) (pos : Pos) (value : String)      -- 1 文字なら Char として使える
   | nilLit (n : Nat) (pos : Pos)
   | name (n : Nat) (pos : Pos) (nm : Name)
@@ -77,33 +79,35 @@ inductive Expr where
   | setCons (n : Nat) (pos : Pos) (elems : List (Expr × Option Expr))
   | addrOf (n : Nat) (pos : Pos) (operand : Expr)
   | initList (n : Nat) (pos : Pos) (items : List Expr)                  -- 集成体 (e, e, ...)
-/-- 実引数。`width` は Write(x:5) の桁数。 -/
+/-- 実引数。`width` は Write(x:5) の桁数、`decimals` は Write(x:8:3) の小数の桁数（実数の固定小数点）。 -/
 inductive Arg where
-  | mk (pos : Pos) (expr : Expr) (width : Option Expr)
+  | mk (pos : Pos) (expr : Expr) (width : Option Expr) (decimals : Option Expr)
 end
 
 instance : Inhabited Expr := ⟨.nilLit 0 default⟩
-instance : Inhabited Arg := ⟨.mk default default none⟩
+instance : Inhabited Arg := ⟨.mk default default none none⟩
 
 namespace Expr
 /-- 節の通し番号（表のキー）。 -/
 def nid : Expr → Nat
-  | intLit n .. | strLit n .. | nilLit n .. | name n .. | field n .. | index n .. | deref n ..
+  | intLit n .. | realLit n .. | strLit n .. | nilLit n .. | name n .. | field n .. | index n .. | deref n ..
   | call n .. | unary n .. | binary n .. | setCons n .. | addrOf n .. | initList n .. => n
 /-- 節の位置。 -/
 def pos : Expr → Pos
-  | intLit _ p .. | strLit _ p .. | nilLit _ p .. | name _ p .. | field _ p .. | index _ p ..
+  | intLit _ p .. | realLit _ p .. | strLit _ p .. | nilLit _ p .. | name _ p .. | field _ p .. | index _ p ..
   | deref _ p .. | call _ p .. | unary _ p .. | binary _ p .. | setCons _ p .. | addrOf _ p ..
   | initList _ p .. => p
 end Expr
 
 namespace Arg
 /-- 実引数の位置。 -/
-def pos : Arg → Pos | mk p _ _ => p
+def pos : Arg → Pos | mk p _ _ _ => p
 /-- 実引数の式。 -/
-def expr : Arg → Expr | mk _ e _ => e
+def expr : Arg → Expr | mk _ e _ _ => e
 /-- Write の桁数（`x:5` の 5）。 -/
-def width : Arg → Option Expr | mk _ _ w => w
+def width : Arg → Option Expr | mk _ _ w _ => w
+/-- 小数の桁数（`x:8:3` の 3）。 -/
+def decimals : Arg → Option Expr | mk _ _ _ d => d
 end Arg
 
 -- ------------------------------------------------------------------ 文

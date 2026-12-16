@@ -192,7 +192,16 @@ def test_every_bitmask_immediate() -> None:
     ("str x0, [sp, #-16]!", 0xF81F0FE0), ("ldr x0, [sp], #16", 0xF84107E0), ("ldr x0, [x1, x2]", 0xF8626820),
     ("strb w0, [x1, x2]", 0x38226820), ("svc #0", 0xD4000001), ("movk x0, #5, lsl #16", 0xF2A000A0),
     ("ldrb w0, [x1, x2, lsl #0]", 0x38627820), ("ldr x0, [x1, x2, lsl #0]", 0xF8626820), ("ret", 0xD65F03C0),
-    ("mov x0, #0xffffffffffffffff", 0x92800000)])
+    ("mov x0, #0xffffffffffffffff", 0x92800000),
+    # the reals' instructions (doc/23-real.md)
+    ("fadd d0, d1, d2", 0x1E622820), ("fsub d31, d30, d29", 0x1E7D3BDF), ("fmul d8, d9, d10", 0x1E6A0928),
+    ("fdiv d3, d4, d5", 0x1E651883), ("fcmp d1, d2", 0x1E622020), ("fneg d3, d4", 0x1E614083),
+    ("fabs d5, d6", 0x1E60C0C5), ("fsqrt d7, d8", 0x1E61C107), ("scvtf d0, x1", 0x9E620020),
+    ("fcvtzs x2, d3", 0x9E780062), ("fmov d4, x5", 0x9E6700A4), ("fmov x6, d7", 0x9E6600E6),
+    ("fmov d8, d9", 0x1E604128), ("fmov d10, xzr", 0x9E6703EA), ("ldr d1, [x29, #-24]", 0xFC5E83A1),
+    ("ldr d1, [x29, #24]", 0xFD400FA1), ("ldr d1, [sp, #32760]", 0xFD7FFFE1), ("ldr d1, [x2, x3]", 0xFC636841),
+    ("ldr d1, [x2, x3, lsl #3]", 0xFC637841), ("str d2, [x29, #-24]", 0xFC1E83A2),
+    ("str d2, [x29, #24]", 0xFD000FA2), ("str d2, [x2, x3, lsl #3]", 0xFC237842), ("ldur d1, [x2, #3]", 0xFC403041)])
 def test_aarch64_encodings(text: str, want: int) -> None:
     """Checked against GNU as 2.42."""
     assert word(text) == want, f"{word(text):#010x}"
@@ -209,7 +218,10 @@ def test_aarch64_encodings(text: str, want: int) -> None:
     ("add x0, x0, :lo12:foo, lsl #12", "only for add"), ("sub x0, x0, :lo12:foo", "only for add"),
     ("adds x0, x0, :lo12:foo", "only for add"), ("cset x0, al", "other than al and nv"),
     ("csetm x0, nv", "other than al and nv"), ("ldur x0, [x1, x2]", r"\[base, #imm\] only"),
-    ("ldur x0, [x1, #8]!", "only"), ("ldur x0, [x1], #8", "only"), ("ldr x0, [x1, x2, lsl #64]", "bad memory")])
+    ("ldur x0, [x1, #8]!", "only"), ("ldur x0, [x1], #8", "only"), ("ldr x0, [x1, x2, lsl #64]", "bad memory"),
+    ("fadd d0, d1, x2", "d register expected"), ("add x0, x1, d2", "x register is wanted"),
+    ("ldrb d0, [x1]", "takes a w register"), ("ldr x0, [x1, d2]", "bad memory"),
+    ("ldrb w0, [x1, :lo12:foo]", "for 8 bytes")])
 def test_aarch64_errors(text: str, msg: str) -> None:
     with pytest.raises(AsmError, match=msg):
         assemble(text, "aarch64")
@@ -269,7 +281,16 @@ def x86(text: str) -> bytes:
     ("lea rax, [r13 + rbx]", "498d441d00"), ("mov rax, qword ptr [rbx + r13]", "4a8b042b"),
     ("push r12", "4154"), ("pop rbx", "5b"), ("cqo", "4899"), ("idiv r9", "49f7f9"), ("cmp al, 5", "3c05"),
     ("test rax, 5", "48a905000000"), ("lea rax, [rax + rcx*8 + 16]", "488d44c810"),
-    ("mov al, 5", "b005"), ("mov sil, 1", "40b601"), ("mov r9b, 255", "41b1ff"), ("mov byte ptr [rax], 3", "c60003")])
+    ("mov al, 5", "b005"), ("mov sil, 1", "40b601"), ("mov r9b, 255", "41b1ff"), ("mov byte ptr [rax], 3", "c60003"),
+    # the reals' SSE2 instructions (doc/23-real.md)
+    ("addsd xmm0, xmm1", "f20f58c1"), ("subsd xmm8, xmm15", "f2450f5cc7"), ("mulsd xmm3, xmm9", "f2410f59d9"),
+    ("divsd xmm12, xmm2", "f2440f5ee2"), ("sqrtsd xmm1, xmm2", "f20f51ca"), ("cmpeqsd xmm0, xmm1", "f20fc2c100"),
+    ("cmpltsd xmm9, xmm10", "f2450fc2ca01"), ("cmplesd xmm2, xmm11", "f2410fc2d302"), ("movq rax, xmm0", "66480f7ec0"),
+    ("movq r9, xmm12", "664d0f7ee1"), ("movq xmm13, r10", "664d0f6eea"), ("xorpd xmm9, xmm9", "66450f57c9"),
+    ("movapd xmm9, xmm2", "66440f28ca"), ("cvtsi2sd xmm10, r11", "f24d0f2ad3"), ("cvttsd2si r12, xmm14", "f24d0f2ce6"),
+    ("movsd xmm1, qword ptr [rbp-24]", "f20f104de8"), ("movsd xmm9, qword ptr [rax+rcx]", "f2440f100c08"),
+    ("movsd xmm9, qword ptr [r12+8]", "f2450f104c2408"), ("movsd qword ptr [rax+1000], xmm15", "f2440f11b8e8030000"),
+    ("addsd xmm0, qword ptr [rbp-8]", "f20f5845f8")])
 def test_x86_encodings(text: str, want: str) -> None:
     """Checked against GNU as 2.42."""
     assert x86(f"    {text}\n").hex() == want
@@ -389,7 +410,8 @@ def test_x86_alignment_after_data_and_far(src: str, want: str) -> None:
 
 @pytest.mark.parametrize("text, msg", [
     ("mov rax, [rbx + rsp*2]", "bad memory"), ("frob rax", "unknown instruction"), ("add rax, ebx", "no form"),
-    ("mov eax, 0x100000000", "no form"), ("lea rax, [rip + 5]", "bad memory")])
+    ("mov eax, 0x100000000", "no form"), ("lea rax, [rip + 5]", "bad memory"),
+    ("addsd xmm0, rax", "no form"), ("mov rax, xmm0", "no form"), ("movsd xmm0, byte ptr [rax]", "no form")])
 def test_x86_errors(text: str, msg: str) -> None:
     with pytest.raises(AsmError, match=msg):
         x86(f"    {text}\n")

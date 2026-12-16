@@ -32,13 +32,13 @@ inductive Loc where
 def A.BinOp.toRel? : A.BinOp → Option Op
   | .eq => some .eq | .ne => some .ne | .lt => some .lt | .le => some .le
   | .gt => some .gt | .ge => some .ge
-  | .in_ | .add | .sub | .or | .xor | .mul | .div | .mod | .and | .shl | .shr => none
+  | .in_ | .add | .sub | .or | .xor | .mul | .rdiv | .div | .mod | .and | .shl | .shr => none
 
 /-- 算術・ビット演算子の Quad の演算（div と mod の 0 除算の検査は呼ぶ側）。比較と in は none。 -/
 def A.BinOp.toArith? : A.BinOp → Option Op
   | .add => some .add | .sub => some .sub | .mul => some .mul | .div => some .div | .mod => some .rem
   | .and => some .and | .or => some .or | .xor => some .xor | .shl => some .shl | .shr => some .shr
-  | .eq | .ne | .lt | .le | .gt | .ge | .in_ => none
+  | .eq | .ne | .lt | .le | .gt | .ge | .in_ | .rdiv => none
 
 /-- 静的データのラベル：主プログラムでは G.x と C.k、ユニット U では U$x と U$.C.k（付録 B §1.5）。
     型つき定数は手続きのもの（二つの手続きがそれぞれ `k` を持てる）。ユニットでは、コンパイラが作る
@@ -74,8 +74,9 @@ def encodeInit (I : Info) (init : A.Expr) (t : Ty) : List UInt8 :=
   | .initList _ _ items => items.attach.flatMap fun ⟨x, _⟩ => encodeInit I x (ts.arrayElem t)
   | _ =>
     let v := I.consts[init.nid]?.getD (.int 0)
-    if ts.isString t then
-      let s := match v with | .str s => s | .int n => String.singleton (Char.ofNat n.toNat)
+    if ts.isReal t then le64 (v.toReal?.getD 0)
+    else if ts.isString t then
+      let s := match v with | .str s => s | .int n => String.singleton (Char.ofNat n.toNat) | .real _ => ""
       let raw := (latin1 s).take (ts.maxlen t)
       let out := raw.length.toUInt8 :: raw
       out ++ List.replicate (ts.maxlen t + 1 - out.length) 0
@@ -107,6 +108,8 @@ structure LState where
   exit : BlockId := 0
   withs : HashMap (Nat × Nat) Temp := {}
   resultPtr : Option Temp := none
+  /-- 実数の引数・結果を持つ手続き（`Module.fsig`）。 -/
+  fsig : HashMap String FSig := {}
 
 /-- 下降のモナド。誤り（内部の誤りだけ）は位置つきの診断一つ。 -/
 abbrev LowerM := StateT LState (Except Diag)
@@ -135,6 +138,26 @@ private def string (s : String) : LowerM String := do
   let d : Data := { label, size := raw.length + 1, align := 1, init := some init, readonly := true }
   set { st with strings := st.strings.insert s label, data := st.data.push d }
   return label
+
+/-- 実数の引数か結果を持つ手続きを覚える（`Module.fsig`、Python の `ModuleState.sign`）。 -/
+private def sign (label : String) (sig : FSig) : LowerM Unit := do
+  if sig.1.any id || sig.2 then modify fun st => { st with fsig := st.fsig.insert label sig }
+
+/-- どの引数が実数か（文字列関数の隠れた結果のバッファが先）と、結果が実数か（Python の `signature`）。 -/
+def signature (I : Info) (r : RId) : FSig :=
+  let R := I.rt r
+  let ts := I.tys
+  ((if I.returnsString r then [false] else []) ++
+     R.params.toList.map (fun p => ts.isReal (I.var p).type && !I.isRef p),
+   match R.result with | some t => ts.isReal t | none => false)
+
+/-- SysReal（runtime/sysreal.pas）の、コンパイルしたコードが呼ぶ手続きの型（Python の `REAL_LIB`）。 -/
+def realLib (fn : String) : FSig :=
+  match fn with
+  | "Round" => ([true], false)
+  | "WriteReal" => ([true, false, false], false)
+  | "StrReal" => ([true, false, false, false, false], false)
+  | _ => ([true], true)          -- Sin、Cos、ArcTan、Exp、Ln、Int、Frac
 
 -- ------------------------------------------------------------------ 出力
 
@@ -193,6 +216,20 @@ private def rt (fn : String) (args : List Operand) : LowerM Temp := do
 
 private def rtProc (fn : String) (args : List Operand) : LowerM Unit :=
   discard <| call ("__rt_" ++ fn) args (result := false)
+
+/-- SysReal の `fn` を呼ぶ：結果があればその temp。 -/
+private def lib (fn : String) (args : List Operand) : LowerM (Option Temp) := do
+  let label := "SysReal$" ++ fn
+  sign label (realLib fn)
+  call label args (result := fn != "WriteReal" && fn != "StrReal")
+
+/-- Trunc：-2^63 ≤ x < 2^63 でなければ実行時エラー 207（NaN はどちらも成り立たない）。 -/
+private def truncReal (x : Operand) : LowerM Temp := do
+  let lo ← bin .fle (.imm (-4332462841530417152)) x       -- -2^63 のビット列
+  emit (.check 207 .ne (.temp lo) (imm 0))
+  let hi ← bin .flt x (.imm 4890909195324358656)            -- 2^63 のビット列
+  emit (.check 207 .ne (.temp hi) (imm 0))
+  bin .f2i x (imm 0)
 
 private def slotAddr (slot : SlotId) (base : Option Temp := none) : LowerM Temp := do
   let d ← tmp
@@ -417,6 +454,8 @@ private partial def cond (e : A.Expr) (t f : BlockId) : LowerM Unit := do
     if let some rel := op.toRel? then
       let lt ← ty l
       let rt' ← ty r
+      if ts.isReal lt || ts.isReal rt' then
+        return ← endT (.branch .ne (.temp (← realCompare op l r)) (imm 0) t f)
       if ts.isScalar lt && ts.isScalar rt' && !ts.isSet lt then
         let a ← value l
         let b ← value r
@@ -514,11 +553,13 @@ private partial def value (e : A.Expr) : LowerM Operand := do
   let ts := I.tys
   if let (some v, some t) := (I.consts[e.nid]?, I.types[e.nid]?) then
     let isStrV := match v with | .str s => s.length != 1 | _ => false
-    if ts.isString t || isStrV then
+    let isReal := match v with | .real _ => true | _ => false
+    if !isReal && (ts.isString t || isStrV) then
       let a ← tmp
-      let s := match v with | .str s => s | .int n => String.singleton (Char.ofNat n.toNat)
+      let s := match v with | .str s => s | .int n => String.singleton (Char.ofNat n.toNat) | .real _ => ""
       emit (.addr a (← string s))
       return .temp a
+    if let .real b := v then return .imm b
     return imm v.ord
   let e := I.unalias e
   match e with
@@ -535,7 +576,9 @@ private partial def value (e : A.Expr) : LowerM Operand := do
   | .unary _ _ op x =>
     let xv ← value x
     match op with
-    | .neg => return .temp (← bin .sub (imm 0) xv)
+    | .neg =>
+      if ts.isReal (← ty x) then return .temp (← bin .fneg xv (imm 0))   -- 0.0 は -0.0 に：0 - x ではない
+      return .temp (← bin .sub (imm 0) xv)
     | .pos => return xv
     | .not =>
       if ts.isBool (ts.baseOf (← ty x)) then return .temp (← bin .xor xv (imm 1))
@@ -578,10 +621,17 @@ private partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LowerM O
   if ts.isBool (ts.baseOf rest) && ([.and, .or, .in_].contains op ||
       (rel.isSome && !(ts.isScalar lt && ts.isScalar rt' && !ts.isSet lt))) then
     return ← asBool e
+  if rel.isSome && (ts.isReal lt || ts.isReal rt') then
+    return .temp (← realCompare op l r)
   if let some rel := rel then
     let a ← value l
     let b ← value r
     return .temp (← bin rel a b)
+  if ts.isReal rest then
+    let fop : Op := match op with | .add => .fadd | .sub => .fsub | .mul => .fmul | _ => .fdiv
+    let a ← realValue l
+    let b ← realValue r
+    return .temp (← bin fop a b)
   if ts.isString rest then
     let a ← stringAddr l
     let b ← stringAddr r
@@ -606,6 +656,32 @@ private partial def binary (e : A.Expr) (op : A.BinOp) (l r : A.Expr) : LowerM O
   if op == .div || op == .mod then
     emit (.check 200 .ne b (imm 0))
   return .temp (← bin o a b)
+
+/-- 実数としての値：整数は変換する（混ざった算術、実数への代入、値引数の Turbo Pascal の規則）。 -/
+private partial def realValue (e : A.Expr) : LowerM Operand := do
+  if (← tys).isReal (← ty e) then return ← value e
+  if let some (.int v) ← constOf e then return .imm (Real.ofInt v)
+  return .temp (← bin .i2f (← value e) (imm 0))
+
+/-- 片方が実数の比較の 0 か 1。NaN は何とも等しくなく（<> は真）、`f==`・`f<`・`f<=` はどれも偽：
+    > と >= は否定でなく左右を入れ替える。 -/
+private partial def realCompare (op : A.BinOp) (l r : A.Expr) : LowerM Temp := do
+  let a ← realValue l
+  let b ← realValue r
+  match op with
+  | .eq => bin .feq a b
+  | .ne => do let x ← bin .feq a b; bin .xor (.temp x) (imm 1)
+  | .lt => bin .flt a b
+  | .le => bin .fle a b
+  | .gt => bin .flt b a
+  | _ => bin .fle b a
+
+/-- SysReal の WriteReal と StrReal の x と幅と小数の桁数：幅がなければ 17（` 1.0000000000E+00`）、
+    小数の桁数がなければ -1（指数の形）。 -/
+private partial def realFormat (a : A.Arg) : LowerM (List Operand) := do
+  let w ← match a.width with | some w => value w | none => pure (imm 17)
+  let d ← match a.decimals with | some d => value d | none => pure (imm (-1))
+  return [← realValue a.expr, w, d]
 
 private partial def setCons (e : A.Expr) : LowerM Operand := do
   let .setCons _ _ elems := e | bug "set constructor"
@@ -681,6 +757,8 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
         argv := argv.push (← if ts.isSmallSet P.type then pure v else do pure (.temp (← asTemp v)))
       else if !ts.isScalar P.type then
         argv := argv.push (.temp (← asTemp (← value a.expr)))
+      else if ts.isReal P.type then
+        argv := argv.push (← realValue a.expr)
       else if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
         -- 値引数を渡すのは代入：広い値はバイトに回す
         match ← value a.expr with
@@ -698,6 +776,7 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
           emit (.frameAddr fp none none)
           pure fp
       link := some (.temp fp)
+    sign R.label (signature I r)
     if let some res := result then
       discard <| call R.label argv.toList (result := false) (link := link)
       return .temp res
@@ -722,6 +801,9 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
   | .write, _ | .writeln, _ =>
     for a in args do
       let t ← ty a.expr
+      if ts.isReal t then
+        discard <| lib "WriteReal" (← realFormat a)
+        continue
       let w ← match a.width with
         | some w => value w
         | none => pure (imm 0)
@@ -757,6 +839,12 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
     let some (brk, cont) := (← get).loops.head? | bug "break outside a loop"
     endT (.jump (if b == .break_ then brk else cont))
   | .exit, _ => endT (.jump (← get).exit)
+  | .runerror, some x =>
+    -- いつも落ちる検査：番号は定数（意味解析）
+    let some (.int code) ← constOf x | bug "runerror"
+    emit (.check code.toNat .ne (imm 0) (imm 0))
+  | .realbits, some x => return .temp (← bin .f2b (← realValue x) (imm 0))
+  | .bitsreal, some x => return .temp (← bin .b2f (← value x) (imm 0))
   | .halt, _ =>
     let v ← match x with
       | some x => value x
@@ -770,6 +858,11 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
   | .dispose, _ => pure ()
   | .str, some x =>
     let st ← ty (argE 1)
+    if ts.isReal (← ty x) then
+      let fa ← realFormat args[0]!
+      let a ← address (argE 1)
+      discard <| lib "StrReal" (fa ++ [.temp a, imm (ts.maxlen st)])
+      return imm 0
     let v ← value x
     let a ← address (argE 1)
     rtProc "int_str" [v, .temp a, imm (ts.maxlen st)]
@@ -778,14 +871,32 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
   | .succ, some x | .pred, some x =>
     return .temp (← bin (if b == .succ then .add else .sub) (← value x) (imm 1))
   | .abs, some x =>
+    if ts.isReal (← ty x) then return .temp (← bin .fabs (← value x) (imm 0))
     let v ← value x
     let s ← bin .sar v (imm 63)
     let y ← bin .xor v (.temp s)
     return .temp (← bin .sub (.temp y) (.temp s))
   | .sqr, some x =>
+    if ts.isReal (← ty x) then
+      let v ← asTemp (← value x)
+      return .temp (← bin .fmul (.temp v) (.temp v))
     let v ← asTemp (← value x)
     return .temp (← bin .mul (.temp v) (.temp v))
   | .odd, some x => return .temp (← bin .and (← value x) (imm 1))
+  | .sqrt, some x =>
+    let v ← realValue x
+    -- Sqrt(-0.0) は -0.0。負か NaN は実行時エラー 207
+    let ok ← bin .fle (imm 0) v
+    emit (.check 207 .ne (.temp ok) (imm 0))
+    return .temp (← bin .fsqrt v (imm 0))
+  | .trunc, some x => return .temp (← truncReal (← realValue x))
+  | .sin, some x | .cos, some x | .arctan, some x | .exp, some x | .ln, some x | .round, some x
+  | .int_, some x | .frac, some x =>
+    let fn := match b with
+      | .sin => "Sin" | .cos => "Cos" | .arctan => "ArcTan" | .exp => "Exp" | .ln => "Ln"
+      | .round => "Round" | .int_ => "Int" | _ => "Frac"
+    let some d ← lib fn [← realValue x] | bug "lib"
+    return .temp d
   | .upcase, some x => return .temp (← rt "upcase" [← value x])
   | .length, some x =>
     if !ts.isString (← ty x) then return imm 1
@@ -875,7 +986,7 @@ private partial def assign (tgt val : A.Expr) (rc : Bool) : LowerM Unit := do
     let a ← address tgt
     rtProc "str_assign" [.temp a, imm (ts.maxlen tt), .temp src]
   else if ts.isScalar tt then
-    let v ← if ts.isSet tt then setValue val tt else value val
+    let v ← if ts.isSet tt then setValue val tt else if ts.isReal tt then realValue val else value val
     if rc then rangeCheck v tt
     store tgt v tt
   else
@@ -972,7 +1083,9 @@ private def run (r : RId) : LowerM Function := do
   let R := I.rt r
   let ts := I.tys
   -- 関数ごとの状態を初期化（入口 0、出口 1）
-  modify fun st => { st with r, params := #[], link := none, blocks := #[], fslots := #[], nextTemp := 32,
+  -- 実数を使うモジュールでは temp 32..63 は浮動小数点のレジスタ（doc/23-real.md）
+  modify fun st => { st with r, params := #[], link := none, blocks := #[], fslots := #[],
+                             nextTemp := if I.reals then 64 else 32,
                              cur := 0, loc := {}, loops := [], withs := {}, resultPtr := none }
   let entry ← newBlock
   start entry
@@ -1058,7 +1171,7 @@ private def run (r : RId) : LowerM Function := do
     let (body, term) := st.blocks[k]!
     ({ id := k, body, term } : Block)
   return { name := R.label, params := st.params.toList, link := st.link, entry,
-           blocks, slots := st.fslots, nextTemp := st.nextTemp, nextBlock := st.blocks.size }
+           blocks, slots := st.fslots, nextTemp := st.nextTemp, nextBlock := st.blocks.size, fregs := I.reals }
 
 /-- モジュール全体。逃避する変数の置き場所は、どの手続きを下ろすより先に決める
     （入れ子の手続きは親のスロットを知っていなければならない）。 -/
@@ -1104,10 +1217,12 @@ def module : LowerM Module := do
       | .routine r => exports := exports.push (I.rt r).label
       | .var v => exports := exports.push (globalLabel I (I.var v))
       | _ => pure ()
+  for r in I.routines do
+    sign (I.rt r).label (signature I r)
   let mut funcs := #[]
   for r in I.routines do
     funcs := funcs.push (← run r)
-  return { functions := funcs, data := (← get).data, main := (I.rt I.main).label, exports }
+  return { functions := funcs, data := (← get).data, main := (I.rt I.main).label, exports, fsig := (← get).fsig }
 
 end Lower
 

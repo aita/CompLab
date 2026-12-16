@@ -1,1 +1,1 @@
-program p; type S = 'ab'..'cd'; begin end.
+program a; procedure q(const c: Integer); begin c := 1 end; begin q(2) end.

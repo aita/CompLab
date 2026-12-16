@@ -1,1 +1,1 @@
-bad/b173.pas:1:24: unit 'C' not found
+bad/b173.pas:1:26: character U+20AC cannot be in a string (codes 0..255 only)

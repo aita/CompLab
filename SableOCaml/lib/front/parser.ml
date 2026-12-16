@@ -97,7 +97,7 @@ let add_op = function
   | _ -> None
 
 let mul_op = function
-  | SYM Sym.Star -> Some Mul | KEYWORD Kw.Div -> Some Div | KEYWORD Kw.Mod -> Some Mod
+  | SYM Sym.Star -> Some Mul | SYM Sym.Slash -> Some RDiv | KEYWORD Kw.Div -> Some Div | KEYWORD Kw.Mod -> Some Mod
   | KEYWORD Kw.And -> Some And | KEYWORD Kw.Shl -> Some Shl | KEYWORD Kw.Shr -> Some Shr
   | _ -> None
 
@@ -142,8 +142,6 @@ let sep_by_h st sep item first =
   go [ first ] st.h
 
 let ident_list st = sep_by st Sym.Comma ident
-
-let real_div = "'/' is real division, and Sable has no Real; use 'div'"
 
 (* Expressions: one function per precedence level. *)
 
@@ -191,9 +189,7 @@ and simple_expr st =
   chain st add_op term e
 
 and term st =
-  let e = chain st mul_op factor (factor st) in
-  if at_sym st [ Sym.Slash ] then raise (fail st real_div);
-  e
+  chain st mul_op factor (factor st)
 
 (* A literal is one token and a tree of height 1. *)
 and literal st p d =
@@ -206,6 +202,7 @@ and factor st =
   let p = t.pos in
   match t.tok with
   | INT v -> literal st p (IntLit v)
+  | REAL v -> literal st p (RealLit v)
   | STRING s -> literal st p (StrLit s)
   | KEYWORD Kw.Nil -> literal st p NilLit
   | IDENT _ -> designator st
@@ -245,7 +242,6 @@ and factor st =
       ignore (sym st Sym.Rbrack);
       st.h <- grow st (h + 1) p;
       mk_e p (SetCons elems)
-  | SYM Sym.Slash -> raise (fail st real_div)
   | _ -> raise (fail st (Printf.sprintf "expression expected but %s found" (show_token t)))
 
 (* Sets st.h to the higher of the two expressions. *)
@@ -298,21 +294,30 @@ and designator st =
   in
   go (mk_e n.npos (Name n)) 1
 
-(* Sets st.h to the higher of the expression and its width. *)
+(* Sets st.h to the highest of the expression, its width and its decimals. *)
 and arg st =
   let p = (tok st).pos in
   let e = expr st in
-  let width =
+  let width, decimals =
     if at_sym st [ Sym.Colon ] then begin
       ignore (advance st);
       let h = st.h in
       let w = expr st in
-      st.h <- max h st.h;
-      Some w
+      let h = max h st.h in
+      let d, h =
+        if at_sym st [ Sym.Colon ] then begin
+          ignore (advance st);
+          let d = expr st in
+          (Some d, max h st.h)
+        end
+        else (None, h)
+      in
+      st.h <- h;
+      (Some w, d)
     end
-    else None
+    else (None, None)
   in
-  { apos = p; aexpr = e; width }
+  { apos = p; aexpr = e; width; decimals }
 
 (* Type expressions. *)
 

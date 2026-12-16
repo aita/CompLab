@@ -1,1 +1,1 @@
-bad/b159.pas:1:49: cannot assign to the const parameter 'c'
+bad/b159.pas:1:42: cannot assign to this expression

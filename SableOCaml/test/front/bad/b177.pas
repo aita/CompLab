@@ -1,1 +1,1 @@
-program M; uses A, B; begin WriteLn(n, A.n, B.n) end.
+program p; begin end. x

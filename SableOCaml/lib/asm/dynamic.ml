@@ -262,7 +262,7 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
          | Call | Jal -> add plt r.sym
          | Pcrel -> add got r.sym
          | Branch | Abs64 -> ()
-         | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 -> assert false (* RISC-V only *));
+         | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12 -> assert false (* RISC-V only *));
         add undefined r.sym
       end) objs;
   let plt_l = Ordered.keys plt and got_l = Ordered.keys got in
@@ -338,7 +338,7 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
           | Branch | Abs64 ->
               writable r place;
               rela := { dplace = place; dkind = r_riscv_64; dsym = r.sym; daddend = r.addend } :: !rela
-          | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 -> assert false (* RISC-V only *))
+          | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12 -> assert false (* RISC-V only *))
     objs;
   let rela =
     List.map (fun s -> { dplace = gslot s; dkind = r_riscv_64; dsym = s; daddend = 0 }) got_l @ List.rev !rela

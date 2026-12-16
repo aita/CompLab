@@ -21,6 +21,13 @@ The convention is AAPCS64's, simplified the way RISC-V's is:
 
 That gives 27 colours (9 temps, 8 arguments, 10 callee-saved), K = 9..27.
 
+Reals (doc/23-real.md) are in d0..d31, temps 32..63, as AAPCS64 has them:
+arguments and the result in d0..d7, d8..d15 callee-saved (their low 64 bits,
+all that a double uses), d16..d31 caller-saved temps: 32 colours. A real
+constant is read from the literal pool (``adrp`` and ``ldr`` through x16);
+``fcmp`` and ``cset`` compare, with the conditions that are false when the
+operands are unordered (eq, mi, ls).
+
 Instruction selection is RISC-V's, with AArch64's immediates:
 
 * ``add``/``sub``/``cmp`` take 12 bits unsigned (``sub``/``cmn`` for negative
@@ -44,7 +51,7 @@ from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
 from . import Target, Tuning, host_runs
-from .common import BaseSelector, globl_line, needs_frame
+from .common import BaseSelector, globl_line, literal, needs_frame
 
 MASK = (1 << 64) - 1
 
@@ -64,6 +71,14 @@ ALU = {Op.ADD: "add", Op.SUB: "sub", Op.MUL: "mul", Op.AND: "and", Op.OR: "orr",
        Op.SHL: "lsl", Op.SHR: "lsr", Op.SAR: "asr"}
 LOGICAL = (Op.AND, Op.OR, Op.XOR)
 SHIFTS = (Op.SHL, Op.SHR, Op.SAR)
+FALU = {Op.FADD: "fadd", Op.FSUB: "fsub", Op.FMUL: "fmul", Op.FDIV: "fdiv"}
+FCOND = {Op.FEQ: "eq", Op.FLT: "mi", Op.FLE: "ls"}
+FUN = {Op.FNEG: "fneg", Op.FABS: "fabs", Op.FSQRT: "fsqrt"}
+
+
+def D(n: int) -> int:
+    """The temp of register dn."""
+    return 32 + n
 
 
 def fits_arith(v: int) -> bool:
@@ -133,7 +148,46 @@ class Selector(BaseSelector):
     def jump_asm(self, label: str) -> str:
         return f"b {label}"
 
+    def fconst_asm(self, v: int) -> tuple[str, list[int]]:
+        if v == 0:
+            return "fmov `d0, xzr", []
+        n = literal(v)
+        return f"adrp x16, {n}\n    ldr `d0, [x16, :lo12:{n}]", []
+
+    def cross(self, to_real: bool) -> str:
+        return "fmov `d0, `s0"
+
+    def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        match op:
+            case Op.FADD | Op.FSUB | Op.FMUL | Op.FDIV:
+                self.into(d, True, lambda r: self.op(f"{FALU[op]} `d0, `s0, `s1", [r], [self.freg(a), self.freg(b)]))
+            case Op.FEQ | Op.FLT | Op.FLE:
+                self.into(d, False, lambda r: self.op(f"fcmp `s0, `s1\n    cset `d0, {FCOND[op]}", [r],
+                                                      [self.freg(a), self.freg(b)]))
+            case Op.FNEG | Op.FABS | Op.FSQRT:
+                self.into(d, True, lambda r: self.op(f"{FUN[op]} `d0, `s0", [r], [self.freg(a)]))
+            case Op.I2F:
+                self.into(d, True, lambda r: self.op("scvtf `d0, `s0", [r], [self.reg(a)]))
+            case Op.F2I:
+                self.into(d, False, lambda r: self.op("fcvtzs `d0, `s0", [r], [self.freg(a)]))
+
+    def fload(self, d: int, b: int, o: int) -> None:
+        mem = self.address(o, 8)
+        if mem is not None:
+            self.op(f"{mem[0]} `d0, [`s0, #{o}]", [d], [b])
+        else:
+            self.op("ldr `d0, [`s0, `s1]", [d], [b, self.reg(Imm(o))])
+
+    def fstore(self, s: int, b: int, o: int) -> None:
+        mem = self.address(o, 8)
+        if mem is not None:
+            self.op(f"{mem[1]} `s0, [`s1, #{o}]", [], [s, b])
+        else:
+            self.op("str `s0, [`s1, `s2]", [], [s, b, self.reg(Imm(o))])
+
     def quad(self, q: Q.Quad) -> None:
+        if self.real_quad(q):
+            return
         match q:
             case Q.Bin(dst=d, op=op, a=a, b=b):
                 self.binop(d, op, a, b)
@@ -280,15 +334,21 @@ class AArch64(Target):
     remat_ops = frozenset({"mov", "movz", "movn", "adrp"})
     frame_ops = frozenset({"add"})
     comment = "//"
+    fnames = [f"d{n}" for n in range(32)]
+    fargs = [D(i) for i in range(8)]
+    ftemps = [D(i) for i in range(16, 32)]
+    fcallee = [D(i) for i in range(8, 16)]
+    fmove_asm = "fmov `d0, `s0"
+    fnaive_scratch = [D(16), D(17), D(18)]
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
-               tune: Tuning | None = None) -> list[Instr]:
-        return Selector(self, f, callee_saved, tune).run()
+               tune: Tuning | None = None, fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
+        return Selector(self, f, callee_saved, tune, fsig).run()
 
-    def spill_load(self, r: int, slot: int) -> Oper:
+    def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
         return Oper("ldr `d0, [`s0, {off}]", [r], [FP], slot=slot)
 
-    def spill_store(self, r: int, slot: int) -> Oper:
+    def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
         return Oper("str `s0, [`s1, {off}]", [], [r, FP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
@@ -318,7 +378,7 @@ class AArch64(Target):
             if isinstance(i, MoveI):
                 if colour.get(i.dst, i.dst) == colour.get(i.src, i.src):
                     continue
-                out.append(self.format_instr(i, colour))
+                out.append(self.format_instr(i, colour, f.phys))
                 continue
             if i.asm == "ret":
                 if framed and inside:
@@ -328,7 +388,7 @@ class AArch64(Target):
             text = i.asm
             if i.slot is not None:
                 text = self.frame_offset(text, offsets[i.slot])
-            out.append(self.format_instr(Oper(text, i.dst, i.src), colour))
+            out.append(self.format_instr(Oper(text, i.dst, i.src), colour, f.phys))
         return out
 
     @staticmethod
