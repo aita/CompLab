@@ -286,6 +286,11 @@ let quad (s : C.sel) q =
     C.op s (Printf.sprintf "%s\n    j%s __rt_error%d" text (cc (negate r)) code) [] src
   | Phi _ -> failwith "φ reached instruction selection"
 
+(** An argument past the eighth into the outgoing area: rsp is a temp here, so an
+    ordinary store. Through [C.quad], not this file's [quad], so that a real temp
+    takes [C.real_quad] (movsd) as in Python's [Selector.store_arg]. *)
+let store_arg (s : C.sel) off a = C.quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 })
+
 let rec target : Target.t =
   { machine = X86_64;
     regs;
@@ -315,7 +320,7 @@ let rec target : Target.t =
         let fpu, callee_saved = C.prepare f callee_saved fsig in
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
-                pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 }));
+                pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch;
                 fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore });
     out_of_reach = (fun _ _ _ -> false);
