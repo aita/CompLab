@@ -38,6 +38,7 @@ from .quad import Imm, Op, Operand
 if TYPE_CHECKING:
     from .target import Tuning
 
+# The mnemonics of the D extension's operations, and of the integer ones below.
 FALU = {Op.FADD: "fadd.d", Op.FSUB: "fsub.d", Op.FMUL: "fmul.d", Op.FDIV: "fdiv.d"}
 FCMP = {Op.FEQ: "feq.d", Op.FLT: "flt.d", Op.FLE: "fle.d"}
 FUN = {Op.FNEG: "fneg.d", Op.FABS: "fabs.d", Op.FSQRT: "fsqrt.d"}
@@ -71,6 +72,7 @@ def uses_reals(f: Q.Function, fsig: dict[str, Q.FSig], freal: set[int]) -> bool:
         return True
     return any(isinstance(q, Q.Call) and q.fn in fsig for b in f.blocks.values() for q in b.body)
 
+
 BRANCH = {Op.EQ: "beq", Op.NE: "bne", Op.LT: "blt", Op.GE: "bge", Op.LE: "ble", Op.GT: "bgt",
           Op.LTU: "bltu", Op.GEU: "bgeu", Op.LEU: "bleu", Op.GTU: "bgtu"}
 ALU = {Op.ADD: "add", Op.SUB: "sub", Op.MUL: "mul", Op.DIV: "div", Op.REM: "rem",
@@ -80,14 +82,22 @@ ALU_IMM = {Op.ADD: "addi", Op.AND: "andi", Op.OR: "ori", Op.XOR: "xori",
 
 
 def fits12(v: int) -> bool:
+    """Whether ``v`` fits a 12-bit signed immediate."""
     return -2048 <= v < 2048
 
 
 def block_label(f: Q.Function, b: int) -> str:
+    """The assembly label of block ``b`` of ``f``."""
     return f".L{f.name}.B{b}"
 
 
 class Selector:
+    """Selects one routine: ``run`` returns its instructions over temps.
+
+    ``long_branches`` makes every conditional branch a short branch over a
+    ``j``, for routines too long for a branch's ±4 KiB; ``tune`` is -O's
+    (``target.Tuning``), None at -O0."""
+
     def __init__(self, f: Q.Function, callee_saved: list[int], long_branches: bool,
                  tune: Tuning | None = None, fsig: dict[str, Q.FSig] | None = None) -> None:
         from .fclass import real_temps
@@ -112,9 +122,11 @@ class Selector:
         self.long = long_branches
 
     def tmp(self) -> int:
+        """A fresh integer temp."""
         return self.f.new_temp()
 
     def ftmp(self) -> int:
+        """A fresh temp for a real."""
         t = self.f.new_temp()
         self.f.freal.add(t)
         return t
@@ -124,6 +136,7 @@ class Selector:
         return t in self.f.freal or (self.f.fregs and 32 <= t < 64)
 
     def fconst_asm(self, v: int) -> tuple[str, list[int]]:
+        """The instruction that puts the real whose bits are v in `d0, and its sources."""
         if v == 0:
             return "fmv.d.x `d0, `s0", [R.ZERO]
         return f"li t6, {v}\n    fmv.d.x `d0, t6", []
@@ -141,11 +154,7 @@ class Selector:
     def fconst(self, v: int) -> int:
         """A floating-point register that holds the real whose bits are v: like
         ``const``, built before the loop at -O."""
-        pre = self.homes.get(self.cur)
-        if pre is not None and (pre, v) not in self.fconsts:
-            room = self.room[pre]
-            if room is not None and len(self.pending.get(pre, [])) >= room:
-                pre = None
+        pre = self.hoist_to(v, self.fconsts)
         if pre is None:
             t = self.ftmp()
             asm, src = self.fconst_asm(v)
@@ -186,9 +195,11 @@ class Selector:
 
     def op(self, asm: str, dst: list[int], src: list[int], jumps: list[str] | None = None,
            slot: int | None = None) -> None:
+        """Append an instruction."""
         self.out.append(Oper(asm, dst, src, jumps, slot))
 
     def mv(self, d: int, s: int) -> None:
+        """Append a move d := s of their class, unless d is s."""
         if d != s:
             self.out.append(MoveI("fmv.d `d0, `s0" if self.f.fregs and self.isf(d) else "mv `d0, `s0", d, s))
 
@@ -207,11 +218,7 @@ class Selector:
     def const(self, v: int) -> int:
         """A register that holds ``v``: in a loop at -O, one built in the preheader
         (inserted there by ``run`` at the end); otherwise li into a fresh temp."""
-        pre = self.homes.get(self.cur)
-        if pre is not None and (pre, v) not in self.consts:
-            room = self.room[pre]
-            if room is not None and len(self.pending.get(pre, [])) >= room:
-                pre = None
+        pre = self.hoist_to(v, self.consts)
         if pre is None:
             t = self.tmp()
             self.op(f"li `d0, {v}", [t], [])
@@ -221,15 +228,26 @@ class Selector:
             self.pending.setdefault(pre, []).append((v, self.consts[pre, v]))
         return self.consts[pre, v]
 
+    def hoist_to(self, v: int, built: dict[tuple[int, int], int]) -> int | None:
+        """The preheader in which to build constant ``v`` for the current block,
+        or None to build it in place: outside a loop, or when the preheader has
+        no room left for another (``built`` has the constants it already has)."""
+        pre = self.homes.get(self.cur)
+        if pre is not None and (pre, v) not in built:
+            room = self.room[pre]
+            if room is not None and len(self.pending.get(pre, [])) >= room:
+                pre = None
+        return pre
+
     def to(self, d: int, o: Operand) -> None:
+        """d := o, for an integer d."""
         if isinstance(o, Imm):
             self.op(f"li `d0, {o.value}", [d], [])
         else:
             self.mv(d, o)
 
-    # -------------------------------------------------------------- function
-
     def run(self) -> list[Instr]:
+        """The routine's instructions: its entry, then its blocks in layout order."""
         f = self.f
         if self.tune is None:
             order = layout_order(f)
@@ -239,6 +257,8 @@ class Selector:
             if self.tune.hoist:
                 from .cfg import hoist_homes
                 self.homes, self.room = hoist_homes(f, self.tune.saved)
+
+        # The entry: callee-saved registers into temps, then the parameters and the static link.
         self.out.append(LabelI(f"{f.name}:", f.name))
         wrap = None if self.tune is None else self.tune.wrap
         for s in self.callee_saved:
@@ -256,11 +276,14 @@ class Selector:
                 self.quad(Q.Load(p, R.FP, 8 * k, 8))
         if f.link is not None:
             self.mv(f.link, R.T2)
+
         if wrap is not None:                        # shrink-wrapped: the entry, the frameless return, the rest
-            t0 = f.blocks[f.entry].term
-            assert isinstance(t0, Q.Branch)
-            x = t0.then if t0.else_ == wrap else t0.else_
+            entry_branch = f.blocks[f.entry].term
+            assert isinstance(entry_branch, Q.Branch)
+            x = entry_branch.then if entry_branch.else_ == wrap else entry_branch.else_
             order = [f.entry, x] + [b for b in order if b not in (f.entry, x)]
+
+        # The blocks; ``at`` remembers where each preheader's jump goes, for the hoisted constants.
         pres = set(self.homes.values())
         at: dict[int, int] = {}
         for k, b in enumerate(order):
@@ -280,11 +303,15 @@ class Selector:
             if b in pres:
                 at[b] = len(self.out)
             self.term(blk.term, nxt, b)
-        for p in sorted(at, key=lambda p: -at[p]):          # the constants, before each preheader's jump
+
+        # The hoisted constants, before each preheader's jump (from the last, so that
+        # the positions of the earlier ones stay right).
+        for p in sorted(at, key=lambda p: -at[p]):
             self.out[at[p]:at[p]] = [self.built(v, t) for v, t in self.pending.get(p, [])]
         return self.out
 
     def load(self, ins: str, d: int, b: int, o: int) -> None:
+        """d := memory at b + o, with load instruction ``ins``."""
         if fits12(o):
             self.op(f"{ins} `d0, {o}(`s0)", [d], [b])
         elif self.tune is not None:                 # the offset may be a hoisted constant
@@ -299,6 +326,7 @@ class Selector:
             self.op(f"{ins} `d0, 0(`s0)", [d], [t])
 
     def store(self, ins: str, sr: int, b: int, o: int) -> None:
+        """Memory at b + o := sr, with store instruction ``ins``."""
         if fits12(o):
             self.op(f"{ins} `s0, {o}(`s1)", [], [sr, b])
         elif self.tune is not None:
@@ -320,6 +348,7 @@ class Selector:
         return Oper(f"li `d0, {v}", [t], [])
 
     def quad(self, q: Q.Quad) -> None:
+        """Select one quad."""
         match q:
             case Q.Bin(dst=d, op=op, a=a, b=b) if op in Q.REAL_RESULT or op in Q.REAL_OPERANDS:
                 self.fbinop(d, op, a, b)
@@ -351,27 +380,7 @@ class Selector:
             case Q.Addr(dst=d, sym=n):
                 self.op(f"la `d0, {n}", [d], [])
             case Q.Call(dst=d, fn=fn, args=args, link=lk):
-                used = []
-                sig = self.fsig.get(fn)
-                reals = sig[0] if sig is not None else (False,) * len(args)
-                places = arg_places(reals)
-                for a, (stack, k) in zip(args, places):   # past the eighth: at sp, sp+8, ...
-                    if stack:
-                        self.quad(Q.Store(R.SP, 8 * k, a, 8))
-                for a, r, (stack, k) in zip(args, reals, places):
-                    if not stack:
-                        reg = (R.FARGS if r else R.ARGS)[k]
-                        self.move_to(reg, a)
-                        used.append(reg)
-                if lk is not None:
-                    self.to(R.T2, lk)
-                    used.append(R.T2)
-                # -O: jal (±1 MiB) to a routine of this module that is not exported
-                near = self.tune is not None and fn in self.tune.near
-                clobber = list(R.CALLER) + (R.FTEMPS + R.FARGS if self.fp else [])
-                self.op(f"{'jal' if near else 'call'} {fn}", clobber, used)
-                if d is not None:
-                    self.move_to(d, R.FARGS[0] if sig is not None and sig[1] else R.ARGS[0])
+                self.call(d, fn, args, lk)
             case Q.Check(code=c, rel=r, a=a, b=b):
                 ra, rb = self.reg(a), self.reg(b)
                 # `call`, not `j`: the runtime is after all the program's text, which may be
@@ -379,6 +388,31 @@ class Selector:
                 self.op(f"{BRANCH[r]} `s0, `s1, 1f\n    call __rt_error{c}\n1:", [], [ra, rb])
             case Q.Phi():
                 raise AssertionError("φ reached instruction selection")
+
+    def call(self, d: int | None, fn: str, args: Sequence[Operand], lk: Operand | None) -> None:
+        """d := fn(args), with the static link ``lk`` for a nested routine."""
+        used = []
+        sig = self.fsig.get(fn)
+        reals = sig[0] if sig is not None else (False,) * len(args)
+        places = arg_places(reals)
+        for a, (stack, k) in zip(args, places):   # past the eighth: at sp, sp+8, ...
+            if stack:
+                self.quad(Q.Store(R.SP, 8 * k, a, 8))
+        for a, r, (stack, k) in zip(args, reals, places):
+            if not stack:
+                reg = (R.FARGS if r else R.ARGS)[k]
+                self.move_to(reg, a)
+                used.append(reg)
+        if lk is not None:
+            self.to(R.T2, lk)
+            used.append(R.T2)
+
+        # -O: jal (±1 MiB) to a routine of this module that is not exported
+        near = self.tune is not None and fn in self.tune.near
+        clobber = list(R.CALLER) + (R.FTEMPS + R.FARGS if self.fp else [])
+        self.op(f"{'jal' if near else 'call'} {fn}", clobber, used)
+        if d is not None:
+            self.move_to(d, R.FARGS[0] if sig is not None and sig[1] else R.ARGS[0])
 
     def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
         """An operator on reals, or between reals and integers."""
@@ -399,6 +433,7 @@ class Selector:
                 self.move_to(d, a)
 
     def binop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """d := a op b on integers, with an immediate form where one fits."""
         if isinstance(a, Imm) and isinstance(b, int) and op in (Op.ADD, Op.AND, Op.OR, Op.XOR, Op.MUL, Op.EQ, Op.NE):
             a, b = b, a
         if op in Q.RELS:
@@ -417,6 +452,7 @@ class Selector:
         self.op(f"{ALU[op]} `d0, `s0, `s1", [d], [self.reg(a), self.reg(b)])
 
     def compare(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """d := (a op b) as 0 or 1, from slt, sltu and the zero tests."""
         if op in (Op.GT, Op.GTU, Op.LE, Op.LEU):
             op, a, b = Q.SWAP[op], b, a
         if op in (Op.EQ, Op.NE):
@@ -433,15 +469,16 @@ class Selector:
             return
         unsigned = op in (Op.LTU, Op.GEU)
         ins = "sltu" if unsigned else "slt"
-        target = d if op in (Op.LT, Op.LTU) else self.tmp()
+        less = d if op in (Op.LT, Op.LTU) else self.tmp()
         if isinstance(b, Imm) and fits12(b.value):
-            self.op(f"{'sltiu' if unsigned else 'slti'} `d0, `s0, {b.value}", [target], [self.reg(a)])
+            self.op(f"{'sltiu' if unsigned else 'slti'} `d0, `s0, {b.value}", [less], [self.reg(a)])
         else:
-            self.op(f"{ins} `d0, `s0, `s1", [target], [self.reg(a), self.reg(b)])
-        if target != d:                                   # GE: not LT
-            self.op("xori `d0, `s0, 1", [d], [target])
+            self.op(f"{ins} `d0, `s0, `s1", [less], [self.reg(a), self.reg(b)])
+        if less != d:                                     # GE: not LT
+            self.op("xori `d0, `s0, 1", [d], [less])
 
     def term(self, t: Q.Term, nxt: int | None, here: int = -1) -> None:
+        """Select the terminator of block ``here``; ``nxt`` is the block laid out after it."""
         f = self.f
         match t:
             case Q.Jump(target=tg):
@@ -468,19 +505,21 @@ class Selector:
                 ret = R.FARGS[0] if sig is not None and sig[1] else R.ARGS[0]
                 if v is not None:
                     self.move_to(ret, v)
-                for s, t_ in self.saves if self.framed else []:
-                    self.mv(s, t_)
+                for s, kept in self.saves if self.framed else []:
+                    self.mv(s, kept)
                 src = ([ret] if v is not None else []) + [s for s, _ in self.saves]
                 self.op("ret", [], src, [])
 
 
 def layout_order(f: Q.Function) -> list[int]:
+    """The order of the blocks in the output, at -O0."""
     from .cfg import layout
     return layout(f)
 
 
 def select(f: Q.Function, callee_saved: list[int], tune: Tuning | None = None,
            fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
+    """Select ``f``, with long branches if it may be too long for short ones."""
     out = Selector(f, callee_saved, False, tune, fsig).run()
     if len(out) > 900:        # a conditional branch reaches only ±4 KiB
         out = Selector(f, callee_saved, True, tune, fsig).run()
