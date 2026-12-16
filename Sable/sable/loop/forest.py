@@ -24,6 +24,7 @@ from ..ssa.dom import DomInfo, dominators
 
 @dataclass(eq=False, slots=True)
 class Loop:
+    """A natural loop: its header, its blocks, and its place in the forest."""
     header: int
     blocks: set[int]
     latches: list[int]
@@ -33,6 +34,7 @@ class Loop:
 
     @property
     def depth(self) -> int:
+        """How many loops contain this one, itself included."""
         d, l = 1, self.parent
         while l is not None:
             d, l = d + 1, l.parent
@@ -53,6 +55,7 @@ def find_loops(f: Q.Function, d: DomInfo) -> list[Loop]:
                     if x not in lp.blocks:
                         lp.blocks.add(x)
                         work.extend(d.preds[x])
+    # A loop's parent is the smallest larger loop that contains its header.
     loops = sorted(by_header.values(), key=lambda l: len(l.blocks))
     for i, l in enumerate(loops):
         for outer in loops[i + 1:]:
@@ -60,6 +63,7 @@ def find_loops(f: Q.Function, d: DomInfo) -> list[Loop]:
                 l.parent = outer
                 outer.children.append(l)
                 break
+
     for b in f.blocks:
         f.loop_depth[b] = 0
     for l in loops:
@@ -69,6 +73,7 @@ def find_loops(f: Q.Function, d: DomInfo) -> list[Loop]:
 
 
 def insert_preheader(f: Q.Function, l: Loop, d: DomInfo) -> int:
+    """Give loop l a preheader; returns it. The edges from outside the loop now enter it."""
     h = f.blocks[l.header]
     outside = [p for p in d.preds[l.header] if p not in l.blocks]
     pre = f.new_block()
@@ -82,6 +87,8 @@ def insert_preheader(f: Q.Function, l: Loop, d: DomInfo) -> int:
                 t.then = pre.id
             if t.else_ == h.id:
                 t.else_ = pre.id
+
+    # The header's φ arguments from outside move to the preheader.
     for phi in h.phis:
         args = {p: phi.args.pop(p) for p in outside}
         vals = set(args.values())
@@ -91,6 +98,8 @@ def insert_preheader(f: Q.Function, l: Loop, d: DomInfo) -> int:
             t = f.new_temp()
             pre.phis.append(Q.Phi(t, args))
             phi.args[pre.id] = t
+
+    # The preheader is inside every loop around l.
     if l.parent is not None:
         l.parent.blocks.add(pre.id)
         p = l.parent.parent
@@ -102,6 +111,8 @@ def insert_preheader(f: Q.Function, l: Loop, d: DomInfo) -> int:
 
 
 def loops_with_preheaders(f: Q.Function) -> tuple[list[Loop], DomInfo]:
+    """Find the loops, give each a preheader, and set the loop depths; returns
+    the loops (innermost first) and the dominators of the changed function."""
     d = dominators(f)
     loops = find_loops(f, d)
     for l in loops:
