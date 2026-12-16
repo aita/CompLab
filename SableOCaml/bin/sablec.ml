@@ -34,7 +34,7 @@ let help =
   \                        the machine to compile for (default riscv64)\n\
   \  --k K                 number of registers the allocator may use (9..25 on riscv64, 9..27 on aarch64,\n\
   \                        9..14 on x86_64; default: all of them)\n\
-  \  --dump DUMP           comma-separated stages to print: " ^ String.concat "," Sable_back.Back.stages ^ "\n\
+  \  --dump DUMP           comma-separated stages to print: " ^ String.concat "," (List.map Sable_back.Back.Stage.name Sable_back.Back.Stage.all) ^ "\n\
   \  --stats               print what the passes did\n\
   \  --run                 assemble, link and run (under qemu-riscv64, qemu-aarch64, or directly on an x86-64 host)\n\
   \  --exe FILE            write an executable (with Sable's own assembler and linker)\n\
@@ -245,8 +245,9 @@ let main () =
   in
   (* after reading the source, as Python *)
   let dumps = List.filter (fun s -> s <> "") (String.split_on_char ',' a.dump) in
-  let bad = List.sort_uniq compare (List.filter (fun s -> not (List.mem s Sable_back.Back.stages)) dumps) in
+  let bad = List.sort_uniq compare (List.filter (fun s -> Sable_back.Back.Stage.of_name s = None) dumps) in
   if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
+  let dumps = List.filter_map Sable_back.Back.Stage.of_name dumps in
   (* the program (or unit) and the units it uses *)
   let parts, alone, m =
     if suffix src = ".json" then

@@ -4,35 +4,55 @@
 
 open Sable_ir
 
-let stages = [ "quad"; "ssa"; "opt"; "dessa"; "asm"; "alloc"; "peep"; "sched" ]
+(* The stages whose output --dump can print, in the order they run. *)
+module Stage = struct
+  type t = Quad | Ssa | Opt | Dessa | Asm | Alloc | Peep | Sched
+
+  let all = [ Quad; Ssa; Opt; Dessa; Asm; Alloc; Peep; Sched ]
+
+  let name = function
+    | Quad -> "quad"
+    | Ssa -> "ssa"
+    | Opt -> "opt"
+    | Dessa -> "dessa"
+    | Asm -> "asm"
+    | Alloc -> "alloc"
+    | Peep -> "peep"
+    | Sched -> "sched"
+
+  let of_name n = List.find_opt (fun s -> name s = n) all
+end
 
 type stat = Int of int | Pair of int * int
 
 type output = {
   program : string;  (** the module's assembly, without the runtime *)
-  dumps : (string * string) list;  (** stage -> text, for the stages that ran, in [stages] order *)
+  dumps : (Stage.t * string) list;  (** stage -> text, for the stages that ran, in [Stage.all] order *)
   stats : (string * (string * stat) list) list;  (** per function, as Python's --stats *)
 }
 
-let show_stat = function Int n -> string_of_int n | Pair (a, b) -> Printf.sprintf "(%d, %d)" a b
+let show_stat = function
+  | Int n -> string_of_int n
+  | Pair (a, b) -> Printf.sprintf "(%d, %d)" a b
 
 (** The lines Python's [--stats] prints, one per function. *)
 let show_stats o =
-  String.concat ""
-    (List.map
-       (fun (name, st) -> name ^ " " ^ String.concat " " (List.map (fun (k, v) -> k ^ "=" ^ show_stat v) st) ^ "\n")
-       o.stats)
+  let line (name, st) =
+    let fields = List.map (fun (k, v) -> k ^ "=" ^ show_stat v) st in
+    name ^ " " ^ String.concat " " fields ^ "\n"
+  in
+  String.concat "" (List.map line o.stats)
 
 (** What [--dump a,b] prints for the modules compiled: "==== stage ====\n<text>\n\n"
     for each stage asked for, the modules' texts joined by blank lines. *)
-let show_dumps outs (wanted : string list) =
-  String.concat ""
-    (List.filter_map
-       (fun s ->
-         match List.filter_map (fun o -> List.assoc_opt s o.dumps) outs with
-         | ds when List.mem s wanted && ds <> [] -> Some (Printf.sprintf "==== %s ====\n%s\n\n" s (String.concat "\n\n" ds))
-         | _ -> None)
-       stages)
+let show_dumps outs (wanted : Stage.t list) =
+  let section s =
+    match List.filter_map (fun o -> List.assoc_opt s o.dumps) outs with
+    | ds when List.mem s wanted && ds <> [] ->
+      Some (Printf.sprintf "==== %s ====\n%s\n\n" (Stage.name s) (String.concat "\n\n" ds))
+    | _ -> None
+  in
+  String.concat "" (List.filter_map section Stage.all)
 
 type regalloc = Irc | Naive
 
@@ -96,13 +116,13 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
   let optimise (f : Quad.function_) =
     Option.iter (fun p -> ignore (Promote.rewrite p f)) promotion;
     ignore (Ssa_build.build f);
-    dump "ssa" (Quad.show_function f);
+    dump Stage.Ssa (Quad.show_function f);
     let before = count_quads f in
     let tail, inlined = List.assoc f.name calls in
     let head = [ ("inplace", Int (List.assoc f.name places)); ("tail", Int tail); ("inlined", Int inlined) ] in
     let passes = List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f) in
     let quads = ("quads", Pair (before, count_quads f)) in
-    dump "opt" (Quad.show_function f);
+    dump Stage.Opt (Quad.show_function f);
     Ssa_destruct.destruct f;
     Cfg.tidy f;
     let merged = ("merged", Int (Ssa_destruct.merge_latch_copies f)) in
@@ -116,14 +136,14 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
       end
       else None
     in
-    dump "dessa" (Quad.show_function f);
+    dump Stage.Dessa (Quad.show_function f);
     (head @ passes @ [ quads; merged ], wrap)
   in
   let stats =
     List.map
       (fun (f : Quad.function_) ->
         Cfg.tidy f;
-        dump "quad" (Quad.show_function f);
+        dump Stage.Quad (Quad.show_function f);
         let st, wrap = if optimize then optimise f else ([], None) in
         let callee = callee_saved () in
         let saved = Ordered_table.bindings f.slots in
@@ -151,7 +171,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
           | Some (_, unwrapped) when not (wrap_ok f final target.fp) ->
             restore ();
             Layout.restore f unwrapped;
-            Hashtbl.replace dumps "dessa" (Quad.show_function f :: List.tl (Hashtbl.find dumps "dessa"));
+            Hashtbl.replace dumps Stage.Dessa (Quad.show_function f :: List.tl (Hashtbl.find dumps Stage.Dessa));
             attempt ~long ~wrap:None
           | _ when long || not (target.out_of_reach f final colour) -> (instrs, final, colour, irc)
           | _ ->
@@ -165,8 +185,8 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
             [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ]
           | None -> []
         in
-        dump "asm" (String.concat "\n" (List.map (fun i -> Target.format_instr target i) instrs));
-        dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
+        dump Stage.Asm (String.concat "\n" (List.map (fun i -> Target.format_instr target i) instrs));
+        dump Stage.Alloc (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
         (* -O: the peephole optimiser, then scheduling, over the allocated code
            (doc/21-backopt.md §17, §18) *)
         let final, post_stats =
@@ -176,9 +196,9 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
               List.filter_map (fun (s, _) -> if List.mem_assoc s saved then None else Some s) (Ordered_table.bindings f.slots)
             in
             let code, peeps = Peephole.peephole final colour target spills in
-            dump "peep" (show code);
+            dump Stage.Peep (show code);
             let code, moved = Sched.schedule code target colour in
-            dump "sched" (show code);
+            dump Stage.Sched (show code);
             (code, [ ("peephole", Int peeps); ("scheduled", Int moved) ])
           end
           else (final, [])
@@ -192,7 +212,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
   let dumps =
     List.filter_map
       (fun s -> Option.map (fun l -> (s, String.concat "\n\n" (List.rev l))) (Hashtbl.find_opt dumps s))
-      stages
+      Stage.all
   in
   { program; dumps; stats }
 

@@ -68,7 +68,9 @@ let cmp s r a b =
   let ra = C.reg s a in
   match b with
   | Imm v when fits32 v -> (Printf.sprintf "cmp `s0, %Ld" v, [ ra ], r)
-  | _ -> let rb = C.reg s b in ("cmp `s0, `s1", [ ra; rb ], r)
+  | _ ->
+    let rb = C.reg s b in
+    ("cmp `s0, `s1", [ ra; rb ], r)
 
 let branch s r a b target jumps =
   let text, src, r = cmp s r a b in
@@ -212,7 +214,7 @@ let quad (s : C.sel) q =
   | Phi _ -> failwith "φ reached instruction selection"
 
 let rec target : Target.t =
-  { name = "x86_64";
+  { machine = X86_64;
     regs;
     wide = [ ('b', byte); ('d', dword) ];
     zero = None;

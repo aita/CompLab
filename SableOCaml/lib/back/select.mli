@@ -3,6 +3,7 @@
 
 open Sable_ir
 
+(** Whether n fits a signed 12-bit immediate (-2048..2047). *)
 val fits12 : int64 -> bool
 
 (** [select f callee_saved tuning]: Appel's shape (see [Common]); short
