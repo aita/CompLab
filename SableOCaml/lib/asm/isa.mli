@@ -102,12 +102,16 @@ val stores : (string * int) list
 (** funct3 of each branch *)
 val branches : (string * int) list
 
-(** The D extension (OP-FP): funct7, funct3 of the instructions on two doubles *)
+(** OP-FP, the opcode of the D extension's arithmetic. *)
 val op_fp : int
+
+(** funct7, funct3 of the instructions on two doubles *)
 val fp_ops : (string * (int * int)) list
 
-(** funct3 of the compares (funct7 0x51) and of fmv.d, fneg.d, fabs.d (fsgnj*.d rd, rs, rs) *)
+(** funct3 of the compares (funct7 0x51) *)
 val fp_cmps : (string * int) list
+
+(** funct3 of fmv.d, fneg.d, fabs.d (fsgnj*.d rd, rs, rs) *)
 val fp_sign : (string * int) list
 
 (** The rounding modes *)
