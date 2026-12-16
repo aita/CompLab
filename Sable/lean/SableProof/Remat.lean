@@ -80,7 +80,8 @@ def rematArchOf : String → Option RematArch
       { fp := 8, spillLoads := ["ld `d0, {off}(`s0)", "fld `d0, {off}(`s0)"],
         spillStores := ["sd `s0, {off}(`s1)", "fsd `s0, {off}(`s1)"],
         plain := [{ first := [.lit "li `d0, ", .int] }, { first := [.lit "la `d0, ", .sym] },
-                  { first := [.lit "li t6, ", .int, .lit "\n    fmv.d.x `d0, t6"] }],
+                  { first := [.lit "li t6, ", .int, .lit "\n    fmv.d.x `d0, t6"] },
+                  { first := [.lit "la t6, ", .pool, .lit "\n    fld `d0, 0(t6)"] }],
         frame := [{ first := [.lit "addi `d0, `s0, ", .int] },
                   { first := [slotLit "addi `d0, `s0, {off}", .int] }] }
   | "aarch64" => some

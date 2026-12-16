@@ -85,6 +85,7 @@ NaN のビットだけは機械で違います（x86-64 の 0/0 は符号ビッ�
 | 関数 | アルゴリズム |
 |---|---|
 | `Sin`、`Cos` | fdlibm の `__kernel_sin`・`__kernel_cos`。引数は π/2 の倍数を引いて [−π/4, π/4] へ。2¹⁹·π/2 より大きい引数は Payne–Hanek（2/π を 24 ビットずつの 66 個の整数で持つ） |
+| `SinCos(x, c)` | `Sin(x)` を返し `Cos(x)` を `var` の c に置く。同じ簡約を 1 回だけ。`-O` が `Sin` と `Cos` の対をこれにする（§6） |
 | `ArcTan` | fdlibm の `atan`。7/16 などの 4 つの点で区間を分け、奇の多項式 |
 | `Exp` | fdlibm の `__ieee754_exp`。x = k·ln2 + r、r の有理近似、2ᵏ は指数部に直接足す |
 | `Ln` | fdlibm の `__ieee754_log`。x = 2ᵏ·(1+f)、s = f/(2+f) の多項式 |
@@ -272,6 +273,49 @@ x86-64 の `--k 14` なら、整数は 14 色、実数は 14 色（16 本のう�
 - 覗き穴最適化と命令スケジューリング（[21 章](21-backopt.md)）は、浮動小数点のレジスタも普通のレジスタ
   として扱います。
 
+### 速くするための書き換え（aobench、[20 章](20-bench.md) §13）
+
+aobench を gcc `-O2` と比べて見つけた差（x86-64 で callgrind、RISC-V と AArch64 で qemu の実行命令数）
+から、次の書き換えを足しました。どれも**演算を 1 つも変えない**か、変えても IEEE 754 が同じビットを
+決めている場合だけです。結合則、FMA へのまとめ、正確でない逆数の掛け算は、今までどおりしません。
+
+- **`Sin` と `Cos` の対**（`opt/sincos.py` `sincos_module`、`-O` のインライン展開の後）。1 つのブロックで
+  同じオペランドの `Sin(x)` と `Cos(x)` を呼び、その間に x も最初の結果も書き換わらないとき、2 つの
+  呼び出しを `SysReal.SinCos(x, c)` 1 回にします（結果が sin、`var` の c が cos。c はフレームの 8 バイト
+  のスロット）。`SinCos` は `Sin` と `Cos` を場合ごとにつないだもので、同じ `|x|` の判定、同じ
+  `RemPio2(x)` の 1 回の簡約、同じ引数の `KernelSin`・`KernelCos` を呼ぶので、2 つの結果はそれぞれ
+  `Sin(x)`・`Cos(x)` と**同じ計算そのもの**です（NaN と ∞ はどちらも `x - x`）。違うのは簡約が 1 回で済む
+  ことだけで、aobench の `AO` の 1 サンプルあたり `RemPio2` が 2 回から 1 回になります。
+  `tests/test_props_real.py` が解釈実行器で任意の double（−0、±∞、NaN、非正規化数、π/4 の境目、
+  大きな引数）について 3 つのビットを比べます。
+- **書かれるだけのスロット**（`opt/loads.py` `deadslots`、スカラーの最適化の繰り返しの中）。読み出しの
+  値番号付けが局所レコードの読み出しを全てコピーに置き換えると、残るのはストアだけです。スロットの
+  番地がストアの番地にしか使われず、静的リンクでフレームを渡していなければ、そのストアを
+  消します（スロット自身は残します。入れ子の手続きは、このフレームで呼ばれることがなくても、その
+  スロットの名前を使うからです）。読まれないメモリを書かないだけなので、どの値も変わりません。
+- **小さなレコードのコピーを語ごとに**（`lower.py` `copy_block`）。8 バイト境界の 64 バイト以下の
+  レコードと配列の代入、値引数、局所変数の 0 埋めを、`__rt_memcpy`・`__rt_memzero` の呼び出し
+  （1 バイトずつのループ）でなく 8 バイトのロードとストアの組にします。整数のレジスタでビットを
+  そのまま運ぶので、実数の値（NaN のペイロードも）は変わりません。
+- **x86-64：メモリのオペランド**（`target/x86_64.py` `operand`・`foldable`）。リテラルプールの定数と、
+  1 回だけ使われる 8 バイトの実数のロードを、SSE2 の命令の第 2 オペランド（`mulsd xmm0, qword ptr
+  [rip + __sable_real_…]`）として直接読みます。同じ命令が同じ値を読むので結果は同じです。`c + x`
+  と `c * x` の定数 c が左にあるときは、オペランドを入れ替えて右に置きます。加算と乗算は値として
+  可換で、違いが出るのは NaN のときにどの NaN を返すかだけです。SSE2 は NaN のオペランドが 1 つ
+  ならそれを（静かにして）返すので、**c が NaN でなければ** `c + x` と `x + c` は同じビットです。
+  c が NaN の定数なら入れ替えません（`is_nan`）。減算と除算は入れ替えません。
+- **x86-64：真偽だけ見る比較**（`target/common.py` `truth_temps`）。`cmpltsd` は真を全ビット 1 で
+  返すので 0/1 にする `and r, 1` が要りますが、結果が分岐か検査で 0 と比べられるだけなら省きます。
+- **AArch64：比較と分岐をつなぐ**（`target/aarch64.py` `fused_compares`）。実数の比較の結果が
+  直後の分岐か検査で 0 と比べられるだけなら、`fcmp; cset; cmp; b.ne` を `fcmp; b.cond` にします。
+  `FEQ`・`FLT`・`FLE` の条件 `eq`・`mi`・`ls` は比べられない（NaN がある）とき偽、その否定
+  `ne`・`pl`・`hi` は真です。`not (a < b)` の分岐は `b.pl` で、NaN のとき `FLT` が 0 になるのと同じです。
+- **RISC-V：定数をリテラルプールから**（`select.py` `short_li`）。実数の定数は `li t6` と `fmv.d.x` で
+  作っていましたが、ほとんどの定数（`0.1` など）は `li` が 8 命令になります。`li` が 2 命令を超える定数は
+  `la t6, __sable_real_…` と `fld` の 3 命令で読み取り専用の `.rodata` から読みます。プールに置くのは
+  そのビット（`.quad`）なので値は同じです。再実体化の形にも足し、Lean の検査器（`SableProof/Remat.lean`
+  `rematArchOf`）も同じ形を受け入れます。
+
 実数の定数式も意味解析が畳みます（`semant.py`）。結果が ∞ や NaN になる定数式と、定数の 0 による
 割り算は、コンパイル時の誤りです（`real constant out of range`、`division by zero in a constant expression`）。
 `Trunc`・`Round` の定数が整数の範囲の外なら `integer constant out of range` です。
@@ -307,11 +351,13 @@ fdlibm が保証する誤差（1 ulp 未満）のとおりです。fdlibm は正
 
 | x86-64、256×256 | 時間 |
 |---|---|
-| Sable `-O` | 0.59 秒 |
+| Sable `-O`（§6 の書き換えの前） | 0.58 秒 |
+| Sable `-O` | 0.42 秒 |
 | gcc `-O2 -ffp-contract=off` | 0.37 秒 |
 
 出力の画像は gcc と 1 バイトも違いません。aobench が呼ぶ `Sin`・`Cos`・`Sqrt` は、gcc では libm と
-`sqrtsd` 1 命令、Sable では Pascal で書いた `SysReal` と、範囲検査の付いた `fsqrt` です。
+`sqrtsd` 1 命令、Sable では Pascal で書いた `SysReal` と、範囲検査の付いた `fsqrt` です。`Sin` と `Cos`
+は同じ角度なので、`-O` は `SinCos` 1 回にします（§6）。3 つの機械の数は [20 章](20-bench.md) §13 にあります。
 
 ---
 
@@ -326,6 +372,11 @@ fdlibm が保証する誤差（1 ulp 未満）のとおりです。fdlibm は正
   ときどき 9〜11 個の実数の引数を取る手続きも作ります
   （[16 章](16-props.md)）。パスごとの意味の保存、`-O` と `-O0`、定数の畳み込みと実行時の計算
   （リテラルを変数に移したプログラム）、機械語と解釈実行器が、どれも同じビットを出すことを確かめます。
+- `tests/test_props_real.py`：§6 の速くするための書き換え。`SinCos` の 2 つの結果が `Sin`・`Cos` と同じ
+  ビットか（任意の double、−0、±∞、NaN、非正規化数）、対にするのは同じ値・同じブロックだけか、
+  書かれるだけのスロットが消えるか、RISC-V がプールから読む定数が `li` で 3 命令以上のものちょうどか、
+  x86-64 の定数のオペランドと NaN の定数、NaN と ±0、±∞ の比較とその否定の分岐を 3 つの機械で。
+  `examples/realsincos.pas`・`realrecord.pas` は同じことを例題として（OCaml 版の `examples/` にも）。
 - `tests/test_props_arith.py`：RISC-V の命令を 1 つずつ実行するモデル（`tests/props/rv64.py`）に D 拡張の
   命令を足し、選択した命令が Quad IR の演算と同じ値を出すことを確かめます。
 
@@ -360,6 +411,10 @@ Sable 自身のアセンブラとリンカ（`--toolchain sable`、既定。[13 
 | `select.py` `arg_places`・`target/common.py` `BaseSelector` | 命令選択と呼び出し規約（§4） |
 | `regalloc.py` `allocate`・`certificate`、`target/__init__.py` `fcolours` | クラスごとの割り付け、証明書（§5） |
 | `opt/arith.py` `real_reciprocal` | 2 の冪の割り算（§6） |
+| `opt/sincos.py` `sincos_module`・`runtime/sysreal.pas` `SinCos` | `Sin` と `Cos` の対（§6） |
+| `opt/loads.py` `deadslots`・`lower.py` `copy_block` | 書かれるだけのスロット、語ごとのコピー（§6） |
+| `target/x86_64.py` `operand`・`foldable`、`target/aarch64.py` `fused_compares`、`select.py` `short_li` | 機械ごとの選択（§6） |
+| `tests/test_props_real.py`、`examples/realsincos.pas`・`realrecord.pas` | §6 の書き換えのビットの試験 |
 | `asm/isa.py`・`asm/assembler.py`、`asm/a64.py`・`asm/x64.py` | 浮動小数点の命令の符号化（[13 章](13-asm.md)） |
 
 ---

@@ -53,7 +53,7 @@ let out_of_reach f code colour =
 let remat_size i =
   let lines = String.split_on_char '\n' (asm_text i) in
   match Target.words (List.hd lines) with
-  | "la" :: _ -> 2
+  | "la" :: _ -> 2 + List.length lines - 1  (* a real constant from the pool: la t6 and fld *)
   | "li" :: rest ->
     (* a real constant is li t6 and fmv.d.x *)
     let v = Int64.of_string (List.nth rest (List.length rest - 1)) in

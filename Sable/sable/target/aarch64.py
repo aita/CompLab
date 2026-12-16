@@ -47,11 +47,13 @@ Instruction selection is RISC-V's, with AArch64's immediates:
 
 from __future__ import annotations
 
+from collections import Counter
+
 from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
 from . import Target, Tuning, host_runs
-from .common import BaseSelector, globl_line, literal, needs_frame
+from .common import BaseSelector, globl_line, literal, needs_frame, use_counts
 
 MASK = (1 << 64) - 1            # the low 64 bits
 
@@ -74,6 +76,8 @@ LOGICAL = (Op.AND, Op.OR, Op.XOR)
 SHIFTS = (Op.SHL, Op.SHR, Op.SAR)
 FALU = {Op.FADD: "fadd", Op.FSUB: "fsub", Op.FMUL: "fmul", Op.FDIV: "fdiv"}
 FCOND = {Op.FEQ: "eq", Op.FLT: "mi", Op.FLE: "ls"}
+# their negations, true when the operands are unordered: not (a < b) is pl
+NOT_FCOND = {Op.FEQ: "ne", Op.FLT: "pl", Op.FLE: "hi"}
 FUN = {Op.FNEG: "fneg", Op.FABS: "fabs", Op.FSQRT: "fsqrt"}
 
 
@@ -131,8 +135,45 @@ def mov_imm(v: int, d: str = "`d0") -> list[str]:
     return out
 
 
+def fused_compares(blk: Q.Block, counts: Counter[int]) -> set[int]:
+    """The real comparisons of blk whose one use is a test against 0 right
+    after them: by the check that follows, or by the block's branch when the
+    comparison is its last quad. Each is selected with its test, ``fcmp`` and
+    ``b.cond`` on the flags, without ``cset`` and ``cmp``."""
+    out: set[int] = set()
+    body = blk.body
+    for k, q in enumerate(body):
+        if not (isinstance(q, Q.Bin) and q.op in FCOND and counts[q.dst] == 1):
+            continue
+        nxt: Q.Quad | Q.Term = body[k + 1] if k + 1 < len(body) else blk.term
+        if isinstance(nxt, (Q.Check, Q.Branch)) and nxt.rel in (Op.EQ, Op.NE) and nxt.a == q.dst \
+                and nxt.b == Imm(0):
+            out.add(q.dst)
+    return out
+
+
 class Selector(BaseSelector):
     """AArch64's instruction selection (see the module docstring)."""
+
+    def __init__(self, t: Target, f: Q.Function, callee_saved: list[int], tune: Tuning | None = None,
+                 fsig: dict[str, Q.FSig] | None = None) -> None:
+        super().__init__(t, f, callee_saved, tune, fsig)
+        self.counts = use_counts(f)
+        self.fusable: set[int] = set()
+        self.fused: dict[int, tuple[Op, Operand, Operand]] = {}    # a comparison left to its test
+
+    def start_block(self, blk: Q.Block) -> None:
+        """Find the real comparisons of ``blk`` selected with their test (``fused_compares``)."""
+        self.fusable = set() if not self.f.fregs else {t for t in fused_compares(blk, self.counts) if not self.isf(t)}
+
+    def test(self, r: Op, a: Operand, b: Operand) -> tuple[str, list[int]] | None:
+        """For ``a r b`` that tests a fused comparison against 0: ``fcmp`` and the
+        condition under which ``a r b`` holds."""
+        if not (isinstance(a, int) and a in self.fused and b == Imm(0) and r in (Op.EQ, Op.NE)):
+            return None
+        op, x, y = self.fused.pop(a)
+        cond = FCOND[op] if r == Op.NE else NOT_FCOND[op]
+        return f"fcmp `s0, `s1\n    b.{cond}", [self.freg(x), self.freg(y)]
 
     def li(self, d: int, v: int) -> None:
         """d := v with mov, or movz/movn and movk."""
@@ -171,6 +212,8 @@ class Selector(BaseSelector):
         match op:
             case Op.FADD | Op.FSUB | Op.FMUL | Op.FDIV:
                 self.into(d, True, lambda r: self.op(f"{FALU[op]} `d0, `s0, `s1", [r], [self.freg(a), self.freg(b)]))
+            case Op.FEQ | Op.FLT | Op.FLE if d in self.fusable:
+                self.fused[d] = (op, a, b)          # selected with the test that follows (``test``)
             case Op.FEQ | Op.FLT | Op.FLE:
                 self.into(d, False, lambda r: self.op(f"fcmp `s0, `s1\n    cset `d0, {FCOND[op]}", [r],
                                                       [self.freg(a), self.freg(b)]))
@@ -236,6 +279,10 @@ class Selector(BaseSelector):
             case Q.Check(code=c, rel=r, a=a, b=b):
                 # the check holds: over the `b`; it fails: to the runtime, never to return.
                 # `b` (±128 MiB), not `b.cond` (±1 MiB): the runtime is after all the text
+                fused = self.test(r, a, b)
+                if fused is not None:
+                    self.op(f"{fused[0]} 1f\n    b __rt_error{c}\n1:", [], fused[1])
+                    return
                 text, src, r = self.cmp(r, a, b)
                 self.op(f"{text}\n    b.{COND[r]} 1f\n    b __rt_error{c}\n1:", [], src)
             case Q.Phi():
@@ -272,7 +319,11 @@ class Selector(BaseSelector):
         return "cmp `s0, `s1", [ra, self.reg(b)], r
 
     def branch(self, r: Op, a: Operand, b: Operand, target: str, jumps: list[str]) -> None:
-        """cmp and b.cond."""
+        """cmp and b.cond (fcmp and b.cond for a fused real comparison)."""
+        fused = self.test(r, a, b)
+        if fused is not None:
+            self.op(f"{fused[0]} {target}", [], fused[1], jumps)
+            return
         text, src, r = self.cmp(r, a, b)
         self.op(f"{text}\n    b.{COND[r]} {target}", [], src, jumps)
 

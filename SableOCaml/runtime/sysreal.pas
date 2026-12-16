@@ -23,6 +23,7 @@ interface
 
 function Sin(x: Real): Real;
 function Cos(x: Real): Real;
+function SinCos(x: Real; var c: Real): Real;
 function ArcTan(x: Real): Real;
 function Exp(x: Real): Real;
 function Ln(x: Real): Real;
@@ -438,6 +439,27 @@ begin
     1: Cos := -KernelSin(y0, y1, 1);
     2: Cos := -KernelCos(y0, y1);
     3: Cos := KernelSin(y0, y1, 1)
+  end
+end;
+
+{ Sin(x), and Cos(x) in c, with one reduction: each is what Sin and Cos above
+  compute, case by case. -O calls this for a Sin and a Cos of the same value
+  (opt/sincos.py, doc/23-real.md §6). }
+function SinCos(x: Real; var c: Real): Real;
+var y0, y1: Real; ix: Integer;
+begin
+  ix := (RealBits(x) shr 32) and $7FFFFFFF;
+  if ix <= $3FE921FB then begin
+    c := KernelCos(x, 0.0);
+    SinCos := KernelSin(x, 0.0, 0);
+    Exit
+  end;
+  if ix >= $7FF00000 then begin c := x - x; SinCos := x - x; Exit end;
+  case RemPio2(x, y0, y1) and 3 of
+    0: begin SinCos := KernelSin(y0, y1, 1); c := KernelCos(y0, y1) end;
+    1: begin SinCos := KernelCos(y0, y1); c := -KernelSin(y0, y1, 1) end;
+    2: begin SinCos := -KernelSin(y0, y1, 1); c := -KernelCos(y0, y1) end;
+    3: begin SinCos := -KernelCos(y0, y1); c := KernelSin(y0, y1, 1) end
   end
 end;
 

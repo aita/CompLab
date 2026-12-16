@@ -106,11 +106,11 @@ class RiscV64(Target):
 
     def remat_size(self, i: Oper) -> int:
         """``la`` is auipc and addi; ``li`` one instruction to 8, as max_size counts them;
-        a real constant is ``li t6`` and ``fmv.d.x``."""
+        a real constant is ``li t6`` and ``fmv.d.x``, or ``la t6`` and ``fld``."""
         lines = i.asm.split("\n")
         words = lines[0].split()
         if words[0] == "la":
-            return 2
+            return 2 + len(lines) - 1
         if words[0] == "li":
             return li_size(int(words[-1])) + len(lines) - 1
         return 1

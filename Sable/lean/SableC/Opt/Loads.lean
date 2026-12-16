@@ -217,4 +217,50 @@ def loadvn (f0 : Fn) : Fn × Bool := Id.run do
     exitTables := exitTables.insert y table
   return (f, changed)
 
+/-- 書くだけで読まないフレームのスロットへの store を除く（Python の `loads.deadslots`）。
+    `loadvn` が局所のレコードの読み出しを書いた値のコピーにすると、残るのは store だけになる。
+    スロットの `FrameAddr` がこの関数の中で全て基底なしで、その temp が store の基底にしか使われない
+    （store される値、引数、比較、コピーにならない）なら除く。関数が自分のフレームポインタ（スロットなしの
+    `FrameAddr`）を静的リンクとして渡すときだけ他の手続きがスロットに届くので、そのときは何も除かない。
+    スロット自身はフレームに残す：入れ子の手続きは（このフレームでは呼ばれなくても）その名前を使う。 -/
+def deadslots (f0 : Fn) : Fn × Bool := Id.run do
+  let mut named : HashMap SlotId (Array Temp) := {}
+  for x in f0.blockList do
+    for q in x.body do
+      match q with
+      | .frameAddr _ none _ => return (f0, false)
+      | .frameAddr d (some s) none => named := named.insert s ((named.getD s #[]).push d)
+      | _ => pure ()
+  if named.isEmpty then return (f0, false)
+  let mut owner : HashMap Temp SlotId := {}
+  for (s, ts) in named.toList do
+    for t in ts do owner := owner.insert t s
+  let mut bad : HashSet SlotId := {}
+  for x in f0.blockList do
+    for p in x.phis do
+      for t in p.dst :: phiUses p do
+        if let some s := owner[t]? then bad := bad.insert s
+    for q in x.body do
+      match q with
+      | .frameAddr _ (some _) none => pure ()
+      | _ =>
+        let ok := match q with
+          | .store _ _ src _ => match src with | .temp t => !owner.contains t | _ => true
+          | _ => false
+        for t in (if ok then [] else uses q) ++ defs q do
+          if let some s := owner[t]? then bad := bad.insert s
+    for t in termUses x.term do
+      if let some s := owner[t]? then bad := bad.insert s
+  let slotIds : HashSet SlotId := f0.slots.foldl (fun h sl => h.insert sl.id) {}
+  let dead : HashSet SlotId := named.fold (fun h s _ => if !bad.contains s && slotIds.contains s then h.insert s else h) {}
+  if dead.isEmpty then return (f0, false)
+  let gone : HashSet Temp := dead.fold (fun h s => (named.getD s #[]).foldl (·.insert ·) h) {}
+  let mut f := f0
+  for b in f.order do
+    f := f.modify b fun y => { y with body := y.body.filter fun q => match q with
+      | .store b .. => !gone.contains b
+      | .frameAddr d .. => !gone.contains d
+      | _ => true }
+  return (f, true)
+
 end SableC.Opt
