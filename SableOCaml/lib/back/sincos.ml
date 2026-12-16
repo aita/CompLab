@@ -67,7 +67,9 @@ let pair_block f (b : block) slot =
                  l)
           in
           body := Array.of_list l;
-          open_ := List.filter_map (fun (k, v) -> if k = key then None else Some (k, if v > i then v + 2 else v)) !open_;
+          (* the removed call defined d: calls whose argument it is are no longer open *)
+          open_ := List.filter_map (fun (k, v) ->
+              if k = key || snd k = Temp d then None else Some (k, if v > i then v + 2 else v)) !open_;
           incr n;
           j := !j + 2;
           true

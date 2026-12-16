@@ -65,7 +65,9 @@ def pairBlock (f0 : Fn) (b : BlockId) (slot : SlotId) : Fn × Nat := Id.run do
           let without := (body.extract 0 j) ++ (body.extract (j + 1) body.size)
           body := (without.extract 0 i) ++ #[.frameAddr a (some slot) none, .call (some s) SINCOS [x, .temp a] none,
             .load c a 0 8] ++ (without.extract (i + 1) without.size)
-          open_ := open_.filterMap fun (k, v) => if k == key then none else some (k, if v > i then v + 2 else v)
+          -- 消した呼出しは d を定義した：d を引数とする呼出しは、もう組にできない
+          open_ := open_.filterMap fun (k, v) =>
+            if k == key || k.2 == .temp d then none else some (k, if v > i then v + 2 else v)
           n := n + 1
           j := j + 2
           paired := true
