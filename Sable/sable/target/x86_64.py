@@ -59,6 +59,7 @@ DWORD = ["-", "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"] + [f"r{n}d
 NUM = {n: i for i, n in enumerate(REGS)}
 RAX, RCX, RDX, RBX, RSP, RBP = (NUM[n] for n in ("rax", "rcx", "rdx", "rbx", "rsp", "rbp"))
 
+# The condition codes of the comparisons, and the mnemonics of the operators.
 CC = {Op.EQ: "e", Op.NE: "ne", Op.LT: "l", Op.GE: "ge", Op.LE: "le", Op.GT: "g",
       Op.LTU: "b", Op.GEU: "ae", Op.LEU: "be", Op.GTU: "a"}
 ALU = {Op.ADD: "add", Op.SUB: "sub", Op.MUL: "imul", Op.AND: "and", Op.OR: "or", Op.XOR: "xor",
@@ -67,7 +68,7 @@ SHIFTS = (Op.SHL, Op.SHR, Op.SAR)
 XMM = [f"xmm{n}" for n in range(16)] + [f"-x{n}" for n in range(16, 32)]
 FALU = {Op.FADD: "addsd", Op.FSUB: "subsd", Op.FMUL: "mulsd", Op.FDIV: "divsd"}
 FCMP = {Op.FEQ: "cmpeqsd", Op.FLT: "cmpltsd", Op.FLE: "cmplesd"}
-SIGN = 0x8000000000000000
+SIGN = 0x8000000000000000       # a double's sign bit
 
 # A divisor in a register, after mov rax, a ; cqo. Every path reads `s2 before
 # it writes rax or rdx, so `s2 may share a register with neither.
@@ -94,15 +95,20 @@ REM = """cmp `s2, -1
 
 
 def fits32(v: int) -> bool:
+    """Whether ``v`` fits a sign-extended 32-bit immediate or displacement."""
     return -(1 << 31) <= v < 1 << 31
 
 
 def disp(o: int) -> str:
+    """A displacement as it follows a register in an address: "", "+8" or "-16"."""
     return "" if o == 0 else f"{o:+d}"
 
 
 class Selector(BaseSelector):
+    """x86-64's instruction selection (see the module docstring)."""
+
     def li(self, d: int, v: int) -> None:
+        """d := v in the shortest form: xor for 0, mov of 32 bits, movabs."""
         if v == 0:
             self.op("xor `d0.d, `d0.d", [d], [])
         elif fits32(v):
@@ -113,23 +119,29 @@ class Selector(BaseSelector):
             self.op(f"movabs `d0, {v}", [d], [])
 
     def store_arg(self, off: int, a: Operand) -> None:
+        """An argument into the outgoing area: rsp is a temp here, so an ordinary store."""
         self.quad(Q.Store(RSP, off, a, 8))
 
     def call_asm(self, fn: str) -> str:
+        """``call``."""
         return f"call {fn}"
 
     def jump_asm(self, label: str) -> str:
+        """``jmp``."""
         return f"jmp {label}"
 
     def fconst_asm(self, v: int) -> tuple[str, list[int]]:
+        """0.0 by xorpd; any other real from the literal pool."""
         if v == 0:
             return "xorpd `d0, `d0", []
         return f"movsd `d0, qword ptr [rip + {literal(v)}]", []
 
     def cross(self, to_real: bool) -> str:
+        """``movq``, in either direction."""
         return "movq `d0, `s0"
 
     def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """SSE2's two-address scalar double instructions."""
         match op:
             case Op.FADD | Op.FSUB | Op.FMUL | Op.FDIV:
                 def alu(r: int) -> None:
@@ -161,12 +173,14 @@ class Selector(BaseSelector):
                 self.into(d, False, lambda r: self.op("cvttsd2si `d0, `s0", [r], [self.freg(a)]))
 
     def fload(self, d: int, b: int, o: int) -> None:
+        """movsd from memory, with the offset in a register if it does not fit 32 bits."""
         if fits32(o):
             self.op(f"movsd `d0, qword ptr [`s0{disp(o)}]", [d], [b])
         else:
             self.op("movsd `d0, qword ptr [`s0 + `s1]", [d], [b, self.reg(Imm(o))])
 
     def fstore(self, s: int, b: int, o: int) -> None:
+        """movsd to memory, with the address computed first if the offset does not fit 32 bits."""
         if not fits32(o):
             t = self.tmp()
             self.li(t, o)
@@ -175,6 +189,7 @@ class Selector(BaseSelector):
         self.op(f"movsd qword ptr [`s1{disp(o)}], `s0", [], [s, b])
 
     def quad(self, q: Q.Quad) -> None:
+        """Select one quad."""
         if self.real_quad(q):
             return
         match q:
@@ -218,6 +233,8 @@ class Selector(BaseSelector):
                 raise AssertionError("φ reached instruction selection")
 
     def cmp(self, r: Op, a: Operand, b: Operand) -> tuple[str, list[int], Op]:
+        """``cmp a, b``, with an immediate on the right when there is one; the
+        relation, swapped if the operands were."""
         if isinstance(a, Imm) and not isinstance(b, Imm):
             r, a, b = Q.SWAP[r], b, a
         ra = self.reg(a)
@@ -226,10 +243,12 @@ class Selector(BaseSelector):
         return "cmp `s0, `s1", [ra, self.reg(b)], r
 
     def branch(self, r: Op, a: Operand, b: Operand, target: str, jumps: list[str]) -> None:
+        """cmp and jcc."""
         text, src, r = self.cmp(r, a, b)
         self.op(f"{text}\n    j{CC[r]} {target}", [], src, jumps)
 
     def binop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """d := a op b on integers: mov acc, a ; op acc, b ; mov d, acc."""
         if isinstance(a, Imm) and isinstance(b, int) and op in (Op.ADD, Op.AND, Op.OR, Op.XOR, Op.MUL, Op.EQ, Op.NE):
             a, b = b, a
         if op in Q.RELS:
@@ -244,25 +263,26 @@ class Selector(BaseSelector):
         if op == Op.MUL and isinstance(b, Imm) and fits32(b.value):
             self.op(f"imul `d0, `s0, {b.value}", [d], [self.reg(a)])     # three operands
             return
-        t = self.tmp() if b == d else d          # mov t, a must not overwrite b
+        acc = self.tmp() if b == d else d        # mov acc, a must not overwrite b
         if op in SHIFTS:
             if isinstance(b, Imm):
-                self.to(t, a)
-                self.op(f"{ALU[op]} `d0, {b.value & 63}", [t], [t])
+                self.to(acc, a)
+                self.op(f"{ALU[op]} `d0, {b.value & 63}", [acc], [acc])
             else:
-                self.to(t, a)
+                self.to(acc, a)
                 self.mv(RCX, b)
-                self.op(f"{ALU[op]} `d0, cl", [t], [t, RCX])
+                self.op(f"{ALU[op]} `d0, cl", [acc], [acc, RCX])
         elif isinstance(b, Imm) and fits32(b.value):
-            self.to(t, a)
-            self.op(f"{ALU[op]} `d0, {b.value}", [t], [t])
+            self.to(acc, a)
+            self.op(f"{ALU[op]} `d0, {b.value}", [acc], [acc])
         else:
             rb = self.reg(b)
-            self.to(t, a)
-            self.op(f"{ALU[op]} `d0, `s1", [t], [t, rb])
-        self.mv(d, t)
+            self.to(acc, a)
+            self.op(f"{ALU[op]} `d0, `s1", [acc], [acc, rb])
+        self.mv(d, acc)
 
     def divide(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """d := a div b or a rem b, with RV64's results where idiv would trap."""
         out = RAX if op == Op.DIV else RDX
         if isinstance(b, Imm) and b.value == 0:            # RV64: x div 0 = -1, x rem 0 = x
             if op == Op.DIV:
@@ -291,7 +311,6 @@ class Selector(BaseSelector):
             self.op("cqo", [RDX], [RAX])
             self.op(DIV if op == Op.DIV else REM, [RAX, RDX], [RAX, RDX, b])
         self.mv(d, out)
-
 
     def reciprocal(self, d: int, op: Op, a: Operand, c: int) -> None:
         """-O: x div c and x mod c by a multiplication by the reciprocal of c
@@ -329,6 +348,8 @@ class Selector(BaseSelector):
 
 
 class X86_64(Target):
+    """x86-64, Linux (see the module docstring)."""
+
     name = "x86_64"
     regs = REGS
     wide = {"b": BYTE, "d": DWORD}
@@ -372,11 +393,13 @@ class X86_64(Target):
         return super().remat(i, phys)
 
     def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
+        """mov, or movsd for an xmm register, from [rbp + offset]."""
         if real:
             return Oper("movsd `d0, qword ptr [`s0{off}]", [r], [RBP], slot=slot)
         return Oper("mov `d0, qword ptr [`s0{off}]", [r], [RBP], slot=slot)
 
     def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
+        """mov, or movsd for an xmm register, to [rbp + offset]."""
         if real:
             return Oper("movsd qword ptr [`s1{off}], `s0", [], [r, RBP], slot=slot)
         return Oper("mov qword ptr [`s1{off}], `s0", [], [r, RBP], slot=slot)
@@ -387,13 +410,13 @@ class X86_64(Target):
         (call pushed the return address), so the return address is at fp-8,
         the caller's rbp at fp-16 and the slots below; fp and sp stay 16-byte
         aligned."""
+        from ..cfg import frame_label
         from ..quadinterp import frame_layout
         _, size = frame_layout(f)
         framed = needs_frame(f, code, RBP, "call ")
-        from ..cfg import frame_label
         wrap = frame_label(f)
         start = wrap if any(isinstance(i, LabelI) and i.label == wrap for i in code) else f.name
-        inside = False
+        inside = False                  # past the label where the frame is set up
         out = [globl_line(f, globl), "    .p2align 4"]
         for i in code:
             if isinstance(i, LabelI):
@@ -421,6 +444,7 @@ class X86_64(Target):
         return out
 
     def tools(self) -> tuple[str, str, list[str]]:
+        """The host's as and ld on an x86-64 host; elsewhere GNU's cross tools and qemu."""
         if host_runs("x86_64", "") == []:
             return "as", "ld", []
         return "x86_64-linux-gnu-as", "x86_64-linux-gnu-ld", ["qemu-x86_64"]
