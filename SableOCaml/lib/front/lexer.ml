@@ -74,7 +74,18 @@ let show_token t = if t.tok = EOF then "end of file" else py_repr t.text
 (* A character in a message: Python's repr up to U+00FF, U+XXXX above. *)
 let show_char c = if c <= 255 then py_repr_cps [ c ] else Printf.sprintf "U+%04X" c
 
-(* ------------------------------------------------------------ numbers *)
+(* Character codes, so that the code below can compare code points by name. *)
+let code = Char.code
+let newline = code '\n'
+let quote = code '\''
+let hash = code '#'
+let dollar = code '$'
+let underscore = code '_'
+let left_brace = code '{'
+let left_paren = code '('
+let star = code '*'
+
+(* Integer literals: values that may be too big for Integer. *)
 
 let int_max = Int64.max_int
 
@@ -83,16 +94,18 @@ let dec_value (ds : int list) : int64 option =
   let rec go acc = function
     | [] -> Some acc
     | d :: rest ->
-        let d = Int64.of_int (d - 48) in
+        let d = Int64.of_int (d - code '0') in
+        (* stop before acc * 10 + d would pass the maximum *)
         if Int64.compare acc (Int64.div (Int64.sub int_max d) 10L) > 0 then None
         else go (Int64.add (Int64.mul acc 10L) d) rest
   in
   go 0L ds
 
+(* The value of a hexadecimal digit (either case). *)
 let hex_digit c =
-  if c >= 48 && c <= 57 then c - 48
-  else if c >= 97 && c <= 102 then c - 87
-  else c - 55
+  if c >= code '0' && c <= code '9' then c - code '0'
+  else if c >= code 'a' && c <= code 'f' then c - code 'a' + 10
+  else c - code 'A' + 10
 
 let hex_value (ds : int list) : int64 option =
   let rec go acc = function
@@ -113,15 +126,20 @@ let big_decimal (base : int) (ds : int list) : string =
           let x = (l * base) + carry in
           (x mod 10000) :: go (x / 10000) rest
     in
-    go (if base = 16 then hex_digit d else d - 48) limbs
+    go (if base = 16 then hex_digit d else d - code '0') limbs
   in
   match List.rev (List.fold_left step [ 0 ] ds) with
   | top :: rest -> String.concat "" (string_of_int top :: List.map (Printf.sprintf "%04d") rest)
   | [] -> assert false
 
-(* ------------------------------------------------------------ the lexer *)
+(* The lexer proper: a cursor over the code points of the text. *)
 
-type st = { s : int array; mutable i : int; mutable line : int; mutable col : int }
+type st = {
+  s : int array;         (* the text, as code points *)
+  mutable i : int;       (* the index of the next code point *)
+  mutable line : int;    (* its position, for messages *)
+  mutable col : int;
+}
 
 let peek st k =
   let j = st.i + k in
@@ -132,7 +150,7 @@ let cur_pos st = { line = st.line; col = st.col }
 let advance st n =
   for _ = 1 to n do
     if st.i < Array.length st.s then begin
-      if st.s.(st.i) = 10 then begin
+      if st.s.(st.i) = newline then begin
         st.line <- st.line + 1;
         st.col <- 1
       end
@@ -144,10 +162,15 @@ let advance st n =
 (* Advance over the characters that satisfy [p]. *)
 let rec skip_while st p = if p (peek st 0) then (advance st 1; skip_while st p)
 
-let is_alpha c = (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
-let is_digit c = c >= 48 && c <= 57
+let is_alpha c = (c >= code 'A' && c <= code 'Z') || (c >= code 'a' && c <= code 'z')
+let is_digit c = c >= code '0' && c <= code '9'
 let is_alnum c = is_alpha c || is_digit c
-let is_hex c = is_digit c || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+let is_hex c = is_digit c || (c >= code 'a' && c <= code 'f') || (c >= code 'A' && c <= code 'F')
+let is_ident_start c = is_alpha c || c = underscore
+let is_ident_char c = is_alnum c || c = underscore
+
+(* The blanks between tokens: space, tab, CR, LF and form feed. *)
+let is_blank c = c = code ' ' || c = code '\t' || c = code '\r' || c = newline || c = code '\012'
 
 let starts_with st (sym : string) =
   let n = String.length sym in
@@ -157,13 +180,7 @@ let starts_with st (sym : string) =
 
 let text st a b = utf8_of_cps st.s a b
 
-let skip_space st =
-  let rec go () =
-    match peek st 0 with
-    | 32 | 9 | 13 | 10 | 12 -> advance st 1; go ()
-    | _ -> ()
-  in
-  go ()
+let skip_space st = skip_while st is_blank
 
 (* Trim the lexer's blanks (skip_space), the same as Python's strip(BLANKS). *)
 let strip_ascii (s : string) =
@@ -178,8 +195,10 @@ let strip_ascii (s : string) =
 let comment st : string option =
   let p = cur_pos st in
   let close =
-    if peek st 0 = 123 then (advance st 1; "}") else (advance st 2; "*)")
+    if peek st 0 = left_brace then (advance st 1; "}") else (advance st 2; "*)")
   in
+
+  (* the comment's text runs up to the first closing delimiter *)
   let body = st.i in
   let rec skip () =
     if not (starts_with st close) then begin
@@ -191,102 +210,122 @@ let comment st : string option =
   skip ();
   let t = text st body st.i in
   advance st (String.length close);
+
+  (* "{$R+}" is a directive *)
   if String.length t > 0 && t.[0] = '$' then
     Some (strip_ascii (String.sub t 1 (String.length t - 1)))
   else None
+
+(* The character a code written after '#' stands for: "#65" or "#$41". *)
+let char_code st p : int =
+  advance st 1;
+  let start = st.i in
+  if peek st 0 = dollar then begin
+    advance st 1;
+    skip_while st is_hex;
+    if start + 1 = st.i then raise (error p "hexadecimal digits expected after '#$'");
+    let digits = Array.to_list (Array.sub st.s (start + 1) (st.i - start - 1)) in
+    match hex_value digits with
+    | Some v when Int64.compare v 255L <= 0 -> Int64.to_int v
+    | _ -> raise (error p (Printf.sprintf "character code %s is out of range" (big_decimal 16 digits)))
+  end
+  else begin
+    skip_while st is_digit;
+    if start = st.i then raise (error p "character code expected after '#'");
+    let digits = Array.to_list (Array.sub st.s start (st.i - start)) in
+    match dec_value digits with
+    | Some v when Int64.compare v 255L <= 0 -> Int64.to_int v
+    | _ -> raise (error p (Printf.sprintf "character code %s is out of range" (big_decimal 10 digits)))
+  end
 
 (* 'it''s' and #13#10 pieces written next to each other make one string. *)
 let string_lit st p : string =
   let out = Buffer.create 16 in
   let add c = Buffer.add_char out (Char.chr (c land 255)) in
-  let rec loop () =
-    if peek st 0 = 39 then begin
-      advance st 1;
-      let rec inner () =
-        let ch = peek st 0 in
-        if ch = -1 || ch = 10 then raise (error p "unterminated string");
-        if ch > 255 then
-          raise (error p (Printf.sprintf "character %s cannot be in a string (codes 0..255 only)" (show_char ch)));
+
+  (* The rest of a quoted piece, after its opening quote: '' is one quote. *)
+  let rec quoted () =
+    let ch = peek st 0 in
+    if ch = -1 || ch = newline then raise (error p "unterminated string");
+    if ch > 255 then
+      raise (error p (Printf.sprintf "character %s cannot be in a string (codes 0..255 only)" (show_char ch)));
+    advance st 1;
+    if ch = quote then begin
+      if peek st 0 = quote then begin
         advance st 1;
-        if ch = 39 then begin
-          if peek st 0 = 39 then (advance st 1; add 39; inner ())
-        end
-        else (add ch; inner ())
-      in
-      inner ();
-      loop ()
-    end
-    else if peek st 0 = 35 then begin
-      advance st 1;
-      let d = st.i in
-      if peek st 0 = 36 then begin
-        advance st 1;
-        skip_while st is_hex;
-        if d + 1 = st.i then raise (error p "hexadecimal digits expected after '#$'");
-        let ds = Array.to_list (Array.sub st.s (d + 1) (st.i - d - 1)) in
-        (match hex_value ds with
-         | Some v when Int64.compare v 255L <= 0 -> add (Int64.to_int v)
-         | _ ->
-             raise (error p (Printf.sprintf "character code %s is out of range" (big_decimal 16 ds))))
+        add quote;
+        quoted ()
       end
-      else begin
-        skip_while st is_digit;
-        if d = st.i then raise (error p "character code expected after '#'");
-        let ds = Array.to_list (Array.sub st.s d (st.i - d)) in
-        match dec_value ds with
-        | Some v when Int64.compare v 255L <= 0 -> add (Int64.to_int v)
-        | _ -> raise (error p (Printf.sprintf "character code %s is out of range" (big_decimal 10 ds)))
-      end;
-      loop ()
+    end
+    else begin
+      add ch;
+      quoted ()
     end
   in
-  loop ();
+
+  let rec pieces () =
+    if peek st 0 = quote then begin
+      advance st 1;
+      quoted ();
+      pieces ()
+    end
+    else if peek st 0 = hash then begin
+      add (char_code st p);
+      pieces ()
+    end
+  in
+  pieces ();
+
   if Buffer.length out > 255 then raise (error p "string constant longer than 255 characters");
   Buffer.contents out
 
+(* The next token, after blanks and comments. *)
 let rec next st : token =
   skip_space st;
   let p = cur_pos st in
   let c = peek st 0 in
-  if c = 123 || (c = 40 && peek st 1 = 42) then begin
+  let start = st.i in
+  let token tok = { tok; text = text st start st.i; pos = p } in
+
+  if c = left_brace || (c = left_paren && peek st 1 = star) then begin
     match comment st with
     | Some d -> { tok = DIRECTIVE d; text = "{$" ^ d ^ "}"; pos = p }
     | None -> next st
   end
-  else begin
-    let start = st.i in
-    if c = -1 then { tok = EOF; text = ""; pos = p }
-    else if is_alpha c || c = 95 then begin
-      skip_while st (fun c -> is_alnum c || c = 95);
-      let t = text st start st.i in
-      let low = String.lowercase_ascii t in
-      { tok = (match Kw.of_string low with Some k -> KEYWORD k | None -> IDENT low); text = t; pos = p }
-    end
-    else if is_digit c then begin
-      skip_while st is_digit;
-      let ds = Array.to_list (Array.sub st.s start (st.i - start)) in
-      { tok = INT (dec_value ds); text = text st start st.i; pos = p }
-    end
-    else if c = 36 then begin
-      advance st 1;
-      let h = st.i in
-      skip_while st is_hex;
-      if h = st.i then raise (error p "hexadecimal digits expected after '$'");
-      let ds = Array.to_list (Array.sub st.s h (st.i - h)) in
-      { tok = INT (hex_value ds); text = text st start st.i; pos = p }
-    end
-    else if c = 39 || c = 35 then begin
-      let v = string_lit st p in
-      { tok = STRING v; text = text st start st.i; pos = p }
-    end
-    else
-      match List.find_opt (fun sym -> starts_with st (Sym.to_string sym)) Sym.all with
-      | Some sym ->
-          let text = Sym.to_string sym in
-          advance st (String.length text);
-          { tok = SYM sym; text; pos = p }
-      | None -> raise (error p ("unexpected character " ^ show_char c))
+  else if c = -1 then { tok = EOF; text = ""; pos = p }
+  else if is_ident_start c then begin
+    skip_while st is_ident_char;
+    let t = text st start st.i in
+    let low = String.lowercase_ascii t in
+    let tok = match Kw.of_string low with Some k -> KEYWORD k | None -> IDENT low in
+    { tok; text = t; pos = p }
   end
+  else if is_digit c then begin
+    skip_while st is_digit;
+    let digits = Array.to_list (Array.sub st.s start (st.i - start)) in
+    token (INT (dec_value digits))
+  end
+  else if c = dollar then begin
+    (* $FF: a hexadecimal integer *)
+    advance st 1;
+    let h = st.i in
+    skip_while st is_hex;
+    if h = st.i then raise (error p "hexadecimal digits expected after '$'");
+    let digits = Array.to_list (Array.sub st.s h (st.i - h)) in
+    token (INT (hex_value digits))
+  end
+  else if c = quote || c = hash then begin
+    let v = string_lit st p in
+    token (STRING v)
+  end
+  else
+    (* a symbol: the longest that matches *)
+    match List.find_opt (fun sym -> starts_with st (Sym.to_string sym)) Sym.all with
+    | Some sym ->
+        let text = Sym.to_string sym in
+        advance st (String.length text);
+        { tok = SYM sym; text; pos = p }
+    | None -> raise (error p ("unexpected character " ^ show_char c))
 
 let lex_cps (s : int array) : token list =
   let st = { s; i = 0; line = 1; col = 1 } in

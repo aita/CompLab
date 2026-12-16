@@ -7,10 +7,10 @@
 open Source
 module Q = Sable_ir.Quad
 
+(* The message for an exception the front end did not expect. *)
 let internal exn = "internal error: " ^ Printexc.to_string exn
 
-(* ------------------------------------------------------------ one string *)
-
+(* The side tables of a program held in a string, and its Quad module. *)
 let front_string (text : string) : Semant.info * Lower.lowered =
   let prog = Parser.parse text in
   let info = Semant.check prog in
@@ -25,7 +25,7 @@ let compile_string (text : string) : (Q.module_, string) result =
   | exception (Stack_overflow | Out_of_memory as e) -> raise e
   | exception e -> Error (internal e)
 
-(* ------------------------------------------------------------------ paths *)
+(* Paths, spelled as Python's pathlib spells them. *)
 
 (* Python's pathlib spelling of a path: no "." components, no doubled or
    trailing "/". *)
@@ -35,6 +35,7 @@ let norm_path (p : string) : string =
   let s = String.concat "/" parts in
   if abs then "/" ^ s else if s = "" then "." else s
 
+(* The directory part of a path. *)
 let parent (p : string) : string =
   let p = norm_path p in
   match String.rindex_opt p '/' with
@@ -42,6 +43,7 @@ let parent (p : string) : string =
   | Some i -> String.sub p 0 i
   | None -> "."
 
+(* A file in a directory. *)
 let join d f = norm_path (if d = "/" then "/" ^ f else d ^ "/" ^ f)
 
 let read_file path =
@@ -50,7 +52,7 @@ let read_file path =
 
 let is_file p = Sys.file_exists p && not (Sys.is_directory p)
 
-(* ------------------------------------------------------------------ units *)
+(* Compiling a file together with the units it uses. *)
 
 (* A diagnostic and the file its positions are in. *)
 exception Located of string * (pos * string) list
@@ -92,9 +94,14 @@ type units = {
   mutable stack : Ast.name list;     (* reversed: the units whose interfaces are being read *)
 }
 
+(* The loader a checker calls for "uses": units are looked for in [where]
+   (the directory of the file that uses them), then in the include path. *)
 let rec loader us where : Semant.loader = fun n -> load us n where
 
+(* The interface of the unit [n] names: read, parsed and checked the first
+   time, remembered after that. *)
 and load us (n : Ast.name) where : Semant.unit_sym =
+  (* a unit whose interface is being read cannot be used again: a cycle *)
   let stack = List.rev us.stack in
   if List.exists (fun (u : Ast.name) -> u.id = n.id) stack then begin
     let rec drop = function (u : Ast.name) :: r when u.id <> n.id -> drop r | l -> l in
@@ -102,15 +109,18 @@ and load us (n : Ast.name) where : Semant.unit_sym =
     let names = List.map (fun (u : Ast.name) -> u.text) cycle @ [ (List.hd cycle).text ] in
     raise (error n.npos ("circular unit reference: " ^ String.concat " -> " names))
   end;
+
   match Hashtbl.find_opt us.loaded n.id with
   | Some u -> u.sym
   | None ->
+      (* <name>.pas, in the first directory that has it *)
       let fname = n.id ^ ".pas" in
       let path =
         match List.find_opt (fun d -> is_file (join d fname)) (where :: us.include_) with
         | Some d -> join d fname
         | None -> raise (error n.npos (Printf.sprintf "unit '%s' not found" n.text))
       in
+
       let text = read_file path in
       if not (String.is_valid_utf_8 text) then
         raise (error n.npos (Printf.sprintf "cannot read %s: not a UTF-8 text file" fname));
@@ -122,6 +132,7 @@ and load us (n : Ast.name) where : Semant.unit_sym =
             raise (error n.npos (Printf.sprintf "%s declares unit '%s', not '%s'" fname u.uname.text n.text));
           (interface us u path).sym
 
+(* Check a unit's interface (with the units it uses, recursively). *)
 and interface us (ast : Ast.unit_) path : unit_state =
   us.stack <- ast.uname :: us.stack;
   let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
@@ -134,11 +145,13 @@ and interface us (ast : Ast.unit_) path : unit_state =
   us.order <- u :: us.order;
   u
 
+(* The declared names of the units in a uses clause. *)
 let uses_of us (names : Ast.name list) =
   List.filter_map
     (fun (n : Ast.name) -> Option.map (fun u -> u.sym.Semant.uname) (Hashtbl.find_opt us.loaded n.id))
     names
 
+(* Check a unit's implementation, after its interface. *)
 let implementation us (u : unit_state) : checked =
   let info = at u.upath (fun () -> Semant.unit_implementation u.checker u.ast) in
   checked ~name:u.ast.uname.text ~path:u.upath ~is_unit:true ~uses:(uses_of us u.ast.iuses) info
@@ -169,6 +182,7 @@ let front_file ?(search = []) ?(full = true) (path : string) : part list =
   in
   List.map (fun c -> c.finish (Lower.lower_ex c.cinfo)) parts
 
+(* Diagnostics as "path:line:col: message", one per line. *)
 let format_located path ds =
   String.concat "\n" (List.map (fun (p, m) -> Printf.sprintf "%s:%s: %s" path (show_pos p) m) ds)
 

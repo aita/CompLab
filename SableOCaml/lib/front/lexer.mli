@@ -11,12 +11,13 @@ module Kw : sig
     | Set | Shl | Shr | String | Then | To | Type | Unit | Until | Uses
     | Var | While | With | Xor
 
+  (** Every reserved word. *)
   val all : t list
 
-  (** lower case *)
+  (** The word in lower case. *)
   val to_string : t -> string
 
-  (** of a lower-case word *)
+  (** The reserved word a lower-case word is, if it is one. *)
   val of_string : string -> t option
 end
 
@@ -29,6 +30,7 @@ module Sym : sig
   (** longest first: maximal munch tries them in this order *)
   val all : t list
 
+  (** The symbol as written. *)
   val to_string : t -> string
 end
 
