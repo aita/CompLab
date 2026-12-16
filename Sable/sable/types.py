@@ -10,37 +10,45 @@ from __future__ import annotations
 from typing import dataclass_transform
 from dataclasses import dataclass, field
 
+# Integer is 64-bit two's complement.
 INT_MIN = -(1 << 63)
 INT_MAX = (1 << 63) - 1
 
+
 @dataclass_transform(eq_default=False)
 def tdef[C](cls: type[C]) -> type[C]:
+    """Make a type class: a mutable dataclass compared by identity."""
     return dataclass(eq=False, slots=True)(cls)
 
 
 @tdef
 class IntT:
+    """Integer (and LongInt): 64-bit signed."""
     name: str = "Integer"
 
 
 @tdef
 class BoolT:
+    """Boolean: one byte, 0 or 1."""
     name: str = "Boolean"
 
 
 @tdef
 class CharT:
+    """Char: one byte, codes 0..255."""
     name: str = "Char"
 
 
 @tdef
 class EnumT:
+    """An enumeration; its values are 0, 1, ... in the order of members."""
     name: str
     members: list[str]
 
 
 @tdef
 class SubrangeT:
+    """lo..hi of a host ordinal type."""
     base: PType          # IntT, CharT, BoolT or an EnumT
     lo: int
     hi: int
@@ -49,6 +57,7 @@ class SubrangeT:
 
 @tdef
 class ArrayT:
+    """An array indexed by an ordinal type."""
     index: PType         # an ordinal type
     elem: PType
     name: str = ""
@@ -56,6 +65,7 @@ class ArrayT:
 
 @tdef
 class RecordT:
+    """A record: each field's offset and type, by name."""
     fields: dict[str, tuple[int, PType]] = field(default_factory=dict)
     size: int = 0
     name: str = ""
@@ -66,23 +76,27 @@ class RecordT:
 
 @tdef
 class SetT:
+    """A set of a small ordinal type: one register for 0..63, 32 bytes otherwise."""
     base: PType          # an ordinal type whose values lie in 0..255
     name: str = ""
 
 
 @tdef
 class PointerT:
+    """^T."""
     target: PType | None  # None until a forward ^Name is resolved
     name: str = ""
 
 
 @tdef
 class StringT:
+    """string[maxlen]: a length byte, then up to maxlen characters."""
     maxlen: int = 255
 
 
 @tdef
 class NilT:
+    """The type of nil, assignable to every pointer type."""
     pass
 
 
@@ -94,6 +108,7 @@ class ErrorT:
 type PType = IntT | BoolT | CharT | EnumT | SubrangeT | ArrayT | RecordT | SetT | PointerT | StringT | NilT | ErrorT
 type Ordinal = IntT | BoolT | CharT | EnumT | SubrangeT
 
+# The predefined types. Byte is the subrange 0..255 of Integer.
 INTEGER = IntT()
 BOOLEAN = BoolT()
 CHAR = CharT()
@@ -104,6 +119,7 @@ BYTE = SubrangeT(INTEGER, 0, 255, "Byte")
 
 
 def is_ordinal(t: PType) -> bool:
+    """Integer, Boolean, Char, an enumeration or a subrange."""
     return isinstance(t, (IntT, BoolT, CharT, EnumT, SubrangeT))
 
 
@@ -115,6 +131,7 @@ def base_of(t: PType) -> PType:
 
 
 def bounds(t: PType) -> tuple[int, int]:
+    """The smallest and largest value of an ordinal type."""
     match t:
         case IntT():
             return (INT_MIN, INT_MAX)
@@ -147,6 +164,7 @@ def is_scalar(t: PType) -> bool:
 
 
 def size_of(t: PType) -> int:
+    """The size in bytes of a value of type t."""
     match t:
         case IntT() | PointerT() | NilT() | ErrorT():
             return 8
@@ -162,13 +180,15 @@ def size_of(t: PType) -> int:
             return n + 1
         case ArrayT(index=ix, elem=el):
             lo, hi = bounds(ix)
-            return (hi - lo + 1) * size_of(el)
+            length = hi - lo + 1
+            return length * size_of(el)
         case RecordT(size=n):
             return n
     raise TypeError(f"no size for {show(t)}")
 
 
 def align_of(t: PType) -> int:
+    """The alignment in bytes of a value of type t."""
     match t:
         case ArrayT(elem=el):
             return align_of(el)
@@ -182,6 +202,7 @@ def align_of(t: PType) -> int:
 
 
 def show(t: PType) -> str:
+    """A type as written in error messages."""
     match t:
         case IntT() | BoolT() | CharT():
             return t.name
@@ -207,11 +228,15 @@ def show(t: PType) -> str:
 
 
 def same_ordinal_family(a: PType, b: PType) -> bool:
-    return type(base_of(a)) is type(base_of(b)) and (
-        not isinstance(base_of(a), EnumT) or base_of(a) is base_of(b))
+    """Do a and b have the same host type (two enumerations: the same one)?"""
+    base_a, base_b = base_of(a), base_of(b)
+    if type(base_a) is not type(base_b):
+        return False
+    return not isinstance(base_a, EnumT) or base_a is base_b
 
 
 def assignable(dst: PType, src: PType) -> bool:
+    """Can a value of type src be assigned to a variable of type dst?"""
     if isinstance(dst, ErrorT) or isinstance(src, ErrorT):
         return True
     if dst is src:
