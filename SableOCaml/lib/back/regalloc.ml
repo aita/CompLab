@@ -676,9 +676,9 @@ let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f :
         | Oper o -> Oper { o with dst; src }
         | Label _ -> i
       in
-      let stores =
-        List.filter_map (fun t -> Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s (Hashtbl.mem f.freal t)) (Hashtbl.find_opt slot t)) (defs i)
-      in
+      let store t =
+        Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s (Hashtbl.mem f.freal t)) (Hashtbl.find_opt slot t) in
+      let stores = List.filter_map store (defs i) in
       loads @ (i' :: stores)
   in
   List.concat (List.mapi rewrite_instr code)
