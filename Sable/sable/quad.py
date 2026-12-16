@@ -24,11 +24,19 @@ type Temp = int
 type BlockId = int
 type SlotId = int
 
+# A memory access is one byte or eight.
+type Width = Literal[1, 8]
+
+# The run-time error a Check raises: 200 division by zero, 201 range check,
+# 204 nil pointer. They are Turbo Pascal's codes, printed by the runtime.
+type CheckCode = Literal[200, 201, 204]
+
 MASK = (1 << 64) - 1
 
 
 @dataclass(frozen=True, slots=True)
 class Imm:
+    """An immediate operand: a 64-bit signed constant."""
     value: int
 
     def __str__(self) -> str:
@@ -39,6 +47,7 @@ type Operand = Temp | Imm
 
 
 class Op(Enum):
+    """The binary operators and relations. Each value is how it is printed in dumps."""
     ADD = "+"
     SUB = "-"
     MUL = "*"
@@ -62,6 +71,7 @@ class Op(Enum):
     GEU = ">=u"
 
 
+# The relations; NEGATE gives the opposite one, SWAP the one with operands exchanged.
 RELS = (Op.EQ, Op.NE, Op.LT, Op.LE, Op.GT, Op.GE, Op.LTU, Op.LEU, Op.GTU, Op.GEU)
 NEGATE = {Op.EQ: Op.NE, Op.NE: Op.EQ, Op.LT: Op.GE, Op.GE: Op.LT, Op.LE: Op.GT, Op.GT: Op.LE,
           Op.LTU: Op.GEU, Op.GEU: Op.LTU, Op.LEU: Op.GTU, Op.GTU: Op.LEU}
@@ -70,6 +80,7 @@ SWAP = {Op.EQ: Op.EQ, Op.NE: Op.NE, Op.LT: Op.GT, Op.GT: Op.LT, Op.LE: Op.GE, Op
 
 
 def signed(v: int) -> int:
+    """v as a 64-bit two's-complement integer."""
     v &= MASK
     return v - (1 << 64) if v >> 63 else v
 
@@ -132,15 +143,18 @@ def evaluate(op: Op, a: int, b: int) -> int:
             return int(ua >= ub)
 
 
-# --------------------------------------------------------------- instructions
+# The instructions. They are mutable, compared by identity, and every
+# operand is a temp or an immediate.
 
 @dataclass_transform(eq_default=False)
 def ins[C](cls: type[C]) -> type[C]:
+    """Make an instruction class: a mutable dataclass compared by identity."""
     return dataclass(eq=False, slots=True)(cls)
 
 
 @ins
 class Bin:
+    """dst := a op b."""
     dst: Temp
     op: Op
     a: Operand
@@ -149,24 +163,27 @@ class Bin:
 
 @ins
 class Copy:
+    """dst := src."""
     dst: Temp
     src: Operand
 
 
 @ins
 class Load:
+    """dst := the width bytes at base + off (one byte is zero-extended)."""
     dst: Temp
     base: Temp
     off: int
-    width: Literal[1, 8]
+    width: Width
 
 
 @ins
 class Store:
+    """The width bytes at base + off := src (one byte: its low byte)."""
     base: Temp
     off: int
     src: Operand
-    width: Literal[1, 8]
+    width: Width
 
 
 @ins
@@ -181,12 +198,14 @@ class FrameAddr:
 
 @ins
 class Addr:
+    """dst := the address of a global symbol."""
     dst: Temp
     sym: str
 
 
 @ins
 class Call:
+    """dst := fn(args); dst is None for a procedure."""
     dst: Temp | None
     fn: str
     args: list[Operand]
@@ -196,7 +215,7 @@ class Call:
 @ins
 class Check:
     """Trap with run-time error ``code`` unless ``a rel b``."""
-    code: int                       # 200 division by zero, 201 range, 204 nil
+    code: CheckCode
     rel: Op
     a: Operand
     b: Operand
@@ -204,6 +223,7 @@ class Check:
 
 @ins
 class Phi:
+    """dst := the operand for the predecessor control came from (SSA only)."""
     dst: Temp
     args: dict[BlockId, Operand]
 
@@ -213,6 +233,7 @@ type Quad = Bin | Copy | Load | Store | FrameAddr | Addr | Call | Check | Phi
 
 @ins
 class Branch:
+    """if a rel b goto then else goto else_."""
     rel: Op
     a: Operand
     b: Operand
@@ -222,11 +243,13 @@ class Branch:
 
 @ins
 class Jump:
+    """goto target."""
     target: BlockId
 
 
 @ins
 class Ret:
+    """Return, with a value for a function."""
     value: Operand | None
 
 
@@ -235,6 +258,7 @@ type Term = Branch | Jump | Ret
 
 @dataclass(eq=False, slots=True)
 class Block:
+    """A basic block: φ-functions, then straight-line code, then one terminator."""
     id: BlockId
     phis: list[Phi] = field(default_factory=list)
     body: list[Quad] = field(default_factory=list)
@@ -243,6 +267,7 @@ class Block:
 
 @dataclass(slots=True)
 class Slot:
+    """A piece of memory in a routine's frame."""
     size: int
     align: int
     name: str = ""
@@ -250,6 +275,7 @@ class Slot:
 
 @dataclass(eq=False, slots=True)
 class Function:
+    """A routine in Quad IR: its parameters, frame slots and blocks."""
     name: str
     params: list[Temp]
     link: Temp | None
@@ -262,11 +288,13 @@ class Function:
     loop_depth: dict[BlockId, int] = field(default_factory=dict)
 
     def new_temp(self) -> Temp:
+        """A temp not used anywhere yet."""
         t = self.next_temp
         self.next_temp += 1
         return t
 
     def new_block(self) -> Block:
+        """A new, empty block, added to the function."""
         b = Block(self.next_block)
         self.next_block += 1
         self.blocks[b.id] = b
@@ -275,6 +303,7 @@ class Function:
 
 @dataclass(slots=True)
 class Data:
+    """A global variable, typed constant or string literal."""
     label: str
     size: int
     align: int
@@ -284,15 +313,17 @@ class Data:
 
 @dataclass(slots=True)
 class Module:
+    """A whole program or unit: its functions and its static data."""
     functions: list[Function]
     data: list[Data]
     main: str
     exports: list[str] = field(default_factory=list)   # labels made .globl (a unit's interface)
 
 
-# ---------------------------------------------------------------- utilities
+# What an instruction reads, writes and jumps to.
 
 def successors(t: Term) -> list[BlockId]:
+    """The blocks a terminator can go to, without repeats."""
     match t:
         case Branch(then=a, else_=b):
             return [a, b] if a != b else [a]
@@ -303,6 +334,7 @@ def successors(t: Term) -> list[BlockId]:
 
 
 def predecessors(f: Function) -> dict[BlockId, list[BlockId]]:
+    """For each block, the blocks that jump or branch to it."""
     preds: dict[BlockId, list[BlockId]] = {b: [] for b in f.blocks}
     for b in f.blocks.values():
         for s in successors(b.term):
@@ -311,6 +343,7 @@ def predecessors(f: Function) -> dict[BlockId, list[BlockId]]:
 
 
 def operands(q: Quad | Term) -> list[Operand]:
+    """The operands an instruction reads, in order."""
     match q:
         case Bin(a=a, b=b) | Check(a=a, b=b) | Branch(a=a, b=b):
             return [a, b]
@@ -335,10 +368,12 @@ def operands(q: Quad | Term) -> list[Operand]:
 
 
 def uses(q: Quad | Term) -> list[Temp]:
+    """The temps an instruction reads."""
     return [o for o in operands(q) if isinstance(o, int)]
 
 
 def defs(q: Quad | Term) -> list[Temp]:
+    """The temps an instruction writes (at most one)."""
     match q:
         case Bin(dst=d) | Copy(dst=d) | Load(dst=d) | FrameAddr(dst=d) | Addr(dst=d) | Phi(dst=d):
             return [d]
@@ -356,6 +391,7 @@ def map_operands(q: Quad | Term, f: Callable[[Operand], Operand]) -> None:
     def base(t: Temp) -> Temp:
         r = f(t)
         return r if isinstance(r, int) else t
+
     match q:
         case Bin() | Check() | Branch():
             q.a, q.b = f(q.a), f(q.b)
@@ -382,13 +418,15 @@ def is_pure(q: Quad) -> bool:
     return isinstance(q, (Bin, Copy, FrameAddr, Addr, Phi))
 
 
-# ------------------------------------------------------------------- printing
+# Printing, for --dump.
 
 def show_operand(o: Operand) -> str:
+    """%7 for a temp, the number for an immediate."""
     return str(o.value) if isinstance(o, Imm) else f"%{o}"
 
 
 def show_quad(q: Quad | Term) -> str:
+    """One instruction as a line of a dump."""
     s = show_operand
     match q:
         case Bin(dst=d, op=op, a=a, b=b):
@@ -421,6 +459,7 @@ def show_quad(q: Quad | Term) -> str:
 
 
 def show_function(f: Function) -> str:
+    """A function as printed by --dump: a heading, then each block."""
     lines = [f"function {f.name}({', '.join(f'%{p}' for p in f.params)})"
              + ("" if f.link is None else f" link %{f.link}")]
     for b in f.blocks.values():

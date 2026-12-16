@@ -89,7 +89,6 @@ In a nested routine ``G`` (``Promotion.rewrite_outer``), after the above:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
 from .. import quad as Q
 from ..cfg import reachable, remove_unreachable
@@ -610,7 +609,7 @@ def _in_range(f: Q.Function) -> dict[int, bool]:
     return in_range
 
 
-def _width(size: int) -> Literal[1, 8]:
+def _width(size: int) -> Q.Width:
     return 1 if size == 1 else 8
 
 
