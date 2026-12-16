@@ -9,19 +9,22 @@ Operands are a temp (a JSON integer) or ``{"imm": v}``.
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from . import quad as Q
 from .quad import Imm, Op, Operand
 
+# Each operator by its printed name, which is also its name in JSON.
 OPS = {o.value: o for o in Op}
 
 
 def opnd(o: Operand) -> Any:
+    """An operand as JSON: a temp is a number, an immediate {"imm": v}."""
     return {"imm": o.value} if isinstance(o, Imm) else o
 
 
 def quad_json(q: Q.Quad | Q.Term) -> dict[str, Any]:
+    """An instruction as a JSON object; "k" says which kind it is."""
     match q:
         case Q.Bin(dst=d, op=op, a=a, b=b):
             return {"k": "bin", "dst": d, "op": op.value, "a": opnd(a), "b": opnd(b)}
@@ -52,6 +55,7 @@ def quad_json(q: Q.Quad | Q.Term) -> dict[str, Any]:
 
 
 def module_json(m: Q.Module) -> dict[str, Any]:
+    """A whole module as JSON (version 1 of the format)."""
     return {
         "version": 1,
         "main": m.main,
@@ -68,21 +72,24 @@ def module_json(m: Q.Module) -> dict[str, Any]:
     }
 
 
-# ------------------------------------------------------------------- reading
+# Reading the format back. Malformed input raises KeyError, ValueError or TypeError.
 
 def read_opnd(j: Any) -> Operand:
+    """An operand from JSON."""
     if isinstance(j, int):
         return j
     return Imm(Q.signed(int(j["imm"])))     # 64 bits, as every immediate
 
 
-def width(j: Any) -> Literal[1, 8]:
+def width(j: Any) -> Q.Width:
+    """A memory width from JSON: 1 or 8."""
     if j not in (1, 8):
         raise ValueError(f"width {j}")
-    return cast(Literal[1, 8], j)
+    return cast(Q.Width, j)
 
 
 def read_quad(j: dict[str, Any]) -> Q.Quad | Q.Term:
+    """An instruction from JSON."""
     k = j["k"]
     o = read_opnd
     if k == "bin":
@@ -113,10 +120,13 @@ def read_quad(j: dict[str, Any]) -> Q.Quad | Q.Term:
 
 
 def read_module(j: dict[str, Any]) -> Q.Module:
+    """A module from JSON."""
     if j.get("version") != 1:
         raise ValueError("Quad JSON version must be 1")
+
     data = [Q.Data(d["label"], d["size"], d["align"], None if d["init"] is None else bytes(d["init"]),
                    d.get("readonly", False)) for d in j["data"]]
+
     fs: list[Q.Function] = []
     for fj in j["functions"]:
         blocks: dict[int, Q.Block] = {}
