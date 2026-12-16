@@ -145,7 +145,7 @@ let ident_list st = sep_by st Sym.Comma ident
 
 let real_div = "'/' is real division, and Sable has no Real; use 'div'"
 
-(* ------------------------------------------------------------ expressions *)
+(* Expressions: one function per precedence level. *)
 
 let rec expr st : expr =
   enter st;
@@ -195,13 +195,19 @@ and term st =
   if at_sym st [ Sym.Slash ] then raise (fail st real_div);
   e
 
+(* A literal is one token and a tree of height 1. *)
+and literal st p d =
+  ignore (advance st);
+  st.h <- 1;
+  mk_e p d
+
 and factor st =
   let t = tok st in
   let p = t.pos in
   match t.tok with
-  | INT v -> ignore (advance st); st.h <- 1; mk_e p (IntLit v)
-  | STRING s -> ignore (advance st); st.h <- 1; mk_e p (StrLit s)
-  | KEYWORD Kw.Nil -> ignore (advance st); st.h <- 1; mk_e p NilLit
+  | INT v -> literal st p (IntLit v)
+  | STRING s -> literal st p (StrLit s)
+  | KEYWORD Kw.Nil -> literal st p NilLit
   | IDENT _ -> designator st
   | SYM Sym.Lparen ->
       (* factor = "(" expr {"," expr} ")": one expression is a parenthesised
@@ -308,7 +314,7 @@ and arg st =
   in
   { apos = p; aexpr = e; width }
 
-(* ------------------------------------------------------------------ types *)
+(* Type expressions. *)
 
 let rec type_ st : type_expr =
   enter st;
@@ -408,7 +414,7 @@ let type_ref st =
     else { tpos = p; t = TName (n.id, None) }
   end
 
-(* ------------------------------------------------------------- statements *)
+(* Statements. *)
 
 let rec compound st : stmt =
   let p = (kw st Kw.Begin).pos in
@@ -497,7 +503,7 @@ and case_label st =
   let lo = expr st in
   if at_sym st [ Sym.Dotdot ] then (ignore (advance st); (lo, Some (expr st))) else (lo, None)
 
-(* --------------------------------------------------------- declarations *)
+(* Declarations, blocks, programs and units. *)
 
 let const_decl st =
   let name = ident st in
@@ -638,15 +644,17 @@ let unit_ ?(iface_only = false) st : unit_ =
   let iuses = if at_kw st [ Kw.Uses ] then uses_clause st else [] in
   let intf = interface_decls st in
   ignore (kw st Kw.Implementation);
-  if iface_only then { upos = p; uname = name; iuses; intf; impl = []; init = None } else
-  let impl = decls st in
-  let init =
-    if at_kw st [ Kw.Begin ] then Some (compound st)
-    else (ignore (kw st Kw.End); None)
-  in
-  ignore (sym st Sym.Dot);
-  eof st;
-  { upos = p; uname = name; iuses; intf; impl; init }
+  if iface_only then { upos = p; uname = name; iuses; intf; impl = []; init = None }
+  else begin
+    let impl = decls st in
+    let init =
+      if at_kw st [ Kw.Begin ] then Some (compound st)
+      else (ignore (kw st Kw.End); None)
+    in
+    ignore (sym st Sym.Dot);
+    eof st;
+    { upos = p; uname = name; iuses; intf; impl; init }
+  end
 
 let make text =
   let st = { toks = Array.of_list (lex text); i = 0; rcheck = false; depth = 0; h = 0 } in
