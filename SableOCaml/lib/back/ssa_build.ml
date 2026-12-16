@@ -101,7 +101,11 @@ let build (f : function_) : Dom.t =
       in
       place (List.rev (Probe_set.elements sites)))
     defsites;
-  Hashtbl.iter (fun y phis -> let yb = block f y in yb.phis <- yb.phis @ List.rev phis) placed;
+  Hashtbl.iter
+    (fun y phis ->
+      let yb = block f y in
+      yb.phis <- yb.phis @ List.rev phis)
+    placed;
   (* the variable of each φ (Python keys this by id(φ)): beside its block's
      φs, in their order, taken before the renaming changes their pdst *)
   let phi_vars = Hashtbl.create 64 in

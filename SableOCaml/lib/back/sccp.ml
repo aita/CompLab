@@ -69,7 +69,9 @@ let sccp (f : function_) : bool =
       | Branch { rel; a; b = y; then_; else_ } -> (
         match get a, get y with
         | Const x, Const y -> push (b, if evaluate rel x y <> 0L then then_ else else_)
-        | vx, vy when vx = Bot || vy = Bot -> push (b, then_); push (b, else_)
+        | vx, vy when vx = Bot || vy = Bot ->
+          push (b, then_);
+          push (b, else_)
         | _ -> ())
       | Jump { target } -> push (b, target)
       | Ret _ -> ())
@@ -88,7 +90,14 @@ let sccp (f : function_) : bool =
   in
   let visit_users t = List.iter (fun (b, item) -> if Hashtbl.mem reached b then visit b item) (Tbl.list users t) in
   (* as Python: all the flow edges, then all the SSA edges, until neither has work *)
-  let rec drain work visit = match !work with [] -> () | x :: rest -> work := rest; visit x; drain work visit in
+  let rec drain work visit =
+    match !work with
+    | [] -> ()
+    | x :: rest ->
+      work := rest;
+      visit x;
+      drain work visit
+  in
   let rec run () =
     if !edge_work <> [] || !ssa_work <> [] then begin
       drain edge_work visit_edge;

@@ -61,7 +61,11 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
       nest outers
   in
   nest loops;
-  List.iter (fun l -> l.latches <- List.rev l.latches; l.children <- List.rev l.children) loops;
+  List.iter
+    (fun l ->
+      l.latches <- List.rev l.latches;
+      l.children <- List.rev l.children)
+    loops;
   List.iter (fun b -> Hashtbl.replace f.loop_depth b 0) (Ordered_table.keys f.blocks);
   List.iter
     (fun l -> Probe_set.iter (fun b -> Hashtbl.replace f.loop_depth b (max (Hashtbl.find f.loop_depth b) (depth l))) l.blocks)

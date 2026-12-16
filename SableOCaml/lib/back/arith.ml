@@ -207,7 +207,9 @@ let at r o block : interval option =
     List.iter
       (fun (rel, c) ->
         match rel with
-        | EQ -> lo := imax !lo c; hi := imin !hi c
+        | EQ ->
+          lo := imax !lo c;
+          hi := imin !hi c
         | NE ->
           if !lo = c && Int64.compare !lo hi64 < 0 then lo := Int64.succ !lo;
           if !hi = c && Int64.compare !hi lo64 > 0 then hi := Int64.pred !hi
@@ -215,8 +217,12 @@ let at r o block : interval option =
         | LE -> hi := imin !hi c
         | GT when Int64.compare c hi64 < 0 -> lo := imax !lo (Int64.succ c)
         | GE -> lo := imax !lo c
-        | LTU when Int64.compare c 0L > 0 -> lo := imax !lo 0L; hi := imin !hi (Int64.pred c)
-        | LEU when Int64.compare c 0L >= 0 -> lo := imax !lo 0L; hi := imin !hi c
+        | LTU when Int64.compare c 0L > 0 ->
+          lo := imax !lo 0L;
+          hi := imin !hi (Int64.pred c)
+        | LEU when Int64.compare c 0L >= 0 ->
+          lo := imax !lo 0L;
+          hi := imin !hi c
         | _ -> ())
       (facts r x block);
     if !lo = lo64 && !hi = hi64 then None else Some (!lo, !hi)
@@ -267,14 +273,23 @@ let tested_against_zero (f : function_) =
 
 (** I: multiplication, division and remainder by a power of two. *)
 let divconst (f : function_) : bool =
+  (* the ranges, computed the first time a block needs them *)
   let rg = ref None in
+  let ranges_once () =
+    match !rg with
+    | Some r -> r
+    | None ->
+      let r = ranges f in
+      rg := Some r;
+      r
+  in
   let changed = ref false in
   let tested = tested_against_zero f in
   List.iter
     (fun blk ->
       let b = blk.id in
       if List.exists (fun q -> candidate q <> None) blk.body then begin
-        let r = match !rg with Some r -> r | None -> let r = ranges f in rg := Some r; r in
+        let r = ranges_once () in
         if Hashtbl.mem r.d.Dom.pre b then
           blk.body <-
             List.concat_map
@@ -313,13 +328,22 @@ let zero_check = function Check { code = 200; rel = NE; b = Imm 0L; _ } -> true 
 
 (** J: division-by-zero checks whose divisor cannot be zero. *)
 let divchecks (f : function_) : bool =
+  (* the ranges, computed the first time a block needs them *)
   let rg = ref None in
+  let ranges_once () =
+    match !rg with
+    | Some r -> r
+    | None ->
+      let r = ranges f in
+      rg := Some r;
+      r
+  in
   let changed = ref false in
   List.iter
     (fun blk ->
       let b = blk.id in
       if List.exists zero_check blk.body then begin
-        let r = match !rg with Some r -> r | None -> let r = ranges f in rg := Some r; r in
+        let r = ranges_once () in
         if Hashtbl.mem r.d.Dom.pre b then begin
           let keep = List.filter (fun q -> not (zero_check q && match q with Check { a; _ } -> nonzero r a b | _ -> false)) blk.body in
           if List.length keep <> List.length blk.body then begin
