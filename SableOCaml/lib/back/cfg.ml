@@ -69,7 +69,9 @@ let split_critical_edges (f : function_) : (block_id * block_id * block_id) list
       List.iter
         (fun p ->
           match List.assoc_opt b p.pargs with
-          | Some v -> phi_remove p b; phi_set p m.id v
+          | Some v ->
+            phi_remove p b;
+            phi_set p m.id v
           | None -> ())
         (block f s).phis;
       Hashtbl.replace preds s (List.map (fun x -> if x = b then m.id else x) (Hashtbl.find preds s));

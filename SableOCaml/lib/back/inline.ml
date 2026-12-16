@@ -224,7 +224,10 @@ let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) :
     let temp_of t =
       match Hashtbl.find_opt temps t with
       | Some r -> r
-      | None -> let r = new_temp f in Hashtbl.replace temps t r; r
+      | None ->
+        let r = new_temp f in
+        Hashtbl.replace temps t r;
+        r
     in
     let temp = function Imm _ as o -> o | Temp t -> Temp (temp_of t) in
     let ids = Hashtbl.create 16 in
@@ -342,7 +345,11 @@ let inline_module (m : module_) : (string * (int * int)) list =
         | _ :: rest -> scan blk (k + 1) rest
       in
       let before = Hashtbl.find inlined f.name in
-      List.iter (fun b -> let blk = block f b in scan blk 0 blk.body) (Ordered_table.keys f.blocks);
+      List.iter
+        (fun b ->
+          let blk = block f b in
+          scan blk 0 blk.body)
+        (Ordered_table.keys f.blocks);
       if Hashtbl.find inlined f.name > 0 then begin
         let used = uses_everywhere f in
         List.iter

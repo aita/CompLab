@@ -14,7 +14,7 @@ let fill n = String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) 
 let cond = [ "eq", 0; "ne", 1; "cs", 2; "hs", 2; "cc", 3; "lo", 3; "mi", 4; "pl", 5; "vs", 6; "vc", 7;
              "hi", 8; "ls", 9; "ge", 10; "lt", 11; "gt", 12; "le", 13; "al", 14; "nv", 15 ]
 
-(* ----------------------------------------------------------- operands *)
+(* Operands: registers, immediates, shifts, conditions and memory references, parsed from the text. *)
 
 let zr = 31 and sp = 32
 
@@ -140,7 +140,7 @@ and memory s =
           | Reg r when index r -> Mem (base, `Reg (r, None), false)
           | _ -> bad ()
 
-(* ----------------------------------------------------------- encoding *)
+(* Encoding: each instruction's fields packed into one 32-bit word. *)
 
 let field v bits signed what =
   let lo, hi = if signed then (- (1 lsl (bits - 1)), (1 lsl (bits - 1)) - 1) else (0, (1 lsl bits) - 1) in

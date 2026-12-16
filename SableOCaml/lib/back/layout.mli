@@ -28,7 +28,10 @@ val frame_label : Quad.function_ -> string
     routine put back as it was then (restore). *)
 type snapshot
 
+(** A copy of the routine's blocks, entry and counters as they are now. *)
 val snapshot : Quad.function_ -> snapshot
+
+(** Put the routine back as it was when the snapshot was taken. *)
 val restore : Quad.function_ -> snapshot -> unit
 
 (** Prepare a routine for shrink-wrapping (cfg.py's shrink_wrap,

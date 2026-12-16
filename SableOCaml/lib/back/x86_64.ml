@@ -68,7 +68,9 @@ let cmp s r a b =
   let ra = C.reg s a in
   match b with
   | Imm v when fits32 v -> (Printf.sprintf "cmp `s0, %Ld" v, [ ra ], r)
-  | _ -> let rb = C.reg s b in ("cmp `s0, `s1", [ ra; rb ], r)
+  | _ ->
+    let rb = C.reg s b in
+    ("cmp `s0, `s1", [ ra; rb ], r)
 
 let branch s r a b target jumps =
   let text, src, r = cmp s r a b in
@@ -170,14 +172,20 @@ let binop s d op_ a b =
            C.op s (alu op_ ^ " `d0, `s1") [ t ] [ t; rb ]);
       C.mv s d t
 
-(* ------------------------------------------------------------------ reals *)
+(* Reals (doc/23-real.md): SSE2 scalar doubles in xmm0..xmm15. *)
 
+(* The names of the floating-point registers, 32..63; only 16 exist. *)
 let xmm = Array.of_list (List.init 16 (Printf.sprintf "xmm%d") @ List.init 16 (fun n -> Printf.sprintf "-x%d" (n + 16)))
 
+(* A real constant into `d0: zero by xorpd, the others from the literal pool. *)
 let fconst_asm v =
-  if v = 0L then ("xorpd `d0, `d0", []) else (Printf.sprintf "movsd `d0, qword ptr [rip + %s]" (C.literal v), [])
+  if v = 0L then ("xorpd `d0, `d0", [])
+  else (Printf.sprintf "movsd `d0, qword ptr [rip + %s]" (C.literal v), [])
 
+(* 64 bits between the register files: movq either way. *)
 let cross _ = "movq `d0, `s0"
+
+(* A real operator into d. *)
 
 let fbinop (s : C.sel) d op_ a b =
   match op_ with
@@ -202,15 +210,29 @@ let fbinop (s : C.sel) d op_ a b =
     C.into s d true (fun r ->
         C.move_to s r a;
         C.op s (Printf.sprintf "%s `d0, xmmword ptr [rip + %s]" ins mask) [ r ] [ r ])
-  | FSQRT -> C.into s d true (fun r -> let ra = C.freg s a in C.op s "sqrtsd `d0, `s0" [ r ] [ ra ])
-  | I2F -> C.into s d true (fun r -> let ra = C.reg s a in C.op s "cvtsi2sd `d0, `s0" [ r ] [ ra ])
-  | F2I -> C.into s d false (fun r -> let ra = C.freg s a in C.op s "cvttsd2si `d0, `s0" [ r ] [ ra ])
+  | FSQRT ->
+    C.into s d true (fun r ->
+        let ra = C.freg s a in
+        C.op s "sqrtsd `d0, `s0" [ r ] [ ra ])
+  | I2F ->
+    C.into s d true (fun r ->
+        let ra = C.reg s a in
+        C.op s "cvtsi2sd `d0, `s0" [ r ] [ ra ])
+  | F2I ->
+    C.into s d false (fun r ->
+        let ra = C.freg s a in
+        C.op s "cvttsd2si `d0, `s0" [ r ] [ ra ])
   | _ -> invalid_arg "fbinop"
 
+(* A real from b + o into d. *)
 let fload (s : C.sel) d b o =
   if fits32l o then C.op s (Printf.sprintf "movsd `d0, qword ptr [`s0%s]" (disp (Int64.to_int o))) [ d ] [ b ]
-  else let t = C.reg s (Imm o) in C.op s "movsd `d0, qword ptr [`s0 + `s1]" [ d ] [ b; t ]
+  else begin
+    let t = C.reg s (Imm o) in
+    C.op s "movsd `d0, qword ptr [`s0 + `s1]" [ d ] [ b; t ]
+  end
 
+(* The real in sr to b + o. *)
 let fstore (s : C.sel) sr b o =
   let b, o =
     if not (fits32l o) then begin
@@ -265,7 +287,7 @@ let quad (s : C.sel) q =
   | Phi _ -> failwith "φ reached instruction selection"
 
 let rec target : Target.t =
-  { name = "x86_64";
+  { machine = X86_64;
     regs;
     wide = [ ('b', byte); ('d', dword) ];
     zero = None;

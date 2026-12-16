@@ -99,7 +99,10 @@ let loop_depth ?(recursion = false) (code : instr array) : int array =
             let av =
               match Hashtbl.find_opt avoid h with
               | Some a -> a
-              | None -> let a = reachable_without h in Hashtbl.replace avoid h a; a
+              | None ->
+                let a = reachable_without h in
+                Hashtbl.replace avoid h a;
+                a
             in
             if not (Hashtbl.mem av k) then begin
               let b = body (IS.singleton h) [ k ] in
@@ -367,7 +370,11 @@ let combine g u v =
   let c x = Option.value ~default:0.0 (Hashtbl.find_opt g.cost x) in
   Hashtbl.replace g.cost u (c u +. c v);
   if Hashtbl.mem g.no_spill v then Hashtbl.replace g.no_spill u ();
-  IS.iter (fun t -> add_edge g t u; decrement_degree g t) (adjacent g v);
+  IS.iter
+    (fun t ->
+      add_edge g t u;
+      decrement_degree g t)
+    (adjacent g v);
   if IS.mem u g.spill_wl then g.spill_heap <- PQ.add (priority g u, u) g.spill_heap;
   if (not (is_pre g u)) && degree g u >= g.k && IS.mem u g.freeze_wl then begin
     g.freeze_wl <- IS.remove u g.freeze_wl;
@@ -669,9 +676,9 @@ let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f :
         | Oper o -> Oper { o with dst; src }
         | Label _ -> i
       in
-      let stores =
-        List.filter_map (fun t -> Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s (Hashtbl.mem f.freal t)) (Hashtbl.find_opt slot t)) (defs i)
-      in
+      let store t =
+        Option.map (fun s -> tg.spill_store (Hashtbl.find ren t) s (Hashtbl.mem f.freal t)) (Hashtbl.find_opt slot t) in
+      let stores = List.filter_map store (defs i) in
       loads @ (i' :: stores)
   in
   List.concat (List.mapi rewrite_instr code)

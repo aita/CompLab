@@ -44,7 +44,7 @@ type reloc = {
 type symbol = { sname : string; ssec : int; soff : int }
 
 type obj = {
-  machine : string;
+  machine : Sable_ir.Machine.t;
   sections : Bytes.t array;
   bss_size : int;
   align : int array;
@@ -58,7 +58,7 @@ let size o sec = if sec = bss then o.bss_size else Bytes.length o.sections.(sec)
 let is_global o name = List.mem name o.globals
 let find_symbol o name = Hashtbl.find_opt o.symtab name
 
-(* ------------------------------------------------------------------ lexing *)
+(* Lexing: a line split into its label, mnemonic and operands. *)
 
 let is_space c = c = ' ' || c = '\t' || c = '\r' || c = '\n' || c = '\011' || c = '\012'
 let is_digit c = c >= '0' && c <= '9'
@@ -231,7 +231,7 @@ let split_lines text =
   in
   go 0 0 []
 
-(* -------------------------------------------------------- directives *)
+(* Directives: sections, data, alignment and symbols. *)
 
 type directive =
   | Switch of int                       (* .text .data .bss *)
@@ -259,7 +259,7 @@ let directive_of_string = function
   | ".asciz" | ".string" -> Some (Ascii { nul = true })
   | _ -> None
 
-(* ------------------------------------------------------- instructions *)
+(* Instructions: the mnemonics and how each is encoded. *)
 
 (* An instruction's mnemonic. The base instructions carry their name, a key
    of Isa's tables; the pseudo-instructions that turn into a branch carry
@@ -456,7 +456,7 @@ let encode mn args =
        Some (Call, arg 0, 6))
   | Unknown name -> fail "unknown instruction %s" name
 
-(* --------------------------------------------------------------- pass 1 *)
+(* Pass 1 lays out every line; pass 2 writes the bytes and the relocations. *)
 
 module Sset = Set.Make (String)
 
@@ -620,6 +620,6 @@ let assemble src =
         | Some (kind, sym, rd) -> { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: relocs)
       st.relocs lines
   in
-  { machine = "riscv64"; sections = secs; bss_size = st.bss_size; align = st.align;
+  { machine = Sable_ir.Machine.Riscv64; sections = secs; bss_size = st.bss_size; align = st.align;
     symbols = Array.of_list (List.rev st.symbols); symtab = st.symtab;
     globals = List.rev st.globals; relocs = Array.of_list (List.rev relocs) }

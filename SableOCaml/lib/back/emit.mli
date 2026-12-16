@@ -4,6 +4,7 @@
 
 open Sable_ir
 
+(** Whether n fits a signed 12-bit immediate (-2048..2047). *)
 val fits12 : int -> bool
 
 (** [emit_function ~globl ~light f code colour offsets]: the routine's

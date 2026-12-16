@@ -19,7 +19,7 @@ open Ast
 open Types
 module Ordered_table = Sable_ir.Ordered_table
 
-(* ---------------------------------------------------------------- values *)
+(* Constant values. *)
 
 (* A constant's value: an integer, or a string (a one-character string is a Char). *)
 type cval = CInt of int64 | CStr of string | CReal of float
@@ -29,7 +29,7 @@ let ordinal_value = function
   | CStr s -> if s = "" then 0L else Int64.of_int (Char.code s.[0])
   | CReal _ -> invalid_arg "ordinal_value of a real"
 
-(* ---------------------------------------------------------------- symbols *)
+(* Symbols: what a name in scope stands for. *)
 
 type var_kind = Local | Param | Result | Typedconst
 
@@ -73,7 +73,7 @@ type symbol =
   | SRoutine of routine_sym
   | SConst of const_sym
   | SType of string * ty
-  | SBuiltin of string
+  | SBuiltin of Builtin.t
   | SWithField of { with_id : int; windex : int; woffset : int; wty : ty }
       (* a field name made visible by "with": the record's address is in a temp *)
   | SUnit of unit_sym              (* a unit named in a uses clause *)
@@ -91,21 +91,11 @@ let is_ref v =
 let has_link r = r.level >= 2
 let returns_string r = match r.result_ty with Some (TString _) -> true | _ -> false
 
-let builtins =
-  [ "write"; "writeln"; "read"; "readln"; "inc"; "dec"; "ord"; "chr"; "succ"; "pred"; "low";
-    "high"; "length"; "copy"; "pos"; "str"; "upcase"; "abs"; "sqr"; "odd"; "sizeof"; "halt";
-    "new"; "dispose"; "break"; "continue"; "exit";
-    "sqrt"; "sin"; "cos"; "arctan"; "exp"; "ln"; "trunc"; "round"; "int"; "frac"; "pi" ]
-
 (* The routines of the real-number library (runtime/sysreal.pas), a unit that
    every module that uses Real uses without saying so (doc/23-real.md). *)
 let real_unit = "SysReal"
 
-(* Built-ins that only SysReal sees: a real's bits as an integer and back, and
-   a run-time error of a constant code. *)
-let real_unit_builtins = [ "realbits"; "bitsreal"; "runerror" ]
-
-type call_target = CRoutine of routine_sym | CBuiltin of string
+type call_target = CRoutine of routine_sym | CBuiltin of Builtin.t
 
 type export = ExVar of var_sym | ExRoutine of routine_sym
 
@@ -160,8 +150,6 @@ let new_routine ?parent ?decl ?(unit = "") ?(defined = false) name label level p
     result_var = None; locals = []; nested = []; decl; body = None; defined;
     rpos_ = pos; runit = unit; iface = None }
 
-(* ------------------------------------------------------------- arithmetic *)
-
 (* Python's arithmetic folded into 64 bits; Int64 wraps the same way. *)
 let fold op a b : int64 option =
   let open Int64 in
@@ -195,7 +183,7 @@ let same_for_var p a =
         is_ordinal p && is_ordinal a && same_ordinal_family p a && bounds p = bounds a
         && size_of p = size_of a
 
-(* ------------------------------------------------------------- the checker *)
+(* The checker's state, scopes and name lookup. *)
 
 (* Finds and reads the interface of the unit a uses clause names; raises
    Compile_error (unit not found, circular reference, ...) if it cannot. *)
@@ -211,20 +199,26 @@ type checker = {
   mutable scope : scope;
 }
 
-let err c pos msg = c.errors <- (pos, msg) :: c.errors; TError
+(* Record an error; the expression it is about gets the type [TError]. *)
+let err c pos msg =
+  c.errors <- (pos, msg) :: c.errors;
+  TError
+
 let err_ c pos msg = ignore (err c pos msg)
 
+(* The outermost scope: the predefined types, constants and routines. *)
 let top_scope () =
   let top = new_scope None None in
+  let add_const name ty v = Ordered_table.replace top.names name (SConst { cname_ = name; cty = ty; cvalue = CV (CInt v) }) in
   List.iter
     (fun (n, t) -> Ordered_table.replace top.names n (SType (n, t)))
     [ ("integer", TInt); ("longint", TInt); ("byte", byte); ("char", TChar); ("boolean", TBool); ("real", TReal);
       ("double", TReal) ];
-  Ordered_table.replace top.names "false" (SConst { cname_ = "false"; cty = TBool; cvalue = CV (CInt 0L) });
-  Ordered_table.replace top.names "true" (SConst { cname_ = "true"; cty = TBool; cvalue = CV (CInt 1L) });
-  Ordered_table.replace top.names "maxint" (SConst { cname_ = "maxint"; cty = TInt; cvalue = CV (CInt int_max) });
-  Ordered_table.replace top.names "maxlongint" (SConst { cname_ = "maxlongint"; cty = TInt; cvalue = CV (CInt int_max) });
-  List.iter (fun b -> Ordered_table.replace top.names b (SBuiltin b)) builtins;
+  add_const "false" TBool 0L;
+  add_const "true" TBool 1L;
+  add_const "maxint" TInt int_max;
+  add_const "maxlongint" TInt int_max;
+  List.iter (fun b -> Ordered_table.replace top.names (Builtin.to_string b) (SBuiltin b)) Builtin.all;
   top
 
 let new_checker ?info ?load () =
@@ -235,15 +229,19 @@ let set_const c (e : expr) v = Hashtbl.replace c.info.consts e.eid v
 let get_const c (e : expr) = Hashtbl.find_opt c.info.consts e.eid
 
 (* A constant that is a number, as a real (Python's float(v) of an int or a float). *)
-let num = function Some (CInt v) -> Some (Int64.to_float v) | Some (CReal x) -> Some x | _ -> None
+let num = function
+  | Some (CInt v) -> Some (Int64.to_float v)
+  | Some (CReal x) -> Some x
+  | _ -> None
 
-(* A real constant expression's value: an infinity (or a NaN) is an error,
-   as a literal too large is. *)
 (* Int(x): x with its fraction cut off; the sign of a zero stays, and NaN,
    the infinities and every x of 2^52 or more are themselves. *)
 let real_int x =
   if not (Float.abs x < 4503599627370496.0) then x
-  else let r = Float.trunc x in if r <> 0.0 then r else Float.copy_sign 0.0 x
+  else begin
+    let r = Float.trunc x in
+    if r <> 0.0 then r else Float.copy_sign 0.0 x
+  end
 
 (* Trunc(x); None outside the Integer range (or for a NaN). *)
 let real_trunc x =
@@ -266,10 +264,13 @@ let rec has_real = function
   | TRecord { fields; _ } -> List.exists (fun (_, (_, ft)) -> has_real ft) fields
   | _ -> false
 
+(* A real constant expression's value: an infinity (or a NaN) is an error,
+   as a literal too large is. *)
 let real_const c (e : expr) x =
   if Float.is_nan x || Float.abs x = Float.infinity
   then err_ c e.epos "real constant out of range"
   else set_const c e (CReal x)
+
 let has_const c (e : expr) = Hashtbl.mem c.info.consts e.eid
 
 let declare c (n : name) sym =
@@ -316,15 +317,19 @@ let lookup_in c unit name =
   | None -> lookup c.scope name
   | Some u -> (match lookup c.scope u with Some (SUnit us) -> Ordered_table.find_opt us.unames name | _ -> None)
 
+(* A variable used from a routine other than its owner escapes (it must live
+   in the frame, where the inner routine can reach it). *)
 let touch c (v : var_sym) =
   match c.routine, v.vowner with
   | Some r, Some o when o != r && v.vkind <> Typedconst -> v.escapes <- true
   | _ -> ()
 
+(* Whether the routine being checked is [r] or nested in it. *)
 let rec inside c (r : routine_sym) =
   let rec go = function Some x -> x == r || go x.parent | None -> false in
   go c.routine
 
+(* Whether [e] denotes a variable (something that can be assigned to). *)
 and is_designator c (e : expr) =
   let e = unaliased c e in
   match e.e with
@@ -365,8 +370,10 @@ let rec address_taken c (e : expr) =
        | _ -> address_taken c b)
   | _ -> ()
 
-(* ------------------------------------------------------------ expressions *)
+(* Expressions: each gets a type, and a constant value when it has one. *)
 
+(* The type of an expression, recorded for the lowering. A qualified name U.x
+   is checked as its alias, and what is learned is copied to the original. *)
 let rec expr ?want ?(stmt = false) c (e : expr) : ty =
   let a = unalias c e in
   let t = expr_ c a want stmt in
@@ -387,8 +394,12 @@ and expr_ c e want stmt : ty =
   match e.e with
   | InitList _ -> err c e.epos "a parenthesised list is only the value of a typed constant"
   | IntLit None -> err c e.epos "integer constant out of range"
-  | IntLit (Some v) -> set_const c e (CInt v); TInt
-  | RealLit v -> set_const c e (CReal v); TReal
+  | IntLit (Some v) ->
+      set_const c e (CInt v);
+      TInt
+  | RealLit v ->
+      set_const c e (CReal v);
+      TReal
   | StrLit s ->
       set_const c e (CStr s);
       if String.length s = 1 then TChar else TString { maxlen = max (String.length s) 1 }
@@ -450,9 +461,10 @@ and expr_ c e want stmt : ty =
             TInt
         | _ -> err c e.epos (Printf.sprintf "'not' on %s" (show xt))
       else if xt == TReal then begin
+        let sign v = if op = Neg then -.v else v in
         (match xv with
-         | Some (CReal v) -> set_const c e (CReal (if op = Neg then -.v else v))
-         | Some (CInt v) -> let v = Int64.to_float v in set_const c e (CReal (if op = Neg then -.v else v))
+         | Some (CReal v) -> set_const c e (CReal (sign v))
+         | Some (CInt v) -> set_const c e (CReal (sign (Int64.to_float v)))
          | _ -> ());
         TReal
       end
@@ -465,53 +477,7 @@ and expr_ c e want stmt : ty =
             TInt
         | _ -> err c e.epos (Printf.sprintf "'%s' on %s" (unop_text op) (show xt)))
   | Binary (op, l, r) -> binary c e op l r want
-  | SetCons elems ->
-      (* the base type of the first ordinal element (after an erroneous one) *)
-      let base =
-        List.fold_left
-          (fun base x ->
-            let xt = expr c x in
-            if (not (is_ordinal xt)) && not (is_error xt) then (err_ c x.epos "set elements must be ordinal"; base)
-            else
-              match base with
-              | None | Some TError -> Some (base_of xt)
-              | Some b ->
-                  if not (same_ordinal_family b xt) then err_ c x.epos "set elements of different types";
-                  base)
-          None
-          (List.concat_map (fun (lo, hi) -> lo :: Option.to_list hi) elems)
-      in
-      let st =
-        match want with
-        | Some (TSet _ as w) -> w
-        | _ -> (
-            match base with
-            | Some (TError | TEnum _ | TBool) | None ->
-                TSet { sbase = Option.value base ~default:TError; setname = "" }
-            | Some b -> TSet { sbase = TSub { base = b; lo = 0L; hi = 255L; sname = "" }; setname = "" })
-      in
-      Hashtbl.replace c.info.set_ctx e.eid st;
-      (match st with
-       | TSet { sbase; _ } when not (is_error sbase) ->
-           (* A constant element must be one of the set's (a variable one is dropped). *)
-           let slo, shi = bounds sbase in
-           List.iter
-             (fun (lo, hi) ->
-               List.iter
-                 (fun (x : expr) ->
-                   match get_const c x, Hashtbl.find_opt c.info.types x.eid with
-                   | Some v, Some xt when is_ordinal xt && same_ordinal_family xt sbase ->
-                       let o = ordinal_value v in
-                       if Int64.compare o slo < 0 || Int64.compare o shi > 0 then begin
-                         let msg = "constant set element out of range" in
-                         (* a constructor may be checked twice *)
-                         if not (List.mem (x.epos, msg) c.errors) then err_ c x.epos msg
-                       end
-                   | _ -> ())
-                 (lo :: (match hi with Some h -> [ h ] | None -> [])))
-             elems
-       | _ -> ());
-      st
+  | SetCons elems -> set_cons c e elems want
   | AddrOf x ->
       let xt = expr c x in
       if not (is_designator c x) then err c e.epos "'@' needs a variable"
@@ -519,6 +485,60 @@ and expr_ c e want stmt : ty =
         address_taken c x;
         TPointer { target = Some xt; pname = "" }
       end
+
+(* A set constructor [a, b..c]: its set type comes from the context ([want])
+   or else from its elements. A constant element must lie in the base type. *)
+and set_cons c e elems want : ty =
+  (* the base type of the first ordinal element (after an erroneous one) *)
+  let base =
+    List.fold_left
+      (fun base x ->
+        let xt = expr c x in
+        if (not (is_ordinal xt)) && not (is_error xt) then (err_ c x.epos "set elements must be ordinal"; base)
+        else
+          match base with
+          | None | Some TError -> Some (base_of xt)
+          | Some b ->
+              if not (same_ordinal_family b xt) then err_ c x.epos "set elements of different types";
+              base)
+      None
+      (List.concat_map (fun (lo, hi) -> lo :: Option.to_list hi) elems)
+  in
+
+  (* the set's type: the context's, else a set of the elements' base type
+     (of 0..255 for integers and characters) *)
+  let st =
+    match want with
+    | Some (TSet _ as w) -> w
+    | _ -> (
+        match base with
+        | Some (TError | TEnum _ | TBool) | None ->
+            TSet { sbase = Option.value base ~default:TError; setname = "" }
+        | Some b -> TSet { sbase = TSub { base = b; lo = 0L; hi = 255L; sname = "" }; setname = "" })
+  in
+  Hashtbl.replace c.info.set_ctx e.eid st;
+
+  (match st with
+   | TSet { sbase; _ } when not (is_error sbase) ->
+       (* A constant element must be one of the set's (a variable one is dropped). *)
+       let slo, shi = bounds sbase in
+       List.iter
+         (fun (lo, hi) ->
+           List.iter
+             (fun (x : expr) ->
+               match get_const c x, Hashtbl.find_opt c.info.types x.eid with
+               | Some v, Some xt when is_ordinal xt && same_ordinal_family xt sbase ->
+                   let o = ordinal_value v in
+                   if Int64.compare o slo < 0 || Int64.compare o shi > 0 then begin
+                     let msg = "constant set element out of range" in
+                     (* a constructor may be checked twice *)
+                     if not (List.mem (x.epos, msg) c.errors) then err_ c x.epos msg
+                   end
+               | _ -> ())
+             (lo :: (match hi with Some h -> [ h ] | None -> [])))
+         elems
+   | _ -> ());
+  st
 
 and binary c e op l r want : ty =
   let lt = expr ?want:(match op with Add | Sub | Mul -> want | _ -> None) c l in
@@ -549,7 +569,12 @@ and binary c e op l r want : ty =
          | Some x, Some y ->
              let res =
                match op with
-               | Eq -> x = y | Ne -> x <> y | Lt -> x < y | Le -> x <= y | Gt -> x > y | _ -> x >= y
+               | Eq -> x = y
+               | Ne -> x <> y
+               | Lt -> x < y
+               | Le -> x <= y
+               | Gt -> x > y
+               | _ -> x >= y
              in
              set_const c e (CInt (if res then 1L else 0L))
          | _ -> ());
@@ -567,7 +592,12 @@ and binary c e op l r want : ty =
                let k = Int64.compare a b in
                let res =
                  match op with
-                 | Eq -> k = 0 | Ne -> k <> 0 | Lt -> k < 0 | Le -> k <= 0 | Gt -> k > 0 | _ -> k >= 0
+                 | Eq -> k = 0
+                 | Ne -> k <> 0
+                 | Lt -> k < 0
+                 | Le -> k <= 0
+                 | Gt -> k > 0
+                 | _ -> k >= 0
                in
                set_const c e (CInt (if res then 1L else 0L))
            | _ -> ());
@@ -585,8 +615,13 @@ and binary c e op l r want : ty =
       (match lv, rv with
        | Some lv, Some rv ->
            let a = ordinal_value lv and b = ordinal_value rv in
-           set_const c e
-             (CInt (match op with And -> Int64.logand a b | Or -> Int64.logor a b | _ -> Int64.logxor a b))
+           let v =
+             match op with
+             | And -> Int64.logand a b
+             | Or -> Int64.logor a b
+             | _ -> Int64.logxor a b
+           in
+           set_const c e (CInt v)
        | _ -> ());
       TBool
     end
@@ -613,7 +648,13 @@ and binary c e op l r want : ty =
           (match num lv, num rv with
            | Some _, Some y when op = RDiv && y = 0.0 -> err c e.epos "division by zero in a constant expression"
            | Some x, Some y ->
-               real_const c e (match op with Add -> x +. y | Sub -> x -. y | Mul -> x *. y | _ -> x /. y);
+               let v =
+                 match op with
+                 | Add -> x +. y
+                 | Sub -> x -. y
+                 | Mul -> x *. y
+                 | _ -> x /. y in
+               real_const c e v;
                TReal
            | _ -> TReal)
       | _ when (op = Div || op = Mod) && (lt == TReal || rt == TReal) ->
@@ -677,7 +718,7 @@ and call c e (fn : expr) args stmt : ty =
                      let n = ordinal_value v in
                      set_const c e (CInt (if size_of st = 1 then Int64.logand n 255L else n))
                  | None -> ());
-                Hashtbl.replace c.info.calls e.eid (CBuiltin "cast");
+                Hashtbl.replace c.info.calls e.eid (CBuiltin Builtin.Cast);
                 st
               end
               else err c e.epos (Printf.sprintf "'%s' is not a routine" n.text)
@@ -713,43 +754,44 @@ and check_args c e (r : routine_sym) (args : arg list) stmt : ty =
     match r.result_ty with Some t -> t | None -> TError
   end
 
-and builtin c e name (args : arg list) stmt : ty =
+(* A call of a builtin: first whether it is used as a procedure or as a
+   function, then its arguments. Only Write and Writeln take widths. *)
+and builtin c e (name : Builtin.t) (args : arg list) stmt : ty =
+  let text = Builtin.to_string name in
   let n = List.length args in
+
+  (* Report a wrong number of arguments; true when it is right. *)
   let arity lo hi =
     if not (lo <= n && n <= hi) then begin
       err_ c e.epos
-        (if lo <> hi then Printf.sprintf "%s takes %d..%d arguments" name lo hi
-         else Printf.sprintf "%s takes %d argument(s)" name lo);
+        (if lo <> hi then Printf.sprintf "%s takes %d..%d arguments" text lo hi
+         else Printf.sprintf "%s takes %d argument(s)" text lo);
       false
     end
     else true
   in
   let arg k = (List.nth args k).aexpr in
-  let procs =
-    [ "write"; "writeln"; "read"; "readln"; "inc"; "dec"; "str"; "halt"; "new"; "dispose"; "break";
-      "continue"; "exit"; "runerror" ]
-  in
-  if List.mem name procs && not stmt then err c e.epos (Printf.sprintf "'%s' is a procedure" name)
+
+  if Builtin.is_procedure name && not stmt then err c e.epos (Printf.sprintf "'%s' is a procedure" text)
   else begin
-    if (not (List.mem name procs)) && stmt then
-      err_ c e.epos (Printf.sprintf "'%s' is a function; its value is unused" name);
-    if name = "write" || name = "writeln" then begin
-      List.iter
-        (fun a ->
-          let t = expr c a.aexpr in
-          if (not (is_ordinal t && not (is_enum (base_of t)))) && (not (is_stringish t)) && not (is_error t)
-             && t != TReal
-          then err_ c a.apos (Printf.sprintf "cannot write a %s" (show t));
-          format_args c a t)
-        args;
-      TError
-    end
-    else begin
-      if name <> "str" then
-        List.iter (fun a -> if a.width <> None then err_ c a.apos "a width is allowed only in Write and Str") args;
-      builtin2 c e name args arity arg
-    end
+    if (not (Builtin.is_procedure name)) && stmt then
+      err_ c e.epos (Printf.sprintf "'%s' is a function; its value is unused" text);
+    match name with
+    | Write | Writeln ->
+        List.iter (write_arg c) args;
+        TError
+    | _ ->
+        if name <> Str then
+          List.iter (fun a -> if a.width <> None then err_ c a.apos "a width is allowed only in Write and Str") args;
+        builtin_args c e name args arity arg
   end
+
+(* One argument of Write: a value that can be printed, and its format. *)
+and write_arg c (a : arg) =
+  let t = expr c a.aexpr in
+  let printable = (is_ordinal t && not (is_enum (base_of t))) || is_stringish t || is_error t || t == TReal in
+  if not printable then err_ c a.apos (Printf.sprintf "cannot write a %s" (show t));
+  format_args c a t
 
 (* x:w and x:w:d in Write and Str: integers; :d only for a real. *)
 and format_args c (a : arg) t =
@@ -767,10 +809,13 @@ and format_args c (a : arg) t =
   | Some d when t != TReal && t != TError -> err_ c d.epos "decimals are allowed only for a real"
   | _ -> ()
 
-and builtin2 c e name args arity arg : ty =
+(* The arguments of every builtin but Write: their number, their types, and
+   the constant value of the call when the arguments are constants. *)
+and builtin_args c e (name : Builtin.t) args arity arg : ty =
+  let text = Builtin.to_string name in
   let n = List.length args in
   match name with
-  | "read" | "readln" ->
+  | Read | Readln ->
       List.iter
         (fun a ->
           let t = expr c a.aexpr in
@@ -783,12 +828,14 @@ and builtin2 c e name args arity arg : ty =
           address_taken c a.aexpr)
         args;
       TError
-  | "break" | "continue" ->
+  | Break | Continue ->
       ignore (arity 0 0);
-      if c.loops = 0 then err_ c e.epos (name ^ " outside a loop");
+      if c.loops = 0 then err_ c e.epos (text ^ " outside a loop");
       TError
-  | "exit" -> ignore (arity 0 0); TError
-  | "runerror" ->
+  | Exit ->
+      ignore (arity 0 0);
+      TError
+  | Runerror ->
       if arity 1 1 then begin
         ignore (expr c (arg 0));
         match get_const c (arg 0) with
@@ -796,19 +843,24 @@ and builtin2 c e name args arity arg : ty =
         | _ -> err_ c (List.hd args).apos "RunError needs the constant code of a run-time error"
       end;
       TError
-  | "realbits" | "bitsreal" ->
+  | Realbits | Bitsreal ->
+      (* Realbits takes a real (or an integer); Bitsreal an integer *)
       if arity 1 1 then begin
         let at = expr c (arg 0) in
-        let ok = match base_of at with TReal -> name = "realbits" | TInt -> true | _ -> false in
-        if not ok then err_ c (List.hd args).apos (Printf.sprintf "%s of %s" name (show at))
+        let ok =
+          match base_of at with
+          | TReal -> name = Realbits
+          | TInt -> true
+          | _ -> false in
+        if not ok then err_ c (List.hd args).apos (Printf.sprintf "%s of %s" text (show at))
       end;
       c.info.reals <- true;
-      if name = "realbits" then TInt else TReal
-  | "inc" | "dec" ->
+      if name = Realbits then TInt else TReal
+  | Inc | Dec ->
       if arity 1 2 then begin
         let t = expr c (arg 0) in
         if (not (is_designator c (arg 0))) || ((not (is_ordinal t)) && not (is_error t)) then
-          err_ c (List.hd args).apos (name ^ " needs an ordinal variable")
+          err_ c (List.hd args).apos (text ^ " needs an ordinal variable")
         else no_const c (arg 0);
         if n = 2 then begin
           let nt = expr c (arg 1) in
@@ -818,18 +870,19 @@ and builtin2 c e name args arity arg : ty =
         end
       end;
       TError
-  | "halt" ->
+  | Halt ->
       if arity 0 1 && n > 0 then ignore (expr c (arg 0));
       TError
-  | "new" | "dispose" ->
+  | New | Dispose ->
       if arity 1 1 then begin
         let t = expr c (arg 0) in
-        if (match t with TPointer _ | TError -> false | _ -> true) || not (is_designator c (arg 0)) then
-          err_ c (List.hd args).apos (name ^ " needs a pointer variable")
-        else if name = "new" then no_const c (arg 0)
+        let is_pointer = match t with TPointer _ | TError -> true | _ -> false in
+        if (not is_pointer) || not (is_designator c (arg 0)) then
+          err_ c (List.hd args).apos (text ^ " needs a pointer variable")
+        else if name = New then no_const c (arg 0)
       end;
       TError
-  | "str" ->
+  | Str ->
       if arity 2 2 then begin
         let t = expr c (arg 0) in
         (match base_of t with
@@ -839,13 +892,15 @@ and builtin2 c e name args arity arg : ty =
         if (List.nth args 1).width <> None then
           err_ c (List.nth args 1).apos "a width is allowed only in Write and Str";
         let st = expr c (arg 1) in
-        if (match st with TString _ | TError -> false | _ -> true) || not (is_designator c (arg 1)) then
+        let is_string = match st with TString _ | TError -> true | _ -> false in
+        if (not is_string) || not (is_designator c (arg 1)) then
           err_ c (List.nth args 1).apos "Str needs a string variable"
         else no_const c (arg 1);
         address_taken c (arg 1)
       end;
       TError
-  | "sizeof" ->
+  | Sizeof ->
+      (* SizeOf takes a type or a value; either way the result is a constant *)
       if arity 1 1 then begin
         let a = unalias c (arg 0) in
         match a.e with
@@ -856,7 +911,8 @@ and builtin2 c e name args arity arg : ty =
         | _ -> set_const c e (CInt (Int64.of_int (size_of (expr c a))))
       end;
       TInt
-  | "low" | "high" ->
+  | Low | High ->
+      (* of a type, a value, or an array (its index type): always a constant *)
       if arity 1 1 then begin
         let a = unalias c (arg 0) in
         let sym = match a.e with Name nm -> lookup_name c a nm | _ -> None in
@@ -864,138 +920,147 @@ and builtin2 c e name args arity arg : ty =
         let t = match t with TArray { index; _ } -> index | _ -> t in
         match t with
         | TString { maxlen } ->
-            set_const c e (CInt (if name = "low" then 0L else Int64.of_int maxlen));
+            set_const c e (CInt (if name = Low then 0L else Int64.of_int maxlen));
             TInt
         | _ ->
-            if not (is_ordinal t) then err c e.epos (Printf.sprintf "%s of %s" name (show t))
+            if not (is_ordinal t) then err c e.epos (Printf.sprintf "%s of %s" text (show t))
             else begin
               let lo, hi = bounds t in
-              set_const c e (CInt (if name = "low" then lo else hi));
+              set_const c e (CInt (if name = Low then lo else hi));
               t
             end
       end
       else TError
-  | "pi" ->
+  | Pi ->
       ignore (arity 0 0);
       set_const c e (CReal Float.pi);
       TReal
   | _ ->
-      if not (arity 1 (if name = "copy" then 3 else if name = "pos" then 2 else 1)) then TError
+      let max_args = match name with Copy -> 3 | Pos -> 2 | _ -> 1 in
+      if not (arity 1 max_args) then TError
       else begin
         let t = expr c (arg 0) in
-        let v = get_const c (arg 0) in
-        if is_error t then t
-        else begin
-          let b = base_of t in
-          match name with
-          | "ord" ->
-              if not (is_ordinal t) then err c e.epos "Ord needs an ordinal"
-              else begin
-                (match v with Some v -> set_const c e (CInt (ordinal_value v)) | None -> ());
-                TInt
-              end
-          | "chr" ->
-              if b <> TInt then err c e.epos "Chr needs an integer"
-              else begin
-                (match v with
-                 | Some (CInt v) -> set_const c e (CStr (String.make 1 (Char.chr (Int64.to_int (Int64.logand v 255L)))))
-                 | _ -> ());
-                TChar
-              end
-          | "succ" | "pred" ->
-              if not (is_ordinal t) then err c e.epos (name ^ " needs an ordinal")
-              else begin
-                (match v with
-                 | Some v ->
-                     let nv = Int64.add (ordinal_value v) (if name = "succ" then 1L else -1L) in
-                     if b = TChar && Int64.compare nv 0L >= 0 && Int64.compare nv 255L <= 0 then
-                       set_const c e (CStr (String.make 1 (Char.chr (Int64.to_int nv))))
-                     else set_const c e (CInt nv)
-                 | None -> ());
-                t
-              end
-          | ("abs" | "sqr") when t == TReal ->
-              (match v with
-               | Some (CReal x) -> real_const c e (if name = "abs" then Float.abs x else x *. x)
-               | _ -> ());
-              TReal
-          | "sqrt" | "sin" | "cos" | "arctan" | "exp" | "ln" | "trunc" | "round" | "int" | "frac" ->
-              if not (is_numeric t) then err c e.epos (name ^ " needs a real")
-              else begin
-                c.info.reals <- true;            (* an integer argument is converted to a real *)
-                let x = num v in
-                if name = "trunc" || name = "round" then
-                  match x with
-                  | Some x -> (
-                      match (if name = "round" then real_round x else real_trunc x) with
-                      | None -> err c e.epos "integer constant out of range"
-                      | Some n -> set_const c e (CInt n); TInt)
-                  | None -> TInt
-                else begin
-                  (match x with
-                   | Some x when name = "int" -> real_const c e (real_int x)
-                   | Some x when name = "frac" -> real_const c e (x -. real_int x)
-                   | _ -> ());
-                  TReal
-                end
-              end
-          | "abs" | "sqr" ->
-              if b <> TInt then err c e.epos (name ^ " needs an integer")
-              else begin
-                (match v with
-                 | Some (CInt v) -> set_const c e (CInt (if name = "abs" then Int64.abs v else Int64.mul v v))
-                 | _ -> ());
-                TInt
-              end
-          | "odd" ->
-              if b <> TInt then err c e.epos "Odd needs an integer"
-              else begin
-                (match v with Some (CInt v) -> set_const c e (CInt (Int64.logand v 1L)) | _ -> ());
-                TBool
-              end
-          | "upcase" ->
-              if b <> TChar then err c e.epos "UpCase needs a Char"
-              else begin
-                (match v with
-                 | Some (CStr s) ->
-                     set_const c e
-                       (CStr (if s >= "a" && s <= "z" then String.uppercase_ascii s else s))
-                 | _ -> ());
-                TChar
-              end
-          | "length" ->
-              if not (is_stringish t) then err c e.epos "Length needs a string"
-              else begin
-                (match v with Some (CStr s) -> set_const c e (CInt (Int64.of_int (String.length s))) | _ -> ());
-                TInt
-              end
-          | "copy" ->
-              if n <> 3 then err c e.epos "Copy takes 3 arguments"
-              else begin
-                if not (is_stringish t) then err_ c e.epos "Copy needs a string";
-                List.iteri
-                  (fun k a ->
-                    if k > 0 then begin
-                      let at = expr c a.aexpr in
-                      match base_of at with
-                      | TInt | TError -> ()
-                      | _ -> err_ c a.apos "Copy's position and count are integers"
-                    end)
-                  args;
-                string255
-              end
-          | "pos" ->
-              if n <> 2 then err c e.epos "Pos takes 2 arguments"
-              else begin
-                let st = expr c (arg 1) in
-                if (not (is_stringish t)) || not (is_stringish st) then err_ c e.epos "Pos needs strings";
-                TInt
-              end
-          | _ -> err c e.epos ("unknown builtin " ^ name)
-        end
+        if is_error t then t else builtin_function c e name args t (get_const c (arg 0))
       end
 
-(* ------------------------------------------------------------- statements *)
+(* The builtin functions of one main argument, of type [t] and constant value
+   [v] (if it has one): Ord, Chr, Succ, Pred, Abs, Sqr, Odd, UpCase, Length,
+   Copy and Pos. *)
+and builtin_function c e (name : Builtin.t) args t v : ty =
+  let text = Builtin.to_string name in
+  let n = List.length args in
+  let b = base_of t in
+  match name with
+  | Ord ->
+      if not (is_ordinal t) then err c e.epos "Ord needs an ordinal"
+      else begin
+        (match v with Some v -> set_const c e (CInt (ordinal_value v)) | None -> ());
+        TInt
+      end
+  | Chr ->
+      if b <> TInt then err c e.epos "Chr needs an integer"
+      else begin
+        (match v with
+         | Some (CInt v) -> set_const c e (CStr (String.make 1 (Char.chr (Int64.to_int (Int64.logand v 255L)))))
+         | _ -> ());
+        TChar
+      end
+  | Succ | Pred ->
+      if not (is_ordinal t) then err c e.epos (text ^ " needs an ordinal")
+      else begin
+        (match v with
+         | Some v ->
+             (* a Char stays a Char while it is in range *)
+             let nv = Int64.add (ordinal_value v) (if name = Succ then 1L else -1L) in
+             if b = TChar && Int64.compare nv 0L >= 0 && Int64.compare nv 255L <= 0 then
+               set_const c e (CStr (String.make 1 (Char.chr (Int64.to_int nv))))
+             else set_const c e (CInt nv)
+         | None -> ());
+        t
+      end
+  | Abs | Sqr when t == TReal ->
+      (match v with
+       | Some (CReal x) -> real_const c e (if name = Abs then Float.abs x else x *. x)
+       | _ -> ());
+      TReal
+  | Sqrt | Sin | Cos | Arctan | Exp | Ln | Trunc | Round | Int | Frac ->
+      if not (is_numeric t) then err c e.epos (text ^ " needs a real")
+      else begin
+        c.info.reals <- true;            (* an integer argument is converted to a real *)
+        real_function c e name (num v)
+      end
+  | Abs | Sqr ->
+      if b <> TInt then err c e.epos (text ^ " needs an integer")
+      else begin
+        (match v with
+         | Some (CInt v) -> set_const c e (CInt (if name = Abs then Int64.abs v else Int64.mul v v))
+         | _ -> ());
+        TInt
+      end
+  | Odd ->
+      if b <> TInt then err c e.epos "Odd needs an integer"
+      else begin
+        (match v with Some (CInt v) -> set_const c e (CInt (Int64.logand v 1L)) | _ -> ());
+        TBool
+      end
+  | Upcase ->
+      if b <> TChar then err c e.epos "UpCase needs a Char"
+      else begin
+        (match v with
+         | Some (CStr s) -> set_const c e (CStr (if s >= "a" && s <= "z" then String.uppercase_ascii s else s))
+         | _ -> ());
+        TChar
+      end
+  | Length ->
+      if not (is_stringish t) then err c e.epos "Length needs a string"
+      else begin
+        (match v with Some (CStr s) -> set_const c e (CInt (Int64.of_int (String.length s))) | _ -> ());
+        TInt
+      end
+  | Copy ->
+      if n <> 3 then err c e.epos "Copy takes 3 arguments"
+      else begin
+        if not (is_stringish t) then err_ c e.epos "Copy needs a string";
+        List.iteri
+          (fun k a ->
+            if k > 0 then begin
+              let at = expr c a.aexpr in
+              match base_of at with
+              | TInt | TError -> ()
+              | _ -> err_ c a.apos "Copy's position and count are integers"
+            end)
+          args;
+        string255
+      end
+  | Pos ->
+      if n <> 2 then err c e.epos "Pos takes 2 arguments"
+      else begin
+        let st = expr c (List.nth args 1).aexpr in
+        if (not (is_stringish t)) || not (is_stringish st) then err_ c e.epos "Pos needs strings";
+        TInt
+      end
+  | _ -> err c e.epos ("unknown builtin " ^ text)
+
+(* A real function of a constant [x] is a constant: Trunc and Round give an
+   integer (an error outside Integer), the others a real. *)
+and real_function c e (name : Builtin.t) x : ty =
+  match name, x with
+  | (Trunc | Round), Some x -> (
+      match (if name = Round then real_round x else real_trunc x) with
+      | None -> err c e.epos "integer constant out of range"
+      | Some n ->
+          set_const c e (CInt n);
+          TInt)
+  | (Trunc | Round), None -> TInt
+  | Int, Some x ->
+      real_const c e (real_int x);
+      TReal
+  | Frac, Some x ->
+      real_const c e (x -. real_int x);
+      TReal
+  | _ -> TReal
+
+(* Statements: conditions, assignments, loops and the rest. *)
 
 let condition c (e : expr) =
   let t = expr c e in
@@ -1069,90 +1134,104 @@ let rec stmt c (s : stmt) =
       List.iter (stmt c) b;
       c.loops <- c.loops - 1;
       condition c cond
-  | For (v, lo, hi, _, b) ->
-      let n = match v.e with Name n -> n | _ -> assert false in
-      let sym = lookup c.scope n.id in
-      Hashtbl.replace c.info.refs v.eid
-        (match sym with Some x -> x | None -> SConst { cname_ = "?"; cty = TError; cvalue = CV (CInt 0L) });
-      let vt =
-        match sym with
-        | Some (SVar sv) when sv.vkind <> Typedconst && not (is_ref sv) ->
-            if sv.vkind = Param && sv.vmode = Const then (
-              err_ c n.npos (Printf.sprintf "cannot modify the const parameter '%s'" n.text); TError)
-            else if not (is_ordinal sv.vty) then (err_ c n.npos "the control variable must be of an ordinal type"; TError)
-            else begin
-              Hashtbl.replace c.info.for_vars s.sid sv;
-              touch c sv;
-              sv.vty
-            end
-        | _ -> err_ c n.npos "the control variable must be a simple variable"; TError
-      in
-      List.iter
-        (fun (x : expr) ->
-          let et = expr ~want:vt c x in
-          if not (assignable vt et) then
-            err_ c x.epos (Printf.sprintf "bound of type %s for a %s variable" (show et) (show vt)))
-        [ lo; hi ];
-      c.loops <- c.loops + 1;
-      stmt c b;
-      c.loops <- c.loops - 1
-  | Case (e, arms, el) ->
-      let et = expr c e in
-      if (not (is_ordinal et)) && not (is_error et) then err_ c e.epos "case selector must be ordinal";
-      (* seen: the label ranges so far, reversed *)
-      ignore
-        (List.fold_left
-           (fun seen arm ->
-             let seen =
-               List.fold_left
-                 (fun seen ((lo : expr), hi) ->
-                   let a = case_label c lo et in
-                   let b = match hi with Some h -> case_label c h et | None -> a in
-                   match a, b with
-                   | Some a, Some b ->
-                       if Int64.compare a b > 0 then (err_ c lo.epos "empty range in a case label"; seen)
-                       else begin
-                         List.iter
-                           (fun (x, y) ->
-                             if Int64.compare a y <= 0 && Int64.compare x b <= 0 then
-                               err_ c lo.epos "duplicate case label")
-                           (List.rev seen);
-                         (a, b) :: seen
-                       end
-                   | _ -> seen)
-                 seen arm.labels
-             in
-             stmt c arm.body;
-             seen)
-           [] arms);
-      Option.iter (List.iter (stmt c)) el
-  | With (recs, b) ->
-      let outer = c.scope in
-      c.scope <- new_scope (Some c.scope) c.routine;
-      let rts =
-        List.mapi
-          (fun k (r : expr) ->
-            let rt = expr c r in
-            match rt with
-            | TRecord { fields; _ } ->
-                address_taken c r;
-                List.iter
-                  (fun (fname, (off, ft)) ->
-                    Ordered_table.replace c.scope.names fname
-                      (SWithField { with_id = s.sid; windex = k; woffset = off; wty = ft }))
-                  fields;
-                rt
-            | _ ->
-                if not (is_error rt) then err_ c r.epos "with needs a record";
-                TRecord { fields = []; size = 0; rname = ""; ralign = 1 })
-          recs
-      in
-      Hashtbl.replace c.info.with_types s.sid rts;
-      stmt c b;
-      c.scope <- outer
+  | For (v, lo, hi, _, b) -> for_stmt c s v lo hi b
+  | Case (e, arms, el) -> case_stmt c e arms el
+  | With (recs, b) -> with_stmt c s recs b
   | Empty -> ()
 
-(* ------------------------------------------------------------------ types *)
+(* with r1, r2 do b: the fields of each record become names in a new scope
+   around b; a later record's fields hide an earlier one's. *)
+and with_stmt c (s : stmt) recs b =
+  let outer = c.scope in
+  c.scope <- new_scope (Some c.scope) c.routine;
+  let rts =
+    List.mapi
+      (fun k (r : expr) ->
+        let rt = expr c r in
+        match rt with
+        | TRecord { fields; _ } ->
+            address_taken c r;
+            List.iter
+              (fun (fname, (off, ft)) ->
+                Ordered_table.replace c.scope.names fname
+                  (SWithField { with_id = s.sid; windex = k; woffset = off; wty = ft }))
+              fields;
+            rt
+        | _ ->
+            if not (is_error rt) then err_ c r.epos "with needs a record";
+            TRecord { fields = []; size = 0; rname = ""; ralign = 1 })
+      recs
+  in
+  Hashtbl.replace c.info.with_types s.sid rts;
+  stmt c b;
+  c.scope <- outer
+
+(* case e of ...: constant labels of the selector's type, no range twice. *)
+and case_stmt c (e : expr) arms el =
+  let et = expr c e in
+  if (not (is_ordinal et)) && not (is_error et) then err_ c e.epos "case selector must be ordinal";
+  (* seen: the label ranges so far, reversed *)
+  ignore
+    (List.fold_left
+       (fun seen arm ->
+         let seen =
+           List.fold_left
+             (fun seen ((lo : expr), hi) ->
+               let a = case_label c lo et in
+               let b = match hi with Some h -> case_label c h et | None -> a in
+               match a, b with
+               | Some a, Some b ->
+                   if Int64.compare a b > 0 then (err_ c lo.epos "empty range in a case label"; seen)
+                   else begin
+                     List.iter
+                       (fun (x, y) ->
+                         if Int64.compare a y <= 0 && Int64.compare x b <= 0 then
+                           err_ c lo.epos "duplicate case label")
+                       (List.rev seen);
+                     (a, b) :: seen
+                   end
+               | _ -> seen)
+             seen arm.labels
+         in
+         stmt c arm.body;
+         seen)
+       [] arms);
+  Option.iter (List.iter (stmt c)) el
+
+(* for v := lo to hi do b: v must be a simple local variable of an ordinal
+   type, and the bounds must be assignable to it. *)
+and for_stmt c (s : stmt) (v : expr) lo hi b =
+  let n = match v.e with Name n -> n | _ -> assert false in
+  let sym = lookup c.scope n.id in
+  let unknown = SConst { cname_ = "?"; cty = TError; cvalue = CV (CInt 0L) } in
+  Hashtbl.replace c.info.refs v.eid (Option.value sym ~default:unknown);
+
+  (* the control variable's type, TError if it cannot be one *)
+  let vt =
+    match sym with
+    | Some (SVar sv) when sv.vkind <> Typedconst && not (is_ref sv) ->
+        if sv.vkind = Param && sv.vmode = Const then
+          err c n.npos (Printf.sprintf "cannot modify the const parameter '%s'" n.text)
+        else if not (is_ordinal sv.vty) then err c n.npos "the control variable must be of an ordinal type"
+        else begin
+          Hashtbl.replace c.info.for_vars s.sid sv;
+          touch c sv;
+          sv.vty
+        end
+    | _ -> err c n.npos "the control variable must be a simple variable"
+  in
+
+  List.iter
+    (fun (x : expr) ->
+      let et = expr ~want:vt c x in
+      if not (assignable vt et) then
+        err_ c x.epos (Printf.sprintf "bound of type %s for a %s variable" (show et) (show vt)))
+    [ lo; hi ];
+  c.loops <- c.loops + 1;
+  stmt c b;
+  c.loops <- c.loops - 1
+
+(* Type expressions, resolved to [Types.ty] values. *)
 
 let replace_field fields name v =
   if List.mem_assoc name fields then List.map (fun (n, x) -> if n = name then (n, v) else (n, x)) fields
@@ -1220,7 +1299,7 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
               let a = align_of ft in
               List.fold_left
                 (fun (fields, off) (n : name) ->
-                  let off = (off + a - 1) / a * a in
+                  let off = (off + a - 1) / a * a in   (* rounded up to the field's alignment *)
                   if List.mem_assoc n.id fields then err_ c n.npos (Printf.sprintf "duplicate field '%s'" n.text);
                   (replace_field fields n.id (off, ft), off + size_of ft))
                 (fields, off) names
@@ -1254,6 +1333,8 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
           pending := (p, tn, te.tpos) :: !pending;
           p)
 
+(* ^T may name a type declared later in the same section: such pointers wait
+   in [pending] until the section ends, and are resolved here. *)
 let resolve_pointers c (pending : (ty * string * pos) list ref) =
   List.iter
     (fun (p, name, pos) ->
@@ -1268,8 +1349,10 @@ let resolve_pointers c (pending : (ty * string * pos) list ref) =
     (List.rev !pending);
   pending := []
 
-(* ----------------------------------------------------------- declarations *)
+(* Declarations: constants, types, variables and routines. *)
 
+(* The initial value of a typed constant: a constant of the type, or for an
+   array a parenthesised list with one value per element. *)
 let rec check_init c (init : expr) t =
   match init.e with
   | InitList items -> (
@@ -1293,6 +1376,8 @@ let rec check_init c (init : expr) t =
         if Int64.compare v lo < 0 || Int64.compare v hi > 0 then err_ c init.epos "constant out of range"
       end
 
+(* const x = v (a constant) or const x: T = v (a typed constant, which is
+   an initialised global variable). *)
 let const_decl c (cname : name) (ctype : type_expr option) (value : expr) (r : routine_sym) =
   match ctype with
   | None -> (
@@ -1338,6 +1423,7 @@ let same_heading (a : routine) (b : routine) =
   in
   params a = params b && ref_ a.result = ref_ b.result && (a.result = None) = (b.result = None)
 
+(* The declarations of a block, in order, owned by the routine [r]. *)
 let rec decls c (ds : decl list) (r : routine_sym) =
   let pending = ref [] in
   List.iter
@@ -1368,6 +1454,7 @@ and block c (b : Ast.block) (r : routine_sym) =
   c.routine <- Some r;
   stmt c b.body
 
+(* A new routine from its heading: its label, parameters and result. *)
 and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
   let label =
     if parent.level > 0 then parent.label ^ "." ^ d.rname.text
@@ -1398,6 +1485,9 @@ and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
    | None -> ());
   r
 
+(* A routine declaration: a heading (new, or the body of an earlier forward
+   or interface heading, which must match it) and, if it has one, its body
+   checked in a new scope. *)
 and routine_decl c (d : routine) (parent : routine_sym) =
   let r =
     match Ordered_table.find_opt c.scope.names d.rname.id with
@@ -1434,9 +1524,11 @@ and routine_decl c (d : routine) (parent : routine_sym) =
         c.routine <- outer_routine
       end
 
+(* Raise the errors collected so far, sorted by position, if there are any. *)
 let raise_errors c =
   if c.errors <> [] then raise (Compile_error (sort_diags (List.rev c.errors)))
 
+(* Every forward or interface heading must have got its body. *)
 let check_defined c (main : routine_sym) =
   List.iter
     (fun r ->
@@ -1447,7 +1539,7 @@ let check_defined c (main : routine_sym) =
         | None -> err_ c r.rpos_ (Printf.sprintf "forward routine '%s' is never defined" r.rname_))
     c.info.routines
 
-(* ----------------------------------------------------------------- units *)
+(* Programs and units: the entry points of the analysis. *)
 
 (* uses A, B: a scope for each unit's interface, in order, inside the builtins
    and outside one's own declarations; a later one hides an earlier one. The
@@ -1472,6 +1564,7 @@ let use_units c (ns : name list) =
       end)
     ns
 
+(* Check a program with a given checker (one that can load units). *)
 let program_with c (prog : program) : info =
   let main = new_routine "main" "sable_main" 0 prog.ppos_ in
   c.info.main <- Some main;
@@ -1485,6 +1578,7 @@ let program_with c (prog : program) : info =
   raise_errors c;
   c.info
 
+(* Check a program that uses no units. *)
 let check (prog : program) : info = program_with (new_checker ()) prog
 
 (* The first half of a unit: its uses and its interface. What the interface
@@ -1492,7 +1586,7 @@ let check (prog : program) : info = program_with (new_checker ()) prog
 let unit_interface c (u : unit_) : unit_sym =
   let name = u.uname.text in
   if name = real_unit then
-    List.iter (fun b -> Ordered_table.replace c.scope.names b (SBuiltin b)) real_unit_builtins;
+    List.iter (fun b -> Ordered_table.replace c.scope.names (Builtin.to_string b) (SBuiltin b)) Builtin.real_unit_only;
   let init = new_routine ~unit:name ~defined:true "init" (name ^ "$.init") 0 u.upos in
   c.info.unit <- name;
   c.info.main <- Some init;

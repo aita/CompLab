@@ -6,14 +6,25 @@
 
 open Sable_ir
 
-val stages : string list
-(** The stages that can be dumped: quad, ssa, opt, dessa, asm, alloc, peep, sched. *)
+(** The stages whose output can be dumped, in the order they run. *)
+module Stage : sig
+  type t = Quad | Ssa | Opt | Dessa | Asm | Alloc | Peep | Sched
+
+  (** Every stage, in order. *)
+  val all : t list
+
+  (** The stage's name as --dump spells it: quad, ssa, opt, dessa, asm, alloc, peep, sched. *)
+  val name : t -> string
+
+  (** The stage --dump names, if it is one. *)
+  val of_name : string -> t option
+end
 
 type stat = Int of int | Pair of int * int
 
 type output = {
   program : string;  (** the module's assembly, without the runtime *)
-  dumps : (string * string) list;  (** stage -> text, for the stages that ran, in [stages] order *)
+  dumps : (Stage.t * string) list;  (** stage -> text, for the stages that ran, in [Stage.all] order *)
   stats : (string * (string * stat) list) list;  (** per function, in Python's order *)
 }
 
@@ -27,7 +38,7 @@ val compile : ?target:Target.t -> optimize:bool -> regalloc:regalloc -> k:int ->
     A function whose allocated code has a short branch that may not reach
     ([target.out_of_reach]) is selected and allocated again with long branches. *)
 
-val show_dumps : output list -> string list -> string
+val show_dumps : output list -> Stage.t list -> string
 (** What Python's [--dump a,b] prints for the modules compiled (a program
     and its units): "==== stage ====\n<text>\n\n" for each stage asked for,
     the modules' texts joined by blank lines. *)

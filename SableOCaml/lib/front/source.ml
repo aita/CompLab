@@ -21,7 +21,7 @@ let sort_diags ds =
 let format_diags ds =
   String.concat "\n" (List.map (fun (p, m) -> show_pos p ^ ": " ^ m) ds)
 
-(* ------------------------------------------------------------ text *)
+(* Decoding and printing source text. *)
 
 (* Python reads a source with [Path.read_text()]: UTF-8, universal newlines.
    We decode into code points so that columns count characters as Python's do.

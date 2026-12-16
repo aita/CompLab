@@ -43,7 +43,7 @@ let frame_layout (f : function_) : (slot_id * int) list * int =
   in
   (offsets, align (top + outgoing_size f) 16)
 
-(* ------------------------------------------------------------ memory *)
+(* The guest's memory and the state of the run-time library. *)
 
 type rt = {
   mem : Bytes.t;
@@ -90,53 +90,40 @@ let pad rt s w =
   if Int64.compare w len > 0 then Buffer.add_string rt.out (String.make (Int64.to_int (Int64.sub w len)) ' ');
   Buffer.add_string rt.out s
 
-(* ----------------------------------------------- the run-time library *)
+(* The run-time library, carried out by the interpreter. *)
 
-type routine =
-  | Write_int | Write_char | Write_bool | Write_str | Writeln
-  | Read_int | Read_char | Read_str | Readln
-  | Str_assign | Str_concat | Str_cmp | Str_copy | Str_pos | Int_str | Upcase
-  | Memcpy | Memzero | New
-  | Set_in | Set_range | Set_union | Set_inter | Set_diff | Set_eq | Set_le
-  | Halt
-
-let routine_name = function
-  | Write_int -> "write_int" | Write_char -> "write_char" | Write_bool -> "write_bool"
-  | Write_str -> "write_str" | Writeln -> "writeln" | Read_int -> "read_int"
-  | Read_char -> "read_char" | Read_str -> "read_str" | Readln -> "readln"
-  | Str_assign -> "str_assign" | Str_concat -> "str_concat" | Str_cmp -> "str_cmp"
-  | Str_copy -> "str_copy" | Str_pos -> "str_pos" | Int_str -> "int_str" | Upcase -> "upcase"
-  | Memcpy -> "memcpy" | Memzero -> "memzero" | New -> "new" | Set_in -> "set_in"
-  | Set_range -> "set_range" | Set_union -> "set_union" | Set_inter -> "set_inter"
-  | Set_diff -> "set_diff" | Set_eq -> "set_eq" | Set_le -> "set_le" | Halt -> "halt"
-
-let routines =
-  [ Write_int; Write_char; Write_bool; Write_str; Writeln; Read_int; Read_char; Read_str; Readln;
-    Str_assign; Str_concat; Str_cmp; Str_copy; Str_pos; Int_str; Upcase; Memcpy; Memzero; New;
-    Set_in; Set_range; Set_union; Set_inter; Set_diff; Set_eq; Set_le; Halt ]
-
-(* The routine a call names, with or without the "__rt_" prefix. *)
+(* The name a call uses, without the "__rt_" prefix if it has one. *)
 let strip_rt name =
-  let p = "__rt_" in
+  let p = Runtime.prefix in
   let n = String.length p in
   if String.length name > n && String.sub name 0 n = p then String.sub name n (String.length name - n) else name
 
-let routine_of_name name = List.find_opt (fun r -> routine_name r = name) routines
+(* The run-time errors the library itself reports. *)
+let invalid_numeric_format = 106
+let heap_overflow = 203
 
+(* The input, one byte at a time: -1 at its end. *)
 let peek rt = if rt.ip < String.length rt.inp then Char.code rt.inp.[rt.ip] else -1
 let advance rt = rt.ip <- rt.ip + 1
-let is_digit c = c >= 48 && c <= 57
+let is_digit c = c >= Char.code '0' && c <= Char.code '9'
+let newline = Char.code '\n'
 
-let rec skip_while rt p = if p (peek rt) then (advance rt; skip_while rt p)
+let rec skip_while rt p =
+  if p (peek rt) then begin
+    advance rt;
+    skip_while rt p
+  end
 
+(* Read(i): blanks, an optional sign, then at least one digit. *)
 let read_int rt =
-  skip_while rt (function 32 | 9 | 13 | 10 -> true | _ -> false);
-  let neg = peek rt = 45 in
-  if neg || peek rt = 43 then advance rt;
-  if not (is_digit (peek rt)) then fail rt 106;
+  let is_blank c = c = Char.code ' ' || c = Char.code '\t' || c = Char.code '\r' || c = newline in
+  skip_while rt is_blank;
+  let neg = peek rt = Char.code '-' in
+  if neg || peek rt = Char.code '+' then advance rt;
+  if not (is_digit (peek rt)) then fail rt invalid_numeric_format;
   let rec digits v =
     if is_digit (peek rt) then begin
-      let v = Int64.add (Int64.mul v 10L) (Int64.of_int (peek rt - 48)) in
+      let v = Int64.add (Int64.mul v 10L) (Int64.of_int (peek rt - Char.code '0')) in
       advance rt;
       digits v
     end else v
@@ -144,10 +131,11 @@ let read_int rt =
   let v = digits 0L in
   if neg then Int64.neg v else v
 
+(* Read(s): up to the end of the line, at most [maxlen] characters. *)
 let read_str rt maxlen =
   let b = Buffer.create 16 in
   let rec go () =
-    if peek rt <> -1 && peek rt <> 10 && Int64.of_int (Buffer.length b) < maxlen then begin
+    if peek rt <> -1 && peek rt <> newline && Int64.of_int (Buffer.length b) < maxlen then begin
       Buffer.add_char b (Char.chr (peek rt));
       advance rt;
       go ()
@@ -161,9 +149,10 @@ let rec readln rt =
   let c = peek rt in
   if c <> -1 then begin
     advance rt;
-    if c <> 10 then readln rt
+    if c <> newline then readln rt
   end
 
+(* Copy(src, ix, n): Python's slicing, with the index from 1. *)
 let str_copy src ix n =
   let ix = if ix < 1L then 1L else ix in
   let len = Int64.of_int (String.length src) in
@@ -176,11 +165,16 @@ let str_copy src ix n =
 (* Python's s.find(sub) + 1, for a non-empty [sub] *)
 let str_pos x y =
   let lx = String.length x and ly = String.length y in
-  let rec find k = if k + lx > ly then -1 else if String.sub y k lx = x then k else find (k + 1) in
+  let rec find k =
+    if k + lx > ly then -1
+    else if String.sub y k lx = x then k
+    else find (k + 1)
+  in
   find 0 + 1
 
 let set_bytes = 32
 
+(* Carry out a call of the run-time library; the result is 0 for a procedure. *)
 let rt_call rt name (args : int64 list) : int64 =
   let name = strip_rt name in
   let i = Int64.to_int in
@@ -191,66 +185,99 @@ let rt_call rt name (args : int64 list) : int64 =
     done;
     0L
   in
-  match routine_of_name name, args with
-  | Some Write_int, [ v; w ] -> pad rt (Int64.to_string v) w; 0L
-  | Some Write_char, [ c; w ] -> pad rt (String.make 1 (Char.chr (i c land 255))) w; 0L
-  | Some Write_bool, [ b; w ] -> pad rt (if i b land 255 <> 0 then "TRUE" else "FALSE") w; 0L
-  | Some Write_str, [ a; w ] -> pad rt (pstr rt (i a)) w; 0L
-  | Some Writeln, [] -> Buffer.add_char rt.out '\n'; 0L
+  match Runtime.of_name name, args with
+  | Some Write_int, [ v; w ] ->
+      pad rt (Int64.to_string v) w;
+      0L
+  | Some Write_char, [ c; w ] ->
+      pad rt (String.make 1 (Char.chr (i c land 255))) w;
+      0L
+  | Some Write_bool, [ b; w ] ->
+      pad rt (if i b land 255 <> 0 then "TRUE" else "FALSE") w;
+      0L
+  | Some Write_str, [ a; w ] ->
+      pad rt (pstr rt (i a)) w;
+      0L
+  | Some Writeln, [] ->
+      Buffer.add_char rt.out '\n';
+      0L
   | Some Read_int, [] -> read_int rt
   | Some Read_char, [] ->
-    let c = peek rt in
-    if c = -1 then 26L else (advance rt; Int64.of_int c)
-  | Some Read_str, [ a; maxlen ] -> set_pstr rt (i a) (read_str rt maxlen) (i maxlen); 0L
-  | Some Readln, [] -> readln rt; 0L
-  | Some Str_assign, [ dst; maxlen; src ] -> set_pstr rt (i dst) (pstr rt (i src)) (i maxlen); 0L
-  | Some Str_concat, [ dst; a; b ] -> set_pstr rt (i dst) (pstr rt (i a) ^ pstr rt (i b)) 255; 0L
+      (* at the end of the input, Ctrl-Z (26), as Turbo Pascal *)
+      let c = peek rt in
+      if c = -1 then 26L
+      else begin
+        advance rt;
+        Int64.of_int c
+      end
+  | Some Read_str, [ a; maxlen ] ->
+      set_pstr rt (i a) (read_str rt maxlen) (i maxlen);
+      0L
+  | Some Readln, [] ->
+      readln rt;
+      0L
+  | Some Str_assign, [ dst; maxlen; src ] ->
+      set_pstr rt (i dst) (pstr rt (i src)) (i maxlen);
+      0L
+  | Some Str_concat, [ dst; a; b ] ->
+      set_pstr rt (i dst) (pstr rt (i a) ^ pstr rt (i b)) 255;
+      0L
   | Some Str_cmp, [ a; b ] -> Int64.of_int (compare (pstr rt (i a)) (pstr rt (i b)))
-  | Some Str_copy, [ dst; s; ix; n ] -> set_pstr rt (i dst) (str_copy (pstr rt (i s)) ix n) 255; 0L
+  | Some Str_copy, [ dst; s; ix; n ] ->
+      set_pstr rt (i dst) (str_copy (pstr rt (i s)) ix n) 255;
+      0L
   | Some Str_pos, [ sub; s ] ->
-    let x = pstr rt (i sub) and y = pstr rt (i s) in
-    if x = "" then 0L else Int64.of_int (str_pos x y)
-  | Some Int_str, [ v; dst; maxlen ] -> set_pstr rt (i dst) (Int64.to_string v) (i maxlen); 0L
-  | Some Upcase, [ c ] -> if c >= 97L && c <= 122L then Int64.sub c 32L else c
+      let x = pstr rt (i sub) and y = pstr rt (i s) in
+      if x = "" then 0L else Int64.of_int (str_pos x y)
+  | Some Int_str, [ v; dst; maxlen ] ->
+      set_pstr rt (i dst) (Int64.to_string v) (i maxlen);
+      0L
+  | Some Upcase, [ c ] ->
+      let lower_a = Int64.of_int (Char.code 'a') and lower_z = Int64.of_int (Char.code 'z') in
+      if c >= lower_a && c <= lower_z then Int64.sub c 32L else c
   | Some Memcpy, [ dst; src; n ] ->
-    let n = i n in
-    check (i dst) n; check (i src) n;
-    if n > 0 then Bytes.blit rt.mem (i src) rt.mem (i dst) n;
-    0L
+      let n = i n in
+      check (i dst) n;
+      check (i src) n;
+      if n > 0 then Bytes.blit rt.mem (i src) rt.mem (i dst) n;
+      0L
   | Some Memzero, [ dst; n ] ->
-    let n = i n in
-    check (i dst) n;
-    if n > 0 then Bytes.fill rt.mem (i dst) n '\000';
-    0L
+      let n = i n in
+      check (i dst) n;
+      if n > 0 then Bytes.fill rt.mem (i dst) n '\000';
+      0L
   | Some New, [ n ] ->
-    let a = rt.heap in
-    rt.heap <- rt.heap + ((max (i n) 1 + 7) land lnot 7);
-    if rt.heap >= stack_top - (1 lsl 22) then fail rt 203;
-    check a (i n);
-    if i n > 0 then Bytes.fill rt.mem a (i n) '\000';
-    Int64.of_int a
+      (* the heap grows up from the end of the data, 8 bytes at a time *)
+      let a = rt.heap in
+      rt.heap <- rt.heap + ((max (i n) 1 + 7) land lnot 7);
+      if rt.heap >= stack_top - (1 lsl 22) then fail rt heap_overflow;
+      check a (i n);
+      if i n > 0 then Bytes.fill rt.mem a (i n) '\000';
+      Int64.of_int a
   | Some Set_in, [ x; s ] ->
-    if x >= 0L && x <= 255L then
-      let x = i x in
-      Int64.of_int ((byte s (x lsr 3) lsr (x land 7)) land 1)
-    else 0L
+      if x >= 0L && x <= 255L then begin
+        let x = i x in
+        Int64.of_int ((byte s (x lsr 3) lsr (x land 7)) land 1)
+      end
+      else 0L
   | Some Set_range, [ s; a; b ] ->
-    for x = max (i a) 0 to min (i b) 255 do
-      let p = i s + (x lsr 3) in
-      Bytes.set_uint8 rt.mem p (Bytes.get_uint8 rt.mem p lor (1 lsl (x land 7)))
-    done;
-    0L
+      for x = max (i a) 0 to min (i b) 255 do
+        let p = i s + (x lsr 3) in
+        Bytes.set_uint8 rt.mem p (Bytes.get_uint8 rt.mem p lor (1 lsl (x land 7)))
+      done;
+      0L
   | Some Set_union, [ dst; a; b ] -> set_op ( lor ) dst a b
   | Some Set_inter, [ dst; a; b ] -> set_op ( land ) dst a b
   | Some Set_diff, [ dst; a; b ] -> set_op (fun x y -> x land lnot y) dst a b
   | Some Set_eq, [ a; b ] -> of_bool (Bytes.sub rt.mem (i a) set_bytes = Bytes.sub rt.mem (i b) set_bytes)
   | Some Set_le, [ a; b ] ->
-    (* every byte is read, as Python does: a bad address fails the same way *)
-    of_bool (List.fold_left (fun ok k -> byte a k land lnot (byte b k) = 0 && ok) true (List.init set_bytes Fun.id))
+      (* every byte is read, as Python does: a bad address fails the same way *)
+      let subset ok k = byte a k land lnot (byte b k) = 0 && ok in
+      of_bool (List.fold_left subset true (List.init set_bytes Fun.id))
   | Some Halt, [ n ] -> raise (Exit (i n))
   | _ -> failwith (Printf.sprintf "no runtime routine %s/%d" name (List.length args))
 
-(* ----------------------------------------------------------- running *)
+(* Running a module: frames, one instruction at a time. *)
 
 (* A Pascal call is not an OCaml call: the frames are on a list, so that a
    deep recursion is limited by the 8 MiB of the guest's stack, as in
@@ -347,24 +374,37 @@ let push mc f (args : int64 list) (link : int64 option) ret_dst =
 let exec mc fr stack q =
   let set d v = Hashtbl.replace fr.env d v in
   match q with
-  | Bin { dst; op; a; b } -> set dst (evaluate op (value fr a) (value fr b)); stack
-  | Copy { dst; src } -> set dst (value fr src); stack
-  | Load { dst; base; off; width } -> set dst (load mc.rt (addr fr base off) width); stack
-  | Store { base; off; src; width } -> store mc.rt (addr fr base off) (value fr src) width; stack
+  | Bin { dst; op; a; b } ->
+      set dst (evaluate op (value fr a) (value fr b));
+      stack
+  | Copy { dst; src } ->
+      set dst (value fr src);
+      stack
+  | Load { dst; base; off; width } ->
+      set dst (load mc.rt (addr fr base off) width);
+      stack
+  | Store { base; off; src; width } ->
+      store mc.rt (addr fr base off) (value fr src) width;
+      stack
   | FrameAddr { dst; slot; base } ->
-    let bv = match base with None -> fr.fp | Some b -> Int64.to_int (get fr b) in
-    set dst (Int64.of_int (bv + match slot with None -> 0 | Some s -> Hashtbl.find mc.slot_offset s));
-    stack
-  | Addr { dst; sym } -> set dst (Int64.of_int (Hashtbl.find mc.labels sym)); stack
-  | Call { dst; fn; args; link } ->
-    let vs = List.map (value fr) args in
-    (match Hashtbl.find_opt mc.funcs fn with
-     | Some g -> push mc g vs (Option.map (value fr) link) dst :: stack
-     | None ->
-       let r = rt_call mc.rt fn vs in
-       Option.iter (fun d -> set d r) dst;
-       stack)
-  | Check { code; rel; a; b } -> if evaluate rel (value fr a) (value fr b) = 0L then fail mc.rt code else stack
+      let frame = match base with None -> fr.fp | Some b -> Int64.to_int (get fr b) in
+      let offset = match slot with None -> 0 | Some s -> Hashtbl.find mc.slot_offset s in
+      set dst (Int64.of_int (frame + offset));
+      stack
+  | Addr { dst; sym } ->
+      set dst (Int64.of_int (Hashtbl.find mc.labels sym));
+      stack
+  | Call { dst; fn; args; link } -> (
+      (* a routine of the module gets a new frame; anything else is the runtime's *)
+      let vs = List.map (value fr) args in
+      match Hashtbl.find_opt mc.funcs fn with
+      | Some g -> push mc g vs (Option.map (value fr) link) dst :: stack
+      | None ->
+          let r = rt_call mc.rt fn vs in
+          Option.iter (fun d -> set d r) dst;
+          stack)
+  | Check { code; rel; a; b } ->
+      if evaluate rel (value fr a) (value fr b) = 0L then fail mc.rt code else stack
   | Phi _ -> failwith "φ inside a block body"
 
 (* Run until the main routine returns. *)

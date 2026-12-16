@@ -281,7 +281,12 @@ let rewrite_own (p : t) (f : function_) : int =
     if slots = [] then 0
     else begin
       let v = Hashtbl.create 8 and vslot = Hashtbl.create 8 in
-      List.iter (fun s -> let t = new_temp f in Hashtbl.replace v s t; Hashtbl.replace vslot t s) slots;
+      List.iter
+        (fun s ->
+          let t = new_temp f in
+          Hashtbl.replace v s t;
+          Hashtbl.replace vslot t s)
+        slots;
       let vt s = Hashtbl.find v s in
       let addr = Hashtbl.create 16 in
       Hashtbl.iter (fun t s -> if List.mem s slots then Hashtbl.replace addr t s) own;
@@ -430,14 +435,22 @@ let rewrite_outer (p : t) (f : function_) : int =
         let predtbl = predecessors f in
         let preds = Tbl.list predtbl in
         let v = Hashtbl.create 8 and vslot = Hashtbl.create 8 in
-        List.iter (fun s -> let t = new_temp f in Hashtbl.replace v s t; Hashtbl.replace vslot t s) slots;
+        List.iter
+        (fun s ->
+          let t = new_temp f in
+          Hashtbl.replace v s t;
+          Hashtbl.replace vslot t s)
+        slots;
         let vt s = Hashtbl.find v s in
         (* The chains, once, at the entry. *)
         let need = Hashtbl.create 8 in
         let add_prefixes k =
           let rec go acc = function
             | [] -> ()
-            | x :: rest -> let pre = acc @ [ x ] in Hashtbl.replace need pre (); go pre rest
+            | x :: rest ->
+              let pre = acc @ [ x ] in
+              Hashtbl.replace need pre ();
+              go pre rest
           in
           go [] k
         in

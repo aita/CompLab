@@ -123,7 +123,9 @@ let cmp s r a b =
   match b with
   | Imm v when fits_arith v -> (Printf.sprintf "cmp `s0, #%Ld" v, [ ra ], r)
   | Imm v when fits_arith (Int64.neg v) -> (Printf.sprintf "cmn `s0, #%Ld" (Int64.neg v), [ ra ], r)
-  | _ -> let rb = C.reg s b in ("cmp `s0, `s1", [ ra; rb ], r)
+  | _ ->
+    let rb = C.reg s b in
+    ("cmp `s0, `s1", [ ra; rb ], r)
 
 let branch s r a b target jumps =
   let text, src, r = cmp s r a b in
@@ -133,7 +135,10 @@ let branch s r a b target jumps =
 let div s d a b =
   match b with
   | Imm 0L -> li s d (-1L)
-  | Imm _ -> let ra = C.reg s a in let rb = C.reg s b in C.op s "sdiv `d0, `s0, `s1" [ d ] [ ra; rb ]
+  | Imm _ ->
+    let ra = C.reg s a in
+    let rb = C.reg s b in
+    C.op s "sdiv `d0, `s0, `s1" [ d ] [ ra; rb ]
   | Temp bt ->
     (* cmp first: d0 may share a register with s1, which sdiv overwrites *)
     let ra = C.reg s a in
@@ -178,22 +183,31 @@ let binop s d op_ a b =
       else generic ()
     | Temp _ -> generic ()
 
-(* ------------------------------------------------------------------ reals *)
+(* Reals (doc/23-real.md): the double registers d0..d31. *)
 
-(** The temp of register dn. *)
+(* The temp of register dn. *)
 let dreg n = 32 + n
 
+(* A real constant into `d0: zero from xzr, the others from the literal pool. *)
 let fconst_asm v =
   if v = 0L then ("fmov `d0, xzr", [])
-  else let n = C.literal v in (Printf.sprintf "adrp x16, %s\n    ldr `d0, [x16, :lo12:%s]" n n, [])
+  else begin
+    let n = C.literal v in
+    (Printf.sprintf "adrp x16, %s\n    ldr `d0, [x16, :lo12:%s]" n n, [])
+  end
 
+(* 64 bits between the register files: fmov either way. *)
 let cross _ = "fmov `d0, `s0"
 
+(* A real operator into d. *)
 let fbinop (s : C.sel) d op_ a b =
   match op_ with
   | FADD | FSUB | FMUL | FDIV ->
     let ins = match op_ with FADD -> "fadd" | FSUB -> "fsub" | FMUL -> "fmul" | _ -> "fdiv" in
-    C.into s d true (fun r -> let ra = C.freg s a in let rb = C.freg s b in C.op s (ins ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
+    C.into s d true (fun r ->
+        let ra = C.freg s a in
+        let rb = C.freg s b in
+        C.op s (ins ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
   | FEQ | FLT | FLE ->
     let c = match op_ with FEQ -> "eq" | FLT -> "mi" | _ -> "ls" in
     C.into s d false (fun r ->
@@ -202,20 +216,34 @@ let fbinop (s : C.sel) d op_ a b =
         C.op s ("fcmp `s0, `s1\n    cset `d0, " ^ c) [ r ] [ ra; rb ])
   | FNEG | FABS | FSQRT ->
     let ins = match op_ with FNEG -> "fneg" | FABS -> "fabs" | _ -> "fsqrt" in
-    C.into s d true (fun r -> let ra = C.freg s a in C.op s (ins ^ " `d0, `s0") [ r ] [ ra ])
-  | I2F -> C.into s d true (fun r -> let ra = C.reg s a in C.op s "scvtf `d0, `s0" [ r ] [ ra ])
-  | F2I -> C.into s d false (fun r -> let ra = C.freg s a in C.op s "fcvtzs `d0, `s0" [ r ] [ ra ])
+    C.into s d true (fun r ->
+        let ra = C.freg s a in
+        C.op s (ins ^ " `d0, `s0") [ r ] [ ra ])
+  | I2F ->
+    C.into s d true (fun r ->
+        let ra = C.reg s a in
+        C.op s "scvtf `d0, `s0" [ r ] [ ra ])
+  | F2I ->
+    C.into s d false (fun r ->
+        let ra = C.freg s a in
+        C.op s "fcvtzs `d0, `s0" [ r ] [ ra ])
   | _ -> invalid_arg "fbinop"
 
+(* A real from b + o into d. *)
 let fload (s : C.sel) d b o =
   match address_l o 8 with
   | Some (l, _) -> C.op s (Printf.sprintf "%s `d0, [`s0, #%Ld]" l o) [ d ] [ b ]
-  | None -> let t = C.reg s (Imm o) in C.op s "ldr `d0, [`s0, `s1]" [ d ] [ b; t ]
+  | None ->
+    let t = C.reg s (Imm o) in
+    C.op s "ldr `d0, [`s0, `s1]" [ d ] [ b; t ]
 
+(* The real in sr to b + o. *)
 let fstore (s : C.sel) sr b o =
   match address_l o 8 with
   | Some (_, st) -> C.op s (Printf.sprintf "%s `s0, [`s1, #%Ld]" st o) [] [ sr; b ]
-  | None -> let t = C.reg s (Imm o) in C.op s "str `s0, [`s1, `s2]" [] [ sr; b; t ]
+  | None ->
+    let t = C.reg s (Imm o) in
+    C.op s "str `s0, [`s1, `s2]" [] [ sr; b; t ]
 
 let quad (s : C.sel) q =
   match q with
@@ -269,7 +297,7 @@ let frame_offset text off =
     else movx16 () ^ "\n    " ^ Target.replace_all text "{off}" "x16"
 
 let rec target : Target.t =
-  { name = "aarch64";
+  { machine = Aarch64;
     regs;
     wide = [ ('w', wregs) ];
     zero = Some 0;
