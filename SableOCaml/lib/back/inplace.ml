@@ -21,7 +21,14 @@ type place = PAddr of string | PSlot of int
    definition into a fresh temp. *)
 type how = Same of operand | Redo of quad
 
-let setops = [ "__rt_set_union"; "__rt_set_inter"; "__rt_set_diff" ]
+(* Whether a call's label names this run-time routine. *)
+let calls routine fn = Runtime.of_label fn = Some routine
+
+(* Whether a call's label names a set operation (union, intersection, difference). *)
+let is_set_op fn =
+  match Runtime.of_label fn with
+  | Some (Set_union | Set_inter | Set_diff) -> true
+  | _ -> false
 
 type pass = {
   f : function_;
@@ -59,10 +66,16 @@ let sites_before p (body : quad array) t j =
   in
   go (j - 1) (uses p t - occurrences t body.(j)) []
 
+(* The last definition of [t] before [body.(i)], and its index. *)
 let def_before (body : quad array) t i =
-  let rec go k = if k < 0 then None else if List.mem t (defs body.(k)) then Some (k, body.(k)) else go (k - 1) in
+  let rec go k =
+    if k < 0 then None
+    else if List.mem t (defs body.(k)) then Some (k, body.(k))
+    else go (k - 1)
+  in
   go (i - 1)
 
+(* Whether [t] is defined in [body.(i..j-1)]. *)
 let defined_in (body : quad array) t i j =
   let rec go k = k < j && (List.mem t (defs body.(k)) || go (k + 1)) in
   go (max i 0)
@@ -74,6 +87,7 @@ let place body t i =
   | Some (_, FrameAddr { base = None; slot = Some s; _ }) -> Some (PSlot s)
   | _ -> None
 
+(* Whether [a] at [body.(i)] and [b] at [body.(j)] surely hold the same address. *)
 let same_place body a i b j =
   match a, b with
   | Temp a, Temp b ->
@@ -95,6 +109,8 @@ let private_ p body t i name size =
       | _ -> None)
     | _ -> None)
 
+(* How to have at [body.(i)] the value [t] has at [body.(j)]: itself if it
+   is not redefined in between, else the address it is made from. *)
 let available body t i j =
   match t with
   | Imm _ -> Some (Same t)
@@ -105,19 +121,27 @@ let available body t i j =
       | Some (_, (Addr _ as q)) | Some (_, (FrameAddr { base = None; _ } as q)) -> Some (Redo q)
       | _ -> None)
 
+(* The quads that bring the value back, and the temp that then holds it. *)
 let materialise p = function
   | Same (Temp t) -> ([], t)
   | Same (Imm _) -> assert false
-  | Redo (Addr { sym; _ }) -> let n = tmp p in ([ Addr { dst = n; sym } ], n)
-  | Redo (FrameAddr { slot; _ }) -> let n = tmp p in ([ FrameAddr { dst = n; slot; base = None } ], n)
+  | Redo (Addr { sym; _ }) ->
+    let n = tmp p in
+    ([ Addr { dst = n; sym } ], n)
+  | Redo (FrameAddr { slot; _ }) ->
+    let n = tmp p in
+    ([ FrameAddr { dst = n; slot; base = None } ], n)
   | Redo _ -> assert false
 
+(* Whether nothing in [body.(i..j-1)] may read or write the memory a
+   rewrite moves: no call (but set_range on [allow]), no store, and only
+   loads from another known place than [dest]. *)
 let quiet ?allow body i j dest =
   let rec go k =
     k >= j
     ||
     match body.(k) with
-    | Call { fn = "__rt_set_range"; args = a0 :: _; _ } when allow <> None && Some a0 = allow -> go (k + 1)
+    | Call { fn; args = a0 :: _; _ } when calls Set_range fn && allow <> None && Some a0 = allow -> go (k + 1)
     | Call _ | Store _ -> false
     | Load { base; _ } -> (
       match dest, place body base k with
@@ -164,6 +188,7 @@ let bit p s x known =
       pa, b, lo, Temp inr )
   end
 
+(* The quads that set ([on]) or clear bit [x] of the set at [s]. *)
 let set_bit p s x on known =
   let qs, pa, b, lo, inr = bit p s x known in
   let m = tmp p in
@@ -177,6 +202,7 @@ let set_bit p s x on known =
   in
   qs @ [ Store { base = pa; off = 0L; src = Temp nb; width = 1 } ]
 
+(* Whether the address [t] is surely 8-byte aligned. *)
 let known_aligned p body t i =
   match t with
   | Imm _ -> false
@@ -197,12 +223,15 @@ let replace p body j qs =
 
 let zero_stores b n = List.init (n / 8) (fun k -> Store { base = b; off = Int64.of_int (8 * k); src = Imm 0L; width = 8 })
 
-(* ------------------------------------------------------------ rewrites *)
+(* The rewrites of whole statements: an append, a set operation written to
+   its destination, a constructor built in place, elements added. *)
 
 (* What a rewrite of a whole statement leaves: the block's new body and the
    index to go on at, or the block made by a split. *)
 type shaped = Rewritten of quad array * int | Split of block
 
+(* s := s + c, lowered as concat into a temporary then str_assign: becomes
+   "if length < max then append c in place", in blocks split off here. *)
 let append p (blk : block) (body : quad array) j args : shaped option =
   match args with
   | [ Temp dst; (Imm _ as mx); (Temp r as rr) ] -> (
@@ -213,7 +242,7 @@ let append p (blk : block) (body : quad array) j args : shaped option =
       | None -> None
       | Some k -> (
         match body.(k) with
-        | Call { fn = "__rt_str_concat"; args = [ r'; a; (Temp d as dd) ]; _ } when r' = rr -> (
+        | Call { fn; args = [ r'; a; (Temp d as dd) ]; _ } when calls Str_concat fn && r' = rr -> (
           if private_ p body dd k "char" 2 = None || uses p d <> 3 then None
           else
             let stores =
@@ -255,13 +284,15 @@ let append p (blk : block) (body : quad array) j args : shaped option =
         | _ -> None))
   | _ -> None
 
+(* d := a op b, a set operation into a temporary then a copy: the
+   operation writes d directly. *)
 let direct p (body : quad array) j args : shaped option =
   match args with
   | [ dst; (Temp r as rr); _ ] when private_ p body rr j "set" 32 <> None && uses p r = 2 -> (
     match List.rev (sites_before p body r j) with
     | k :: _ -> (
       match body.(k) with
-      | Call ({ args = a0 :: rest; _ } as op) when List.mem op.fn setops && a0 = rr ->
+      | Call ({ args = a0 :: rest; _ } as op) when is_set_op op.fn && a0 = rr ->
         if not (quiet body (k + 1) j None) then None
         else (
           match available body dst k j with
@@ -277,6 +308,7 @@ let direct p (body : quad array) j args : shaped option =
     | [] -> None)
   | _ -> None
 
+(* d := [a, b..c], built in a temporary then copied: built in d. *)
 let build p (body : quad array) j args : shaped option =
   match args with
   | [ dst; (Temp r as rr); _ ] when private_ p body rr j "set" 32 <> None -> (
@@ -286,12 +318,16 @@ let build p (body : quad array) j args : shaped option =
     | i0 :: rest ->
       if 1 + List.length sites <> uses p r then None
       else
-        let zero_ok = match body.(i0) with Call { fn = "__rt_memzero"; args = [ a; Imm 32L ]; _ } -> a = rr | _ -> false in
+        let zero_ok =
+          match body.(i0) with
+          | Call { fn; args = [ a; Imm 32L ]; _ } when calls Memzero fn -> a = rr
+          | _ -> false
+        in
         let ranges_ok =
           List.for_all
             (fun i ->
               match body.(i) with
-              | Call { fn = "__rt_set_range"; args = a0 :: more; _ } -> a0 = rr && not (List.mem rr more)
+              | Call { fn; args = a0 :: more; _ } when calls Set_range fn -> a0 = rr && not (List.mem rr more)
               | _ -> false)
             rest
         in
@@ -318,7 +354,8 @@ let build p (body : quad array) j args : shaped option =
             end))
   | _ -> None
 
-let add p (body : quad array) j fn args : shaped option =
+(* s := s + [x] or s - [x]: the bits set or cleared in s itself. *)
+let add p (body : quad array) j (routine : Runtime.t) args : shaped option =
   match args with
   | [ dst; a; (Temp t as tt) ] when private_ p body tt j "set" 32 <> None -> (
     match a with
@@ -330,13 +367,17 @@ let add p (body : quad array) j fn args : shaped option =
       | i0 :: (s1 :: _ as rest) ->
         if 1 + List.length sites <> uses p t then None
         else
-          let zero_ok = match body.(i0) with Call { fn = "__rt_memzero"; args = [ x; Imm 32L ]; _ } -> x = tt | _ -> false in
+          let zero_ok =
+            match body.(i0) with
+            | Call { fn; args = [ x; Imm 32L ]; _ } when calls Memzero fn -> x = tt
+            | _ -> false
+          in
           let ranges_ok =
             List.for_all
               (fun i ->
                 match body.(i) with
-                | Call { fn = "__rt_set_range"; args = [ a0; lo; hi ]; _ } ->
-                  a0 = tt && lo <> tt && hi <> tt && (fn <> "__rt_set_diff" || lo = hi)
+                | Call { fn; args = [ a0; lo; hi ]; _ } when calls Set_range fn ->
+                  a0 = tt && lo <> tt && hi <> tt && (routine <> Set_diff || lo = hi)
                 | _ -> false)
               rest
           in
@@ -348,7 +389,7 @@ let add p (body : quad array) j fn args : shaped option =
               if not (quiet ~allow:tt body s1 j (place body av j)) then None
               else begin
                 let pend, b = materialise p how in
-                let on = fn = "__rt_set_union" in
+                let on = routine = Set_union in
                 drop_quads p [ body.(i0); body.(j) ];
                 count_quads p pend;
                 (* body.(i0 + 1 .. j - 1), the bits set where the first set_range was *)
@@ -361,7 +402,9 @@ let add p (body : quad array) j fn args : shaped option =
                       drop_quads p [ x ];
                       let fresh =
                         match x with
-                        | Call c when on -> c.args <- Temp b :: List.tl c.args; [ x ]
+                        | Call c when on ->
+                          c.args <- Temp b :: List.tl c.args;
+                          [ x ]
                         | Call { args = [ _; e; _ ]; _ } -> set_bit p b e false (byte body e i)
                         | _ -> assert false
                       in
@@ -379,29 +422,41 @@ let add p (body : quad array) j fn args : shaped option =
 
 (** A rewrite of a whole statement at [body.(j)], tried before [local]. *)
 let shape p blk body j = function
-  | Call { fn = "__rt_str_assign"; args; _ } -> append p blk body j args
-  | Call { fn = "__rt_memcpy"; args = [ _; _; Imm 32L ] as args; _ } -> (
-    match direct p body j args with Some r -> Some r | None -> build p body j args)
-  | Call { fn = ("__rt_set_union" | "__rt_set_diff") as fn; args; _ } -> add p body j fn args
+  | Call { fn; args; _ } -> (
+    match Runtime.of_label fn, args with
+    | Some Str_assign, _ -> append p blk body j args
+    | Some Memcpy, [ _; _; Imm 32L ] -> (
+      match direct p body j args with
+      | Some r -> Some r
+      | None -> build p body j args)
+    | Some ((Set_union | Set_diff) as routine), _ -> add p body j routine args
+    | _ -> None)
   | _ -> None
 
 (** One run-time call at [body.(j)] replaced by quads: the new body and
     their number. *)
 let local p body j = function
-  | Call { fn = "__rt_set_range"; args = [ Temp s; x; y ]; _ } when x = y ->
-    let qs = set_bit p s x true (byte body x j) in
-    Some (replace p body j qs, List.length qs)
-  | Call { fn = "__rt_set_in"; dst = Some d; args = [ x; Temp s ]; _ } ->
-    let qs, _, b, lo, inr = bit p s x (byte body x j) in
-    let v = tmp p in
-    let qs = qs @ [ bin v SHR (Temp b) (Temp lo); bin d AND (Temp v) inr ] in
-    Some (replace p body j qs, List.length qs)
-  | Call { fn = "__rt_memzero"; args = [ (Temp t as a); Imm n ]; _ } ->
-    let n = Int64.to_int n in
-    if 0 < n && n <= 32 && n mod 8 = 0 && known_aligned p body a j then
-      let qs = zero_stores t n in
+  | Call { fn; dst; args; _ } -> (
+    match Runtime.of_label fn, dst, args with
+    | Some Set_range, _, [ Temp s; x; y ] when x = y ->
+      (* [x..x]: set one bit *)
+      let qs = set_bit p s x true (byte body x j) in
       Some (replace p body j qs, List.length qs)
-    else None
+    | Some Set_in, Some d, [ x; Temp s ] ->
+      (* x in s: load the byte, shift and mask *)
+      let qs, _, b, lo, inr = bit p s x (byte body x j) in
+      let v = tmp p in
+      let qs = qs @ [ bin v SHR (Temp b) (Temp lo); bin d AND (Temp v) inr ] in
+      Some (replace p body j qs, List.length qs)
+    | Some Memzero, _, [ (Temp t as a); Imm n ] ->
+      (* up to 32 aligned bytes: stores of zero *)
+      let n = Int64.to_int n in
+      if 0 < n && n <= 32 && n mod 8 = 0 && known_aligned p body a j then begin
+        let qs = zero_stores t n in
+        Some (replace p body j qs, List.length qs)
+      end
+      else None
+    | _ -> None)
   | _ -> None
 
 (** The rewrites of [blk]: the whole statements first, then the single calls.
@@ -415,8 +470,12 @@ let rewrite_block p (blk : block) : block option =
       match body.(j) with
       | Call _ as q -> (
         match shape p blk body j q with
-        | Some (Split after) -> p.count <- p.count + 1; Went_on after
-        | Some (Rewritten (body, resume)) -> p.count <- p.count + 1; shapes body resume
+        | Some (Split after) ->
+          p.count <- p.count + 1;
+          Went_on after
+        | Some (Rewritten (body, resume)) ->
+          p.count <- p.count + 1;
+          shapes body resume
         | None -> shapes body (j + 1))
       | _ -> shapes body (j + 1)
   in
@@ -426,7 +485,9 @@ let rewrite_block p (blk : block) : block option =
       match body.(j) with
       | Call _ as q -> (
         match local p body j q with
-        | Some (body, n) -> p.count <- p.count + 1; locals body (j + n)
+        | Some (body, n) ->
+          p.count <- p.count + 1;
+          locals body (j + n)
         | None -> locals body (j + 1))
       | _ -> locals body (j + 1)
   in
@@ -439,6 +500,7 @@ let rewrite_block p (blk : block) : block option =
 (** Rewrite every routine of [m] (at -O, before inlining); the number of
     rewrites in each. *)
 let inplace_module (m : module_) : (string * int) list =
+  (* how many FrameAddrs name each slot, in the whole module *)
   let refs = Hashtbl.create 64 in
   List.iter
     (fun f ->
@@ -452,6 +514,8 @@ let inplace_module (m : module_) : (string * int) list =
         (blocks f))
     m.functions;
   let aligned = List.filter_map (fun d -> if d.dalign >= 8 then Some d.label else None) m.data in
+
+  (* rewrite each routine, counting the rewrites *)
   let out =
     List.map
       (fun f ->
@@ -473,6 +537,8 @@ let inplace_module (m : module_) : (string * int) list =
         (f.name, p.count))
       m.functions
   in
+
+  (* a rewritten routine drops the frame addresses nothing uses any more... *)
   List.iter
     (fun f ->
       if List.assoc f.name out > 0 then begin
@@ -487,10 +553,14 @@ let inplace_module (m : module_) : (string * int) list =
           (blocks f)
       end)
     m.functions;
+
+  (* ...and the slots no FrameAddr names *)
   let used = Hashtbl.create 64 in
-  List.iter
-    (fun f -> List.iter (fun b -> List.iter (function FrameAddr { slot = Some s; _ } -> Hashtbl.replace used s () | _ -> ()) b.body) (blocks f))
-    m.functions;
+  let note_slot = function
+    | FrameAddr { slot = Some s; _ } -> Hashtbl.replace used s ()
+    | _ -> ()
+  in
+  List.iter (fun f -> List.iter (fun b -> List.iter note_slot b.body) (blocks f)) m.functions;
   List.iter
     (fun f ->
       if List.assoc f.name out > 0 then
