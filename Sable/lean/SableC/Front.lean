@@ -18,13 +18,51 @@ namespace SableC.Front
 
 open Std (HashMap)
 
+/-- 実数のライブラリ SysReal（`sable/runtime/sysreal.pas`）：実数を使う全てのモジュールが、書かずに
+    使うユニット（doc/23-real.md）。ビルドの時に埋め込む。 -/
+def realUnitSource : String := include_str "../../sable/runtime/sysreal.pas"
+
+/-- いくつかのモジュールを 1 つに（Python の `driver.merge`、`--emit-quad` 用）。ラベルはもともと
+    重ならない（ユニットのものは全て `U$` で始まる）。フレームのスロットの番号はモジュールごとなので、
+    各モジュールのものを前のモジュールの番号の後ろにずらす。 -/
+def merge (ms : List SableC.Module) (main : String := "sable_main") : SableC.Module := Id.run do
+  let mut funcs : Array Function := #[]
+  let mut data : Array Data := #[]
+  let mut fsig : HashMap String FSig := {}
+  let mut base := 0
+  for m in ms do
+    fsig := m.fsig.fold (fun s k v => s.insert k v) fsig
+    let top := m.functions.foldl (fun t f => f.slots.foldl (fun t s => max t s.id) t) 0
+    for f in m.functions do
+      funcs := funcs.push (if base == 0 then f else
+        { f with slots := f.slots.map fun s => { s with id := s.id + base },
+                 blocks := f.blocks.map fun b => { b with body := b.body.map fun q =>
+                   match q with
+                   | .frameAddr d (some s) fb => .frameAddr d (some (s + base)) fb
+                   | q => q } })
+    data := data ++ m.data
+    base := base + top
+  return { functions := funcs, data, main, fsig }
+
 /-- 前半：プログラムの文字列から Quad IR のモジュールへ（Python の `driver.front`）。
     ユニットは探さない：`uses` があれば、Python の `check`（ユニットを読む手段がない）と同じく
     最初の名前が `unit 'U' not found`。ファイルからなら `frontFile`。 -/
 def compile (src : String) : Except FrontError SableC.Module := do
   let prog ← parse src |>.mapError (fun d => [d])
   if let n :: _ := prog.uses then throw [⟨n.pos, s!"unit '{n.text}' not found"⟩]
-  lower (← check prog) |>.mapError (fun d => [d])
+  let info ← check prog
+  let m ← lower info |>.mapError (fun d => [d])
+  if !info.reals then return m
+  -- 実数を使うプログラムは SysReal と一緒に（Python の `front`）
+  let (cu, _) ← parseCompUnit realUnitSource |>.mapError (fun d => [d])
+  let .unit u := cu | throw [⟨⟨0, 0⟩, "SysReal is not a unit"⟩]
+  let (sym, st) := (Checker.unitInterface u {}).run {}
+  let _ := sym
+  let st ← st.result
+  let ((), st) := (Checker.unitImplementation u).run st
+  let st ← st.result
+  let r ← lower st.info |>.mapError (fun d => [d])
+  return merge [m, r]
 
 -- ------------------------------------------------------------------ パス
 
@@ -190,6 +228,19 @@ private def implementation (l : Loaded) : UnitsM (Part × Info) := do
   return ({ name := l.ast.name.text, path := l.path, isUnit := true, uses := ← usesOf l.ast.uses,
             module := { functions := #[], data := #[] } }, st.info)
 
+/-- SysReal を、このコンパイルのユニットとして調べて下ろす（Python の `real_unit`）。 -/
+private def realUnit : UnitsM Part := do
+  let path := "sysreal.pas"
+  let (cu, next) ← match parseCompUnit realUnitSource (firstId := (← get).nextId) with
+    | .ok r => pure r
+    | .error d => fail path [d]
+  modify fun us => { us with nextId := next }
+  let .unit u := cu | fail path [⟨⟨0, 0⟩, "SysReal is not a unit"⟩]
+  let (p, own) ← implementation (← interface u path)
+  match lower ((← get).shared.withOwn own) with
+  | .ok m => pure { p with module := m }
+  | .error d => fail path [d]
+
 /-- ソースファイル `path`（中身は `text`）の前半（Python の `front_file`）：プログラムなら、直接にも
     間接にも使う全てのユニットと一緒に（`full`）、ユニットならそれだけ、`full` でなければ（`-c`）
     ファイル自身のものだけ。先頭がファイル自身のモジュールで、ユニットはそれが使うユニットより後。
@@ -218,32 +269,19 @@ def frontFile (path text : String) (search : List String := []) (full : Bool := 
         pure ((root, st.info) :: (← rest.mapM implementation))
     -- 全てを調べてから下ろす（Python と同じ）
     let shared := (← get).shared
-    checked.mapM fun (p, own) => do
+    let parts ← checked.mapM fun (p, own) => do
       match lower (shared.withOwn own) with
       | .ok m => pure { p with module := m }
       | .error d => fail p.path [d]
+    -- 実数を使うモジュールは SysReal を使う。SysReal はユニットを使わないので、最初のモジュールの
+    -- すぐ後に置く（ユニットは、それが使うユニットより後）
+    let reals := checked.map (·.2.reals)
+    if !full || !reals.any id || parts.any (·.name == "SysReal") then return parts
+    let parts := (parts.zip reals).map fun (p, r) => if r then { p with uses := p.uses ++ ["SysReal"] } else p
+    let real ← realUnit
+    return parts.take 1 ++ [real] ++ parts.drop 1
   match ← (go.run' { search := search.map normPath, full }).run with
   | .ok parts => return .ok parts
   | .error e => return .error e
-
-/-- いくつかのモジュールを 1 つに（Python の `driver.merge`、`--emit-quad` 用）。ラベルはもともと
-    重ならない（ユニットのものは全て `U$` で始まる）。フレームのスロットの番号はモジュールごとなので、
-    各モジュールのものを前のモジュールの番号の後ろにずらす。 -/
-def merge (ms : List SableC.Module) (main : String := "sable_main") : SableC.Module := Id.run do
-  let mut funcs : Array Function := #[]
-  let mut data : Array Data := #[]
-  let mut base := 0
-  for m in ms do
-    let top := m.functions.foldl (fun t f => f.slots.foldl (fun t s => max t s.id) t) 0
-    for f in m.functions do
-      funcs := funcs.push (if base == 0 then f else
-        { f with slots := f.slots.map fun s => { s with id := s.id + base },
-                 blocks := f.blocks.map fun b => { b with body := b.body.map fun q =>
-                   match q with
-                   | .frameAddr d (some s) fb => .frameAddr d (some (s + base)) fb
-                   | q => q } })
-    data := data ++ m.data
-    base := base + top
-  return { functions := funcs, data, main }
 
 end SableC.Front

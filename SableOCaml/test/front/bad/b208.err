@@ -1,1 +1,2 @@
-bad/b208.pas:1:26: unterminated string
+bad/b208.pas:1:18: 'x' is not declared
+bad/b208.pas:1:18: cannot assign to this expression

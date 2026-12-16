@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Sequence
+from importlib import resources
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,15 +19,39 @@ from . import ast as A
 from . import quad as Q
 from .lower import lower
 from .parser import parse, parse_comp_unit
-from .semant import Checker, Info, UnitLoader, UnitSym, check
+from .semant import REAL_UNIT, Checker, Info, UnitLoader, UnitSym, check
 from .source import CompileError, read_source
 
 
 def front(text: str) -> tuple[Info, Q.Module]:
-    """Parse, check and lower a program given as text (without units)."""
+    """Parse, check and lower a program given as text (without units).
+
+    A program that uses Real comes with SysReal, merged into its module."""
     prog = parse(text)
     info = check(prog)
-    return info, lower(info)
+    m = lower(info)
+
+    if info.reals:
+        units = Units()
+        m = merge([m, real_unit(units).module])
+    return info, m
+
+
+def real_unit_source() -> str:
+    """The text of SysReal, the unit of Real routines shipped with the compiler."""
+    return resources.files("sable").joinpath("runtime", "sysreal.pas").read_text()
+
+
+def real_unit(units: Units) -> Part:
+    """SysReal (runtime/sysreal.pas), checked and lowered as a unit of this
+    compilation: the routines that every module using Real calls."""
+    ast = parse_comp_unit(real_unit_source())
+    assert isinstance(ast, A.Unit)
+
+    u = units.interface(ast, Path("sysreal.pas"))
+    p = units.implementation(u)
+    p.module = lower(p.info)
+    return p
 
 
 # Compilations with units.
@@ -175,15 +200,35 @@ def front_file(path: Path, include: Sequence[Path] = (), full: bool = True) -> l
     parts += [units.implementation(u) for u in rest]
     for p in parts:
         p.module = lower(p.info)
+
+    if full:
+        add_real_unit(parts, units)
     return parts
+
+
+def add_real_unit(parts: list[Part], units: Units) -> None:
+    """Add SysReal to a compilation in which some module uses Real.
+
+    SysReal uses no unit, so it goes right after the root: units come after
+    the units they use (``link_dynamic``)."""
+    uses_real = [p for p in parts if p.info.reals]
+    has_real_unit = any(p.name == REAL_UNIT for p in parts)
+    if not uses_real or has_real_unit:
+        return
+
+    for p in uses_real:
+        p.uses.append(REAL_UNIT)
+    parts.insert(1, real_unit(units))
 
 
 def merge(modules: Sequence[Q.Module], main: str = "sable_main") -> Q.Module:
     """One module from several, for the interpreter. Labels are already
     distinct (a unit's all begin with U$); frame slots are numbered per
-    module, so each module's are moved past the previous ones'."""
+    module, so each module's are moved past the previous ones'. The
+    modules' floating-point signatures (``fsig``) are pooled."""
     funcs: list[Q.Function] = []
     data: list[Q.Data] = []
+    fsig: dict[str, Q.FSig] = {}
     base = 0
     for m in copy.deepcopy(list(modules)):
         top = 0
@@ -197,6 +242,7 @@ def merge(modules: Sequence[Q.Module], main: str = "sable_main") -> Q.Module:
                             q.slot += base
             funcs.append(f)
         data += m.data
+        fsig.update(m.fsig)
         base += top
-    return Q.Module(funcs, data, main)
+    return Q.Module(funcs, data, main, fsig=fsig)
 

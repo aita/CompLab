@@ -560,6 +560,23 @@ temp（[8 章 §6](08-regalloc.md)）を含みます。例は、この表を最�
   RV64 の除算の意味に合わせる列（§3、12 命令）が並ぶからです（0 除算の検査は [21 章 §12](21-backopt.md) で
   消えました）。
 
+### 浮動小数点のレジスタ
+
+実数（[23 章](23-real.md)）は、3 つの機械とも ABI の浮動小数点のレジスタに置きます。`Target` には
+`fnames`・`fargs`・`ftemps`・`fcallee`・`fmove_asm` が加わり、実数を使う関数の temp 32..63 がこれらです。
+
+| | AArch64（`d0`〜`d31`） | x86-64（`xmm0`〜`xmm15`、SSE2） |
+|---|---|---|
+| 演算 | `fadd`・`fmul`・`fsqrt` など 3 番地 | `addsd`・`mulsd`・`sqrtsd` など 2 番地（`movapd` で写してから） |
+| 比較 | `fcmp` と `cset`（`eq`・`mi`・`ls`。NaN では偽） | `cmpeqsd`・`cmpltsd`・`cmplesd` のマスクを `movq` で取り出して `and 1` |
+| 変換 | `scvtf`、`fcvtzs`、整数のレジスタとは `fmov` | `cvtsi2sd`、`cvttsd2si`、整数のレジスタとは `movq` |
+| 符号、絶対値 | `fneg`、`fabs` | リテラルプールのマスクと `xorpd`・`andpd` |
+| 定数 | リテラルプールから `adrp x16` と `ldr`、0 は `fmov d, xzr` | リテラルプールから `movsd`、0 は `xorpd` |
+| callee-saved | `d8`〜`d15` | なし |
+
+x86-64 は浮動小数点の callee-saved のレジスタがないので、呼び出しをまたぐ実数は全てスタックに行きます。
+`--k` は各クラスの色の数で、浮動小数点のレジスタは x86-64 の 16 本で頭打ちです（23 章 §5）。
+
 ---
 
 ## 7. 長い分岐は割り付けの後で決める

@@ -1,1 +1,2 @@
-bad/b187.pas:1:33: 'Push' is declared in the interface but not implemented
+bad/b187.pas:1:50: 'div' is integer division; '/' divides reals
+bad/b187.pas:1:66: 'mod' is integer division; '/' divides reals

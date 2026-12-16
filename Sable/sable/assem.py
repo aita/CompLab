@@ -19,6 +19,16 @@ NAMES = ["zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1",
          "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11",
          "t3", "t4", "t5", "t6"]
 NUM = {n: i for i, n in enumerate(NAMES)}
+# The D extension's registers are temps 32..63 in a routine of a module that
+# uses reals (Function.fregs): f0..f31, by their ABI names.
+FNAMES = ["ft0", "ft1", "ft2", "ft3", "ft4", "ft5", "ft6", "ft7", "fs0", "fs1",
+          "fa0", "fa1", "fa2", "fa3", "fa4", "fa5", "fa6", "fa7",
+          "fs2", "fs3", "fs4", "fs5", "fs6", "fs7", "fs8", "fs9", "fs10", "fs11",
+          "ft8", "ft9", "ft10", "ft11"]
+FNUM = {n: 32 + i for i, n in enumerate(FNAMES)}
+FARGS = [FNUM[f"fa{i}"] for i in range(8)]
+FTEMPS = [FNUM[f"ft{i}"] for i in range(12)]
+FCALLEE = [FNUM[f"fs{i}"] for i in range(12)]
 
 ZERO, RA, SP, FP, T2, T6 = 0, 1, 2, 8, 7, 31
 ARGS = [NUM[f"a{i}"] for i in range(8)]
@@ -83,24 +93,25 @@ def uses(i: Instr) -> list[int]:
     return []
 
 
-def reg_name(t: int, colour: dict[int, int] | None = None) -> str:
-    if t < 32:
-        return NAMES[t]
-    if colour is not None and t in colour:
-        return NAMES[colour[t]]
-    return f"%{t}"
+def reg_name(t: int, colour: dict[int, int] | None = None, phys: int = 32) -> str:
+    """Temps below ``phys`` are registers (64: the routine has the D extension's too)."""
+    if t >= phys:
+        if colour is None or t not in colour:
+            return f"%{t}"
+        t = colour[t]
+    return NAMES[t] if t < 32 else FNAMES[t - 32]
 
 
 _SUB = re.compile(r"`([sd])(\d+)")
 
 
-def format_instr(i: Instr, colour: dict[int, int] | None = None) -> str:
+def format_instr(i: Instr, colour: dict[int, int] | None = None, phys: int = 32) -> str:
     if isinstance(i, LabelI):
         return f"{i.label}:"
     d, s = defs(i), uses(i)
 
     def sub(m: re.Match[str]) -> str:
         lst = d if m.group(1) == "d" else s
-        return reg_name(lst[int(m.group(2))], colour)
+        return reg_name(lst[int(m.group(2))], colour, phys)
 
     return "    " + _SUB.sub(sub, i.asm)

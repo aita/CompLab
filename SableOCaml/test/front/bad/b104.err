@@ -1,3 +1,3 @@
 bad/b104.pas:1:56: argument of type Char for Integer
-bad/b104.pas:1:64: a width is allowed only in Write
+bad/b104.pas:1:64: a width is allowed only in Write and Str
 bad/b104.pas:1:70: 'q' takes 1 arguments, 0 given

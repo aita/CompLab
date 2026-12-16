@@ -4,7 +4,9 @@ The middle of the compiler never sees a machine. From instruction selection
 on, everything that depends on one is in a ``Target``:
 
 * the registers: their names, and their numbers below 32 (temps 0..31 are the
-  machine's registers, virtual temps start at 32, on every target);
+  machine's registers, virtual temps start at 32, on every target); in a
+  routine of a module that uses reals (``Function.fregs``) temps 32..63 are
+  the floating-point registers and virtual temps start at 64;
 * the calling convention: argument registers, the result register, the
   static-link register, which registers a call clobbers and which it keeps,
   and the order in which the allocator tries colours, cut to K by ``colours``;
@@ -16,7 +18,8 @@ on, everything that depends on one is in a ``Target``:
   sable/asm, on every machine; GNU as and ld with ``toolchain="gnu"``).
 
 The register allocator, liveness and the certificates know nothing else:
-register numbers are just numbers below 32. Number 0 is never a colour on
+register numbers are just numbers below 32 (64 with the floating-point
+registers, a second register class that the allocator colours on its own). Number 0 is never a colour on
 any target, because the Lean checker requires the allocatable registers to
 be in 1..31 (on RISC-V x0 is ``zero``; on AArch64 temp 0 is ``xzr`` and
 temp n is x(n-1); on x86-64 temp 0 is not a register at all).
@@ -79,6 +82,15 @@ class Target:
     # of the one that builds a frame address from fp alone
     remat_ops: frozenset[str] = frozenset()
     frame_ops: frozenset[str] = frozenset()
+    # The floating-point registers, temps 32..63 (doc/23-real.md): their names,
+    # the argument registers, the caller-saved ones that are not arguments, the
+    # callee-saved ones, the move, and the naive allocator's scratch registers.
+    fnames: list[str] = []
+    fargs: list[int] = []
+    ftemps: list[int] = []
+    fcallee: list[int] = []
+    fmove_asm: str = ""
+    fnaive_scratch: list[int] = []
 
     # ------------------------------------------------------------- registers
 
@@ -97,6 +109,19 @@ class Target:
     def kmax(self) -> int:
         return len(self.allocatable)
 
+    @property
+    def fret(self) -> int:
+        return self.fargs[0]
+
+    @property
+    def fcaller(self) -> list[int]:
+        """The floating-point registers a call clobbers."""
+        return self.ftemps + self.fargs
+
+    @property
+    def fallocatable(self) -> list[int]:
+        return self.ftemps + list(reversed(self.fargs)) + self.fcallee
+
     def colours(self, k: int) -> list[int]:
         """The first ``k`` colours: every argument register always, then the
         temps, then the callee-saved registers, in the allocatable order."""
@@ -108,20 +133,32 @@ class Target:
         rest = (self.temps + self.callee)[:k - len(self.args)]
         return [r for r in alloc if r in self.args or r in rest]
 
+    def fcolours(self, k: int) -> list[int]:
+        """The floating-point colours for ``--k k``: the same rule as ``colours``,
+        with at most as many as there are (doc/23-real.md §5)."""
+        alloc = self.fallocatable
+        if k >= len(alloc):
+            return list(alloc)
+        rest = (self.ftemps + self.fcallee)[:k - len(self.fargs)]
+        return [r for r in alloc if r in self.fargs or r in rest]
+
     def k_error(self) -> str:
         """What the command line says when --k is out of range."""
         return f"--k must be between {self.kmin} and {self.kmax} on {self.name}: {self.k_reason}"
 
-    def reg_name(self, t: int, colour: dict[int, int] | None = None, width: str = "") -> str:
-        if t >= 32:
+    def reg_name(self, t: int, colour: dict[int, int] | None = None, width: str = "",
+                 phys: int = 32) -> str:
+        if t >= phys:
             if colour is None or t not in colour:
                 return f"%{t}" + (f".{width}" if width else "")
             t = colour[t]
+        if t >= 32:
+            return self.fnames[t - 32]
         return self.wide[width][t] if width else self.regs[t]
 
     _SUB = re.compile(r"`([sd])(\d+)(?:\.([a-z]))?")
 
-    def format_instr(self, i: Instr, colour: dict[int, int] | None = None) -> str:
+    def format_instr(self, i: Instr, colour: dict[int, int] | None = None, phys: int = 32) -> str:
         """An instruction as text: ```d0`` and ```s1`` become register names; a
         suffix ``.b``, ``.w`` names the register at another width."""
         if isinstance(i, LabelI):
@@ -130,17 +167,18 @@ class Target:
 
         def sub(m: re.Match[str]) -> str:
             lst = d if m.group(1) == "d" else s
-            return self.reg_name(lst[int(m.group(2))], colour, m.group(3) or "")
+            return self.reg_name(lst[int(m.group(2))], colour, m.group(3) or "", phys)
 
         return "    " + self._SUB.sub(sub, i.asm)
 
     # ----------------------------------------------------------- back end
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
-               tune: Tuning | None = None) -> list[Instr]:
+               tune: Tuning | None = None, fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
         """Quad IR to instructions over temps; ``long_branches`` asks for
         conditional branches that reach anywhere (where the machine has a
-        short form that does not)."""
+        short form that does not). ``fsig`` is the module's (``Module.fsig``):
+        which arguments and results are reals."""
         raise NotImplementedError
 
     def out_of_reach(self, f: Q.Function, code: list[Instr], colour: dict[int, int]) -> bool:
@@ -149,12 +187,12 @@ class Target:
         AArch64's b.cond reaches ±1 MiB and x86-64's jcc ±2 GiB: never."""
         return False
 
-    def remat(self, i: Instr) -> bool:
+    def remat(self, i: Instr, phys: int = 32) -> bool:
         """Whether ``i`` computes its one virtual temp from nothing that changes:
         a constant, a symbol's address, or a frame address (fp plus a slot's
         offset). Such an instruction can be done again anywhere, and does
         nothing else (doc/08-regalloc.md §12)."""
-        if not isinstance(i, Oper) or i.jumps is not None or len(i.dst) != 1 or i.dst[0] < 32:
+        if not isinstance(i, Oper) or i.jumps is not None or len(i.dst) != 1 or i.dst[0] < phys:
             return False
         op = i.asm.split()[0]
         if not i.src:
@@ -165,10 +203,11 @@ class Target:
         """How many machine instructions ``i`` (``remat``) is: one per line."""
         return i.asm.count("\n") + 1
 
-    def spill_load(self, r: int, slot: int) -> Oper:
+    def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
+        """``r`` from a spill slot; ``real``: ``r`` is a floating-point register."""
         raise NotImplementedError
 
-    def spill_store(self, r: int, slot: int) -> Oper:
+    def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
         raise NotImplementedError
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],

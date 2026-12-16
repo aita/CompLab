@@ -148,16 +148,27 @@ inductive Event (V M : Type) where
 ごとの表（`archOf`）を使って、次も確かめます（`metaChecks`）。
 
 9. `move` の asm は、その機械のレジスタ間 move（riscv64 は ``mv `d0, `s0``、ほかは ``mov `d0, `s0``）
-   そのもの。普通の命令を move と偽って合併させることはできません。
+   そのもので、両端の色が整数のレジスタ（0..31）か、浮動小数点のレジスタの move（``fmv.d``・``fmov``・
+   ``movapd``）で両端の色が浮動小数点のレジスタ（32..63）。普通の命令を move と偽って合併させることも、
+   クラスをまたぐ move を作ることもできません。
 10. asm のどこかの行が呼出しの命令名（riscv64 は `call`・`jal`・`jalr`、aarch64 は `bl`・`blr`、
     x86_64 は `call`）で始まる命令は、caller-saved かつ `allocatable` のレジスタを全て `defs` に持つ。
     ただし戻らない実行時エラーの手続き（`__rt_error…`）を呼ぶ行は除きます（戻らないことは信用しています）。
 11. asm の `` `dK `` は `K < defs` の長さ、`` `sK `` は `K < uses` の長さ。
 12. どの命令も temp 0 を定義しない。
 13. asm に字面で現れる `.L` のラベルは全て、その命令の `jumps` にある。
-14. 入口の `live_in(0)` は物理レジスタ（0..31）だけ。
+14. 入口の `live_in(0)` は物理レジスタ（`physical` 未満）だけ。
+14'. `physical` は 32 か 64、`classes` は空か「整数のレジスタの色（0..31）」と「浮動小数点のレジスタの色
+    （32 以上）」の 2 つで、並べると `allocatable`。
 
 どれも 1 命令ずつ見るだけの検査で、証明は変わりません（定理には余分な前提として入るだけです）。
+
+**レジスタのクラス。**実数を使う関数（[23 章 §5](23-real.md)）では、temp 32..63 が浮動小数点のレジスタで、
+証明書の `physical` が 64 です。`colorOf` は「`physical` 未満は自分自身」なので、32 を `physical` に置き換えた
+だけで、生存解析・干渉・模倣の証明はそのまま通りました。干渉の検査はクラスを見ません。2 つのクラスの色は
+交わらないので、クラスの違う 2 つの temp はいつも色が違い、「同じクラスの中でだけ干渉を見る」割付の
+結果も、全ての組で干渉を見る検査を通るからです。クラスごとの K（`classes`）と、move がクラスをまたがない
+ことは、上の 9 と 14' のメタデータの検査です。
 
 **再実体化。**`-O` の割付は、定数・記号の番地・フレームの番地を持つ temp をスピルするとき、定義を消して
 使う命令の直前で同じ命令をやり直します（[8 章 §12](08-regalloc.md)）。`instrs` は書き換えた後の命令列
@@ -168,7 +179,8 @@ inductive Event (V M : Type) where
 
 15. 元の命令は `jumps` のない `oper` で、定義は 1 つ、使用は無しか fp だけ、asm は機械ごとの作り直せる形
     の表（`rematArchOf`：fp の番号と、何も読まない形・fp だけを読む形の並び。形は文字列の断片と
-    「整数」「記号」の穴でできたデータ）のどれかに合う。どの形もメモリを読みません。
+    「整数」「記号」の穴でできたデータ）のどれかに合う。実数の定数をリテラルプール（`.rodata`）から
+    読む形のほかは、メモリを読みません。
 16. コピーの temp を定義する命令は全て、元の命令と定義先だけが違う `oper`。スロット（`{off}` の値を決める）
     も asm の一部として比べます（`Cert.lean` は `slot` を asm の後ろに ` @slot N` として読みます）。
 17. コピーの temp を使う命令はちょうど 1 つで、どの定義よりも後ろにあり、最初の定義の次からその命令までに
@@ -190,7 +202,7 @@ inductive Event (V M : Type) where
 ```lean
 theorem regalloc_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
     (hc : checkRegalloc cert = true) (sem : Sem V M) (fuel : Nat) (e e' : Temp → V) (m : M)
-    (hentry : ∀ x ∈ liveIn cert.instrs cert.liveOut 0, e' (colorOf cert.color x) = e x) :
+    (hentry : ∀ x ∈ liveIn cert.instrs cert.liveOut 0, e' (colorOf cert.physical cert.color x) = e x) :
     run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m
 ```
 
@@ -199,11 +211,11 @@ theorem regalloc_sound {V M : Type} [Inhabited V] (cert : RegallocCert)
 「色の値」が元の値に等しいことです。入口で生きているのは引数レジスタや callee-saved など物理レジスタ
 だけなので、実際には「同じ値で呼ばれる」という意味になります。
 
-検査 14 から、入口で生きている temp の色は自分自身なので、前提は「割付の前後で 0..31 のレジスタの
+検査 14 から、入口で生きている temp の色は自分自身なので、前提は「割付の前後で物理レジスタの
 中身が同じ」と言い換えられます。
 
 ```lean
-theorem regalloc_sound_regs ... (hentry : ∀ x, x < 32 → e' x = e x) :
+theorem regalloc_sound_regs ... (hentry : ∀ x, x < cert.physical → e' x = e x) :
     run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m
 ```
 
@@ -212,8 +224,8 @@ theorem regalloc_sound_regs ... (hentry : ∀ x, x < 32 → e' x = e x) :
 ```lean
 theorem regalloc_physical (cert : RegallocCert) (hc : checkRegalloc cert = true) :
     ∀ y ∈ cert.result, ∀ t ∈ y.defs ++ y.uses,
-      ∃ u ∈ allTemps cert.instrs, t = colorOf cert.color u ∧ t < 32 ∧
-        (32 ≤ u → t ∈ cert.allocatable ∧ 0 < t)
+      ∃ u ∈ allTemps cert.instrs, t = colorOf cert.physical cert.color u ∧ t < cert.physical ∧
+        (cert.physical ≤ u → t ∈ cert.allocatable ∧ 0 < t)
 ```
 
 再実体化については、`run` が通る状態を帰納的に定めた `Reach`（ラベル・move・一般命令の 1 歩。
@@ -435,6 +447,8 @@ Python の逐次化は Lean のこれとは別の実装です。両者は差分�
 
 設計書の文法を、字句を終端記号とする文脈自由文法として `LL1.lean` に書きました。EBNF の `{ }`、`[ ]`、
 `( | )` は、`ElsePart`、`OptRange`、`CaseArms` のように名前のある非終端記号に展開しています。
+実数（[23 章](23-real.md)）で増えた乗算の仲間の `/` と、`Write` の引数の `x:幅:桁`（`OptDecimals`）も
+入れてあり、衝突は増えていません。
 nullable・FIRST・FOLLOW は燃料付きの構造再帰による反復で計算し、LL(1) 表で 2 つ以上の規則が
 置かれるセルを列挙します。終端記号の集合は `Nat` のビット列にし、表全体を 1 つの `Nat` に詰めて
 あります。カーネルが `Nat` の演算を GMP で行うので、`decide +kernel`（カーネルだけで評価する
@@ -499,7 +513,9 @@ theorem sable_conflicts :
   `sable/target/*.py` と ABI に合っていることも信用しています。
 - **作り直せる形の表**（`rematArchOf`）。表の形の命令の値がメモリによらないこと（`RematPure`）は
   定理の前提で、表が Python の `remat_ops`・`frame_ops` と命令選択の形、そして実機に合っていることは
-  信用しています。x86-64 の `xor` がフラグを書くことは値の話ではないので、この定理の外です。
+  信用しています。実数の定数をリテラルプールから読む形（AArch64 の `adrp x16` と `ldr`、x86-64 の
+  `movsd`）はメモリを読むので、`RematPure` は「プールのある `.rodata` はどの命令も書かない」ことと、
+  RISC-V の `li t6` と AArch64 の `x16` が割り付けられない作業用レジスタであることに頼っています。x86-64 の `xor` がフラグを書くことは値の話ではないので、この定理の外です。
 - `decide +kernel` はカーネルの評価に頼るだけで、`native_decide` は使っていません（`Lean.ofReduceBool`
   は入りません）。
 

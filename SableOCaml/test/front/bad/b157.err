@@ -1,1 +1,1 @@
-bad/b157.pas:5:1: 'end' expected but end of file found
+bad/b157.pas:1:52: empty range in a case label

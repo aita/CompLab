@@ -43,7 +43,7 @@ private def block (b : Block) : Json :=
               ("body", Json.arr (b.body.map quad)), ("term", term b.term)]
 
 private def function (f : Function) : Json :=
-  Json.mkObj [
+  Json.mkObj <| (if f.fregs then [("fregs", Json.bool true)] else []) ++ [
     ("name", Json.str f.name), ("params", Json.arr (f.params.map fun (t : Nat) => Json.num t).toArray),
     ("link", optNat f.link), ("entry", Json.num f.entry),
     ("next_temp", Json.num f.nextTemp), ("next_block", Json.num f.nextBlock),
@@ -60,8 +60,12 @@ private def data (d : Data) : Json :=
 
 /-- モジュール全体の JSON。 -/
 def module (m : Module) : Json :=
-  Json.mkObj [("version", Json.num 1), ("main", Json.str m.main),
+  -- 実数（doc/23-real.md）：実数の引数・結果を持つ手続き。無ければ書かない
+  let sig := m.fsig.toList.map fun (k, (a, r)) =>
+    (k, Json.arr #[Json.arr (a.map Json.bool).toArray, Json.bool r])
+  Json.mkObj <| [("version", Json.num 1), ("main", Json.str m.main),
               ("data", Json.arr (m.data.map data)), ("functions", Json.arr (m.functions.map function))]
+    ++ (if sig.isEmpty then [] else [("fsig", Json.mkObj sig)])
 
 /-- JSON の文字列（一行）。 -/
 def render (m : Module) : String := (module m).compress

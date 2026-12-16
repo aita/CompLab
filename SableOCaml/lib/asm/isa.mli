@@ -10,6 +10,9 @@ val regs : string array
 (** An ABI name, [x0]..[x31] or [fp]. *)
 val reg_of_name : string -> int option
 
+(** The D extension's registers: ABI names or [f0]..[f31]. *)
+val freg_of_name : string -> int option
+
 (** {1 Opcodes} *)
 
 val op_load : int
@@ -59,6 +62,20 @@ val shifts : (string * (int * int * int * int)) list
 val loads : (string * int) list
 val stores : (string * int) list
 val branches : (string * int) list
+
+(** The D extension (OP-FP): funct7, funct3 of the instructions on two doubles *)
+val op_fp : int
+val fp_ops : (string * (int * int)) list
+
+(** funct3 of the compares (funct7 0x51) and of fmv.d, fneg.d, fabs.d (fsgnj*.d rd, rs, rs) *)
+val fp_cmps : (string * int) list
+val fp_sign : (string * int) list
+
+(** The rounding modes *)
+val rounding : (string * int) list
+
+(** The D extension's other instructions *)
+val fp_others : string list
 
 (** {1 Numbers} *)
 

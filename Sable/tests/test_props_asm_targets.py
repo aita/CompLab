@@ -73,6 +73,7 @@ def with_labels(draw: st.DrawFn, lines: list[str], pad: st.SearchStrategy[int]) 
 # ---------------------------------------------------------------- x86-64
 
 r64, r32, r8 = st.sampled_from(REG64), st.sampled_from(REG32), st.sampled_from(REG8)
+xmm = st.sampled_from([f"xmm{i}" for i in range(16)])
 disp = st.one_of(st.sampled_from([0, 1, -1, 127, 128, -128, -129, 4096, -(1 << 31), (1 << 31) - 1]),
                  st.integers(-300, 300))
 imm = st.one_of(st.sampled_from([0, 1, -1, 127, 128, -128, -129, 255, 256, (1 << 31) - 1, -(1 << 31)]),
@@ -102,7 +103,7 @@ ALU = ["add", "or", "and", "sub", "xor", "cmp"]
 
 @st.composite
 def x86_instruction(draw: st.DrawFn) -> str:
-    k = draw(st.integers(0, 20))
+    k = draw(st.integers(0, 26))
     a, b = draw(r64), draw(r64)
     match k:
         case 0:
@@ -147,6 +148,22 @@ def x86_instruction(draw: st.DrawFn) -> str:
             return f"{draw(st.sampled_from(['jmp', *('j' + c for c in sorted(CC))]))} {draw(st.sampled_from(LABELS))}"
         case 19:
             return f"call {draw(st.sampled_from(LABELS))}"
+        # the reals' SSE2 instructions (doc/23-real.md)
+        case 21 | 22:
+            op = draw(st.sampled_from(["addsd", "subsd", "mulsd", "divsd", "sqrtsd", "cmpeqsd", "cmpltsd", "cmplesd"]))
+            return f"{op} {draw(xmm)}, {draw(st.sampled_from([draw(xmm), draw(mem('qword'))]))}"
+        case 23:
+            op = draw(st.sampled_from(["xorpd", "andpd", "movapd"]))
+            return f"{op} {draw(xmm)}, {draw(st.sampled_from([draw(xmm), draw(mem('xmmword'))]))}"
+        case 24:
+            x, m = draw(xmm), draw(mem("qword"))
+            return draw(st.sampled_from([f"movsd {x}, {m}", f"movsd {m}, {x}"]))
+        case 25:
+            x = draw(xmm)
+            return draw(st.sampled_from([f"movq {a}, {x}", f"movq {x}, {a}", f"cvtsi2sd {x}, {a}",
+                                         f"cvtsi2sd {x}, {draw(mem('qword'))}", f"cvttsd2si {a}, {x}"]))
+        case 26:
+            return f"cvttsd2si {a}, {draw(mem('qword'))}"
         case _:
             return f"{draw(st.sampled_from(ALU))} {draw(mem('byte'))}, {draw(r8)}"
 
@@ -164,6 +181,7 @@ def test_x86_instructions_as_gnu(data: st.DataObject) -> None:
 xr = st.sampled_from([f"x{i}" for i in range(31)])
 wr = st.sampled_from([f"w{i}" for i in range(31)] + ["wzr"])
 xz = st.sampled_from([f"x{i}" for i in range(31)] + ["xzr"])
+dr = st.sampled_from([f"d{i}" for i in range(32)])
 conds = st.sampled_from(["eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le"])
 
 
@@ -179,7 +197,7 @@ def bitmask(draw: st.DrawFn) -> int:
 
 @st.composite
 def a64_instruction(draw: st.DrawFn) -> str:
-    k = draw(st.integers(0, 19))
+    k = draw(st.integers(0, 24))
     d, n, m = draw(xr), draw(xr), draw(xz)
     match k:
         case 0:
@@ -253,6 +271,32 @@ def a64_instruction(draw: st.DrawFn) -> str:
         case 18:
             lab = draw(st.sampled_from(LABELS))
             return f"adrp {d}, {lab}\n    add {d}, {d}, :lo12:{lab}"
+        # the reals' instructions (doc/23-real.md)
+        case 20:
+            dd, dn, dm = draw(dr), draw(dr), draw(dr)
+            return draw(st.sampled_from([f"{draw(st.sampled_from(['fadd', 'fsub', 'fmul', 'fdiv']))} {dd}, {dn}, {dm}",
+                                         f"{draw(st.sampled_from(['fneg', 'fabs', 'fsqrt', 'fmov']))} {dd}, {dn}",
+                                         f"fcmp {dn}, {dm}"]))
+        case 21:
+            return draw(st.sampled_from([f"scvtf {draw(dr)}, {m}", f"fcvtzs {d}, {draw(dr)}",
+                                         f"fmov {draw(dr)}, {m}", f"fmov {draw(xz)}, {draw(dr)}"]))
+        case 22 | 23:
+            op = draw(st.sampled_from(["ldr", "str"]))
+            t, base = draw(dr), draw(st.sampled_from([n, "sp"]))
+            mode = draw(st.integers(0, 5))
+            if mode == 0:
+                return f"{op} {t}, [{base}, #{draw(st.integers(0, 4095)) * 8}]"
+            if mode == 1:
+                return f"{op} {t}, [{base}, #{draw(st.integers(-256, 255))}]"
+            if mode == 2:
+                return f"{op} {t}, [{base}, #{draw(st.integers(-256, 255))}]!"
+            if mode == 3:
+                return f"{op} {t}, [{base}], #{draw(st.integers(-256, 255))}"
+            if mode == 4:
+                return f"{op} {t}, [{base}, {draw(xr)}, lsl #{draw(st.sampled_from([0, 3]))}]"
+            return f"{op} {t}, [{base}, {draw(xr)}]"
+        case 24:
+            return f"{draw(st.sampled_from(['ldur', 'stur']))} {draw(dr)}, [{n}, #{draw(st.integers(-256, 255))}]"
         case _:
             return draw(st.sampled_from(["ret", "nop", "svc #0", f"neg {d}, {m}", f"mov {d}, {m}", "ret x3"]))
 

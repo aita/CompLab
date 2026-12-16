@@ -23,7 +23,7 @@ def regallocDiag (c : RegallocCert) : String :=
   let pa := c.instrs.toArray
   let la := c.liveOut.toArray
   let lm := labelMap c.instrs
-  let col := colorFast (firstMap c.color)
+  let col := colorFast c.physical (firstMap c.color)
   let badLive := (List.range pa.size).find? fun i =>
     let s := setOf ((la[i]?).getD [])
     !((succsF pa lm i).all fun j => (liveInF pa la j).all fun x => s.contains x)

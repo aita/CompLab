@@ -10,8 +10,8 @@ open Assem
 
 let load_lat = 3 and mul_lat = 3 and div_lat = 12
 
-let riscv_loads = [ "ld"; "lw"; "lwu"; "lh"; "lhu"; "lb"; "lbu" ]
-let riscv_stores = [ "sd"; "sw"; "sh"; "sb" ]
+let riscv_loads = [ "ld"; "lw"; "lwu"; "lh"; "lhu"; "lb"; "lbu"; "fld" ]
+let riscv_stores = [ "sd"; "sw"; "sh"; "sb"; "fsd" ]
 let muls = [ "mul"; "mulh"; "mulhu"; "mulhsu"; "mulw"; "madd"; "msub"; "smulh"; "umulh" ]
 let divs = [ "div"; "divu"; "rem"; "remu"; "divw"; "remw"; "sdiv"; "udiv" ]
 let stops = [ "call"; "jal"; "jalr"; "bl"; "blr"; "ret"; "ecall"; "syscall" ]

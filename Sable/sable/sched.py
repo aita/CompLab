@@ -36,8 +36,8 @@ from .target import Target
 
 LOAD, MUL, DIV = 3, 3, 12
 
-RISCV_LOADS = frozenset({"ld", "lw", "lwu", "lh", "lhu", "lb", "lbu"})
-RISCV_STORES = frozenset({"sd", "sw", "sh", "sb"})
+RISCV_LOADS = frozenset({"ld", "lw", "lwu", "lh", "lhu", "lb", "lbu", "fld"})
+RISCV_STORES = frozenset({"sd", "sw", "sh", "sb", "fsd"})
 MULS = frozenset({"mul", "mulh", "mulhu", "mulhsu", "mulw", "madd", "msub", "smulh", "umulh"})
 DIVS = frozenset({"div", "divu", "rem", "remu", "divw", "remw", "sdiv", "udiv"})
 STOPS = frozenset({"call", "jal", "jalr", "bl", "blr", "ret", "ecall", "syscall"})

@@ -23,7 +23,7 @@ from .source import CompileError, Pos
 REL_OPS = ("=", "<>", "<", "<=", ">", ">=")
 ADD_OPS = ("+", "-")
 ADD_WORDS = ("or", "xor")
-MUL_OPS = ("*",)
+MUL_OPS = ("*", "/")
 MUL_WORDS = ("div", "mod", "and", "shl", "shr")
 
 # Limits that keep every recursive pass (here, in the semantic analysis, in
@@ -595,8 +595,6 @@ class Parser:
             h = self.h
             e = A.Binary(t.pos, binary_op(t), e, self.factor())
             self.h = self.grow(max(h, self.h) + 1, t.pos)
-        if self.at_sym("/"):
-            raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         return e
 
     def factor(self) -> A.Expr:
@@ -608,6 +606,11 @@ class Parser:
             assert isinstance(t.value, int)
             self.h = 1
             return A.IntLit(p, t.value)
+        if t.kind is K.REAL:
+            self.advance()
+            assert isinstance(t.value, float)
+            self.h = 1
+            return A.RealLit(p, t.value)
         if t.kind is K.STRING:
             self.advance()
             self.h = 1
@@ -634,8 +637,6 @@ class Parser:
             return A.AddrOf(p, d)
         if self.at_sym("["):
             return self.set_cons()
-        if self.at_sym("/"):
-            raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         raise self.fail(f"expression expected but {t} found")
 
     def paren(self) -> A.Expr:
@@ -725,16 +726,26 @@ class Parser:
                 return e
 
     def arg(self) -> A.Arg:
-        """Sets self.h to the higher of the expression and its width."""
+        """arg = expr [":" width [":" decimals]], an argument of Write; the
+        decimals ask for a real in fixed notation. Sets self.h to the highest
+        of the expression, its width and its decimals."""
         p = self.tok.pos
         e = self.expr()
         width: A.Expr | None = None
+        decimals: A.Expr | None = None
+
         if self.at_sym(":"):
             self.advance()
             h = self.h
             width = self.expr()
-            self.h = max(h, self.h)
-        return A.Arg(p, e, width)
+            h = max(h, self.h)
+
+            if self.at_sym(":"):
+                self.advance()
+                decimals = self.expr()
+                h = max(h, self.h)
+            self.h = h
+        return A.Arg(p, e, width, decimals)
 
 
 def binary_op(t: Token) -> A.BinaryOp:

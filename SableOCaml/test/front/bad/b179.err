@@ -1,1 +1,1 @@
-bad/b179.pas:1:17: unit 'A' not found
+bad/b179.pas:1:49: expression expected but ';' found

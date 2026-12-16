@@ -24,13 +24,13 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
-from typing import TypeIs
+from typing import Literal, TypeIs
 
 from . import ast as A
 from . import quad as Q
 from . import types as T
 from .quad import Imm, Op, Operand, Temp
-from .semant import BuiltinSym, ConstSym, Info, RoutineSym, VarKind, VarSym, WithField, ordinal_value
+from .semant import REAL_UNIT, BuiltinSym, ConstSym, Info, RoutineSym, VarKind, VarSym, WithField, ordinal_value
 from .source import Pos, error
 from .types import PType
 
@@ -68,6 +68,9 @@ ARITH: dict[A.BinaryOp, Op] = {"+": Op.ADD, "-": Op.SUB, "*": Op.MUL, "and": Op.
                                "xor": Op.XOR, "shl": Op.SHL, "shr": Op.SHR}
 
 
+REAL_ARITH: dict[A.BinaryOp, Op] = {"+": Op.FADD, "-": Op.FSUB, "*": Op.FMUL, "/": Op.FDIV}
+
+
 def is_relational(op: A.BinaryOp) -> TypeIs[A.RelOp]:
     """=, <>, <, <=, > or >=."""
     return op in REL
@@ -88,6 +91,12 @@ class ModuleState:
     link_slot: dict[RoutineSym, int] = field(default_factory=dict)
     next_slot: int = 1
     prefix: str = ""              # "U$" in unit U
+    fsig: dict[str, Q.FSig] = field(default_factory=dict)
+
+    def sign(self, label: str, args: list[bool], result: bool) -> None:
+        """Note a routine with a real argument or result (Module.fsig)."""
+        if any(args) or result:
+            self.fsig[label] = (tuple(args), result)
 
     def new_slot(self, owner: RoutineSym, size: int, align: int, name: str = "") -> int:
         """A new frame slot of routine owner."""
@@ -127,7 +136,11 @@ def encode_init(init: A.Init, t: PType, info: Info) -> bytes:
         assert isinstance(t, T.ArrayT)
         return b"".join(encode_init(x, t.elem, info) for x in init.items)
     v = info.consts[init]
+    if isinstance(t, T.RealT):
+        assert not isinstance(v, str)
+        return struct.pack("<d", float(v))
     if isinstance(t, T.StringT):
+        assert not isinstance(v, float)
         s = v if isinstance(v, str) else chr(v)
         raw = s.encode("latin-1")[:t.maxlen]
         return (bytes([len(raw)]) + raw).ljust(t.maxlen + 1, b"\0")
@@ -152,10 +165,40 @@ def lower(info: Info) -> Q.Module:
         exports.append(info.main.label)
         for s in info.exports:
             exports.append(s.label if isinstance(s, RoutineSym) else global_label(s))
+    for r in info.routines:
+        ms.sign(r.label, *signature(r))
 
     funcs = [FnLower(ms, r).run() for r in info.routines]
     assert info.main is not None
-    return Q.Module(funcs, ms.data, info.main.label, exports)
+    return Q.Module(funcs, ms.data, info.main.label, exports, ms.fsig)
+
+
+def signature(r: RoutineSym) -> tuple[list[bool], bool]:
+    """Which of r's arguments are reals (the hidden result buffer of a string
+    function first), and whether its result is one."""
+    args = [False] * r.returns_string + [isinstance(p.type, T.RealT) and not p.is_ref for p in r.params]
+    return args, isinstance(r.result, T.RealT)
+
+
+# The routines of SysReal (sable/runtime/sysreal.pas) that compiled code calls,
+# and their signatures.
+type RealLibRoutine = Literal["Sin", "Cos", "ArcTan", "Exp", "Ln", "Round", "Int", "Frac",
+                              "WriteReal", "StrReal"]
+REAL_LIB: dict[RealLibRoutine, Q.FSig] = {
+    "Sin": ((True,), True), "Cos": ((True,), True), "ArcTan": ((True,), True),
+    "Exp": ((True,), True), "Ln": ((True,), True), "Round": ((True,), False),
+    "Int": ((True,), True), "Frac": ((True,), True),
+    "WriteReal": ((True, False, False), False), "StrReal": ((True, False, False, False, False), False),
+}
+
+# The builtin functions of reals that are SysReal's routines.
+REAL_FUNCTIONS: dict[str, RealLibRoutine] = {
+    "sin": "Sin", "cos": "Cos", "arctan": "ArcTan", "exp": "Exp", "ln": "Ln",
+    "round": "Round", "int": "Int", "frac": "Frac",
+}
+
+# 2^63: the reals that Trunc takes lie in [-2^63, 2^63).
+TWO_TO_63 = 9223372036854775808.0
 
 
 def allocate_storage(ms: ModuleState) -> None:
@@ -195,7 +238,8 @@ class FnLower:
         self.ms = ms
         self.info = ms.info
         self.r = r
-        self.f = Q.Function(r.label, [], None, 0, {}, {}, 32, 0)
+        # with reals, temps 32..63 are the floating-point registers (doc/23-real.md)
+        self.f = Q.Function(r.label, [], None, 0, {}, {}, 64 if ms.info.reals else 32, 0, fregs=ms.info.reals)
         self.cur = self.f.new_block()
         self.f.entry = self.cur.id
         self.loc: dict[VarSym, Loc] = {}
@@ -258,6 +302,75 @@ class FnLower:
     def rt_proc(self, fn: str, *args: Operand) -> None:
         """Call a runtime procedure."""
         self.call("__rt_" + fn, list(args), result=False)
+
+    def lib(self, fn: RealLibRoutine, *args: Operand) -> Temp | None:
+        """A call of SysReal's ``fn``: the result, if it has one."""
+        label = f"{REAL_UNIT}${fn}"
+        real_args, real_result = REAL_LIB[fn]
+        self.ms.sign(label, list(real_args), real_result)
+        is_function = fn not in ("WriteReal", "StrReal")
+        return self.call(label, list(args), result=is_function)
+
+    def lib_function(self, fn: RealLibRoutine, x: Operand) -> Temp:
+        """The result of SysReal's function ``fn`` of x."""
+        d = self.lib(fn, x)
+        assert d is not None
+        return d
+
+    def fbin(self, op: Op, a: Operand, b: Operand = Imm(0)) -> Temp:
+        """An operation on reals; an operator of one operand has Imm(0) as the second."""
+        return self.bin(op, a, b)
+
+    def real_value(self, e: A.Expr) -> Operand:
+        """The value of e as a real: an integer is converted (Turbo Pascal's rule
+        for mixed arithmetic, assignments to a real and value arguments)."""
+        if isinstance(self.ty(e), T.RealT):
+            return self.value(e)
+
+        v = self.info.consts.get(e)
+        if isinstance(v, int):
+            return Imm(Q.real_bits(float(v)))
+        return self.fbin(Op.I2F, self.value(e))
+
+    def real_compare(self, op: A.RelOp, l: A.Expr, r: A.Expr) -> Temp:
+        """0 or 1, for a comparison with a real on either side. A NaN compares
+        false with everything (and <> true): ``f==``, ``f<`` and ``f<=`` are all
+        false then, and > and >= swap the operands rather than negate."""
+        a, b = self.real_value(l), self.real_value(r)
+        match op:
+            case "=":
+                return self.fbin(Op.FEQ, a, b)
+            case "<>":
+                return self.bin(Op.XOR, self.fbin(Op.FEQ, a, b), Imm(1))
+            case "<":
+                return self.fbin(Op.FLT, a, b)
+            case "<=":
+                return self.fbin(Op.FLE, a, b)
+            case ">":
+                return self.fbin(Op.FLT, b, a)
+        return self.fbin(Op.FLE, b, a)
+
+    def real_format(self, a: A.Arg) -> list[Operand]:
+        """x, its width and its decimals for SysReal's WriteReal and StrReal: no
+        width is 17 (` 1.0000000000E+00`), no decimals -1 (scientific notation)."""
+        w = self.value(a.width) if a.width is not None else Imm(17)
+        d = self.value(a.decimals) if a.decimals is not None else Imm(-1)
+        return [self.real_value(a.expr), w, d]
+
+    def trunc(self, x: Operand) -> Temp:
+        """Trunc: run-time error 207 unless -2^63 <= x < 2^63 (a NaN fails both)."""
+        lo = self.fbin(Op.FLE, Imm(Q.real_bits(-TWO_TO_63)), x)
+        self.emit(Q.Check(207, Op.NE, lo, Imm(0)))
+
+        hi = self.fbin(Op.FLT, x, Imm(Q.real_bits(TWO_TO_63)))
+        self.emit(Q.Check(207, Op.NE, hi, Imm(0)))
+        return self.fbin(Op.F2I, x)
+
+    def sqrt(self, x: Operand) -> Temp:
+        """Sqrt: run-time error 207 for a negative x or a NaN; Sqrt(-0.0) is -0.0."""
+        ok = self.fbin(Op.FLE, Imm(0), x)
+        self.emit(Q.Check(207, Op.NE, ok, Imm(0)))
+        return self.fbin(Op.FSQRT, x)
 
     def slot_addr(self, slot: int, base: Temp | None = None) -> Temp:
         """The address of a frame slot (of the frame at base, if given)."""
@@ -617,7 +730,12 @@ class FnLower:
             src = self.string_addr(val)
             self.rt_proc("str_assign", self.address(tgt), Imm(tt.maxlen), src)
         elif T.is_scalar(tt):
-            v = self.set_value(val, tt) if isinstance(tt, T.SetT) else self.value(val)
+            if isinstance(tt, T.SetT):
+                v = self.set_value(val, tt)
+            elif isinstance(tt, T.RealT):
+                v = self.real_value(val)
+            else:
+                v = self.value(val)
             if rc:
                 self.range_check(v, tt)
             self.store(tgt, v, tt)
@@ -734,6 +852,9 @@ class FnLower:
                 return
             case A.Binary(op=op, left=l, right=r) if is_relational(op):
                 lt, rt = self.ty(l), self.ty(r)
+                if isinstance(lt, T.RealT) or isinstance(rt, T.RealT):
+                    self.end(Q.Branch(Op.NE, self.real_compare(op, l, r), Imm(0), t, f))
+                    return
                 if T.is_scalar(lt) and T.is_scalar(rt) and not isinstance(lt, T.SetT):
                     a, b = self.value(l), self.value(r)
                     self.end(Q.Branch(REL[op], a, b, t, f))
@@ -814,6 +935,8 @@ class FnLower:
         v = self.info.consts.get(e)
         t = self.info.types.get(e)
         if v is not None and t is not None:
+            if isinstance(v, float):
+                return Imm(Q.real_bits(v))
             if isinstance(t, T.StringT) or (isinstance(v, str) and len(v) != 1):
                 a = self.tmp()
                 self.emit(Q.Addr(a, self.ms.string(v if isinstance(v, str) else chr(v))))
@@ -840,6 +963,8 @@ class FnLower:
                 return Imm(0)
             case A.Unary(op=op, operand=x):
                 xv = self.value(x)
+                if op == "-" and isinstance(self.ty(x), T.RealT):
+                    return self.fbin(Op.FNEG, xv)      # -0.0 for 0.0: not 0 - x
                 if op == "-":
                     return self.bin(Op.SUB, Imm(0), xv)
                 if op == "+":
@@ -886,8 +1011,12 @@ class FnLower:
         if isinstance(T.base_of(rest), T.BoolT) and (op in ("and", "or", "in") or (
                 op in REL and not (T.is_scalar(lt) and T.is_scalar(rt) and not isinstance(lt, T.SetT)))):
             return self.as_bool(e)
+        if is_relational(op) and (isinstance(lt, T.RealT) or isinstance(rt, T.RealT)):
+            return self.real_compare(op, l, r)
         if is_relational(op):
             return self.bin(REL[op], self.value(l), self.value(r))
+        if isinstance(rest, T.RealT):
+            return self.fbin(REAL_ARITH[op], self.real_value(l), self.real_value(r))
         if isinstance(rest, T.StringT):
             a, b = self.string_addr(l), self.string_addr(r)
             dst = self.temp_slot(256, 1, "concat")
@@ -1002,6 +1131,8 @@ class FnLower:
                 fp = self.tmp()
                 self.emit(Q.FrameAddr(fp, None))
             link = fp
+
+        self.ms.sign(r.label, *signature(r))
         if result is not None:
             self.call(r.label, argv, result=False, link=link)
             return result
@@ -1020,6 +1151,8 @@ class FnLower:
             return v if T.is_small_set(p.type) else self.as_temp(v)
         if not T.is_scalar(p.type):
             return self.as_temp(self.value(a.expr))
+        if isinstance(p.type, T.RealT):
+            return self.real_value(a.expr)
         if width(p.type) == 1 and T.size_of(self.ty(a.expr)) != 1:
             # Passing a value parameter is an assignment: a wider value wraps to the byte.
             v = self.value(a.expr)
@@ -1047,6 +1180,18 @@ class FnLower:
                 self.end(Q.Jump(brk if name == "break" else cont))
             case "exit":
                 self.end(Q.Jump(self.exit.id))
+            case "runerror":
+                # A check that always fails; semant made sure the code is a constant.
+                assert x is not None
+                code = self.info.consts[x]
+                assert Q.is_check_code(code)
+                self.emit(Q.Check(code, Op.NE, Imm(0), Imm(0)))
+            case "realbits":
+                assert x is not None
+                return self.fbin(Op.F2B, self.real_value(x))
+            case "bitsreal":
+                assert x is not None
+                return self.fbin(Op.B2F, self.value(x))
             case "halt":
                 self.rt_proc("halt", self.value(x) if x is not None else Imm(0))
             case "new":
@@ -1060,7 +1205,10 @@ class FnLower:
                 assert x is not None
                 st = self.ty(args[1].expr)
                 assert isinstance(st, T.StringT)
-                self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
+                if isinstance(self.ty(x), T.RealT):
+                    self.lib("StrReal", *self.real_format(args[0]), self.address(args[1].expr), Imm(st.maxlen))
+                else:
+                    self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
             case "chr" | "cast" if x is not None and T.size_of(self.ty(e)) == 1 and T.size_of(self.ty(x)) != 1:
                 # Chr, Byte(...), Char(...): a wider value wraps to the byte, as when folded
                 v = self.value(x)
@@ -1071,6 +1219,21 @@ class FnLower:
             case "succ" | "pred":
                 assert x is not None
                 return self.bin(Op.ADD if name == "succ" else Op.SUB, self.value(x), Imm(1))
+            case "abs" | "sqr" if x is not None and isinstance(self.ty(x), T.RealT):
+                v = self.value(x)
+                if name == "abs":
+                    return self.fbin(Op.FABS, v)
+                v = self.as_temp(v)
+                return self.fbin(Op.FMUL, v, v)
+            case "sqrt":
+                assert x is not None
+                return self.sqrt(self.real_value(x))
+            case "trunc":
+                assert x is not None
+                return self.trunc(self.real_value(x))
+            case _ if name in REAL_FUNCTIONS:
+                assert x is not None
+                return self.lib_function(REAL_FUNCTIONS[name], self.real_value(x))
             case "abs":
                 assert x is not None
                 v = self.value(x)
@@ -1110,6 +1273,10 @@ class FnLower:
         """Write each argument with the runtime routine for its type."""
         for a in args:
             t = self.ty(a.expr)
+            if isinstance(t, T.RealT):
+                self.lib("WriteReal", *self.real_format(a))
+                continue
+
             w = self.value(a.width) if a.width is not None else Imm(0)
             if isinstance(t, T.StringT):
                 self.rt_proc("write_str", self.string_addr(a.expr), w)

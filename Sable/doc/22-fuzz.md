@@ -204,4 +204,4 @@ fuzz: 40 inputs (5 accepted, 35 rejected), seed 0, py, ml, lean: 0 failing, 4 s
 
 ---
 
-[← 21. 順位表の後で](21-backopt.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)
+[← 21. 順位表の後で](21-backopt.md) ／ [目次](index.md) ／ [23. 実数 →](23-real.md)

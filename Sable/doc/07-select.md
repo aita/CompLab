@@ -422,6 +422,29 @@ P.Solve.Safe:
   `%32` の写し）。`frameaddr %88 slot1` の `slot1` は外側の手続き `Solve` の枠なので、ベースが `s0` では
   なく静的リンクになっています。
 
+### 実数の引数と結果
+
+実数（[23 章](23-real.md)）を使うモジュールでは、D 拡張の浮動小数点のレジスタ `ft0`〜`ft11`、`fa0`〜`fa7`、
+`fs0`〜`fs11` が temp 32..63 になり、仮想の temp は 64 から始まります。どの temp がどちらのレジスタに入るかは、
+`fclass.real_temps` が `Copy` と φ でつながった temp の組ごとに決めます（23 章 §4）。
+
+引数は LP64D の呼び出し規約どおり、整数は `a0`〜`a7`、実数は `fa0`〜`fa7` に、**種類ごとに前から**入ります。
+どちらかが 8 個を超えた分は、引数の順にスタックへ積みます（`select.arg_places`）。実数の結果は `fa0` です。
+`fs0`〜`fs11` は callee-saved で、実数を使う関数だけが、割り付けが使ったものを保存します。
+
+```
+P.Norm:                               （function Norm(x, y: Real; n: Integer): Real）
+    fmul.d ft1, fa0, fa0              ← x は fa0、y は fa1
+    fmul.d ft0, fa1, fa1
+    ...
+    fcvt.d.l ft0, a0                  ← n は a0。整数を実数に
+    fadd.d fa0, ft1, ft0              ← 結果は fa0
+    ret
+```
+
+実数の演算は `fadd.d` などの 1 命令に、比較は `feq.d`・`flt.d`・`fle.d`（結果は整数のレジスタ）に、`Trunc` は
+`fcvt.l.d rd, fs, rtz` になります。実数の定数は `li t6, ビット` と `fmv.d.x` で作ります。
+
 ---
 
 ## 6. 実行時検査 — `Check`

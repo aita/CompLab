@@ -7,6 +7,20 @@ let names =
   [| "zero"; "ra"; "sp"; "gp"; "tp"; "t0"; "t1"; "t2"; "s0"; "s1"; "a0"; "a1"; "a2"; "a3"; "a4"; "a5"; "a6"; "a7";
      "s2"; "s3"; "s4"; "s5"; "s6"; "s7"; "s8"; "s9"; "s10"; "s11"; "t3"; "t4"; "t5"; "t6" |]
 
+(* The D extension's registers are temps 32..63 in a routine of a module that
+   uses reals (Function.fregs): f0..f31, by their ABI names. *)
+let fnames =
+  [| "ft0"; "ft1"; "ft2"; "ft3"; "ft4"; "ft5"; "ft6"; "ft7"; "fs0"; "fs1"; "fa0"; "fa1"; "fa2"; "fa3"; "fa4"; "fa5";
+     "fa6"; "fa7"; "fs2"; "fs3"; "fs4"; "fs5"; "fs6"; "fs7"; "fs8"; "fs9"; "fs10"; "fs11"; "ft8"; "ft9"; "ft10"; "ft11" |]
+
+let fnum n =
+  let rec go i = if fnames.(i) = n then 32 + i else go (i + 1) in
+  go 0
+
+let fargs = List.init 8 (fun i -> fnum (Printf.sprintf "fa%d" i))
+let ftemps = List.init 12 (fun i -> fnum (Printf.sprintf "ft%d" i))
+let fcallee = List.init 12 (fun i -> fnum (Printf.sprintf "fs%d" i))
+
 let num n =
   let rec go i = if names.(i) = n then i else go (i + 1) in
   go 0
@@ -39,12 +53,14 @@ let uses = function Oper { src; _ } -> src | Move { src; _ } -> [ src ] | Label 
 
 let asm_text = function Oper { asm; _ } | Move { asm; _ } | Label { asm; _ } -> asm
 
-let reg_name ?colour t =
+(* Temps below [phys] are registers (64: the routine has the D extension's too). *)
+let reg_name ?colour ?(phys = 32) t =
+  let name r = if r < 32 then names.(if r < 0 then Array.length names + r else r) else fnames.(r - 32) in
   (* a negative temp (only from hand-written Quad JSON) indexes from the end, as Python's list does *)
-  if t < 32 then names.(if t < 0 then Array.length names + t else t)
+  if t < phys then name t
   else
     match Option.bind colour (fun c -> Hashtbl.find_opt c t) with
-    | Some r -> names.(r)
+    | Some r -> name r
     | None -> "%" ^ string_of_int t
 
 (** Replace `dN and `sN by [reg width t] for the Nth destination or source
@@ -80,4 +96,4 @@ let format_with ?widths reg i =
   | Label { label; _ } -> label ^ ":"
   | _ -> "    " ^ substitute ?widths reg (asm_text i) (defs i) (uses i)
 
-let format_instr ?colour i = format_with (fun _ t -> reg_name ?colour t) i
+let format_instr ?colour ?phys i = format_with (fun _ t -> reg_name ?colour ?phys t) i

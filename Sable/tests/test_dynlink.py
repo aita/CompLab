@@ -89,6 +89,24 @@ def test_units_example_dynamic_same_as_static(src: Path, tmp_path: Path) -> None
         assert got == expected(src)
 
 
+@needs_qemu
+def test_unit_with_reals_dynamic(tmp_path: Path) -> None:
+    """A unit that uses Real needs libsysreal.so, so SysReal comes before the
+    units that use it (the property test of units found this)."""
+    (tmp_path / "half.pas").write_text(
+        "unit Half;\ninterface\nfunction H(x: Real): Real;\nimplementation\n"
+        "function H(x: Real): Real;\nbegin\n  H := x / 2\nend;\nend.\n")
+    src = tmp_path / "p.pas"
+    src.write_text("program P;\nuses Half;\nbegin\n  WriteLn(H(3.0):0:2, ' ', Sqrt(H(8.0)):0:1)\nend.\n")
+    parts = compile_program(src, Options())
+    (prog, pout), units = parts[0], parts[1:]
+    exe = tmp_path / "dyn" / "p"
+    exe.parent.mkdir()
+    written = link_dynamic(pout.program, exe, prog.uses, [(p.name, o.program, p.uses) for p, o in units])
+    assert {"libhalf.so", "libsysreal.so"} <= {w.name for w in written}
+    assert run_exe(exe, b"") == (b"1.50 2.0\n", 0)
+
+
 # ------------------------------------------------- the files, as readelf sees them
 
 @pytest.fixture(scope="module")

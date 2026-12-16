@@ -14,10 +14,15 @@ let reg32 = [| "eax"; "ecx"; "edx"; "ebx"; "esp"; "ebp"; "esi"; "edi";
 let reg8 = [| "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil";
               "r8b"; "r9b"; "r10b"; "r11b"; "r12b"; "r13b"; "r14b"; "r15b" |]
 
+(* the SSE2 registers of the reals (doc/23-real.md): width 128 *)
+let xmm = Array.init 16 (Printf.sprintf "xmm%d")
+
 (* a register name: (number, width) *)
 let reg_of s =
   let find a w = Option.map (fun i -> (i, w)) (let r = ref None in Array.iteri (fun i x -> if x = s && !r = None then r := Some i) a; !r) in
-  match find reg64 64 with Some r -> Some r | None -> (match find reg32 32 with Some r -> Some r | None -> find reg8 8)
+  match find reg64 64 with
+  | Some r -> Some r
+  | None -> (match find reg32 32 with Some r -> Some r | None -> (match find reg8 8 with Some r -> Some r | None -> find xmm 128))
 
 (* condition codes, in Python's dict order *)
 let cc = [ "o", 0; "no", 1; "b", 2; "c", 2; "nae", 2; "ae", 3; "nb", 3; "nc", 3; "e", 4; "z", 4; "ne", 5; "nz", 5;
@@ -72,8 +77,9 @@ let fits v bits = v >= - (1 lsl (bits - 1)) && v < 1 lsl (bits - 1)
 
 let rec operand s =
   let s = strip s in
-  let width_of w = match w with "byte" -> Some 8 | "word" -> Some 16 | "dword" -> Some 32 | "qword" -> Some 64 | _ -> None in
-  (* (byte|word|dword|qword)\s+ptr\s*(\[.*\]) *)
+  let width_of w =
+    match w with "byte" -> Some 8 | "word" -> Some 16 | "dword" -> Some 32 | "qword" -> Some 64 | "xmmword" -> Some 128 | _ -> None in
+  (* (byte|word|dword|qword|xmmword)\s+ptr\s*(\[.*\]) *)
   let ptr =
     match String.index_opt s ' ', String.index_opt s '\t' with
     | None, None -> None
@@ -181,7 +187,7 @@ let modrm reg rm =
            ((r lsl 2) lor (x lsl 1) lor b, le ((md lsl 6) lor ((reg land 7) lsl 3) lor 4) 1 ^ le sib 1 ^ d, None))
   | _ -> assert false
 
-let instruction ?rm ?opreg ?(regs = []) opcode w reg imm =
+let instruction ?rm ?opreg ?(regs = []) ?(prefix = "") opcode w reg imm =
   let rex = ref (if w then 8 else 0) and tail = ref "" and sym = ref None and opcode = ref opcode in
   (match rm, opreg with
    | Some rm, _ ->
@@ -194,7 +200,8 @@ let instruction ?rm ?opreg ?(regs = []) opcode w reg imm =
        opcode := String.sub o 0 last ^ le (Char.code o.[last] + (r land 7)) 1
    | None, None -> ());
   let byte_reg = List.exists (function Reg (n, 8) -> n >= 4 && n < 8 | _ -> false) regs in
-  let head = (if !rex <> 0 || byte_reg then le (0x40 lor !rex) 1 else "") ^ !opcode in
+  (* an SSE2 instruction's mandatory prefix comes before REX *)
+  let head = prefix ^ (if !rex <> 0 || byte_reg then le (0x40 lor !rex) 1 else "") ^ !opcode in
   (* [rip + sym + disp]: the field holds sym + disp - (the end of the instruction) *)
   let disp = match rm with Some (Mem m) -> m.disp | _ -> 0 in
   let fix = match !sym with
@@ -206,13 +213,15 @@ let instruction ?rm ?opreg ?(regs = []) opcode w reg imm =
 
 type how = MR | RM | M | RMI | O | I | Z | J | C
 
-type form = { kinds : string list; how : how; opcode : string; w : bool; digit : int; isize : int; near : string }
+type form = { kinds : string list; how : how; opcode : string; w : bool; digit : int; isize : int; near : string;
+              prefix : string;  (* SSE2: the mandatory prefix (66, F2) *)
+              suffix : string }  (* cmpeqsd and the like: the predicate, an immediate byte *)
 
 let hex h = String.init (String.length h / 2) (fun k -> Char.chr (int_of_string ("0x" ^ String.sub h (2 * k) 2)))
 
-let f ?(w = false) ?(digit = 0) ?(imm = 0) ?(near = "") kinds how opcode =
+let f ?(w = false) ?(digit = 0) ?(imm = 0) ?(near = "") ?(prefix = "") ?(suffix = "") kinds how opcode =
   { kinds = (if kinds = "" then [] else String.split_on_char ',' kinds); how; opcode = hex opcode; w; digit;
-    isize = imm; near = hex near }
+    isize = imm; near = hex near; prefix = hex prefix; suffix = hex suffix }
 
 let h2 n = Printf.sprintf "%02x" n
 
@@ -264,7 +273,18 @@ let () =
   add "jmp" [ f "rel" J "eb" ~near:"e9"; f "rm64" M "ff" ~digit:4 ];
   add "call" [ f "rel" C "e8"; f "rm64" M "ff" ~digit:2 ];
   List.iter (fun (name, op) -> add name [ f "" Z op ])
-    [ "ret", "c3"; "cqo", "4899"; "cdq", "99"; "syscall", "0f05"; "nop", "90"; "leave", "c9"; "ud2", "0f0b"; "hlt", "f4" ]
+    [ "ret", "c3"; "cqo", "4899"; "cdq", "99"; "syscall", "0f05"; "nop", "90"; "leave", "c9"; "ud2", "0f0b"; "hlt", "f4" ];
+  (* SSE2 scalar doubles (doc/23-real.md): xmm, xmm/m64 (RM), with a mandatory prefix *)
+  List.iter (fun (name, op) -> add name [ f "x,xm64" RM op ~prefix:"f2" ])
+    [ "addsd", "0f58"; "subsd", "0f5c"; "mulsd", "0f59"; "divsd", "0f5e"; "sqrtsd", "0f51" ];
+  List.iter (fun (name, pred) -> add name [ f "x,xm64" RM "0fc2" ~prefix:"f2" ~suffix:pred ])
+    [ "cmpeqsd", "00"; "cmpltsd", "01"; "cmplesd", "02" ];
+  List.iter (fun (name, op) -> add name [ f "x,xm128" RM op ~prefix:"66" ]) [ "xorpd", "0f57"; "andpd", "0f54" ];
+  add "movapd" [ f "x,xm128" RM "0f28" ~prefix:"66" ];
+  add "movsd" [ f "x,xm64" RM "0f10" ~prefix:"f2"; f "xm64,x" MR "0f11" ~prefix:"f2" ];
+  add "movq" [ f "r64,x" MR "0f7e" ~w:true ~prefix:"66"; f "x,r64" RM "0f6e" ~w:true ~prefix:"66" ];
+  add "cvtsi2sd" [ f "x,rm64" RM "0f2a" ~w:true ~prefix:"f2" ];
+  add "cvttsd2si" [ f "r64,xm64" RM "0f2c" ~w:true ~prefix:"f2" ]
 
 (* sign-extend the low [b] bits *)
 let sext64 v b =
@@ -281,6 +301,10 @@ let matches kind o =
   | ("rm64" | "rm32" | "rm8"), Mem m ->
       (match m.width with None -> true | Some w -> w = int_of_string (String.sub kind 2 (String.length kind - 2)))
   | "m", Mem _ -> true
+  | "x", Reg (_, w) -> w = 128
+  | ("xm64" | "xm128"), Reg (_, w) -> w = 128
+  | ("xm64" | "xm128"), Mem m ->
+      (match m.width with None -> true | Some w -> w = int_of_string (String.sub kind 2 (String.length kind - 2)))
   | "rax", Reg (0, 64) | "eax", Reg (0, 32) | "al", Reg (0, 8) | "cl", Reg (1, 8) -> true
   | ("i8" | "i32"), Imm i -> in64 i && fits64 (bits i) (if kind = "i8" then 8 else 32)
   | "d8", Imm i -> between i 32 && fits64 (sext64 (bits i) 32) 8
@@ -292,12 +316,12 @@ let matches kind o =
 
 let encode form ops long =
   let ops = Array.of_list ops in
-  let imm = if form.isize > 0 then (match ops.(Array.length ops - 1) with Imm i -> le64 (bits i) form.isize | _ -> assert false) else "" in
+  let imm = if form.isize > 0 then (match ops.(Array.length ops - 1) with Imm i -> le64 (bits i) form.isize | _ -> assert false) else form.suffix in
   let regs = List.filter (function Reg _ -> true | _ -> false) (Array.to_list ops) in
   let num = function Reg (n, _) -> n | _ -> assert false in
   match form.how with
-  | MR -> instruction ~rm:ops.(0) ~regs form.opcode form.w (num ops.(1)) imm
-  | RM | RMI -> instruction ~rm:ops.(1) ~regs form.opcode form.w (num ops.(0)) imm
+  | MR -> instruction ~rm:ops.(0) ~regs ~prefix:form.prefix form.opcode form.w (num ops.(1)) imm
+  | RM | RMI -> instruction ~rm:ops.(1) ~regs ~prefix:form.prefix form.opcode form.w (num ops.(0)) imm
   | M -> instruction ~rm:ops.(0) ~regs form.opcode form.w form.digit imm
   | O -> instruction ~opreg:(num ops.(0)) ~regs form.opcode form.w 0 imm
   | I -> instruction form.opcode form.w 0 imm

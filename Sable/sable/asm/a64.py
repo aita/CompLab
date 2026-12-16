@@ -40,6 +40,7 @@ MACHINE = "aarch64"
 MASK = (1 << 64) - 1
 NOP = 0xD503201F
 JUMP26, CONDBR19, ADR_PAGE, ADD_LO12, ABS64 = "JUMP26", "CONDBR19", "ADR_PAGE", "ADD_LO12", "ABS64"
+LDST64_LO12 = "LDST64_LO12"     # ldr/str of 8 bytes at [base, :lo12:sym]: the low 12 bits, scaled by 8
 
 COND = {"eq": 0, "ne": 1, "cs": 2, "hs": 2, "cc": 3, "lo": 3, "mi": 4, "pl": 5, "vs": 6, "vc": 7,
         "hi": 8, "ls": 9, "ge": 10, "lt": 11, "gt": 12, "le": 13, "al": 14, "nv": 15}
@@ -56,12 +57,14 @@ ZR, SP = 31, 32         # xzr and sp are both register 31 in the encoding; the p
 
 XREG: dict[str, int] = {f"x{i}": i for i in range(31)} | {"xzr": ZR, "sp": SP, "fp": 29, "lr": 30}
 WREG: dict[str, int] = {f"w{i}": i for i in range(31)} | {"wzr": ZR, "wsp": SP}
+DREG: dict[str, int] = {f"d{i}": i for i in range(32)}     # the reals' registers (doc/23-real.md)
 
 
 @dataclass(frozen=True, slots=True)
 class Reg:
-    num: int            # 0..30, ZR or SP
+    num: int            # 0..30, ZR or SP; 0..31 for a d register
     w: bool = False     # a w register
+    d: bool = False     # a d register (64-bit floating point)
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +75,7 @@ class Imm:
 @dataclass(frozen=True, slots=True)
 class Mem:
     base: int           # 0..30 or SP
-    offset: int | Reg   # an immediate or an index register
+    offset: int | Reg | Lo12    # an immediate, an index register, or :lo12:sym
     pre: bool           # [base, #imm]!: write the address back first
     shift: int | None = None    # [base, index, lsl #n]: the index shifted left by n
 
@@ -125,6 +128,8 @@ def operand(s: str) -> Operand:
         return Reg(XREG[s])
     if s in WREG:
         return Reg(WREG[s], True)
+    if s in DREG:
+        return Reg(DREG[s], d=True)
     if m := NUMBER.fullmatch(s):
         v = int(m.group(1), 0)
         if not -(1 << 63) <= v < 1 << 64:                  # wider than any register: not truncated
@@ -154,13 +159,15 @@ def memory(s: str) -> Mem:
         return Mem(base, 0, False)
     if m2 := re.fullmatch(r"(\w+)\s*,\s*lsl\s+#?(0|[1-9]\d*)", off):
         o = operand(m2.group(1))
-        if isinstance(o, Reg) and not o.w and o.num != SP and not pre and int(m2.group(2)) <= 63:
+        if isinstance(o, Reg) and not o.w and not o.d and o.num != SP and not pre and int(m2.group(2)) <= 63:
             return Mem(base, o, False, int(m2.group(2)))
         raise ValueError(f"bad memory operand: {s}")
     o = operand(off)
     if isinstance(o, Imm):
         return Mem(base, o.value, pre)
-    if isinstance(o, Reg) and not o.w and o.num not in (SP,) and not pre:
+    if isinstance(o, Lo12) and not pre:
+        return Mem(base, o, False)
+    if isinstance(o, Reg) and not o.w and not o.d and o.num not in (SP,) and not pre:
         return Mem(base, o, False)
     raise ValueError(f"bad memory operand: {s}")
 
@@ -213,6 +220,8 @@ def wide(v: int) -> tuple[int, int] | None:
 
 def rd(r: Reg, sp: bool = False) -> int:
     """A register's number in a field: SP only where the field means sp, ZR where it means xzr."""
+    if r.d:
+        raise EncodeError("a d register where an x register is wanted")
     if r.num == SP and not sp or r.num == ZR and sp:
         raise EncodeError("sp and xzr are not interchangeable here")
     return 31 if r.num in (SP, ZR) else r.num
@@ -243,6 +252,12 @@ BRANCH = {"b": 0x14000000, "bl": 0x94000000}
 CBZ = {"cbz": 0xB4000000, "cbnz": 0xB5000000}
 BCOND = 0x54000000
 BR = {"br": 0xD61F0000, "blr": 0xD63F0000, "ret": 0xD65F0000}
+# the scalar double instructions (type 01): two sources, one source, compare, conversions
+FP2 = {"fmul": 0x1E600800, "fdiv": 0x1E601800, "fadd": 0x1E602800, "fsub": 0x1E603800}
+FP1 = {"fabs": 0x1E60C000, "fneg": 0x1E614000, "fsqrt": 0x1E61C000}
+FCMP, FMOV_D, SCVTF, FCVTZS, FMOV_TO_D, FMOV_TO_X = 0x1E602000, 0x1E604000, 0x9E620000, 0x9E780000, \
+    0x9E670000, 0x9E660000
+LDST_FP = 1 << 26       # V: a load or store of a SIMD&FP register
 
 
 def regs(ops: list[Operand], n: int) -> list[Reg]:
@@ -254,6 +269,15 @@ def regs(ops: list[Operand], n: int) -> list[Reg]:
 def x_only(*rs: Reg) -> None:
     if any(r.w for r in rs):
         raise EncodeError("w registers are only for byte loads and stores")
+    if any(r.d for r in rs):
+        raise EncodeError("a d register where an x register is wanted")
+
+
+def fd(r: Reg) -> int:
+    """A d register's number."""
+    if not r.d:
+        raise EncodeError("a d register expected")
+    return r.num
 
 
 def shift_of(ops: list[Operand], k: int) -> int:
@@ -351,14 +375,20 @@ def load_store(name: str, t: Reg, ops: list[Operand]) -> int:
     post-index, register offset. ``ldr`` with an offset that does not scale is
     ``ldur``, as GNU as reads it."""
     size, opc = LDST[name]
-    if t.w != (size < 3) or t.num == SP:
-        raise EncodeError(f"{name} takes {'a w' if size < 3 else 'an x'} register")
+    if t.d and size == 3:                           # a d register: the same, with V
+        t, v = Reg(t.num), LDST_FP
+    else:
+        v = 0
+        if t.w != (size < 3) or t.num == SP or t.d:
+            raise EncodeError(f"{name} takes {'a w' if size < 3 else 'an x'} register")
     m = ops[0]
     if not isinstance(m, Mem):
         raise EncodeError("memory operand expected")
-    if name.startswith(("ldur", "stur")) and (len(ops) == 2 or m.pre or isinstance(m.offset, Reg)):
+    if name.startswith(("ldur", "stur")) and (len(ops) == 2 or m.pre or not isinstance(m.offset, int)):
         raise EncodeError(f"{name} takes [base, #imm] only")
-    common = size << 30 | opc << 22 | rd(Reg(m.base), True) << 5 | rd(t)
+    common = v | size << 30 | opc << 22 | rd(Reg(m.base), True) << 5 | rd(t)
+    if isinstance(m.offset, Lo12):
+        raise EncodeError(":lo12: in a load or store is for 8 bytes, as ldr and str")
     if len(ops) == 2:                                           # [base], #imm: post-index
         post = ops[1]
         if not isinstance(post, Imm) or m.offset != 0 or m.pre:
@@ -381,7 +411,7 @@ def load_store(name: str, t: Reg, ops: list[Operand]) -> int:
 def pair(name: str, t1: Reg, t2: Reg, ops: list[Operand]) -> int:
     x_only(t1, t2)
     m = ops[0]
-    if not isinstance(m, Mem) or isinstance(m.offset, Reg):
+    if not isinstance(m, Mem) or isinstance(m.offset, (Reg, Lo12)):
         raise EncodeError("memory operand expected")
     if len(ops) == 2:
         post = ops[1]
@@ -463,7 +493,40 @@ def encode(op: str, ops: list[Operand]) -> Code:
                     | ZR << 5 | rd(d))
     if op in LDST and n in (2, 3):
         (t,) = regs(ops, 1)
+        m = ops[1]
+        if isinstance(m, Mem) and isinstance(m.offset, Lo12):
+            if n != 2 or op not in ("ldr", "str") or t.w or t.num == SP:
+                raise EncodeError(":lo12: in a load or store is for 8 bytes, as ldr and str")
+            w = LDST_UIMM | (LDST_FP if t.d else 0) | 3 << 30 | LDST[op][1] << 22 | rd(Reg(m.base), True) << 5 \
+                | (t.num if t.d else rd(t))
+            return Code(w.to_bytes(4, "little"), [Fixup(0, LDST64_LO12, m.offset.sym, 0)])
         return word(load_store(op, t, ops[1:]))
+    if op in FP2 and n == 3:
+        d, s, m = regs(ops, 3)
+        return word(FP2[op] | fd(m) << 16 | fd(s) << 5 | fd(d))
+    if op in FP1 and n == 2:
+        d, s = regs(ops, 2)
+        return word(FP1[op] | fd(s) << 5 | fd(d))
+    if op == "fcmp" and n == 2:
+        s, m = regs(ops, 2)
+        return word(FCMP | fd(m) << 16 | fd(s) << 5)
+    if op == "fmov" and n == 2:                     # d <- d, d <- x (xzr too), x <- d
+        d, s = regs(ops, 2)
+        if d.d and s.d:
+            return word(FMOV_D | fd(s) << 5 | fd(d))
+        if d.d:
+            x_only(s)
+            return word(FMOV_TO_D | rd(s) << 5 | fd(d))
+        x_only(d)
+        return word(FMOV_TO_X | fd(s) << 5 | rd(d))
+    if op == "scvtf" and n == 2:
+        d, s = regs(ops, 2)
+        x_only(s)
+        return word(SCVTF | rd(s) << 5 | fd(d))
+    if op == "fcvtzs" and n == 2:
+        d, s = regs(ops, 2)
+        x_only(d)
+        return word(FCVTZS | fd(s) << 5 | rd(d))
     if op in PAIR and n in (3, 4):
         t1, t2 = regs(ops, 2)
         return word(pair(op, t1, t2, ops[2:]))
@@ -525,6 +588,10 @@ def patch(buf: bytearray, at: int, kind: str, place: int, target: int) -> None:
         w = (w & ~(3 << 29 | 0x7FFFF << 5)) | (pages & 3) << 29 | (pages >> 2) << 5
     elif kind == ADD_LO12:
         w = (w & ~(0xFFF << 10)) | (target & 0xFFF) << 10
+    elif kind == LDST64_LO12:
+        if target & 7:
+            raise EncodeError("the target of an 8-byte :lo12: load or store is not 8-byte aligned")
+        w = (w & ~(0xFFF << 10)) | ((target & 0xFFF) >> 3) << 10
     else:
         raise EncodeError(f"unknown relocation {kind}")
     buf[at:at + 4] = w.to_bytes(4, "little")

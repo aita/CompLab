@@ -145,8 +145,8 @@ def LOAD : Nat := 3
 def MUL : Nat := 3
 def DIV : Nat := 12
 
-def LOADS : List String := ["ld", "lw", "lwu", "lh", "lhu", "lb", "lbu"]
-def STORES : List String := ["sd", "sw", "sh", "sb"]
+def LOADS : List String := ["ld", "lw", "lwu", "lh", "lhu", "lb", "lbu", "fld"]
+def STORES : List String := ["sd", "sw", "sh", "sb", "fsd"]
 def MULS : List String := ["mul", "mulh", "mulhu", "mulhsu", "mulw", "madd", "msub", "smulh", "umulh"]
 def DIVS : List String := ["div", "divu", "rem", "remu", "divw", "remw", "sdiv", "udiv"]
 def STOPS : List String := ["call", "jal", "jalr", "bl", "blr", "ret", "ecall", "syscall"]

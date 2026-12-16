@@ -19,15 +19,25 @@ from fp, fp+8, ...
 A conditional branch lists both of its successors in ``jumps``; when neither
 is the next block, the fall-through gets a label of its own (``.f``), as in
 ``select.py``.
+
+Reals are in the floating-point registers, temps 32..63, with their own
+argument registers, as in ``select.py`` (doc/23-real.md §4): ``fclass`` says
+which temps hold them, ``arg_places`` where each argument goes, and a temp
+used in the other class is moved across (``cross``). A real constant is read
+from the module's literal pool (``literal``), which ``pool`` writes after the
+code.
 """
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from collections.abc import Callable
+
 from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
+from ..select import arg_places, uses_reals
 
 if TYPE_CHECKING:
     from . import Target, Tuning
@@ -38,9 +48,16 @@ def block_label(f: Q.Function, b: int) -> str:
 
 
 class BaseSelector:
-    def __init__(self, t: Target, f: Q.Function, callee_saved: list[int], tune: Tuning | None = None) -> None:
+    def __init__(self, t: Target, f: Q.Function, callee_saved: list[int], tune: Tuning | None = None,
+                 fsig: dict[str, Q.FSig] | None = None) -> None:
+        from ..fclass import real_temps
         self.t = t
         self.f = f
+        self.fsig = fsig or {}
+        f.freal = real_temps(f, self.fsig) if f.fregs else set()
+        self.fp = uses_reals(f, self.fsig, f.freal)
+        if not self.fp:
+            callee_saved = [r for r in callee_saved if r < 32]
         self.tune = tune
         self.flip: set[int] = set()
         self.framed = tune is None or tune.wrap is None     # False before a shrink-wrapped frame
@@ -48,6 +65,7 @@ class BaseSelector:
         self.room: dict[int, int | None] = {}               # preheader -> how many constants
         self.cur = -1                                       # the block being selected
         self.consts: dict[tuple[int, int], int] = {}        # (preheader, value) -> temp
+        self.fconsts: dict[tuple[int, int], int] = {}       # the same for real constants
         self.pending: dict[int, list[tuple[int, int]]] = {}  # preheader -> [(value, temp)]
         self.out: list[Instr] = []
         self.callee_saved = callee_saved
@@ -56,13 +74,122 @@ class BaseSelector:
     def tmp(self) -> int:
         return self.f.new_temp()
 
+    def ftmp(self) -> int:
+        t = self.f.new_temp()
+        self.f.freal.add(t)
+        return t
+
+    def isf(self, t: int) -> bool:
+        """Whether temp t is in a floating-point register."""
+        return self.f.fregs and (t in self.f.freal or 32 <= t < 64)
+
+    # ------------------------------------------------------------------ reals
+
+    def fconst_asm(self, v: int) -> tuple[str, list[int]]:
+        """The instruction that puts the real whose bits are v in `d0, and its sources."""
+        raise NotImplementedError
+
+    def cross(self, to_real: bool) -> str:
+        """The instruction that moves 64 bits into the other register file."""
+        raise NotImplementedError
+
+    def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        raise NotImplementedError
+
+    def fload(self, d: int, b: int, o: int) -> None:
+        raise NotImplementedError
+
+    def fstore(self, s: int, b: int, o: int) -> None:
+        raise NotImplementedError
+
+    def freg(self, o: Operand) -> int:
+        """An operand in a floating-point register."""
+        if isinstance(o, Imm):
+            return self.fconst(o.value)
+        if self.isf(o):
+            return o
+        x = self.ftmp()
+        self.op(self.cross(True), [x], [o])
+        return x
+
+    def fconst(self, v: int) -> int:
+        """A floating-point register that holds the real whose bits are v: like
+        ``const``, built before the loop at -O."""
+        pre = self.homes.get(self.cur)
+        if pre is not None and (pre, v) not in self.fconsts:
+            room = self.room[pre]
+            if room is not None and len(self.pending.get(pre, [])) >= room:
+                pre = None
+        if pre is None:
+            t = self.ftmp()
+            asm, src = self.fconst_asm(v)
+            self.op(asm, [t], src)
+            return t
+        if (pre, v) not in self.fconsts:
+            self.fconsts[pre, v] = self.ftmp()
+            self.pending.setdefault(pre, []).append((v, self.fconsts[pre, v]))
+        return self.fconsts[pre, v]
+
+    def into(self, d: int, real: bool, make: Callable[[int], None]) -> None:
+        """``make(r)`` writes a register of the class ``real``; d gets its value,
+        moved across if d is of the other class."""
+        if self.isf(d) == real:
+            make(d)
+            return
+        r = self.ftmp() if real else self.tmp()
+        make(r)
+        self.op(self.cross(not real), [d], [r])
+
+    def move_to(self, d: int, o: Operand) -> None:
+        """d := o, whatever the classes of d and o."""
+        if not self.f.fregs:
+            self.to(d, o)
+        elif self.isf(d):
+            if isinstance(o, Imm):
+                asm, src = self.fconst_asm(o.value)
+                self.op(asm, [d], src)
+            elif self.isf(o):
+                self.mv(d, o)
+            else:
+                self.op(self.cross(True), [d], [o])
+        elif isinstance(o, int) and self.isf(o):
+            self.op(self.cross(False), [d], [o])
+        else:
+            self.to(d, o)
+
+    def real_quad(self, q: Q.Quad) -> bool:
+        """The quads whose selection the classes change: done here (True), or left
+        to the target's ``quad``."""
+        if not self.f.fregs:
+            return False
+        match q:
+            case Q.Bin(dst=d, op=op, a=a, b=b) if op in Q.REAL_RESULT or op in Q.REAL_OPERANDS:
+                if op in (Op.F2B, Op.B2F):
+                    self.move_to(d, a)          # the same bits, moved across if need be
+                else:
+                    self.fbinop(d, op, a, b)
+            case Q.Bin(dst=d) if self.isf(d):
+                self.into(d, False, lambda r: self.quad(Q.Bin(r, q.op, q.a, q.b)))
+            case Q.Copy(dst=d, src=s):
+                self.move_to(d, s)
+            case Q.Load(dst=d, base=b, off=o, width=w) if self.isf(d):
+                if w == 8:
+                    self.fload(d, b, o)
+                else:
+                    self.into(d, False, lambda r: self.quad(Q.Load(r, q.base, q.off, q.width)))
+            case Q.Store(base=b, off=o, src=s, width=8) if isinstance(s, int) and self.isf(s):
+                self.fstore(s, b, o)
+            case _:
+                return False
+        return True
+
     def op(self, asm: str, dst: list[int], src: list[int], jumps: list[str] | None = None,
            slot: int | None = None) -> None:
         self.out.append(Oper(asm, dst, src, jumps, slot))
 
     def mv(self, d: int, s: int) -> None:
         if d != s:
-            self.out.append(MoveI(self.t.move_asm, d, s))
+            self.out.append(MoveI(self.t.fmove_asm if self.isf(d) else self.t.move_asm, d, s))
 
     def li(self, d: int, v: int) -> None:
         raise NotImplementedError
@@ -71,6 +198,10 @@ class BaseSelector:
         """An operand in a register: the zero register for 0 if there is one,
         otherwise a fresh temp."""
         if isinstance(o, int):
+            if self.isf(o):
+                x = self.tmp()
+                self.op(self.cross(False), [x], [o])
+                return x
             return o
         if o.value == 0 and self.t.zero is not None:
             return self.t.zero
@@ -114,14 +245,18 @@ class BaseSelector:
         self.out.append(LabelI(f"{f.name}:", f.name))
         wrap = None if self.tune is None else self.tune.wrap
         for s in self.callee_saved:
-            x = self.tmp()
+            x = self.ftmp() if s >= 32 else self.tmp()
             self.saves.append((s, x))
             if wrap is None:
                 self.mv(x, s)
-        for i, p in enumerate(f.params[:8]):
-            self.mv(p, t.args[i])
-        for i, p in enumerate(f.params[8:]):       # the caller stored them at its sp: our fp
-            self.quad(Q.Load(p, t.fp, 8 * i, 8))
+        sig = self.fsig.get(f.name)
+        reals = sig[0] if sig is not None else (False,) * len(f.params)
+        for p, r, (stack, k) in zip(f.params, reals, arg_places(reals)):
+            if not stack:
+                self.move_to(p, (t.fargs if r else t.args)[k])
+        for p, r, (stack, k) in zip(f.params, reals, arg_places(reals)):
+            if stack:                               # the caller stored them at its sp: our fp
+                self.quad(Q.Load(p, t.fp, 8 * k, 8))
         if f.link is not None:
             self.mv(f.link, t.link)
         if wrap is not None:                        # shrink-wrapped: the entry, the frameless return, the rest
@@ -151,7 +286,11 @@ class BaseSelector:
         for p in sorted(at, key=lambda p: -at[p]):          # the constants, before each preheader's jump
             out, self.out = self.out, []
             for v, x in self.pending.get(p, []):
-                self.li(x, v)
+                if x in f.freal:
+                    asm, src = self.fconst_asm(v)
+                    self.op(asm, [x], src)
+                else:
+                    self.li(x, v)
             out[at[p]:at[p]] = self.out
             self.out = out
         return self.out
@@ -159,17 +298,23 @@ class BaseSelector:
     def call(self, d: int | None, fn: str, args: list[Operand], lk: Operand | None) -> None:
         t = self.t
         used = []
-        for i, a in enumerate(args[8:]):           # past the eighth: at sp, sp+8, ...
-            self.store_arg(8 * i, a)
-        for i, a in enumerate(args[:8]):
-            self.to(t.args[i], a)
-            used.append(t.args[i])
+        sig = self.fsig.get(fn)
+        reals = sig[0] if sig is not None else (False,) * len(args)
+        places = arg_places(reals)
+        for a, (stack, k) in zip(args, places):    # past the eighth of a class: at sp, sp+8, ...
+            if stack:
+                self.store_arg(8 * k, a)
+        for a, r, (stack, k) in zip(args, reals, places):
+            if not stack:
+                reg = (t.fargs if r else t.args)[k]
+                self.move_to(reg, a)
+                used.append(reg)
         if lk is not None:
             self.to(t.link, lk)
             used.append(t.link)
-        self.op(self.call_asm(fn), list(t.caller), used)
+        self.op(self.call_asm(fn), list(t.caller) + (t.fcaller if self.fp else []), used)
         if d is not None:
-            self.mv(d, t.ret)
+            self.move_to(d, t.fret if sig is not None and sig[1] else t.ret)
 
     def store_arg(self, off: int, a: Operand) -> None:
         """An argument past the eighth into the outgoing area, at sp + ``off``."""
@@ -205,11 +350,13 @@ class BaseSelector:
                     self.out.append(LabelI(f"{fall}:", fall))
                     self.op(self.jump_asm(le), [], [], [le])
             case Q.Ret(value=v):
+                sig = self.fsig.get(f.name)
+                ret = t.fret if sig is not None and sig[1] else t.ret
                 if v is not None:
-                    self.to(t.ret, v)
+                    self.move_to(ret, v)
                 for s, x in self.saves if self.framed else []:
                     self.mv(s, x)
-                src = ([t.ret] if v is not None else []) + [s for s, _ in self.saves]
+                src = ([ret] if v is not None else []) + [s for s, _ in self.saves]
                 self.op("ret", [], src, [])
 
 
@@ -229,3 +376,24 @@ def needs_frame(f: Q.Function, code: list[Instr], fp: int, call: str) -> bool:
 def globl_line(f: Q.Function, globl: bool) -> str:
     """As emit.emit_function: sable_main and the exported routines are global."""
     return f"    .globl {f.name}" if globl or f.name == "sable_main" else ""
+
+
+POOL = "__sable_real_"
+
+
+def literal(v: int) -> str:
+    """The label of real constant v (its bits) in the module's literal pool."""
+    return f"{POOL}{v & ((1 << 64) - 1):016x}"
+
+
+def pool(lines: list[str]) -> list[str]:
+    """The literal pool of the real constants that ``lines`` read, in .rodata. Its
+    labels are local to the module, as the module's own data is not."""
+    import re
+    seen = sorted(set(re.findall(POOL + r"([0-9a-f]{16})", "\n".join(lines))))
+    if not seen:
+        return []
+    out = ["    .section .rodata", "    .p2align 4"]
+    for h in seen:          # 16 bytes each, aligned: x86-64's andpd and xorpd read 16
+        out += [f"{POOL}{h}:", f"    .quad 0x{h}, 0"]
+    return out

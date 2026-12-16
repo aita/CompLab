@@ -1,1 +1,1 @@
-unit B; interface uses C; implementation end.
+program p; var c: Char; begin case c of 'ab': ; 'x': end end.

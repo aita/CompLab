@@ -17,7 +17,7 @@ STACK_TOP = MEM_SIZE - 16
 
 RUNTIME_ERRORS = {200: "Division by zero", 201: "Range check error",
                   203: "Heap overflow error", 204: "Invalid pointer operation",
-                  106: "Invalid numeric format"}
+                  106: "Invalid numeric format", 207: "Invalid floating point operation"}
 
 
 class Exit(Exception):

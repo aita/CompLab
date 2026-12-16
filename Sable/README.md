@@ -112,8 +112,11 @@ value, `var` and `const` parameters; nested routines with static links;
 `case ... else`, `break`, `continue`, `exit`; short-circuit `and`/`or`;
 `{$R+}` range and nil checks with Turbo Pascal's run-time error numbers;
 Turbo Pascal's units (`unit`/`interface`/`implementation`, `uses`, qualified
-names `U.x`), each compiled to its own assembly. There
-is no Real and no files. [Appendix A](doc/A-language.md) has all of it;
+names `U.x`), each compiled to its own assembly. `Real` is IEEE 754 double,
+with `Sqrt`, `Sin`, `Cos`, `ArcTan`, `Exp`, `Ln`, `Trunc`, `Round` and Turbo
+Pascal's `Write` formats; the math functions and the formatting are written in
+Pascal, so that every implementation and every machine prints the same bits
+([chapter 23](doc/23-real.md)). There are no files. [Appendix A](doc/A-language.md) has all of it;
 [chapter 14](doc/14-units.md) is about units.
 
 ## The pipeline
