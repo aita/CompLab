@@ -22,7 +22,8 @@ from sable.driver import front
 from sable.opt.inline import inline_module
 from sable.opt.inplace import inplace_module
 from sable.opt.promote import promote
-from sable.pipeline import addrfold, copyprop, dce, divchecks, divconst, dvnt, loadvn, loops, sccp
+from sable.opt.sincos import sincos_module
+from sable.pipeline import addrfold, copyprop, dce, deadslots, divchecks, divconst, dvnt, loadvn, loops, sccp
 from sable.quadinterp import run
 from sable.ssa.build import build, check_ssa
 from sable.ssa.destruct import destruct, merge_latch_copies
@@ -54,13 +55,15 @@ def test_each_pass_keeps_meaning(name: str) -> None:
         tidy(f)
     inline_module(m)
     same("inline")
+    sincos_module(m)
+    same("sincos")
     promote(m)
     same("promote")
     for f in m.functions:
         build(f)
         check_ssa(f)
     same("ssa")
-    for p in [sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, loops,
+    for p in [sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, deadslots, loops,
               sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce, addrfold, dce]:
         for f in m.functions:
             p(f)

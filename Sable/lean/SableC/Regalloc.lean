@@ -118,11 +118,11 @@ def isRemat (phys : Nat := 32) : Instr → Bool
   | _ => false
 
 /-- その命令が機械の命令でいくつか：`la` は auipc と addi、`li` は 1〜8（`Back.maxSize` と同じ数え方）。
-    実数の定数は `li t6` と `fmv.d.x`（2 行目からは 1 行 1 命令）。 -/
+    実数の定数は `li t6` と `fmv.d.x`、または `la t6` と `fld`（2 行目からは 1 行 1 命令）。 -/
 def rematSize (i : Instr) : Nat :=
   let lines := (match i with | .oper a .. => a | _ => "").splitOn "\n"
   match words lines.head! with
-  | "la" :: _ => 2
+  | "la" :: _ => 2 + (lines.length - 1)
   | "li" :: w =>
     let v := w.getLast!.toInt!
     (if -2048 ≤ v && v < 2048 then 1 else if -(2 ^ 31 : Int) ≤ v && v < 2 ^ 31 then 2 else 8) + (lines.length - 1)

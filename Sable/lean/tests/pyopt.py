@@ -4,7 +4,7 @@
 
 `--skip` に挙げたパスは何もしないものに差し替える（Sable/sable は変えない。実行中に属性を
 置き換えるだけ）。sablec の `--skip` と同じ名前：
-  inplace inline promote sccp copyprop dvnt loadvn divconst divchecks dce addrfold loops licm
+  inplace inline sincos promote sccp copyprop dvnt loadvn divconst divchecks dce deadslots addrfold loops licm
   checkelim strength
   ivpointers merge wrap rotate hoist near light peephole sched
 ダンプは `python3 -m sable --dump` と同じ形で標準出力に出す。
@@ -22,7 +22,7 @@ from sable import cfg, compiler, peephole, pipeline, sched  # noqa: E402
 from sable.compiler import STAGES, Options, compile_module  # noqa: E402
 from sable.driver import front_file  # noqa: E402
 from sable.loop import opts as loopopts  # noqa: E402
-from sable.opt import inline, inplace  # noqa: E402
+from sable.opt import inline, inplace, sincos  # noqa: E402
 from sable.opt.promote import Promotion  # noqa: E402
 from sable.ssa import destruct  # noqa: E402
 
@@ -32,9 +32,11 @@ def skip(names: set[str]) -> None:
         inplace.inplace_module = lambda m: {f.name: 0 for f in m.functions}
     if "inline" in names:
         inline.inline_module = lambda m: {f.name: (0, 0) for f in m.functions}
+    if "sincos" in names:
+        sincos.sincos_module = lambda m: {f.name: 0 for f in m.functions}
     if "promote" in names:
         Promotion.rewrite = lambda self, f: 0
-    for n in ("sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "addrfold"):
+    for n in ("sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "deadslots", "addrfold"):
         if n in names:
             setattr(pipeline, n, lambda f: False)
     if "loops" in names:

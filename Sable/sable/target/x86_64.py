@@ -44,11 +44,14 @@ so are the masks of ``xorpd`` (negation) and ``andpd`` (absolute value).
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable
+
 from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
 from . import Target, Tuning, host_runs
-from .common import BaseSelector, globl_line, literal, needs_frame
+from .common import BaseSelector, globl_line, literal, needs_frame, truth_temps, use_counts
 
 HW = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{n}" for n in range(8, 16)]
 REGS = ["-"] + HW + [f"-{n}" for n in range(17, 32)]
@@ -107,6 +110,35 @@ def disp(o: int) -> str:
 class Selector(BaseSelector):
     """x86-64's instruction selection (see the module docstring)."""
 
+    def __init__(self, t: Target, f: Q.Function, callee_saved: list[int], tune: Tuning | None = None,
+                 fsig: dict[str, Q.FSig] | None = None) -> None:
+        super().__init__(t, f, callee_saved, tune, fsig)
+        self.truths = truth_temps(f)
+        self.counts = use_counts(f)
+        self.folded: dict[int, tuple[int, int]] = {}       # a real load's dst -> its base and offset
+
+    def start_block(self, blk: Q.Block) -> None:
+        """Find the real loads of ``blk`` that its SSE2 arithmetic or comparisons
+        read as their memory operand (``foldable``)."""
+        self.folded = foldable(blk, self.counts, self.isf)
+
+    def operand(self, b: Operand) -> tuple[str, list[int]]:
+        """The second operand of an SSE2 instruction, as `s1 and what follows
+        it: a register, a constant in the literal pool, or a folded load."""
+        if self.pooled(b):
+            assert isinstance(b, Imm)
+            return f"qword ptr [rip + {literal(b.value)}]", []
+        if isinstance(b, int) and b in self.folded:
+            base, o = self.folded[b]
+            return f"qword ptr [`s1{disp(o)}]", [base]
+        return "`s1", [self.freg(b)]
+
+    def pooled(self, o: Operand) -> bool:
+        """Is o a real constant that an SSE2 instruction reads from the literal
+        pool as its memory operand: not 0.0 (``xorpd``), and not one that -O
+        builds in a register before the loop (``hoist_to``)?"""
+        return isinstance(o, Imm) and o.value != 0 and self.hoist_to(o.value, self.fconsts) is None
+
     def li(self, d: int, v: int) -> None:
         """d := v in the shortest form: xor for 0, mov of 32 bits, movabs."""
         if v == 0:
@@ -144,19 +176,25 @@ class Selector(BaseSelector):
         """SSE2's two-address scalar double instructions."""
         match op:
             case Op.FADD | Op.FSUB | Op.FMUL | Op.FDIV:
+                if op in (Op.FADD, Op.FMUL) and self.pooled(a) and isinstance(b, int) and b not in self.folded \
+                        and not is_nan(a):
+                    a, b = b, a         # c + x is x + c, to the bit (doc/23-real.md §6)
+
                 def alu(r: int) -> None:
-                    rb = self.freg(b)
-                    t = self.ftmp() if rb == r else r     # movapd t, a must not overwrite b
+                    text, src = self.operand(b)
+                    t = self.ftmp() if src and src[0] == r else r     # movapd t, a must not overwrite b
                     self.move_to(t, a)
-                    self.op(f"{FALU[op]} `d0, `s1", [t], [t, rb])
+                    self.op(f"{FALU[op]} `d0, {text}", [t], [t, *src])
                     self.mv(r, t)
                 self.into(d, True, alu)
             case Op.FEQ | Op.FLT | Op.FLE:
-                rb = self.freg(b)
                 t = self.ftmp()
+                text, src = self.operand(b)
                 self.move_to(t, a)
-                self.op(f"{FCMP[op]} `d0, `s1", [t], [t, rb])
-                self.into(d, False, lambda r: self.op("movq `d0, `s0\n    and `d0, 1", [r], [t]))
+                self.op(f"{FCMP[op]} `d0, {text}", [t], [t, *src])
+                # all ones or all zeros; masked to 1 or 0 unless only tested against 0
+                mask = "" if d in self.truths else "\n    and `d0, 1"
+                self.into(d, False, lambda r: self.op(f"movq `d0, `s0{mask}", [r], [t]))
             case Op.FNEG | Op.FABS:
                 mask = literal(SIGN if op == Op.FNEG else SIGN - 1)
                 ins = "xorpd" if op == Op.FNEG else "andpd"
@@ -173,7 +211,10 @@ class Selector(BaseSelector):
                 self.into(d, False, lambda r: self.op("cvttsd2si `d0, `s0", [r], [self.freg(a)]))
 
     def fload(self, d: int, b: int, o: int) -> None:
-        """movsd from memory, with the offset in a register if it does not fit 32 bits."""
+        """movsd from memory, with the offset in a register if it does not fit 32 bits;
+        nothing for a load that its one user reads from memory itself."""
+        if d in self.folded:
+            return
         if fits32(o):
             self.op(f"movsd `d0, qword ptr [`s0{disp(o)}]", [d], [b])
         else:
@@ -345,6 +386,34 @@ class Selector(BaseSelector):
         self.mv(r, x)
         self.op("sub `d0, `s1", [r], [r, p])
         self.mv(d, r)
+
+
+def is_nan(o: Operand) -> bool:
+    """Is o a constant NaN?"""
+    return isinstance(o, Imm) and (o.value >> 52) & 0x7FF == 0x7FF and o.value & ((1 << 52) - 1) != 0
+
+
+def foldable(blk: Q.Block, counts: Counter[int], isf: Callable[[int], bool]) -> dict[int, tuple[int, int]]:
+    """The real loads of blk that an SSE2 instruction later in the block can
+    read as its memory operand instead: ``x := load8 [b + o]`` whose x is
+    used once in the routine, as the right operand of a real arithmetic or
+    comparison quad, with nothing between them that stores, calls, or
+    assigns b. The load then happens at that quad, and reads the same.
+    Returns each such x with its b and o."""
+    out: dict[int, tuple[int, int]] = {}
+    pending: dict[int, tuple[int, int]] = {}            # loads not yet used
+    for q in blk.body:
+        if isinstance(q, Q.Bin) and (q.op in FALU or q.op in FCMP) and isinstance(q.b, int) \
+                and q.b in pending and q.a != q.b:
+            out[q.b] = pending[q.b]
+        if isinstance(q, (Q.Store, Q.Call)):
+            pending.clear()
+        for t in Q.defs(q):
+            pending = {x: p for x, p in pending.items() if p[0] != t and x != t}
+        if isinstance(q, Q.Load) and q.width == 8 and isf(q.dst) and counts[q.dst] == 1 \
+                and fits32(q.off) and q.base != q.dst:
+            pending[q.dst] = (q.base, q.off)
+    return out
 
 
 class X86_64(Target):

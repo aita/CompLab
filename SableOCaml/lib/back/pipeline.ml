@@ -14,7 +14,8 @@ let scalar (f : Quad.function_) =
       let c8 = Arith.divchecks f in  (* §12 *)
       let c4 = Simple.copyprop f in
       let c5 = Simple.dce f in
-      if c1 || c2 || c3 || c6 || c7 || c8 || c4 || c5 then go (n - 1)
+      let c9 = Loads.deadslots f in  (* doc/23-real.md §6 *)
+      if c1 || c2 || c3 || c6 || c7 || c8 || c4 || c5 || c9 then go (n - 1)
     end
   in
   go 10

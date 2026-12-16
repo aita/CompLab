@@ -439,7 +439,7 @@ class FnLower:
                 elif isinstance(p.type, T.StringT):
                     self.rt_proc("str_assign", dst, Imm(p.type.maxlen), pt)
                 else:
-                    self.rt_proc("memcpy", dst, pt, Imm(T.size_of(p.type)))
+                    self.copy_block(dst, pt, p.type)
             else:
                 self.loc[p] = Reg(pt)
 
@@ -466,6 +466,9 @@ class FnLower:
                 a = self.slot_addr(s)
                 if T.size_of(v.type) <= 8 and T.is_scalar(v.type):
                     self.emit(Q.Store(a, 0, Imm(0), width(v.type)))
+                elif (n := inline_words(v.type)) is not None:
+                    for k in range(n):
+                        self.emit(Q.Store(a, 8 * k, Imm(0), 8))
                 else:
                     self.rt_proc("memzero", a, Imm(T.size_of(v.type)))
             else:
@@ -741,7 +744,19 @@ class FnLower:
             self.store(tgt, v, tt)
         else:
             src = self.as_temp(self.set_value(val, tt) if isinstance(tt, T.SetT) else self.value(val))
-            self.rt_proc("memcpy", self.address(tgt), src, Imm(T.size_of(tt)))
+            self.copy_block(self.address(tgt), src, tt)
+
+    def copy_block(self, dst: Temp, src: Temp, t: PType) -> None:
+        """Copy a value of type t, not a scalar, from address src to dst: word
+        by word if it is small (``inline_words``), otherwise with ``__rt_memcpy``."""
+        n = inline_words(t)
+        if n is None:
+            self.rt_proc("memcpy", dst, src, Imm(T.size_of(t)))
+            return
+        for k in range(n):
+            w = self.tmp()
+            self.emit(Q.Load(w, src, 8 * k, 8))
+            self.emit(Q.Store(dst, 8 * k, w, 8))
 
     def set_value(self, e: A.Expr, st: T.SetT) -> Operand:
         """A set in st's representation: the bits in a register, or the address of 32 bytes."""
@@ -1308,6 +1323,24 @@ class FnLower:
         old = self.tmp()
         self.emit(Q.Load(old, b, o, width(t)))
         self.emit(Q.Store(b, o, self.bin(op, old, step), width(t)))
+
+
+INLINE_WORDS = 8        # a record or array of at most this many words is copied and zeroed inline
+
+
+def inline_words(t: PType) -> int | None:
+    """The number of 8-byte words of a record or array value that is copied
+    and zeroed by loads and stores of whole words rather than by
+    ``__rt_memcpy`` and ``__rt_memzero``: one 8-byte aligned, of a size a
+    multiple of 8 and at most ``INLINE_WORDS`` words. Otherwise None.
+
+    Any two values of one type are the same place or do not overlap, so
+    copying word by word is the byte copy. Sets and strings keep their
+    calls, which -O rewrites as whole statements (opt/inplace.py)."""
+    if not isinstance(t, (T.RecordT, T.ArrayT)) or T.align_of(t) < 8:
+        return None
+    n = T.size_of(t)
+    return n // 8 if n % 8 == 0 and 0 < n <= 8 * INLINE_WORDS else None
 
 
 def width(t: PType) -> Q.Width:

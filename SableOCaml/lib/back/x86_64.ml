@@ -185,25 +185,111 @@ let fconst_asm v =
 (* 64 bits between the register files: movq either way. *)
 let cross _ = "movq `d0, `s0"
 
+(* The state of the routine being selected that only x86-64's selector has:
+   the temps only tested against 0 (truth_temps), how often each temp is read,
+   and the current block's loads that an SSE2 instruction reads from memory
+   itself (foldable), with their base and offset. *)
+let truths : (int, unit) Hashtbl.t = Hashtbl.create 16
+let counts : (int, int) Hashtbl.t = Hashtbl.create 64
+let folded : (int, int * int64) Hashtbl.t = Hashtbl.create 16
+
+let is_falu = function FADD | FSUB | FMUL | FDIV -> true | _ -> false
+let is_fcmp = function FEQ | FLT | FLE -> true | _ -> false
+
+(* The temps that are only ever compared with 0 for (in)equality, by a branch
+   or a check: a real comparison into one may leave all ones for true, as
+   cmpltsd does, rather than 1. *)
+let truth_temps (f : function_) =
+  let tested = Hashtbl.create 16 and other = Hashtbl.create 64 in
+  let note us = List.iter (fun u -> Hashtbl.replace other u ()) us in
+  let test rel a b us =
+    match (rel, a, b) with
+    | (EQ | NE), Temp t, Imm 0L when List.length (List.filter (( = ) t) us) = 1 ->
+      Hashtbl.replace tested t ();
+      note (List.filter (( <> ) t) us)
+    | _ -> note us
+  in
+  List.iter
+    (fun (blk : block) ->
+      List.iter (fun (p : phi) -> note (List.filter_map (function _, Temp t -> Some t | _ -> None) p.pargs)) blk.phis;
+      List.iter (fun q -> match q with Check { rel; a; b; _ } -> test rel a b (Quad.uses q) | _ -> note (Quad.uses q)) blk.body;
+      match blk.term with
+      | Branch { rel; a; b; _ } -> test rel a b (Quad.term_uses blk.term)
+      | t -> note (Quad.term_uses t))
+    (blocks f);
+  Hashtbl.reset truths;
+  Hashtbl.iter (fun t () -> if not (Hashtbl.mem other t) then Hashtbl.replace truths t ()) tested
+
+(* The real loads of blk that an SSE2 instruction later in the block can read
+   as its memory operand instead: x := load8 [b + o] whose x is read once in
+   the routine, as the right operand of a real arithmetic or comparison quad,
+   with nothing between them that stores, calls, or assigns b. *)
+let foldable (s : C.sel) (blk : block) =
+  Hashtbl.reset folded;
+  let pending = ref [] in
+  List.iter
+    (fun q ->
+      (match q with
+       | Bin { op; a; b = Temp x; _ } when (is_falu op || is_fcmp op) && List.mem_assoc x !pending && a <> Temp x ->
+         Hashtbl.replace folded x (List.assoc x !pending)
+       | _ -> ());
+      (match q with Store _ | Call _ -> pending := [] | _ -> ());
+      List.iter (fun t -> pending := List.filter (fun (x, (b, _)) -> b <> t && x <> t) !pending) (Quad.defs q);
+      match q with
+      | Load { dst; base; off; width = 8 }
+        when C.isf s dst && Option.value (Hashtbl.find_opt counts dst) ~default:0 = 1 && fits32l off && base <> dst ->
+        pending := (dst, (base, off)) :: List.remove_assoc dst !pending
+      | _ -> ())
+    blk.body
+
+(* Is o a constant NaN? *)
+let is_nan = function
+  | Imm v ->
+    Int64.logand (Int64.shift_right_logical v 52) 0x7FFL = 0x7FFL && Int64.logand v 0xFFFFFFFFFFFFFL <> 0L
+  | Temp _ -> false
+
+(* Is o a real constant that an SSE2 instruction reads from the literal pool
+   as its memory operand: not 0.0 (xorpd), and not one that -O builds in a
+   register before the loop? *)
+let pooled (s : C.sel) = function Imm v -> v <> 0L && C.fhoist_to s v = None | Temp _ -> false
+
+(* The second operand of an SSE2 instruction, as `s1 and what follows it: a
+   register, a constant in the literal pool, or a folded load. *)
+let operand (s : C.sel) b =
+  match b with
+  | Imm v when pooled s b -> (Printf.sprintf "qword ptr [rip + %s]" (C.literal v), [])
+  | Temp x when Hashtbl.mem folded x ->
+    let base, o = Hashtbl.find folded x in
+    (Printf.sprintf "qword ptr [`s1%s]" (disp (Int64.to_int o)), [ base ])
+  | _ -> ("`s1", [ C.freg s b ])
+
 (* A real operator into d. *)
 
 let fbinop (s : C.sel) d op_ a b =
   match op_ with
   | FADD | FSUB | FMUL | FDIV ->
     let ins = match op_ with FADD -> "addsd" | FSUB -> "subsd" | FMUL -> "mulsd" | _ -> "divsd" in
+    (* c + x is x + c, to the bit (doc/23-real.md §6) *)
+    let a, b =
+      match b with
+      | Temp x when (op_ = FADD || op_ = FMUL) && pooled s a && not (Hashtbl.mem folded x) && not (is_nan a) -> (b, a)
+      | _ -> (a, b)
+    in
     C.into s d true (fun r ->
-        let rb = C.freg s b in
-        let t = if rb = r then C.ftmp s else r in  (* movapd t, a must not overwrite b *)
+        let text, src = operand s b in
+        let t = match src with x :: _ when x = r -> C.ftmp s | _ -> r in  (* movapd t, a must not overwrite b *)
         C.move_to s t a;
-        C.op s (ins ^ " `d0, `s1") [ t ] [ t; rb ];
+        C.op s (ins ^ " `d0, " ^ text) [ t ] (t :: src);
         C.mv s r t)
   | FEQ | FLT | FLE ->
     let ins = match op_ with FEQ -> "cmpeqsd" | FLT -> "cmpltsd" | _ -> "cmplesd" in
-    let rb = C.freg s b in
     let t = C.ftmp s in
+    let text, src = operand s b in
     C.move_to s t a;
-    C.op s (ins ^ " `d0, `s1") [ t ] [ t; rb ];
-    C.into s d false (fun r -> C.op s "movq `d0, `s0\n    and `d0, 1" [ r ] [ t ])
+    C.op s (ins ^ " `d0, " ^ text) [ t ] (t :: src);
+    (* all ones or all zeros; masked to 1 or 0 unless only tested against 0 *)
+    let mask = if Hashtbl.mem truths d then "" else "\n    and `d0, 1" in
+    C.into s d false (fun r -> C.op s ("movq `d0, `s0" ^ mask) [ r ] [ t ])
   | FNEG | FABS ->
     let mask = C.literal (if op_ = FNEG then Int64.min_int else Int64.max_int) in
     let ins = if op_ = FNEG then "xorpd" else "andpd" in
@@ -224,9 +310,11 @@ let fbinop (s : C.sel) d op_ a b =
         C.op s "cvttsd2si `d0, `s0" [ r ] [ ra ])
   | _ -> invalid_arg "fbinop"
 
-(* A real from b + o into d. *)
+(* A real from b + o into d; nothing for a load that its one user reads from
+   memory itself. *)
 let fload (s : C.sel) d b o =
-  if fits32l o then C.op s (Printf.sprintf "movsd `d0, qword ptr [`s0%s]" (disp (Int64.to_int o))) [ d ] [ b ]
+  if Hashtbl.mem folded d then ()
+  else if fits32l o then C.op s (Printf.sprintf "movsd `d0, qword ptr [`s0%s]" (disp (Int64.to_int o))) [ d ] [ b ]
   else begin
     let t = C.reg s (Imm o) in
     C.op s "movsd `d0, qword ptr [`s0 + `s1]" [ d ] [ b; t ]
@@ -318,11 +406,22 @@ let rec target : Target.t =
     select =
       (fun fsig f callee_saved _long tune ->
         let fpu, callee_saved = C.prepare f callee_saved fsig in
+        truth_temps f;
+        Hashtbl.reset counts;
+        Hashtbl.reset folded;
+        let count t = Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0) in
+        List.iter
+          (fun (blk : block) ->
+            List.iter (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs) blk.phis;
+            List.iter (fun q -> List.iter count (Quad.uses q)) blk.body;
+            List.iter count (Quad.term_uses blk.term))
+          (blocks f);
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch;
-                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore });
+                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore;
+                start_block = foldable });
     out_of_reach = (fun _ _ _ -> false);
     (* xor r32, r32 (a zero) writes the flags: safe while every flags reader is in
        the same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py) *)
