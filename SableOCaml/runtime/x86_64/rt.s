@@ -18,6 +18,7 @@
     .globl __rt_error201
     .globl __rt_error203
     .globl __rt_error204
+    .globl __rt_error207
     .globl __rt_flush
     .globl __rt_write_char
     .globl __rt_write_str
@@ -78,6 +79,9 @@ __rt_error203:
     jmp __rt_fail
 __rt_error204:
     mov edi, 204
+    jmp __rt_fail
+__rt_error207:
+    mov edi, 207
     jmp __rt_fail
 __rt_fail:                      # print "Runtime error N" and exit with N
     mov rbx, rdi

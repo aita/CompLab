@@ -46,9 +46,12 @@ MACHINE = "x86_64"
 REG64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{n}" for n in range(8, 16)]
 REG32 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"] + [f"r{n}d" for n in range(8, 16)]
 REG8 = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"] + [f"r{n}b" for n in range(8, 16)]
+XMM = [f"xmm{n}" for n in range(16)]
+# an xmm register's width is 128: the SSE2 registers of the reals (doc/23-real.md)
 REGS: dict[str, tuple[int, int]] = {n: (i, 64) for i, n in enumerate(REG64)} \
-    | {n: (i, 32) for i, n in enumerate(REG32)} | {n: (i, 8) for i, n in enumerate(REG8)}
-WIDTH = {"byte": 8, "word": 16, "dword": 32, "qword": 64}
+    | {n: (i, 32) for i, n in enumerate(REG32)} | {n: (i, 8) for i, n in enumerate(REG8)} \
+    | {n: (i, 128) for i, n in enumerate(XMM)}
+WIDTH = {"byte": 8, "word": 16, "dword": 32, "qword": 64, "xmmword": 128}
 
 # condition codes, the low nibble of jcc (0x70+cc, 0x0F 0x80+cc) and setcc (0x0F 0x90+cc)
 CC = {"o": 0, "no": 1, "b": 2, "c": 2, "nae": 2, "ae": 3, "nb": 3, "nc": 3, "e": 4, "z": 4, "ne": 5, "nz": 5,
@@ -126,7 +129,7 @@ SYMBOL = re.compile(r"[A-Za-z_.$][\w.$]*")
 
 def operand(s: str) -> Operand:
     s = s.strip()
-    m = re.fullmatch(r"(byte|word|dword|qword)\s+ptr\s*(\[.*\])", s)
+    m = re.fullmatch(r"(byte|word|dword|qword|xmmword)\s+ptr\s*(\[.*\])", s)
     if m:
         return memory(m.group(2), WIDTH[m.group(1)])
     if s.startswith("["):
@@ -229,9 +232,10 @@ SCALE = {1: 0, 2: 1, 4: 2, 8: 3}
 
 
 def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: bytes = b"",
-                regs: tuple[Reg, ...] = (), opreg: int | None = None) -> Code:
-    """REX, opcode, then ModRM/SIB/displacement (or, with ``opreg``, the register
-    in the opcode's low three bits), then the immediate."""
+                regs: tuple[Reg, ...] = (), opreg: int | None = None, prefix: bytes = b"") -> Code:
+    """The mandatory prefix of an SSE2 instruction, REX, opcode, then
+    ModRM/SIB/displacement (or, with ``opreg``, the register in the opcode's low
+    three bits), then the immediate."""
     rex = 8 if w else 0                                     # REX.W
     tail, sym = b"", None
     if rm is not None:
@@ -241,7 +245,7 @@ def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: byt
         rex |= opreg >> 3                                   # REX.B
         opcode = opcode[:-1] + bytes([opcode[-1] + (opreg & 7)])
     byte_reg = any(r.width == 8 and 4 <= r.num < 8 for r in regs)     # spl bpl sil dil, not ah ch dh bh
-    head = (bytes([0x40 | rex]) if rex or byte_reg else b"") + opcode
+    head = prefix + (bytes([0x40 | rex]) if rex or byte_reg else b"") + opcode
     # [rip + sym + disp]: the field holds sym + disp - (the end of the instruction)
     disp = rm.disp if isinstance(rm, Mem) else 0
     fix = [Fixup(len(head) + 1, PC32, sym, disp - (4 + len(imm)))] if sym is not None else []
@@ -261,6 +265,8 @@ def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: byt
 #   i64               any 64-bit immediate
 #   one               the immediate 1
 #   rel               a symbol (a jump or call target)
+#   x                 an xmm register
+#   xm64 xm128        an xmm register, or memory of that width (or of no stated width)
 #
 # How the operands go into the instruction:
 #   MR   ModRM.rm = operand 0, ModRM.reg = operand 1
@@ -282,11 +288,14 @@ class Form:
     digit: int = 0
     imm: int = 0            # immediate size in bytes
     near: bytes = b""       # J: the rel32 opcode
+    prefix: bytes = b""     # SSE2: the mandatory prefix (66, F2), before REX
+    suffix: bytes = b""     # cmpeqsd and the like: the predicate, an immediate byte
 
 
-def F(kinds: str, how: str, opcode: str, w: bool = False, digit: int = 0, imm: int = 0, near: str = "") -> Form:
+def F(kinds: str, how: str, opcode: str, w: bool = False, digit: int = 0, imm: int = 0, near: str = "",
+      prefix: str = "", suffix: str = "") -> Form:
     return Form(tuple(kinds.split(",")) if kinds else (), how, bytes.fromhex(opcode), w, digit, imm,
-                bytes.fromhex(near))
+                bytes.fromhex(near), bytes.fromhex(prefix), bytes.fromhex(suffix))
 
 
 FORMS: dict[str, list[Form]] = {}
@@ -341,6 +350,19 @@ FORMS["call"] = [F("rel", "C", "e8"), F("rm64", "M", "ff", False, 2)]
 for _name, _op in (("ret", "c3"), ("cqo", "4899"), ("cdq", "99"), ("syscall", "0f05"), ("nop", "90"),
                    ("leave", "c9"), ("ud2", "0f0b"), ("hlt", "f4")):
     FORMS[_name] = [F("", "Z", _op)]
+# SSE2 scalar doubles (doc/23-real.md): xmm, xmm/m64 (RM), with a mandatory prefix
+for _name, _op in (("addsd", "0f58"), ("subsd", "0f5c"), ("mulsd", "0f59"), ("divsd", "0f5e"),
+                   ("sqrtsd", "0f51")):
+    FORMS[_name] = [F("x,xm64", "RM", _op, prefix="f2")]
+for _name, _pred in (("cmpeqsd", "00"), ("cmpltsd", "01"), ("cmplesd", "02")):
+    FORMS[_name] = [F("x,xm64", "RM", "0fc2", prefix="f2", suffix=_pred)]
+for _name, _op in (("xorpd", "0f57"), ("andpd", "0f54")):
+    FORMS[_name] = [F("x,xm128", "RM", _op, prefix="66")]
+FORMS["movapd"] = [F("x,xm128", "RM", "0f28", prefix="66")]
+FORMS["movsd"] = [F("x,xm64", "RM", "0f10", prefix="f2"), F("xm64,x", "MR", "0f11", prefix="f2")]
+FORMS["movq"] = [F("r64,x", "MR", "0f7e", True, prefix="66"), F("x,r64", "RM", "0f6e", True, prefix="66")]
+FORMS["cvtsi2sd"] = [F("x,rm64", "RM", "0f2a", True, prefix="f2")]
+FORMS["cvttsd2si"] = [F("r64,xm64", "RM", "0f2c", True, prefix="f2")]
 
 
 def matches(kind: str, o: Operand) -> bool:
@@ -350,6 +372,10 @@ def matches(kind: str, o: Operand) -> bool:
         case "rm64" | "rm32" | "rm8":
             w = int(kind[2:])
             return isinstance(o, Reg) and o.width == w or isinstance(o, Mem) and o.width in (None, w)
+        case "x":
+            return isinstance(o, Reg) and o.width == 128
+        case "xm64" | "xm128":
+            return isinstance(o, Reg) and o.width == 128 or isinstance(o, Mem) and o.width in (None, int(kind[2:]))
         case "m":
             return isinstance(o, Mem)
         case "rax" | "eax" | "al" | "cl":
@@ -392,7 +418,7 @@ class Insn:
 
     def encode(self, long: bool) -> Code:
         f, o = self.form, self.ops
-        imm = b""
+        imm = f.suffix
         if f.imm:
             v = o[-1]
             assert isinstance(v, Imm)
@@ -401,10 +427,10 @@ class Insn:
         match f.how:
             case "MR":
                 assert isinstance(o[1], Reg) and isinstance(o[0], (Reg, Mem))
-                return instruction(f.opcode, f.w, o[1].num, o[0], imm, regs)
+                return instruction(f.opcode, f.w, o[1].num, o[0], imm, regs, prefix=f.prefix)
             case "RM" | "RMI":
                 assert isinstance(o[0], Reg) and isinstance(o[1], (Reg, Mem))
-                return instruction(f.opcode, f.w, o[0].num, o[1], imm, regs)
+                return instruction(f.opcode, f.w, o[0].num, o[1], imm, regs, prefix=f.prefix)
             case "M":
                 assert isinstance(o[0], (Reg, Mem))
                 return instruction(f.opcode, f.w, f.digit, o[0], imm, regs)

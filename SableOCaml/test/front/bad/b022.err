@@ -1,1 +1,1 @@
-bad/b022.pas:1:43: '/' is real division, and Sable has no Real; use 'div'
+bad/b022.pas:1:43: expression expected but '/' found

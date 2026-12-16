@@ -61,6 +61,7 @@ end
 type tok =
   | IDENT of string        (* lower case *)
   | INT of int64 option
+  | REAL of float          (* 1.5, 2e10, 1.0E-3: the nearest double *)
   | STRING of string       (* the decoded text, one byte per character *)
   | DIRECTIVE of string    (* {$R+} -> "R+" *)
   | KEYWORD of Kw.t
@@ -84,6 +85,11 @@ let underscore = code '_'
 let left_brace = code '{'
 let left_paren = code '('
 let star = code '*'
+let dot = code '.'
+let plus = code '+'
+let minus = code '-'
+let lower_e = code 'e'
+let upper_e = code 'E'
 
 (* Integer literals: values that may be too big for Integer. *)
 
@@ -279,6 +285,37 @@ let string_lit st p : string =
   if Buffer.length out > 255 then raise (error p "string constant longer than 255 characters");
   Buffer.contents out
 
+(* A number: an integer, or a real with a fraction or an exponent (or both). *)
+let number st p start =
+  skip_while st is_digit;
+  let digits = Array.to_list (Array.sub st.s start (st.i - start)) in
+
+  (* "1..10" must not swallow the first dot: a real has a digit after it *)
+  let real = ref false in
+  if peek st 0 = dot && is_digit (peek st 1) then begin
+    real := true;
+    advance st 1;
+    skip_while st is_digit
+  end;
+
+  (* an exponent: e or E, an optional sign, digits *)
+  let e = peek st 0 in
+  let signed_digits = is_digit (peek st 1) || ((peek st 1 = plus || peek st 1 = minus) && is_digit (peek st 2)) in
+  if (e = lower_e || e = upper_e) && signed_digits then begin
+    real := true;
+    advance st 2;
+    skip_while st is_digit
+  end;
+
+  let t = text st start st.i in
+  if !real then begin
+    (* strtod rounds correctly, as Python's float() does *)
+    let v = float_of_string t in
+    if v = Float.infinity then raise (error p "real constant out of range");
+    { tok = REAL v; text = t; pos = p }
+  end
+  else { tok = INT (dec_value digits); text = t; pos = p }
+
 (* The next token, after blanks and comments. *)
 let rec next st : token =
   skip_space st;
@@ -300,11 +337,7 @@ let rec next st : token =
     let tok = match Kw.of_string low with Some k -> KEYWORD k | None -> IDENT low in
     { tok; text = t; pos = p }
   end
-  else if is_digit c then begin
-    skip_while st is_digit;
-    let digits = Array.to_list (Array.sub st.s start (st.i - start)) in
-    token (INT (dec_value digits))
-  end
+  else if is_digit c then number st p start
   else if c = dollar then begin
     (* $FF: a hexadecimal integer *)
     advance st 1;

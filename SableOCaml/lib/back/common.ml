@@ -47,15 +47,36 @@ type sel = {
   quad : sel -> quad -> unit;
   branch : sel -> op -> operand -> operand -> string -> string list -> unit;
       (** a conditional branch to the label when a rel b; the list holds both successors *)
+  (* reals (doc/23-real.md §4) *)
+  fsig : (string * fsig) list;
+  fpu : bool;  (** the routine touches the floating-point registers *)
+  fconsts : (block_id * int64, int) Hashtbl.t;  (** the same as consts, for real constants *)
+  fconst_asm : int64 -> string * int list;  (** the real whose bits are v into `d0, and the sources *)
+  cross : bool -> string;  (** the move of 64 bits into the other register file (true: into a real one) *)
+  fbinop : sel -> int -> op -> operand -> operand -> unit;
+  fload : sel -> int -> int -> int64 -> unit;
+  fstore : sel -> int -> int -> int64 -> unit;
 }
+
+(* A selector's own state, fresh; the machine's parts are filled in by the
+   caller. Whether the routine touches the floating-point registers, and the
+   callee-saved registers it must save (the integer ones only, if not). *)
+let prepare (f : function_) callee_saved fsig =
+  f.freal <- (if f.fregs then Fclass.real_temps f fsig else Hashtbl.create 1);
+  let fpu = Select.uses_reals f fsig in
+  (fpu, if fpu then callee_saved else List.filter (fun r -> r < 32) callee_saved)
 
 let emit s i =
   s.out <- i :: s.out;
   s.count <- s.count + 1
-
 let tmp s = new_temp s.f
+let ftmp s = let t = new_temp s.f in Hashtbl.replace s.f.freal t (); t
+
+(** Whether temp t is in a floating-point register. *)
+let isf s t = s.f.fregs && (Hashtbl.mem s.f.freal t || (32 <= t && t < 64))
+
 let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
-let mv s d src = if d <> src then emit s (Move { asm = s.t.move_asm; dst = d; src })
+let mv s d src = if d <> src then emit s (Move { asm = (if isf s d then s.t.fmove_asm else s.t.move_asm); dst = d; src })
 
 (** An operand in a register: the zero register for 0 if there is one,
     otherwise a fresh temp. *)
@@ -82,23 +103,105 @@ let const s v =
        Tbl.push s.pending pre (v, t);
        t)
 
+(** A floating-point register that holds the real whose bits are v: like
+    [const], built before the loop at -O. *)
+let fconst s v =
+  let pre =
+    match Hashtbl.find_opt s.homes s.cur with
+    | Some pre when not (Hashtbl.mem s.fconsts (pre, v)) -> (
+      match Hashtbl.find s.room pre with
+      | Some room when List.length (Tbl.list s.pending pre) >= room -> None
+      | _ -> Some pre)
+    | x -> x
+  in
+  match pre with
+  | None -> let t = ftmp s in let asm, src = s.fconst_asm v in op s asm [ t ] src; t
+  | Some pre ->
+    (match Hashtbl.find_opt s.fconsts (pre, v) with
+     | Some t -> t
+     | None ->
+       let t = ftmp s in
+       Hashtbl.replace s.fconsts (pre, v) t;
+       Tbl.push s.pending pre (v, t);
+       t)
+
 let reg s = function
+  | Temp t when isf s t -> let x = tmp s in op s (s.cross false) [ x ] [ t ]; x
   | Temp t -> t
   | Imm 0L when s.t.zero <> None -> Option.get s.t.zero
   | Imm v -> const s v
 
 let to_ s d = function Imm v -> s.li s d v | Temp t -> mv s d t
 
+(** An operand in a floating-point register. *)
+let freg s = function
+  | Imm v -> fconst s v
+  | Temp t when isf s t -> t
+  | Temp t -> let x = ftmp s in op s (s.cross true) [ x ] [ t ]; x
+
+(** [make r] writes a register of the class [real]; d gets its value, moved
+    across if d is of the other class. *)
+let into s d real make =
+  if isf s d = real then make d
+  else begin
+    let r = if real then ftmp s else tmp s in
+    make r;
+    op s (s.cross (not real)) [ d ] [ r ]
+  end
+
+(** d := o, whatever the classes of d and o. *)
+let move_to s d o =
+  if not s.f.fregs then to_ s d o
+  else if isf s d then (
+    match o with
+    | Imm v -> let asm, src = s.fconst_asm v in op s asm [ d ] src
+    | Temp t when isf s t -> mv s d t
+    | Temp t -> op s (s.cross true) [ d ] [ t ])
+  else
+    match o with
+    | Temp t when isf s t -> op s (s.cross false) [ d ] [ t ]
+    | _ -> to_ s d o
+
+(** Every quad: those whose selection the classes change here, the rest by the machine. *)
+let rec quad s q = if not (real_quad s q) then s.quad s q
+
+and real_quad s q =
+  if not s.f.fregs then false
+  else
+    match q with
+    | Bin { dst; op = op_; a; b } when real_result op_ || real_operands op_ ->
+      if op_ = F2B || op_ = B2F then move_to s dst a  (* the same bits, moved across if need be *)
+      else s.fbinop s dst op_ a b;
+      true
+    | Bin { dst; op = op_; a; b } when isf s dst -> into s dst false (fun r -> quad s (Bin { dst = r; op = op_; a; b })); true
+    | Copy { dst; src } -> move_to s dst src; true
+    | Load { dst; base; off; width } when isf s dst ->
+      if width = 8 then s.fload s dst base off
+      else into s dst false (fun r -> quad s (Load { dst = r; base; off; width }));
+      true
+    | Store { base; off; src = Temp t; width = 8 } when isf s t -> s.fstore s t base off; true
+    | _ -> false
+
 let call s d fn (args : operand list) lk =
   let t = s.t in
-  List.iteri (fun i a -> if i >= 8 then s.store_arg s (8 * (i - 8)) a) args;
-  (* the first eight into their registers, in order, then the static link *)
-  let in_regs = List.filteri (fun i _ -> i < 8) args in
-  let regs = List.filteri (fun i _ -> i < List.length in_regs) t.args in
-  List.iter2 (to_ s) regs in_regs;
+  let reals, real_res = Select.sig_of s.fsig fn (List.length args) in
+  let places = Select.arg_places reals in
+  (* past the eighth of a class: at sp, sp+8, ... *)
+  List.iter2 (fun a (stack, k) -> if stack then s.store_arg s (8 * k) a) args places;
+  let regs =
+    List.filter_map
+      (fun (a, r, (stack, k)) ->
+        if stack then None
+        else begin
+          let reg = List.nth (if r then t.fargs else t.args) k in
+          move_to s reg a;
+          Some reg
+        end)
+      (Select.zip3 args reals places)
+  in
   let used = regs @ (match lk with Some l -> to_ s t.link l; [ t.link ] | None -> []) in
-  op s (s.call_asm fn) (Target.caller t) used;
-  Option.iter (fun d -> mv s d t.ret) d
+  op s (s.call_asm fn) (Target.caller t @ if s.fpu then Target.fcaller t else []) used;
+  Option.iter (fun d -> move_to s d (Temp (if List.mem_assoc fn s.fsig && real_res then Target.fret t else t.ret))) d
 
 let term s tm nxt here =
   let f = s.f and t = s.t in
@@ -121,9 +224,10 @@ let term s tm nxt here =
       op s ~jumps:[ le ] (s.jump_asm le) [] []
     end
   | Ret { value } ->
-    Option.iter (fun v -> to_ s t.ret v) value;
+    let ret = match List.assoc_opt f.name s.fsig with Some (_, true) -> Target.fret t | _ -> t.ret in
+    Option.iter (fun v -> move_to s ret v) value;
     if s.framed then List.iter (fun (r, x) -> mv s r x) s.saves;
-    let src = (if value <> None then [ t.ret ] else []) @ List.map fst s.saves in
+    let src = (if value <> None then [ ret ] else []) @ List.map fst s.saves in
     op s ~jumps:[] "ret" [] src
 
 let run s =
@@ -151,16 +255,27 @@ let run s =
       f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
   in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
-  (* each callee-saved register into a temp (not before a shrink-wrapped frame) *)
+  (* each callee-saved register into a temp of its class (not before a
+     shrink-wrapped frame) *)
   List.iter
     (fun r ->
-      let x = tmp s in
+      let x = if r >= 32 then ftmp s else tmp s in
       s.saves <- s.saves @ [ (r, x) ];
       if wrap = None then mv s x r)
     s.callee_saved;
-  List.iteri (fun i p -> if i < 8 then mv s p (List.nth t.args i)) f.params;
-  (* the caller stored the ninth and later at its sp: our fp *)
-  List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = Int64.of_int (8 * (i - 8)); width = 8 })) f.params;
+
+  (* the parameters: the first eight of each class arrive in registers *)
+  let reals, _ = Select.sig_of s.fsig f.name (List.length f.params) in
+  let places = Select.zip3 f.params reals (Select.arg_places reals) in
+  List.iter
+    (fun (p, real, (stack, k)) ->
+      if not stack then move_to s p (Temp (List.nth (if real then t.fargs else t.args) k)))
+    places;
+  (* the caller stored the ones past the eighth of a class at its sp: our fp *)
+  List.iter
+    (fun (p, _, (stack, k)) ->
+      if stack then quad s (Load { dst = p; base = t.fp; off = Int64.of_int (8 * k); width = 8 }))
+    places;
   Option.iter (fun l -> mv s l t.link) f.link;
   let pres = Hashtbl.fold (fun _ p acc -> IS.add p acc) s.homes IS.empty in
   let at = Hashtbl.create 8 in
@@ -179,7 +294,7 @@ let run s =
         List.iter (fun (r, x) -> mv s x r) s.saves
       end;
       s.cur <- b;
-      List.iter (s.quad s) blk.body;
+      List.iter (quad s) blk.body;
       if IS.mem b pres then Hashtbl.replace at s.count b;
       term s blk.term nxt b;
       go rest
@@ -192,7 +307,9 @@ let run s =
     | Some p ->
       let saved = s.out and count = s.count in
       s.out <- [];
-      List.iter (fun (v, x) -> s.li s x v) (List.rev (Tbl.list s.pending p));
+      List.iter
+        (fun (v, x) -> if Hashtbl.mem f.freal x then (let asm, src = s.fconst_asm v in op s asm [ x ] src) else s.li s x v)
+        (List.rev (Tbl.list s.pending p));
       let l = List.rev s.out in
       s.out <- saved;
       s.count <- count;
@@ -206,9 +323,10 @@ let run s =
     when the routine needs a frame, [epilogue size] before each ret inside
     the frame; [frame_offset] fills in a slot's offset.  [calls] are the
     prefixes of the instructions that call. *)
-let emit_code ~fp ~(format : Target.colour -> instr -> string) ~header ~calls ~prologue ~epilogue ~frame_offset
+let emit_code ~fp ~(format : int -> Target.colour -> instr -> string) ~header ~calls ~prologue ~epilogue ~frame_offset
     (f : function_) (code : instr list) (colour : Target.colour) (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
+  let format = format (Quad.phys f) in
   let framed = Target.needs_frame f code fp calls in
   let wrap = Layout.frame_label f in
   let start = if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap else f.name in
@@ -229,6 +347,36 @@ let emit_code ~fp ~(format : Target.colour -> instr -> string) ~header ~calls ~p
 
 (** [emit_function] for AArch64 and x86-64. *)
 let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offset globl f code colour offsets =
-  emit_code ~fp:t.fp ~format:(fun colour i -> Target.format_instr ~colour t i)
+  emit_code ~fp:t.fp ~format:(fun phys colour i -> Target.format_instr ~colour ~phys t i)
     ~header:[ Target.globl_line f globl; "    .p2align " ^ string_of_int p2align ]
     ~calls:[ call ] ~prologue ~epilogue:(fun _ -> epilogue) ~frame_offset f code colour offsets
+
+let pool_prefix = "__sable_real_"
+
+(** The label of real constant v (its bits) in the module's literal pool. *)
+let literal (v : int64) = Printf.sprintf "%s%016Lx" pool_prefix v
+
+(** The literal pool of the real constants that [lines] read, in .rodata. *)
+let pool (lines : string list) : string list =
+  let seen = Hashtbl.create 8 in
+  let n = String.length pool_prefix in
+  let is_hex c = ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') in
+  List.iter
+    (fun l ->
+      let len = String.length l in
+      let rec go i =
+        if i + n + 16 <= len then
+          if String.sub l i n = pool_prefix && String.for_all is_hex (String.sub l (i + n) 16) then begin
+            Hashtbl.replace seen (String.sub l (i + n) 16) ();
+            go (i + n + 16)
+          end
+          else go (i + 1)
+      in
+      go 0)
+    lines;
+  let hs = List.sort compare (Hashtbl.fold (fun h () acc -> h :: acc) seen []) in
+  if hs = [] then []
+  else
+    (* 16 bytes each, aligned: x86-64's andpd and xorpd read 16 *)
+    [ "    .section .rodata"; "    .p2align 4" ]
+    @ List.concat_map (fun h -> [ pool_prefix ^ h ^ ":"; "    .quad 0x" ^ h ^ ", 0" ]) hs

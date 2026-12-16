@@ -1,4 +1,1 @@
-program d; var i, s: Integer;
-begin
-  i := 0; s := 0;
-  while i < 10 do begin
+program p; var x: Integer; begin x := 7; case x of 5..3: ; 7: end end.

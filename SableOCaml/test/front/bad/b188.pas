@@ -1,1 +1,1 @@
-program M; uses Stack; begin Push(1) end.
+program p; const A = 1e308 * 10; B = 1 / 0.0; begin end.

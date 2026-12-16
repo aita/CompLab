@@ -103,7 +103,9 @@ class Rules:
         return all(self.reg(t) not in self.fixed for t in ts)
 
     def move(self, d: int, s: int) -> MoveI:
-        return MoveI(self.tg.move_asm, d, s)
+        """A register move, of the floating-point registers' kind if ``d`` is in
+        one (doc/23-real.md §5: AArch64 spills both kinds with the same asm)."""
+        return MoveI(self.tg.fmove_asm if self.reg(d) >= 32 else self.tg.move_asm, d, s)
 
     # ------------------------------------------------------------ window 1
 

@@ -3,6 +3,7 @@
     SCCP（Wegman・Zadeck）、写しの伝播、支配木に沿った値番号（DVNT）、不要コードの除去、番地の畳み込み。
 -/
 import SableC.Opt.Dom
+import SableC.Real
 
 namespace SableC.Opt
 
@@ -52,6 +53,20 @@ def evaluate (op : Op) (a b : Int) : Int :=
   | .leu => ofBool (ua ≤ ub)
   | .gtu => ofBool (ua > ub)
   | .geu => ofBool (ua ≥ ub)
+  -- 実数（Python の `evaluate_real`）
+  | .fadd => Real.add a b
+  | .fsub => Real.sub a b
+  | .fmul => Real.mul a b
+  | .fdiv => Real.div a b
+  | .feq => ofBool (Real.eq a b)
+  | .flt => ofBool (Real.lt a b)
+  | .fle => ofBool (Real.le a b)
+  | .fneg => Real.neg a
+  | .fabs => Real.abs a
+  | .fsqrt => Real.sqrt a
+  | .i2f => Real.ofInt a
+  | .f2i => Real.toInt a
+  | .f2b | .b2f => a
 
 /-- 比較が成り立つか（0 でない）。 -/
 def holds (op : Op) (a b : Int) : Bool := evaluate op a b != 0
@@ -271,6 +286,8 @@ private def opIdx : Op → Nat
   | .add => 0 | .sub => 1 | .mul => 2 | .div => 3 | .rem => 4 | .and => 5 | .or => 6 | .xor => 7
   | .shl => 8 | .shr => 9 | .sar => 10 | .eq => 11 | .ne => 12 | .lt => 13 | .le => 14 | .gt => 15
   | .ge => 16 | .ltu => 17 | .leu => 18 | .gtu => 19 | .geu => 20
+  | .fadd => 21 | .fsub => 22 | .fmul => 23 | .fdiv => 24 | .feq => 25 | .flt => 26 | .fle => 27
+  | .fneg => 28 | .fabs => 29 | .fsqrt => 30 | .i2f => 31 | .f2i => 32 | .f2b => 33 | .b2f => 34
 
 /-- 値番号の表の鍵（オペランドは（即値か、値））。 -/
 private inductive VKey where

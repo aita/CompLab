@@ -1,1 +1,1 @@
-program M; uses B; begin WriteLn(w, v) end.
+program p; var x: Real; begin for x := 1 to 2 do end.

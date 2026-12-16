@@ -1,4 +1,4 @@
-"""RISC-V RV64IM: the first target, and still the one the rest of the
+"""RISC-V RV64IMD: the first target, and still the one the rest of the
 compiler is written around.
 
 Nothing is new here: the registers are ``assem``'s, the selector is
@@ -65,21 +65,27 @@ class RiscV64(Target):
     naive_scratch = [R.NUM["t0"], R.NUM["t1"], R.NUM["t2"]]
     move_asm = "mv `d0, `s0"
     remat_ops = frozenset({"li", "la"})
+    fnames = list(R.FNAMES)
+    fargs = list(R.FARGS)
+    ftemps = list(R.FTEMPS)
+    fcallee = list(R.FCALLEE)
+    fmove_asm = "fmv.d `d0, `s0"
+    fnaive_scratch = [R.FNUM["ft0"], R.FNUM["ft1"], R.FNUM["ft2"]]
     frame_ops = frozenset({"addi"})
     ld_flags = ["--no-relax"]      # the runtime never sets gp, so the linker must not use it
 
     def k_error(self) -> str:
         return f"--k must be between {self.kmin} and {self.kmax}: {self.k_reason}"
 
-    def format_instr(self, i: Instr, colour: dict[int, int] | None = None) -> str:
-        return R.format_instr(i, colour)
+    def format_instr(self, i: Instr, colour: dict[int, int] | None = None, phys: int = 32) -> str:
+        return R.format_instr(i, colour, phys)
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
-               tune: Tuning | None = None) -> list[Instr]:
+               tune: Tuning | None = None, fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
         from ..select import Selector, select
         if long_branches:
-            return Selector(f, callee_saved, True, tune).run()
-        return select(f, callee_saved, tune)      # long branches past 900 instructions, before allocation
+            return Selector(f, callee_saved, True, tune, fsig).run()
+        return select(f, callee_saved, tune, fsig)      # long branches past 900 instructions, before allocation
 
     def out_of_reach(self, f: Q.Function, code: list[Instr], colour: dict[int, int]) -> bool:
         """A conditional branch reaches ±4 KiB, 1024 instructions: a function
@@ -90,21 +96,23 @@ class RiscV64(Target):
         return short and max_size(f, code, colour) > 1024
 
     def remat_size(self, i: Oper) -> int:
-        """``la`` is auipc and addi; ``li`` one instruction to 8, as max_size counts them."""
+        """``la`` is auipc and addi; ``li`` one instruction to 8, as max_size counts them;
+        a real constant is ``li t6`` and ``fmv.d.x``."""
         from ..emit import fits12
-        w = i.asm.split()
+        lines = i.asm.split("\n")
+        w = lines[0].split()
         if w[0] == "la":
             return 2
         if w[0] == "li":
             v = int(w[-1])
-            return 1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8
+            return (1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8) + len(lines) - 1
         return 1
 
-    def spill_load(self, r: int, slot: int) -> Oper:
-        return Oper("ld `d0, {off}(`s0)", [r], [R.FP], slot=slot)
+    def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
+        return Oper(f"{'fld' if real else 'ld'} `d0, {{off}}(`s0)", [r], [R.FP], slot=slot)
 
-    def spill_store(self, r: int, slot: int) -> Oper:
-        return Oper("sd `s0, {off}(`s1)", [], [r, R.FP], slot=slot)
+    def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
+        return Oper(f"{'fsd' if real else 'sd'} `s0, {{off}}(`s1)", [], [r, R.FP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
                       offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:

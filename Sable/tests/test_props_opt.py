@@ -30,7 +30,7 @@ from hypothesis import given, note, settings
 from hypothesis import strategies as st
 
 from sable.compiler import Options, compile_module, link_own, run_exe
-from sable.driver import front
+from sable.driver import front, front_file
 from sable.target import get
 from tests.props import PROFILE, examples
 from tests.props.gen import Program, programs
@@ -99,12 +99,20 @@ def test_three_implementations_agree(p: Program) -> None:
                 impls = [(n, b) for n, b, ts in IMPLS if t in ts]
                 if not impls:
                     continue
-                _, m = front(src)
-                want = compile_module(m, Options(optimize=flag == "-O", k=get(t).kmax, target=t)).asm  # sablec's K
+                # as the command line compiles it: a program that uses Real and SysReal
+                # (doc/23-real.md §3) each to its own .s
+                parts = front_file(pas, [])
+                opts = Options(optimize=flag == "-O", k=get(t).kmax, target=t)   # sablec's K
+                outs = [compile_module(q.module, opts) for q in parts]
                 for name, exe in impls:
-                    out = Path(tmp) / f"{name}.s"
+                    out = Path(tmp) / name / "a.s"
+                    out.parent.mkdir(exist_ok=True)
                     r = subprocess.run([str(exe), str(pas), flag, "--target", t, "-o", str(out)],
                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
                     assert r.returncode == 0, f"{name} {t} {flag}: {r.stderr}"
-                    assert out.read_text() == want, f"{name} {t} {flag}: the .s differs from Python's"
+                    assert out.read_text() == outs[0].asm, f"{name} {t} {flag}: the .s differs from Python's"
+                    for q, o in zip(parts[1:], outs[1:]):
+                        unit = out.parent / (q.name.lower() + ".s")
+                        assert unit.read_text() == o.program, f"{name} {t} {flag}: {unit.name} differs from Python's"
+                        unit.unlink()
                     out.unlink()

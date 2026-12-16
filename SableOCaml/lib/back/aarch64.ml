@@ -183,6 +183,45 @@ let binop s d op_ a b =
       else generic ()
     | Temp _ -> generic ()
 
+(* ------------------------------------------------------------------ reals *)
+
+(** The temp of register dn. *)
+let dreg n = 32 + n
+
+let fconst_asm v =
+  if v = 0L then ("fmov `d0, xzr", [])
+  else let n = C.literal v in (Printf.sprintf "adrp x16, %s\n    ldr `d0, [x16, :lo12:%s]" n n, [])
+
+let cross _ = "fmov `d0, `s0"
+
+let fbinop (s : C.sel) d op_ a b =
+  match op_ with
+  | FADD | FSUB | FMUL | FDIV ->
+    let ins = match op_ with FADD -> "fadd" | FSUB -> "fsub" | FMUL -> "fmul" | _ -> "fdiv" in
+    C.into s d true (fun r -> let ra = C.freg s a in let rb = C.freg s b in C.op s (ins ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
+  | FEQ | FLT | FLE ->
+    let c = match op_ with FEQ -> "eq" | FLT -> "mi" | _ -> "ls" in
+    C.into s d false (fun r ->
+        let ra = C.freg s a in
+        let rb = C.freg s b in
+        C.op s ("fcmp `s0, `s1\n    cset `d0, " ^ c) [ r ] [ ra; rb ])
+  | FNEG | FABS | FSQRT ->
+    let ins = match op_ with FNEG -> "fneg" | FABS -> "fabs" | _ -> "fsqrt" in
+    C.into s d true (fun r -> let ra = C.freg s a in C.op s (ins ^ " `d0, `s0") [ r ] [ ra ])
+  | I2F -> C.into s d true (fun r -> let ra = C.reg s a in C.op s "scvtf `d0, `s0" [ r ] [ ra ])
+  | F2I -> C.into s d false (fun r -> let ra = C.freg s a in C.op s "fcvtzs `d0, `s0" [ r ] [ ra ])
+  | _ -> invalid_arg "fbinop"
+
+let fload (s : C.sel) d b o =
+  match address_l o 8 with
+  | Some (l, _) -> C.op s (Printf.sprintf "%s `d0, [`s0, #%Ld]" l o) [ d ] [ b ]
+  | None -> let t = C.reg s (Imm o) in C.op s "ldr `d0, [`s0, `s1]" [ d ] [ b; t ]
+
+let fstore (s : C.sel) sr b o =
+  match address_l o 8 with
+  | Some (_, st) -> C.op s (Printf.sprintf "%s `s0, [`s1, #%Ld]" st o) [] [ sr; b ]
+  | None -> let t = C.reg s (Imm o) in C.op s "str `s0, [`s1, `s2]" [] [ sr; b; t ]
+
 let quad (s : C.sel) q =
   match q with
   | Bin { dst; op = op_; a; b } -> binop s dst op_ a b
@@ -249,19 +288,27 @@ let rec target : Target.t =
     k_reason = "x0..x7 are needed for every call";
     naive_scratch = [ x 9; x 10; x 11 ];
     move_asm = "mov `d0, `s0";
+    fnames = Array.init 32 (Printf.sprintf "d%d");
+    fargs = List.init 8 dreg;
+    ftemps = List.init 16 (fun i -> dreg (i + 16));
+    fcallee = List.init 8 (fun i -> dreg (i + 8));
+    fmove_asm = "fmov `d0, `s0";
+    fnaive_scratch = [ dreg 16; dreg 17; dreg 18 ];
     prelude = [ "    .text" ];
-    format = (fun colour i -> Target.generic_format target colour i);
+    format = (fun phys colour i -> Target.generic_format target phys colour i);
     select =
-      (fun f callee_saved _long tune ->
+      (fun fsig f callee_saved _long tune ->
+        let fpu, callee_saved = C.prepare f callee_saved fsig in
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg;
-                call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch });
+                call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch;
+                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore });
     out_of_reach = (fun _ _ _ -> false);
     remat = Target.remat_with ~fp:fp ~remat_ops:[ "mov"; "movz"; "movn"; "adrp" ] ~frame_ops:[ "add" ];
     remat_size = Target.lines_size;
-    spill_load = (fun r slot -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);
-    spill_store = (fun r slot -> oper ~slot "str `s0, [`s1, {off}]" [] [ r; fp ]);
+    spill_load = (fun r slot _ -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);
+    spill_store = (fun r slot _ -> oper ~slot "str `s0, [`s1, {off}]" [] [ r; fp ]);
     emit_function =
       (fun globl _light f code colour offsets ->
         (* x29 is the stack pointer at entry, the return address at fp-8, the

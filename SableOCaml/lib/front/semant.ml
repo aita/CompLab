@@ -22,11 +22,12 @@ module Ordered_table = Sable_ir.Ordered_table
 (* Constant values. *)
 
 (* A constant's value: an integer, or a string (a one-character string is a Char). *)
-type cval = CInt of int64 | CStr of string
+type cval = CInt of int64 | CStr of string | CReal of float
 
 let ordinal_value = function
   | CInt v -> v
   | CStr s -> if s = "" then 0L else Int64.of_int (Char.code s.[0])
+  | CReal _ -> invalid_arg "ordinal_value of a real"
 
 (* Symbols: what a name in scope stands for. *)
 
@@ -90,6 +91,10 @@ let is_ref v =
 let has_link r = r.level >= 2
 let returns_string r = match r.result_ty with Some (TString _) -> true | _ -> false
 
+(* The routines of the real-number library (runtime/sysreal.pas), a unit that
+   every module that uses Real uses without saying so (doc/23-real.md). *)
+let real_unit = "SysReal"
+
 type call_target = CRoutine of routine_sym | CBuiltin of Builtin.t
 
 type export = ExVar of var_sym | ExRoutine of routine_sym
@@ -112,16 +117,17 @@ type info = {
   mutable unit : string;                   (* a unit's name as declared; "" for the program *)
   mutable inits : string list;             (* V$init of each unit in uses, in order *)
   mutable exports : export list;           (* a unit's interface: .globl *)
+  mutable reals : bool;                    (* the module uses Real: FP registers and SysReal *)
 }
 
 let new_info () = {
   alias = Hashtbl.create 16; types = Hashtbl.create 256; refs = Hashtbl.create 256; consts = Hashtbl.create 256;
   calls = Hashtbl.create 64; set_ctx = Hashtbl.create 16; with_types = Hashtbl.create 16;
   for_vars = Hashtbl.create 16; routines = []; main = None; globals = []; unit = "";
-  inits = []; exports = [];
+  inits = []; exports = []; reals = false;
 }
 
-let share i = { i with routines = []; main = None; globals = []; unit = ""; inits = []; exports = [] }
+let share i = { i with routines = []; main = None; globals = []; unit = ""; inits = []; exports = []; reals = false }
 
 type scope = { sparent : scope option; sroutine : routine_sym option; names : names }
 
@@ -158,7 +164,7 @@ let fold op a b : int64 option =
   | Xor -> Some (logxor a b)
   | Shl -> Some (shift_left a (to_int (logand b 63L)))
   | Shr -> Some (shift_right_logical a (to_int (logand b 63L)))
-  | Eq | Ne | Lt | Le | Gt | Ge | In -> None
+  | RDiv | Eq | Ne | Lt | Le | Gt | Ge | In -> None
 
 let is_stringish t =
   match t with
@@ -206,7 +212,8 @@ let top_scope () =
   let add_const name ty v = Ordered_table.replace top.names name (SConst { cname_ = name; cty = ty; cvalue = CV (CInt v) }) in
   List.iter
     (fun (n, t) -> Ordered_table.replace top.names n (SType (n, t)))
-    [ ("integer", TInt); ("longint", TInt); ("byte", byte); ("char", TChar); ("boolean", TBool) ];
+    [ ("integer", TInt); ("longint", TInt); ("byte", byte); ("char", TChar); ("boolean", TBool); ("real", TReal);
+      ("double", TReal) ];
   add_const "false" TBool 0L;
   add_const "true" TBool 1L;
   add_const "maxint" TInt int_max;
@@ -220,6 +227,43 @@ let new_checker ?info ?load () =
 
 let set_const c (e : expr) v = Hashtbl.replace c.info.consts e.eid v
 let get_const c (e : expr) = Hashtbl.find_opt c.info.consts e.eid
+
+(* A constant that is a number, as a real (Python's float(v) of an int or a float). *)
+let num = function Some (CInt v) -> Some (Int64.to_float v) | Some (CReal x) -> Some x | _ -> None
+
+(* A real constant expression's value: an infinity (or a NaN) is an error,
+   as a literal too large is. *)
+(* Int(x): x with its fraction cut off; the sign of a zero stays, and NaN,
+   the infinities and every x of 2^52 or more are themselves. *)
+let real_int x =
+  if not (Float.abs x < 4503599627370496.0) then x
+  else let r = Float.trunc x in if r <> 0.0 then r else Float.copy_sign 0.0 x
+
+(* Trunc(x); None outside the Integer range (or for a NaN). *)
+let real_trunc x =
+  if not (-9223372036854775808.0 <= x && x < 9223372036854775808.0) then None
+  else Some (Int64.of_float (Float.trunc x))
+
+(* Round(x): a half away from zero; None outside the Integer range. *)
+let real_round x =
+  let t = real_int x in
+  let t = if x -. t >= 0.5 then t +. 1.0 else if x -. t <= -0.5 then t -. 1.0 else t in
+  real_trunc t
+
+(* A real is never made an integer without saying how. *)
+let trunc_hint dst src = if src == TReal && is_ordinal dst then ": use Trunc or Round" else ""
+
+(* Whether a value of the type is or holds a real. *)
+let rec has_real = function
+  | TReal -> true
+  | TArray { elem; _ } -> has_real elem
+  | TRecord { fields; _ } -> List.exists (fun (_, (_, ft)) -> has_real ft) fields
+  | _ -> false
+
+let real_const c (e : expr) x =
+  if Float.is_nan x || Float.abs x = Float.infinity
+  then err_ c e.epos "real constant out of range"
+  else set_const c e (CReal x)
 let has_const c (e : expr) = Hashtbl.mem c.info.consts e.eid
 
 let declare c (n : name) sym =
@@ -326,6 +370,7 @@ let rec address_taken c (e : expr) =
 let rec expr ?want ?(stmt = false) c (e : expr) : ty =
   let a = unalias c e in
   let t = expr_ c a want stmt in
+  if t == TReal then c.info.reals <- true;
   Hashtbl.replace c.info.types a.eid t;
   if a != e then begin
     Hashtbl.replace c.info.types e.eid t;
@@ -345,6 +390,9 @@ and expr_ c e want stmt : ty =
   | IntLit (Some v) ->
       set_const c e (CInt v);
       TInt
+  | RealLit v ->
+      set_const c e (CReal v);
+      TReal
   | StrLit s ->
       set_const c e (CStr s);
       if String.length s = 1 then TChar else TString { maxlen = max (String.length s) 1 }
@@ -405,6 +453,13 @@ and expr_ c e want stmt : ty =
             (match xv with Some (CInt v) -> set_const c e (CInt (Int64.lognot v)) | _ -> ());
             TInt
         | _ -> err c e.epos (Printf.sprintf "'not' on %s" (show xt))
+      else if xt == TReal then begin
+        (match xv with
+         | Some (CReal v) -> set_const c e (CReal (if op = Neg then -.v else v))
+         | Some (CInt v) -> let v = Int64.to_float v in set_const c e (CReal (if op = Neg then -.v else v))
+         | _ -> ());
+        TReal
+      end
       else
         match base_of xt with
         | TInt ->
@@ -498,6 +553,21 @@ and binary c e op l r want : ty =
             err c e.epos (Printf.sprintf "%s is not an element type of %s" (show lt) (show rt))
           else TBool
       | _ -> err c e.epos "'in' needs a set on the right"
+    else if is_rel op && (lt == TReal || rt == TReal) then begin
+      if not (is_numeric lt && is_numeric rt) then
+        err c e.epos (Printf.sprintf "cannot compare %s with %s" (show lt) (show rt))
+      else begin
+        (match num lv, num rv with
+         | Some x, Some y ->
+             let res =
+               match op with
+               | Eq -> x = y | Ne -> x <> y | Lt -> x < y | Le -> x <= y | Gt -> x > y | _ -> x >= y
+             in
+             set_const c e (CInt (if res then 1L else 0L))
+         | _ -> ());
+        TBool
+      end
+    end
     else if is_rel op then begin
       if is_ordinal lt && is_ordinal rt then begin
         if not (same_ordinal_family lt rt) then
@@ -559,6 +629,17 @@ and binary c e op l r want : ty =
       | TSet _, TSet _ when List.mem op [ Add; Sub; Mul ] ->
           (* a set in memory on either side makes the result one: no element is lost *)
           if is_small_set lt && not (is_small_set rt) then rt else lt
+      | _ when List.mem op [ Add; Sub; Mul; RDiv ] && is_numeric lt && is_numeric rt
+               && (op = RDiv || lt == TReal || rt == TReal) ->
+          (* real arithmetic; an integer operand is converted first, and / is always real *)
+          (match num lv, num rv with
+           | Some _, Some y when op = RDiv && y = 0.0 -> err c e.epos "division by zero in a constant expression"
+           | Some x, Some y ->
+               real_const c e (match op with Add -> x +. y | Sub -> x -. y | Mul -> x *. y | _ -> x /. y);
+               TReal
+           | _ -> TReal)
+      | _ when (op = Div || op = Mod) && (lt == TReal || rt == TReal) ->
+          err c e.epos (Printf.sprintf "'%s' is integer division; '/' divides reals" (binop_text op))
       | _ ->
           if lb = TInt && rb = TInt
              && not (is_rel op || op = In) then begin
@@ -634,7 +715,7 @@ and check_args c e (r : routine_sym) (args : arg list) stmt : ty =
     let rec zip a p =
       match a, p with
       | a :: ar, p :: pr ->
-          if a.width <> None then err_ c a.apos "a width is allowed only in Write";
+          if a.width <> None then err_ c a.apos "a width is allowed only in Write and Str";
           let at = expr ~want:p.vty c a.aexpr in
           if p.vmode = Var then begin
             if not (is_designator c a.aexpr) then err_ c a.apos "a var argument must be a variable"
@@ -644,7 +725,7 @@ and check_args c e (r : routine_sym) (args : arg list) stmt : ty =
             address_taken c a.aexpr
           end
           else if not (assignable p.vty at) then
-            err_ c a.apos (Printf.sprintf "argument of type %s for %s" (show at) (show p.vty))
+            err_ c a.apos (Printf.sprintf "argument of type %s for %s%s" (show at) (show p.vty) (trunc_hint p.vty at))
           else if p.vmode = Const && (not (is_scalar p.vty)) && is_designator c a.aexpr then
             address_taken c a.aexpr;
           zip ar pr
@@ -681,22 +762,33 @@ and builtin c e (name : Builtin.t) (args : arg list) stmt : ty =
         List.iter (write_arg c) args;
         TError
     | _ ->
-        List.iter (fun a -> if a.width <> None then err_ c a.apos "a width is allowed only in Write") args;
+        if name <> Str then
+          List.iter (fun a -> if a.width <> None then err_ c a.apos "a width is allowed only in Write and Str") args;
         builtin_args c e name args arity arg
   end
 
-(* One argument of Write: a value that can be printed, and an integer width. *)
+(* One argument of Write: a value that can be printed, and its format. *)
 and write_arg c (a : arg) =
   let t = expr c a.aexpr in
-  let printable = (is_ordinal t && not (is_enum (base_of t))) || is_stringish t || is_error t in
+  let printable = (is_ordinal t && not (is_enum (base_of t))) || is_stringish t || is_error t || t == TReal in
   if not printable then err_ c a.apos (Printf.sprintf "cannot write a %s" (show t));
-  match a.width with
-  | Some w -> (
-      let wt = expr c w in
-      match base_of wt with
-      | TInt | TError -> ()
-      | _ -> err_ c w.epos "width must be an integer")
-  | None -> ()
+  format_args c a t
+
+(* x:w and x:w:d in Write and Str: integers; :d only for a real. *)
+and format_args c (a : arg) t =
+  let check what = function
+    | Some x -> (
+        let xt = expr c x in
+        match base_of xt with
+        | TInt | TError -> ()
+        | _ -> err_ c x.epos (what ^ " must be an integer"))
+    | None -> ()
+  in
+  check "width" a.width;
+  check "decimals" a.decimals;
+  match a.decimals with
+  | Some d when t != TReal && t != TError -> err_ c d.epos "decimals are allowed only for a real"
+  | _ -> ()
 
 (* The arguments of every builtin but Write: their number, their types, and
    the constant value of the call when the arguments are constants. *)
@@ -724,6 +816,27 @@ and builtin_args c e (name : Builtin.t) args arity arg : ty =
   | Exit ->
       ignore (arity 0 0);
       TError
+  | Runerror ->
+      if arity 1 1 then begin
+        ignore (expr c (arg 0));
+        match get_const c (arg 0) with
+        | Some (CInt (106L | 200L | 201L | 203L | 204L | 207L)) -> ()
+        | _ -> err_ c (List.hd args).apos "RunError needs the constant code of a run-time error"
+      end;
+      TError
+  | Realbits | Bitsreal ->
+      (* Realbits takes a real (or an integer); Bitsreal an integer *)
+      if arity 1 1 then begin
+        let at = expr c (arg 0) in
+        let ok =
+          match base_of at with
+          | TReal -> name = Realbits
+          | TInt -> true
+          | _ -> false in
+        if not ok then err_ c (List.hd args).apos (Printf.sprintf "%s of %s" text (show at))
+      end;
+      c.info.reals <- true;
+      if name = Realbits then TInt else TReal
   | Inc | Dec ->
       if arity 1 2 then begin
         let t = expr c (arg 0) in
@@ -754,8 +867,11 @@ and builtin_args c e (name : Builtin.t) args arity arg : ty =
       if arity 2 2 then begin
         let t = expr c (arg 0) in
         (match base_of t with
-         | TInt | TError -> ()
-         | _ -> err_ c (List.hd args).apos "Str converts an integer");
+         | TInt | TError | TReal -> ()
+         | _ -> err_ c (List.hd args).apos "Str converts an integer or a real");
+        format_args c (List.hd args) t;
+        if (List.nth args 1).width <> None then
+          err_ c (List.nth args 1).apos "a width is allowed only in Write and Str";
         let st = expr c (arg 1) in
         let is_string = match st with TString _ | TError -> true | _ -> false in
         if (not is_string) || not (is_designator c (arg 1)) then
@@ -796,6 +912,10 @@ and builtin_args c e (name : Builtin.t) args arity arg : ty =
             end
       end
       else TError
+  | Pi ->
+      ignore (arity 0 0);
+      set_const c e (CReal Float.pi);
+      TReal
   | _ ->
       let max_args = match name with Copy -> 3 | Pos -> 2 | _ -> 1 in
       if not (arity 1 max_args) then TError
@@ -838,6 +958,17 @@ and builtin_function c e (name : Builtin.t) args t v : ty =
              else set_const c e (CInt nv)
          | None -> ());
         t
+      end
+  | Abs | Sqr when t == TReal ->
+      (match v with
+       | Some (CReal x) -> real_const c e (if name = Abs then Float.abs x else x *. x)
+       | _ -> ());
+      TReal
+  | Sqrt | Sin | Cos | Arctan | Exp | Ln | Trunc | Round | Int | Frac ->
+      if not (is_numeric t) then err c e.epos (text ^ " needs a real")
+      else begin
+        c.info.reals <- true;            (* an integer argument is converted to a real *)
+        real_function c e name (num v)
       end
   | Abs | Sqr ->
       if b <> TInt then err c e.epos (text ^ " needs an integer")
@@ -890,6 +1021,25 @@ and builtin_function c e (name : Builtin.t) args t v : ty =
         TInt
       end
   | _ -> err c e.epos ("unknown builtin " ^ text)
+
+(* A real function of a constant [x] is a constant: Trunc and Round give an
+   integer (an error outside Integer), the others a real. *)
+and real_function c e (name : Builtin.t) x : ty =
+  match name, x with
+  | (Trunc | Round), Some x -> (
+      match (if name = Round then real_round x else real_trunc x) with
+      | None -> err c e.epos "integer constant out of range"
+      | Some n ->
+          set_const c e (CInt n);
+          TInt)
+  | (Trunc | Round), None -> TInt
+  | Int, Some x ->
+      real_const c e (real_int x);
+      TReal
+  | Frac, Some x ->
+      real_const c e (x -. real_int x);
+      TReal
+  | _ -> TReal
 
 (* Statements: conditions, assignments, loops and the rest. *)
 
@@ -944,7 +1094,8 @@ let rec stmt c (s : stmt) =
   | Assign (tgt, v, _) ->
       let tt = lvalue c tgt in
       let vt = expr ~want:tt c v in
-      if not (assignable tt vt) then err_ c s.spos (Printf.sprintf "cannot assign %s to %s" (show vt) (show tt))
+      if not (assignable tt vt) then
+        err_ c s.spos (Printf.sprintf "cannot assign %s to %s%s" (show vt) (show tt) (trunc_hint tt vt))
   | CallStmt call ->
       ignore (expr ~stmt:true c call);
       if not (Hashtbl.mem c.info.calls call.eid) then
@@ -1071,7 +1222,9 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
   match te.t with
   | TName (n, u) -> (
       match lookup_in c u n with
-      | Some (SType (_, t)) -> t
+      | Some (SType (_, t)) ->
+          if has_real t then c.info.reals <- true;
+          t
       | _ ->
           err c te.tpos
             (Printf.sprintf "'%s' is not a type" (match u with None -> n | Some u -> u ^ "." ^ n)))
@@ -1413,6 +1566,8 @@ let check (prog : program) : info = program_with (new_checker ()) prog
    declares is what a user of the unit sees; raises on an error. *)
 let unit_interface c (u : unit_) : unit_sym =
   let name = u.uname.text in
+  if name = real_unit then
+    List.iter (fun b -> Ordered_table.replace c.scope.names (Builtin.to_string b) (SBuiltin b)) Builtin.real_unit_only;
   let init = new_routine ~unit:name ~defined:true "init" (name ^ "$.init") 0 u.upos in
   c.info.unit <- name;
   c.info.main <- Some init;

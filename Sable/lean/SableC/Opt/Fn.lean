@@ -11,6 +11,7 @@
 import SableC.Quad
 import SableC.Opt.Fuel
 import SableC.Cfg
+import SableC.Real
 import Std.Data.HashMap
 import Std.Data.HashSet
 
@@ -43,6 +44,8 @@ structure Fn where
   slots : Array Slot
   nextTemp : Nat
   nextBlock : Nat
+  /-- temp 32..63 が浮動小数点レジスタ（`Function.fregs`）。 -/
+  fregs : Bool := false
   deriving Inhabited
 
 
@@ -53,13 +56,13 @@ def ofFunction (f : Function) : Fn :=
   { name := f.name, params := f.params, link := f.link, entry := f.entry,
     order := f.blocks.map (·.id),
     blocks := f.blocks.foldl (fun m b => m.insert b.id { id := b.id, body := b.body, term := b.term }) {},
-    slots := f.slots, nextTemp := f.nextTemp, nextBlock := f.nextBlock }
+    slots := f.slots, nextTemp := f.nextTemp, nextBlock := f.nextBlock, fregs := f.fregs }
 
 /-- `SableC.Function` へ（φ は無いこと）。 -/
 def toFunction (f : Fn) : Function :=
   { name := f.name, params := f.params, link := f.link, entry := f.entry,
     blocks := f.order.map fun b => let x := f.blocks[b]!; { id := x.id, body := x.body, term := x.term },
-    slots := f.slots, nextTemp := f.nextTemp, nextBlock := f.nextBlock }
+    slots := f.slots, nextTemp := f.nextTemp, nextBlock := f.nextBlock, fregs := f.fregs }
 
 /-- ブロック（無ければ空のブロック）。 -/
 def blk (f : Fn) (b : BlockId) : OBlock := f.blocks[b]?.getD { id := b }
@@ -221,9 +224,17 @@ def showOperand : Operand → String
 
 private def showOpt (o : Option Operand) : String := match o with | some o => showOperand o | none => ""
 
+/-- 実数のオペランドの表示（即値は Python の repr、`Q.show_real`）。 -/
+def showReal : Operand → String
+  | .temp t => s!"%{t}"
+  | .imm v => Real.repr v
+
 /-- 命令の表示。 -/
 def showQuad : Quad → String
-  | .bin d o a b => s!"%{d} = {showOperand a} {o.spelling} {showOperand b}"
+  | .bin d o a b =>
+    if o.isUnary then s!"%{d} = {o.spelling} {if o.realOperands then showReal a else showOperand a}"
+    else if o.realOperands then s!"%{d} = {showReal a} {o.spelling} {showReal b}"
+    else s!"%{d} = {showOperand a} {o.spelling} {showOperand b}"
   | .copy d x => s!"%{d} = {showOperand x}"
   | .load d b o w => s!"%{d} = load{w} [%{b} + {o}]"
   | .store b o x w => s!"store{w} [%{b} + {o}] = {showOperand x}"
@@ -248,16 +259,102 @@ def showTerm : Term → String
   | .ret none => "ret"
   | .ret (some v) => s!"ret {showOperand v}"
 
-/-- 関数の表示（`--dump`）。 -/
-def showFn (f : Fn) : String := Id.run do
+/-- 実数の temp（Python の `fclass.real_temps`、doc/23-real.md §4）：実数を作る・読む演算、`fsig` の
+    言う実数の引数・結果・仮引数・戻り値を証拠に、コピーと φ でつながる temp の組（union-find）を
+    実数の組とする。 -/
+def realTemps (f : Fn) (fsig : HashMap String FSig) : HashSet Temp := Id.run do
+  let mut parent : HashMap Temp Temp := {}
+  let find (parent : HashMap Temp Temp) (t : Temp) : Temp := Id.run do
+    let mut t := t
+    -- 止まる：根へ向かう鎖は番号が減り続ける（union は大きい根を小さい根の下に置く）
+    for _ in [0:parent.size + 1] do
+      match parent[t]? with
+      | some p => if p == t then break else t := p
+      | none => break
+    return t
+  let union (parent : HashMap Temp Temp) (a b : Temp) : HashMap Temp Temp :=
+    let ra := find parent a
+    let rb := find parent b
+    if ra == rb then parent else if ra < rb then parent.insert rb ra else parent.insert ra rb
+  let mut real : Array Temp := #[]
+  let sig := fsig[f.name]?
+  if let some (ps, _) := sig then
+    for (p, r) in f.params.zip ps do
+      if r then real := real.push p
+  let tempsOf (os : List Operand) : List Temp := os.filterMap fun o => match o with | .temp t => some t | _ => none
+  for x in f.blockList do
+    for p in x.phis do
+      for (_, v) in p.args do
+        if let .temp v := v then parent := union parent p.dst v
+    for q in x.body do
+      match q with
+      | .copy d (.temp s) => parent := union parent d s
+      | .bin d op a b =>
+        if op.realResult then real := real.push d
+        if op.realOperands then real := real ++ (tempsOf [a, b]).toArray
+      | .call d fn args _ =>
+        if let some (as, r) := fsig[fn]? then
+          for (a, ra) in args.zip as do
+            if ra then if let .temp t := a then real := real.push t
+          if let some d := d then if r then real := real.push d
+      | _ => pure ()
+    match x.term, sig with
+    | .ret (some (.temp v)), some (_, true) => real := real.push v
+    | _, _ => pure ()
+  let groups : HashSet Temp := real.foldl (fun s t => s.insert (find parent t)) {}
+  let mut out : HashSet Temp := {}
+  let mut all : Array Temp := f.params.toArray
+  for x in f.blockList do
+    for p in x.phis do all := (all.push p.dst) ++ (phiUses p).toArray
+    for q in x.body do all := all ++ (uses q).toArray ++ (defs q).toArray
+    all := all ++ (termUses x.term).toArray
+  for t in all do
+    if groups.contains (find parent t) then out := out.insert t
+  return out
+
+/-- 実数の定数を実数として見せる命令（Python の `show_real_quad`）：実数の temp へのコピー、
+    実数の引数、実数の戻り値。でなければ none。 -/
+def showRealQuad (q : Quad) (reals : HashSet Temp) (fsig : HashMap String FSig) : Option String :=
+  match q with
+  | .copy d (.imm v) => if reals.contains d then some s!"%{d} = {Real.repr v}" else none
+  | .call d fn args l => match fsig[fn]? with
+    | some (as, _) =>
+      let lk := match l with | none => "" | some l => s!" link {showOperand l}"
+      let shown := (args.zip as).map fun (a, r) => if r then showReal a else showOperand a
+      let c := s!"call {fn}({", ".intercalate shown}){lk}"
+      some (match d with | none => c | some d => s!"%{d} = {c}")
+    | none => none
+  | _ => none
+
+/-- 関数の表示（`--dump`）。`fsig`（モジュールの）があれば、実数を使うモジュールの手続きは実数の
+    定数を実数として見せる（Python の `show_function(f, m.fsig)`）。 -/
+def showFn (f : Fn) (fsig : Option (HashMap String FSig) := none) : String := Id.run do
+  let reals : Option (HashSet Temp) := match fsig with
+    | some s => if f.fregs then some (realTemps f s) else none
+    | none => none
+  let sg := fsig.getD {}
+  let realRet := match sg[f.name]? with | some (_, r) => r | none => false
   let mut lines : Array String :=
     #[s!"function {f.name}({", ".intercalate (f.params.map (s!"%{·}"))})" ++
       (match f.link with | none => "" | some l => s!" link %{l}")]
   for b in f.blockList do
     lines := lines.push s!"B{b.id}:"
-    for p in b.phis do lines := lines.push ("    " ++ showPhi p)
-    for q in b.body do lines := lines.push ("    " ++ showQuad q)
-    lines := lines.push ("    " ++ showTerm b.term)
+    for p in b.phis do
+      let shown := match reals with
+        | some rs => if rs.contains p.dst then
+            some (s!"%{p.dst} = φ(" ++ ", ".intercalate (p.args.toList.map fun ((k : BlockId), (v : Operand)) => s!"B{k}: {showReal v}") ++ ")")
+          else none
+        | none => none
+      lines := lines.push ("    " ++ shown.getD (showPhi p))
+    for q in b.body do
+      let shown := match reals with
+        | some rs => showRealQuad q rs sg
+        | none => none
+      lines := lines.push ("    " ++ shown.getD (showQuad q))
+    let t := match reals, b.term with
+      | some _, .ret (some (.imm v)) => if realRet then s!"ret {Real.repr v}" else showTerm b.term
+      | _, _ => showTerm b.term
+    lines := lines.push ("    " ++ t)
   return "\n".intercalate lines.toList
 
 /-! 制御フローグラフ（Python の `cfg.py` と `Q.predecessors`） -/

@@ -1,1 +1,1 @@
-program p; begin WriteLn(1) 'a	b cé' end.
+program b; {$R-} var g: Byte; begin g := -1; writeln(g) end.

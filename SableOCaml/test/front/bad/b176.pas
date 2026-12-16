@@ -1,1 +1,1 @@
-unit B; interface const n = 2; implementation end.
+program p; var é: Integer; begin end.

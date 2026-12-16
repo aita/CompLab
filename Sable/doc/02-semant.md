@@ -519,6 +519,21 @@ cf.pas:8:10: division by zero in a constant expression      （x := 1 div 0）
 cf.pas:9:7: constant index out of range                     （a[N + 1]、a は array[1..N]）
 ```
 
+**実数の定数**（[23 章](23-real.md)）も畳みます。`+ - * /` は Python の `float` で計算します。IEEE 754 が
+結果を 1 つに決めている演算なので、実行時の機械と同じビットです。`Abs`・`Sqr`・`Int`・`Frac`・`Trunc`・
+`Round`・`Pi` も畳みますが、`Sin` や `Sqrt` は畳みません（`SysReal` の Pascal の実装と同じビットを出す
+保証を、コンパイラの中にもう 1 つ持たないため）。結果が ∞ か NaN になる定数式は誤りです。
+
+```
+p.pas:1:28: real constant out of range                     （const A = 1e308 * 10）
+p.pas:1:40: division by zero in a constant expression      （B = 1 / 0.0）
+p.pas:1:44: integer constant out of range                  （Round(1e19)）
+```
+
+型の検査では、整数から実数への変換を、算術の片側、代入、値引数、関数の結果で黙って入れます
+（下降が `i2f` にします）。逆向きは入れません。`trunc_hint` が、そのときのメッセージに
+`: use Trunc or Round` を足します。
+
 ---
 
 ## 10. 誤りを集める — `ErrorT`

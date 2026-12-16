@@ -1,1 +1,1 @@
-bad/b223.pas:1:21: subrange bounds must be ordinal
+bad/b223.pas:1:49: cannot assign to the const parameter 'c'

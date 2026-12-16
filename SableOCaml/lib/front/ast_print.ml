@@ -57,6 +57,7 @@ and expr_ p (e : expr) =
   match e.e with
   | IntLit (Some v) -> add p (int_text ~hex:(p.hex v) v)
   | IntLit None -> add p "99999999999999999999"
+  | RealLit v -> add p (Sable_ir.Pyfloat.repr v)
   | StrLit s -> add p (str_lit s)
   | NilLit -> add p "nil"
   | Name n -> add p n.text
@@ -70,7 +71,8 @@ and expr_ p (e : expr) =
         (fun k a ->
           if k > 0 then add p ", ";
           expr p a.aexpr;
-          match a.width with Some w -> add p ":"; expr p w | None -> ())
+          (match a.width with Some w -> add p ":"; expr p w | None -> ());
+          match a.decimals with Some d -> add p ":"; expr p d | None -> ())
         args;
       add p ")"
   | Unary (Not, x) -> add p "not "; expr ~at:3 p x
@@ -130,7 +132,7 @@ let rec stmt_rc (s : stmt) =
     | Call (f, args) -> (
         match e_rc f with
         | Some _ as r -> r
-        | None -> List.find_map (fun a -> match e_rc a.aexpr with Some _ as r -> r | None -> Option.bind a.width e_rc) args)
+        | None -> List.find_map (fun a -> match e_rc a.aexpr with Some _ as r -> r | None -> (match Option.bind a.width e_rc with Some _ as r -> r | None -> Option.bind a.decimals e_rc)) args)
     | Unary (_, x) | AddrOf x -> e_rc x
     | Binary (_, l, r) -> (match e_rc l with Some _ as x -> x | None -> e_rc r)
     | SetCons el ->

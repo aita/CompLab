@@ -264,12 +264,27 @@ def reg(s: str) -> int:
     return REG[s]
 
 
+def freg(s: str) -> int:
+    if s not in isa.FREG:
+        raise ValueError(f"not a floating-point register: {s}")
+    return isa.FREG[s]
+
+
 def mem(s: str) -> tuple[int, int]:
     m = MEM.match(s.replace(" ", ""))
     if not m:
         raise ValueError(f"memory operand expected: {s}")
     off = m.group(1)
     return (number(off) if off else 0), reg(m.group(2))
+
+
+def rounding(a: list[str], k: int) -> int:
+    """The rounding mode written as operand k, or dynamic."""
+    if len(a) <= k:
+        return 7
+    if a[k] not in isa.ROUNDING:
+        raise ValueError(f"not a rounding mode: {a[k]}")
+    return isa.ROUNDING[a[k]]
 
 
 SWAPPED = {"bgt": "blt", "ble": "bge", "bgtu": "bltu", "bleu": "bgeu"}
@@ -297,6 +312,30 @@ def encode(ln: Line, obj: Object) -> list[int]:
     if op in isa.STORES:
         off, base = mem(a[1])
         return [isa.s_type(0x23, isa.STORES[op], base, reg(a[0]), off)]
+    if op in isa.FP_OPS:
+        f7, f3 = isa.FP_OPS[op]
+        return [isa.r_type(0x53, f3, f7, freg(a[0]), freg(a[1]), freg(a[2]))]
+    if op in isa.FP_SIGN:
+        return [isa.r_type(0x53, isa.FP_SIGN[op], 0x11, freg(a[0]), freg(a[1]), freg(a[1]))]
+    if op in isa.FP_CMPS:
+        return [isa.r_type(0x53, isa.FP_CMPS[op], 0x51, reg(a[0]), freg(a[1]), freg(a[2]))]
+    match op:
+        case "fld":
+            off, base = mem(a[1])
+            return [isa.i_type(0x07, 3, freg(a[0]), base, off)]
+        case "fsd":
+            off, base = mem(a[1])
+            return [isa.s_type(0x27, 3, base, freg(a[0]), off)]
+        case "fsqrt.d":
+            return [isa.r_type(0x53, rounding(a, 2), 0x2D, freg(a[0]), freg(a[1]), 0)]
+        case "fcvt.d.l":
+            return [isa.r_type(0x53, rounding(a, 2), 0x69, freg(a[0]), reg(a[1]), 2)]
+        case "fcvt.l.d":
+            return [isa.r_type(0x53, rounding(a, 2), 0x61, reg(a[0]), freg(a[1]), 2)]
+        case "fmv.x.d":
+            return [isa.r_type(0x53, 0, 0x71, reg(a[0]), freg(a[1]), 0)]
+        case "fmv.d.x":
+            return [isa.r_type(0x53, 0, 0x79, freg(a[0]), reg(a[1]), 0)]
     if op in isa.BRANCHES or op in SWAPPED or op in ZERO_BRANCH:
         if op in SWAPPED:
             op, r1, r2 = SWAPPED[op], reg(a[1]), reg(a[0])

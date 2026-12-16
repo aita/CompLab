@@ -187,7 +187,7 @@ def patch(buf: bytearray, at: int, kind: str, place: int, target: int, symbol: s
             buf[at:at + 8] = (target & ((1 << 64) - 1)).to_bytes(8, "little")
         elif kind in (x64.PC8, x64.PC32):
             x64.patch(buf, at, kind, off)
-        elif kind in (a64.JUMP26, a64.CONDBR19, a64.ADR_PAGE, a64.ADD_LO12):
+        elif kind in (a64.JUMP26, a64.CONDBR19, a64.ADR_PAGE, a64.ADD_LO12, a64.LDST64_LO12):
             a64.patch(buf, at, kind, place, target)
         elif kind == "BRANCH":
             word = (word & 0x01FFF07F) | isa.b_type(0, 0, 0, 0, off)

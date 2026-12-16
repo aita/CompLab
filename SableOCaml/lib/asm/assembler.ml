@@ -30,7 +30,7 @@ let section_names = [| ".text"; ".rodata"; ".data"; ".bss" |]
 let section_index = function
   | ".text" -> Some text | ".rodata" -> Some rodata | ".data" -> Some data | ".bss" -> Some bss | _ -> None
 
-type kind = Branch | Jal | Call | Pcrel | Abs64 | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12
+type kind = Branch | Jal | Call | Pcrel | Abs64 | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12
 
 type reloc = {
   rsec : int;
@@ -273,12 +273,13 @@ type mnemonic =
   | Br of string                        (* Isa.branches *)
   | Br_swapped of string * string       (* bgt a, b = blt b, a *)
   | Br_zero of string * string * bool   (* beqz a = beq a, zero; true: zero first (blez a = bge zero, a) *)
+  | Fp of string                        (* the D extension's: Isa.fp_ops, fp_cmps, fp_sign, fp_others *)
   | Lui | Auipc | Jal_ | Jalr | Ecall | Ebreak | Nop | Li | Mv | Not | Neg
   | Seqz | Snez | Sltz | Sgtz | J | Ret | La | Lla | Call_ | Tail
   | Unknown of string
 
 let mnemonic_name = function
-  | Op n | Op_imm n | Shift n | Load n | Store n | Br n | Br_swapped (n, _) | Br_zero (n, _, _) | Unknown n -> n
+  | Op n | Op_imm n | Shift n | Load n | Store n | Br n | Br_swapped (n, _) | Br_zero (n, _, _) | Fp n | Unknown n -> n
   | Lui -> "lui" | Auipc -> "auipc" | Jal_ -> "jal" | Jalr -> "jalr" | Ecall -> "ecall" | Ebreak -> "ebreak"
   | Nop -> "nop" | Li -> "li" | Mv -> "mv" | Not -> "not" | Neg -> "neg" | Seqz -> "seqz" | Snez -> "snez"
   | Sltz -> "sltz" | Sgtz -> "sgtz" | J -> "j" | Ret -> "ret" | La -> "la" | Lla -> "lla" | Call_ -> "call"
@@ -298,6 +299,7 @@ let mnemonic_of_string s =
   else if in_table Isa.shifts then Shift s
   else if in_table Isa.loads then Load s
   else if in_table Isa.stores then Store s
+  else if in_table Isa.fp_ops || in_table Isa.fp_sign || in_table Isa.fp_cmps || List.mem s Isa.fp_others then Fp s
   else if in_table Isa.branches then Br s
   else
     match List.assoc_opt s swapped, List.assoc_opt s zero_branch with
@@ -316,6 +318,13 @@ let words mn args =
 type line = { no : int; lsec : int; loff : int; mn : mnemonic; args : string array }
 
 let reg s = match Isa.reg_of_name s with Some r -> r | None -> fail "not a register: %s" s
+
+let freg s = match Isa.freg_of_name s with Some r -> r | None -> fail "not a floating-point register: %s" s
+
+(* The rounding mode written as operand k, or dynamic. *)
+let rounding args k =
+  if Array.length args <= k then 7
+  else match List.assoc_opt args.(k) Isa.rounding with Some r -> r | None -> fail "not a rounding mode: %s" args.(k)
 
 (* the operand without spaces must be OFF(REG); the register is read first *)
 let mem s =
@@ -362,6 +371,26 @@ let encode mn args =
   | Store name ->
       let off, rs1 = mem (arg 1) in
       none [ Isa.s_type ~op:Isa.op_store ~f3:(List.assoc name Isa.stores) ~rs1 ~rs2:(reg 0) off ]
+  | Fp name -> (
+      let freg k = freg (arg k) in
+      let r ~f3 ~f7 rd rs1 rs2 = none [ Isa.r_type ~op:Isa.op_fp ~f3 ~f7 ~rd ~rs1 ~rs2 ] in
+      match List.assoc_opt name Isa.fp_ops, List.assoc_opt name Isa.fp_sign, List.assoc_opt name Isa.fp_cmps with
+      | Some (f7, f3), _, _ -> let rd = freg 0 in let rs1 = freg 1 in r ~f3 ~f7 rd rs1 (freg 2)
+      | _, Some f3, _ -> let rd = freg 0 in let rs = freg 1 in r ~f3 ~f7:0x11 rd rs rs
+      | _, _, Some f3 -> let rd = reg 0 in let rs1 = freg 1 in r ~f3 ~f7:0x51 rd rs1 (freg 2)
+      | _ -> (
+        match name with
+        | "fld" ->
+          let off, rs1 = mem (arg 1) in
+          none [ Isa.i_type ~op:0x07 ~f3:3 ~rd:(freg 0) ~rs1 off ]
+        | "fsd" ->
+          let off, rs1 = mem (arg 1) in
+          none [ Isa.s_type ~op:0x27 ~f3:3 ~rs1 ~rs2:(freg 0) off ]
+        | "fsqrt.d" -> let f3 = rounding args 2 in let rd = freg 0 in r ~f3 ~f7:0x2D rd (freg 1) 0
+        | "fcvt.d.l" -> let f3 = rounding args 2 in let rd = freg 0 in r ~f3 ~f7:0x69 rd (reg 1) 2
+        | "fcvt.l.d" -> let f3 = rounding args 2 in let rd = reg 0 in r ~f3 ~f7:0x61 rd (freg 1) 2
+        | "fmv.x.d" -> let rd = reg 0 in r ~f3:0 ~f7:0x71 rd (freg 1) 0
+        | _ (* fmv.d.x *) -> let rd = freg 0 in r ~f3:0 ~f7:0x79 rd (reg 1) 0))
   | Br name ->
       let rs1 = reg 0 in
       let rs2 = reg 1 in

@@ -1,2 +1,1 @@
-bad/b232.pas:2:8: record is too large
-bad/b232.pas:3:8: record is too large
+bad/b232.pas:1:17: unit 'U' not found

@@ -210,10 +210,15 @@ class IRC:
     def __init__(self, code: list[Instr], colours: list[int], no_spill: set[int],
                  events: list[Event], snapshots: bool = True,
                  saves: dict[int, int] | None = None, opened: set[int] | None = None,
-                 tuned: bool = False, remat: dict[int, int] | None = None) -> None:
+                 tuned: bool = False, remat: dict[int, int] | None = None,
+                 member: set[int] | None = None, phys: int = 32) -> None:
         # tuned, saves and opened are -O's (doc/08-regalloc.md §6, §9); without them
         # the allocation is the book's, as Lean's sablec does it at -O0
         self.tuned = tuned
+        # several register classes (doc/23-real.md §5): this graph has only the temps
+        # in ``member`` (None: all of them); temps below ``phys`` are registers
+        self.member = member
+        self.phys = phys
         # -O: temps that can be computed again at each use -> the instructions that takes
         # (doc/08-regalloc.md §12); ``cheap`` are those for which that costs no more than a slot
         self.remat = remat or {}
@@ -269,7 +274,7 @@ class IRC:
             return
         self.adj_list[n] = set()
         self.move_list[n] = set()
-        if n < 32:
+        if n < self.phys:
             self.precolored.add(n)
             self.degree[n] = INF
             self.color[n] = n
@@ -290,16 +295,20 @@ class IRC:
             self.adj_list[v].add(u)
             self.degree[v] += 1
 
-    def build(self, live_out: list[set[int]]) -> None:
-        depth = loop_depth(self.code, recursion=self.tuned)
+    def build(self, live_out: list[set[int]], depth: list[int] | None = None) -> None:
+        if depth is None:
+            depth = loop_depth(self.code, recursion=self.tuned)
+        member, phys = self.member, self.phys
         used: dict[int, float] = {}
         count: dict[int, int] = {}
         made: dict[int, tuple[Instr, float]] = {}
         for k, i in enumerate(self.code):
             w = 10.0 ** min(depth[k], 300)
             for n in (*R.defs(i), *R.uses(i)):
+                if member is not None and n not in member:
+                    continue
                 self.node(n)
-                if n >= 32:
+                if n >= phys:
                     self.cost[n] += w
             for n in R.uses(i):
                 count[n] = count.get(n, 0) + 1
@@ -333,6 +342,8 @@ class IRC:
         # its definition goes: when that is no more than a store and the loads, that is
         # its cost (§12)
         for n, size in self.remat.items():
+            if member is not None and n not in member:
+                continue
             again = max(used.get(n, 0.0) * size - saved(n), 0.0)
             if again <= self.cost[n]:
                 self.cost[n] = again
@@ -342,9 +353,14 @@ class IRC:
         for k, i in enumerate(self.code):
             d = R.defs(i)
             live = live_out[k]
+            if member is not None:
+                d = [x for x in d if x in member]
+                live = live & member
+                if isinstance(i, MoveI) and i.dst not in member:
+                    continue
             if isinstance(i, MoveI):
                 live = live - {i.src}
-                ok = all(t >= 32 or t in self.mergeable for t in (i.src, i.dst))
+                ok = all(t >= phys or t in self.mergeable for t in (i.src, i.dst))
                 m = len(self.moves)
                 self.moves.append(i)
                 if ok and i.src != i.dst:
@@ -637,15 +653,15 @@ class IRC:
 
     def snapshot(self) -> dict[str, Any]:
         """The graph as Build made it, for the visualiser."""
-        virt = sorted(n for n in self.degree if n >= 32)
-        edges = sorted((u, v) for u, v in self.adj_set if 32 <= u < v)
-        pre = {n: sorted(v for v in self.adj_list[n] if v < 32) for n in virt}
+        virt = sorted(n for n in self.degree if n >= self.phys)
+        edges = sorted((u, v) for u, v in self.adj_set if self.phys <= u < v)
+        pre = {n: sorted(v for v in self.adj_list[n] if v < self.phys) for n in virt}
         moves = sorted({(m.dst, m.src) for k, m in enumerate(self.moves) if k in self.worklist_moves})
         return {"nodes": virt, "edges": edges, "precolored": pre, "moves": moves,
                 "cost": {n: self.cost[n] for n in virt}, "K": self.K, "colours": self.colours}
 
-    def run(self) -> None:
-        self.build(liveness(self.code))
+    def run(self, live: list[set[int]] | None = None, depth: list[int] | None = None) -> None:
+        self.build(liveness(self.code) if live is None else live, depth)
         if self.snapshots:
             self.snap = self.snapshot()
         self.make_worklist()
@@ -661,7 +677,7 @@ class IRC:
         self.assign_colors()
 
 
-def remat_values(code: list[Instr], target: Target) -> dict[int, Oper]:
+def remat_values(code: list[Instr], target: Target, phys: int = 32) -> dict[int, Oper]:
     """The virtual temps whose value an instruction can compute again anywhere
     (-O, doc/08-regalloc.md §12): a temp with one definition that is
     ``target.remat`` (a constant, a symbol's address, a frame address), or a
@@ -675,13 +691,13 @@ def remat_values(code: list[Instr], target: Target) -> dict[int, Oper]:
             where[t] = i
     val: dict[int, Oper] = {}
     for t, i in where.items():
-        if count[t] == 1 and isinstance(i, Oper) and target.remat(i):
+        if count[t] == 1 and isinstance(i, Oper) and (target.remat(i) if phys == 32 else target.remat(i, phys)):
             val[t] = i
     changed = True
     while changed:
         changed = False
         for i in code:
-            if isinstance(i, MoveI) and i.dst >= 32 and count[i.dst] == 1 and i.dst not in val \
+            if isinstance(i, MoveI) and i.dst >= phys and count[i.dst] == 1 and i.dst not in val \
                     and i.src in val:
                 val[i.dst] = val[i.src]
                 changed = True
@@ -748,12 +764,14 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
             if t not in ren:
                 ren[t] = f.new_temp()
                 fresh.add(ren[t])
+                if t in f.freal:
+                    f.freal.add(ren[t])
             return ren[t]
 
         src = [new(t) if t in slot or t in remat else t for t in R.uses(i)]
         for t in R.uses(i):
             if t in slot:
-                out.append(t_.spill_load(ren[t], slot[t]))
+                out.append(t_.spill_load(ren[t], slot[t], t in f.freal))
             elif t in remat:
                 c = remat[t]
                 # the certificate's "remat" (doc/08-regalloc.md §12) shows the copy and
@@ -768,7 +786,7 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
             out.append(Oper(i.asm, dst, src, i.jumps, i.slot))
         for t in R.defs(i):
             if t in slot:
-                out.append(t_.spill_store(ren[t], slot[t]))
+                out.append(t_.spill_store(ren[t], slot[t], t in f.freal))
     return out
 
 
@@ -782,6 +800,10 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
     (doc/08-regalloc.md §6, §9, §12)."""
     target = target or default_target()
     colours = target.colours(k)
+    phys = f.phys
+    real = f.fregs and (bool(f.freal) or any(32 <= t < 64 for i in code for t in (*R.defs(i), *R.uses(i))))
+    fcolours = target.fcolours(k) if real else []
+    callee = target.callee + (target.fcallee if real else [])
     given = code
     fresh: set[int] = set()
     events: list[Event] = []
@@ -794,23 +816,39 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
         rounds += 1
         events.append(Event("round", note=str(rounds)))
         saves = {i.src: i.dst for i in code if tuned and isinstance(i, MoveI)
-                 and i.src in target.callee and i.dst >= 32 and i.dst not in fresh}
-        opened = {i.src for i in code if tuned and isinstance(i, MoveI) and i.src in target.callee and i.dst in fresh}
-        remat = remat_values(code, target) if tuned else {}
+                 and i.src in callee and i.dst >= phys and i.dst not in fresh}
+        opened = {i.src for i in code if tuned and isinstance(i, MoveI) and i.src in callee and i.dst in fresh}
+        remat = remat_values(code, target, phys) if tuned else {}
         sizes = {t: target.remat_size(i) for t, i in remat.items()}
-        irc = IRC(code, colours, set(fresh), events, snapshots, saves, opened, tuned, sizes)
-        irc.run()
+        if not real:
+            ircs = [IRC(code, colours, set(fresh), events, snapshots, saves, opened, tuned, sizes, None, phys)]
+            ircs[0].run()
+        else:
+            # one graph per register class, each coloured on its own (doc/23-real.md §5)
+            temps = {t for i in code for t in (*R.defs(i), *R.uses(i))}
+            freg = {t for t in temps if 32 <= t < 64 or t in f.freal}
+            live = liveness(code)
+            depth = loop_depth(code, recursion=tuned)
+            ircs = []
+            for cs, member in ((colours, temps - freg), (fcolours, freg)):
+                irc = IRC(code, cs, set(fresh), events, snapshots, saves, opened, tuned, sizes, member, phys)
+                irc.run(live, depth)
+                ircs.append(irc)
         if snapshots:
-            graphs.append(irc.snap)
-        if not irc.spilled:
+            graphs.append(ircs[0].snap | ({"real": ircs[1].snap} if len(ircs) > 1 else {}))
+        spilled = [n for irc in ircs for n in irc.spilled]
+        if not spilled:
             break
         if rounds > 20:
             raise RuntimeError(f"{f.name}: register allocation does not converge")
-        spilled_all += irc.spilled
-        code = rewrite(f, code, irc.spilled, fresh, target, remat, irc.cheap, rebuilt, removed)
-    colour = {t: c for t, c in irc.color.items() if t >= 32}
-    res = Result(code, colour, rounds, spilled_all, len(irc.coalesced_moves), events, graphs=graphs, rebuilt=rebuilt)
-    res.cert = certificate(code, colour, colours, target.name, rebuilt, given, removed)
+        spilled_all += spilled
+        cheap = set().union(*(irc.cheap for irc in ircs))
+        code = rewrite(f, code, spilled, fresh, target, remat, cheap, rebuilt, removed)
+    colour = {t: c for irc in ircs for t, c in irc.color.items() if t >= phys}
+    res = Result(code, colour, rounds, spilled_all, sum(len(irc.coalesced_moves) for irc in ircs), events,
+                 graphs=graphs, rebuilt=rebuilt)
+    res.cert = certificate(code, colour, colours, target.name, rebuilt, given, removed,
+                           [colours, fcolours] if real else None, phys)
     return res
 
 
@@ -875,18 +913,24 @@ def remat_json(code: list[Instr], rebuilt: dict[int, tuple[Oper, list[int]]],
 def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
                 target: str = "riscv64",
                 rebuilt: dict[int, tuple[Oper, list[int]]] | None = None,
-                given: list[Instr] | None = None, removed: set[int] | None = None) -> dict[str, Any]:
+                given: list[Instr] | None = None, removed: set[int] | None = None,
+                classes: list[list[int]] | None = None, phys: int = 32) -> dict[str, Any]:
     """The regalloc certificate (doc/08-regalloc.md §10, §12). ``given`` is the
     code the allocator was given (IRC's; the naive allocator's certificate has
     none): with it the checker sees that ``code`` is that code with the
     rematerialisation of ``remat`` (copies put in, the definitions of the temps
-    ``removed`` taken out) and spill code, and nothing else."""
+    ``removed`` taken out) and spill code, and nothing else. ``classes``: the
+    colours of each register class, when there is more than one (doc/23-real.md
+    §5); ``phys``: the temps below it are registers."""
     live = liveness(code)
     assert len(successors(code)) == len(code)
     slots = slot_numbers(code + (given or []))
     remat = remat_json(code, rebuilt or {}, slots)
+    more: dict[str, Any] = {} if phys == 32 else {"physical": phys}
+    if classes is not None:
+        more["classes"] = classes
     return {
-        "allocatable": colours,
+        "allocatable": [c for cs in classes for c in cs] if classes is not None else colours,
         "instrs": [instr_json(i, slots) for i in code],
         "live_out": [sorted(s) for s in live],
         "color": sorted([t, r] for t, r in colour.items()),
@@ -895,4 +939,4 @@ def certificate(code: list[Instr], colour: dict[int, int], colours: list[int],
         # jumps with this machine's move, call and caller-saved registers
         "target": target,
     } | ({"remat": remat} if remat else {}) | ({"removed": sorted(removed)} if removed else {}) \
-      | ({"input": [instr_json(i, slots) for i in given]} if given is not None else {})
+      | ({"input": [instr_json(i, slots) for i in given]} if given is not None else {}) | more

@@ -46,19 +46,28 @@ type t = {
   naive_scratch : int list;
   move_asm : string;
   prelude : string list;
-  format : colour option -> instr -> string;
-  select : Quad.function_ -> int list -> bool -> tuning option -> instr list;
-      (** [select f callee_saved long_branches tuning] *)
+  (* The floating-point registers, temps 32..63 (doc/23-real.md): their names,
+     the argument registers, the caller-saved ones that are not arguments, the
+     callee-saved ones, the move, and the naive allocator's scratch registers. *)
+  fnames : string array;
+  fargs : int list;
+  ftemps : int list;
+  fcallee : int list;
+  fmove_asm : string;
+  fnaive_scratch : int list;
+  format : int -> colour option -> instr -> string;  (** [format phys colour i] *)
+  select : (string * Quad.fsig) list -> Quad.function_ -> int list -> bool -> tuning option -> instr list;
+      (** [select fsig f callee_saved long_branches tuning] *)
   out_of_reach : Quad.function_ -> instr list -> colour -> bool;
       (** whether a short conditional branch in the allocated code may not reach
           its target: then the function is selected again with long branches *)
-  remat : instr -> bool;
-      (** -O's rematerialisation (doc/08-regalloc.md §12): whether the instruction
+  remat : int -> instr -> bool;  (** [remat phys i] *)
+      (* -O's rematerialisation (doc/08-regalloc.md §12): whether the instruction
           computes its one virtual temp from nothing that changes (a constant, a
           symbol's address, a frame address) *)
   remat_size : instr -> int;  (** how many machine instructions such an instruction is *)
-  spill_load : int -> int -> instr;  (** [spill_load r slot] *)
-  spill_store : int -> int -> instr;
+  spill_load : int -> int -> bool -> instr;  (** [spill_load r slot real] *)
+  spill_store : int -> int -> bool -> instr;
   emit_function : bool -> bool -> Quad.function_ -> instr list -> colour -> (int, int) Hashtbl.t -> string list;
       (** [emit_function globl light f code colour offsets]; [light]: -O's lighter frame, where the machine has one *)
 }
@@ -73,6 +82,22 @@ let caller t = t.temps @ t.args
 let allocatable t = t.temps @ List.rev t.args @ t.callee
 
 let kmax t = List.length (allocatable t)
+
+let fret t = List.hd t.fargs
+
+(** The floating-point registers a call clobbers. *)
+let fcaller t = t.ftemps @ t.fargs
+
+let fallocatable t = t.ftemps @ List.rev t.fargs @ t.fcallee
+
+(** The floating-point colours for --k k: the same rule as [colours], with at
+    most as many as there are (doc/23-real.md §5). *)
+let fcolours t k =
+  let alloc = fallocatable t in
+  if k >= List.length alloc then alloc
+  else
+    let rest = List.filteri (fun i _ -> i < k - List.length t.fargs) (t.ftemps @ t.fcallee) in
+    List.filter (fun r -> List.mem r t.fargs || List.mem r rest) alloc
 
 (** The first [k] colours: every argument register always, then the temps,
     then the callee-saved registers, in the allocatable order. *)
@@ -90,19 +115,20 @@ let k_error t =
   | Riscv64 -> Printf.sprintf "--k must be between %d and %d: %s" t.kmin (kmax t) t.k_reason
   | Aarch64 | X86_64 -> Printf.sprintf "--k must be between %d and %d on %s: %s" t.kmin (kmax t) (name t) t.k_reason
 
-let format_instr ?colour t i = t.format colour i
+let format_instr ?colour ?(phys = 32) t i = t.format phys colour i
 
-let reg_name t ?colour ?width r =
-  let colour = if r >= 32 then Option.bind colour (fun c -> Hashtbl.find_opt c r) else Some r in
+let reg_name t ?colour ?width ?(phys = 32) r =
+  let colour = if r >= phys then Option.bind colour (fun c -> Hashtbl.find_opt c r) else Some r in
   match colour, width with
   | None, Some w -> Printf.sprintf "%%%d.%c" r w
   | None, None -> "%" ^ string_of_int r
+  | Some r, _ when r >= 32 -> t.fnames.(r - 32)
   | Some r, Some w -> (List.assoc w t.wide).(r)
   | Some r, None -> t.regs.(r)
 
 (** An instruction as text: `d0 and `s1 become register names; a suffix .b,
     .w names the register at another width (the regex `([sd])(\d+)(?:\.([a-z]))?). *)
-let generic_format t colour i = format_with ~widths:true (fun width r -> reg_name t ?colour ?width r) i
+let generic_format t phys colour i = format_with ~widths:true (fun width r -> reg_name t ?colour ?width ~phys r) i
 
 (** A frame is needed for slots, for a call (it overwrites the return
     address), and wherever the frame pointer is used (target/common.py).
@@ -154,8 +180,8 @@ let contains s sub =
 (** Target.remat (target/__init__.py): an instruction with one virtual
     destination and no jumps that builds a constant or an address from nothing
     ([remat_ops], no source) or a frame address from fp alone ([frame_ops]). *)
-let remat_with ~fp ~remat_ops ~frame_ops = function
-  | Oper { asm; dst = [ d ]; src; jumps = None; _ } when d >= 32 -> (
+let remat_with ~fp ~remat_ops ~frame_ops phys = function
+  | Oper { asm; dst = [ d ]; src; jumps = None; _ } when d >= phys -> (
     let op = match words asm with w :: _ -> w | [] -> "" in
     match src with
     | [] -> List.mem op remat_ops && not (contains asm " ptr [")  (* x86-64: not a load *)

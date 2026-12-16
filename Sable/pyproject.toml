@@ -5,7 +5,7 @@ description = "A Turbo-Pascal-like language compiled to RISC-V, with SSA, iterat
 requires-python = ">=3.12"
 
 [tool.setuptools.package-data]
-sable = ["runtime/crt0.s", "runtime/rt.s", "runtime/ldsable.s", "runtime/aarch64/crt0.s", "runtime/aarch64/rt.s", "runtime/x86_64/crt0.s", "runtime/x86_64/rt.s", "viz/viewer.html"]
+sable = ["runtime/crt0.s", "runtime/rt.s", "runtime/ldsable.s", "runtime/aarch64/crt0.s", "runtime/aarch64/rt.s", "runtime/x86_64/crt0.s", "runtime/x86_64/rt.s", "runtime/sysreal.pas", "viz/viewer.html"]
 
 [tool.mypy]
 strict = true

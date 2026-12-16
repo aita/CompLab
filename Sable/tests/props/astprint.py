@@ -75,6 +75,8 @@ class Printer:
         match e:
             case A.IntLit(value=v):
                 return str(v), FACTOR
+            case A.RealLit(value=v):
+                return repr(v), FACTOR      # 1.5, 1e-05, 1e+20: each reads back as the same double
             case A.StrLit(value=v):
                 return quote(v), FACTOR
             case A.NilLit():
@@ -115,7 +117,9 @@ class Printer:
 
     def arg(self, a: A.Arg) -> str:
         s = self.at(a.expr, 0)
-        return s if a.width is None else f"{s}:{self.at(a.width, 0)}"
+        if a.width is not None:
+            s += f":{self.at(a.width, 0)}"
+        return s if a.decimals is None else f"{s}:{self.at(a.decimals, 0)}"
 
     def range_(self, a: A.Expr, b: A.Expr | None) -> str:
         return self.at(a, 0) + ("" if b is None else ".." + self.at(b, 0))

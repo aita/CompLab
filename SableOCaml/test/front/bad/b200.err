@@ -1,1 +1,1 @@
-bad/b200.pas:1:4037: expression too complex
+bad/b200.pas:2:1: 'end' expected but end of file found

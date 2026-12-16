@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from .target import Target
 
 ADDI = re.compile(r"^addi `d0, `s0, \{off\}$")
-MEM = re.compile(r"^(ld|lbu|sd|sb) `([sd])0, \{off\}\(`s(\d)\)$")
+MEM = re.compile(r"^(ld|lbu|sd|sb|fld|fsd) `([sd])0, \{off\}\(`s(\d)\)$")
 
 
 def fits12(v: int) -> bool:
@@ -62,7 +62,7 @@ def emit_function(f: Q.Function, code: list[Instr], colour: dict[int, int],
     out = [f"    .globl {f.name}" if globl or f.name == "sable_main" else "", f"    .p2align 2"]
 
     def name(t: int) -> str:
-        return R.reg_name(t, colour)
+        return R.reg_name(t, colour, f.phys)
 
     for i in code:
         if isinstance(i, LabelI):
@@ -83,7 +83,7 @@ def emit_function(f: Q.Function, code: list[Instr], colour: dict[int, int],
         if isinstance(i, MoveI):
             if colour.get(i.dst, i.dst) == colour.get(i.src, i.src):
                 continue
-            out.append(f"    mv {name(i.dst)}, {name(i.src)}")
+            out.append(f"    {i.asm.split()[0]} {name(i.dst)}, {name(i.src)}")
             continue
         if i.asm == "ret":
             if framed and inside and light:
@@ -104,7 +104,7 @@ def emit_function(f: Q.Function, code: list[Instr], colour: dict[int, int],
                 assert m, text
                 ins, kind, base = m.group(1), m.group(2), m.group(3)
                 text = f"li t6, {off}\n    add t6, `s{base}, t6\n    {ins} `{kind}0, 0(t6)"
-        out.append(R.format_instr(Oper(text, i.dst, i.src), colour))
+        out.append(R.format_instr(Oper(text, i.dst, i.src), colour, f.phys))
     return out
 
 
@@ -123,6 +123,8 @@ def emit_module(m: Q.Module, code: dict[str, list[Instr]], colours: dict[str, di
         else:
             lines += target.emit_function(f, code[f.name], colours.get(f.name, {}), offsets, f.name in m.exports,
                                           light)
+    from .target.common import pool
+    lines += pool(lines)                # the real constants of AArch64 and x86-64
     ro = [d for d in m.data if d.readonly]
     data = [d for d in m.data if not d.readonly and d.init is not None]
     bss = [d for d in m.data if d.init is None]

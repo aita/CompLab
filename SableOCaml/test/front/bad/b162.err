@@ -1,1 +1,2 @@
-bad/b162.pas:1:24: unit 'A' not found
+bad/b162.pas:3:8: cannot assign to this expression
+bad/b162.pas:3:33: cannot assign to this expression

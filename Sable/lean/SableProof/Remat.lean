@@ -8,7 +8,8 @@
   元の命令（`def`）と、`instrs` に残っているコピーの temp の並び。検査：
 
   (a) 元の命令は `jumps` のない `oper` で、定義は 1 つ、使用は空か fp だけ、asm は対象の機械の
-      「作り直せる形」の表（`rematArchOf`、データ）のどれかに合う（メモリを読まない）。
+      「作り直せる形」の表（`rematArchOf`、データ）のどれかに合う（書き換わるメモリを読まない。
+      実数の定数をリテラルプール（`.rodata`、どの命令も書かない）から読む形だけはメモリを読む）。
   (b) コピーの temp を定義する命令は全て、元の命令と定義先だけが違う `oper`。
   (c) コピーの temp を使う命令はちょうど 1 つで、全ての定義より後ろにあり、最初の定義の次から
       その使用までにラベルがない（よそから飛び込めない）。作り直した temp そのものは `instrs` に
@@ -52,9 +53,9 @@ structure RematArch where
   plain : List Shape
   frame : List Shape
   /-- スピルの load と store の asm（スロットの前まで。Python の `Target.spill_load`・`spill_store`）。
-      検査 (h) が「入れたスピルのコード」と認めるのはこの 2 つの形だけ。 -/
-  spillLoad : String := ""
-  spillStore : String := ""
+      検査 (h) が「入れたスピルのコード」と認めるのはこれらの形だけ（実数のスロットには浮動小数点の load・store。doc/23-real.md §5）。 -/
+  spillLoads : List String := []
+  spillStores : List String := []
 
 /-- フレームのスロット（証明書の `slot`）を asm の一部にする：`{off}` の値はスロットで決まるので、
     スロットの違う 2 つの命令は違う命令である（検査 (b) がコピーと元を比べるとき、スロットも比べる）。
@@ -65,28 +66,37 @@ def slotAsm (asm : String) : Option Nat → String
 
 def slotLit (s : String) : Piece := .lit (s ++ " @slot ")
 
-/-- Python の `sable/target/*.py` の `remat_ops`・`frame_ops` と、命令選択が作る asm の形。 -/
+/-- Python の `sable/target/*.py` の `remat_ops`・`frame_ops` と、命令選択が作る asm の形。
+    実数の定数（doc/23-real.md §5）は、RISC-V では予約した t6 を通して作り、AArch64 と x86-64 では
+    読み出し専用のリテラルプールから読む（x16 も割り付けない）。 -/
 def rematArchOf : String → Option RematArch
   | "riscv64" => some
-      { fp := 8, spillLoad := "ld `d0, {off}(`s0)", spillStore := "sd `s0, {off}(`s1)",
-        plain := [{ first := [.lit "li `d0, ", .int] }, { first := [.lit "la `d0, ", .sym] }],
+      { fp := 8, spillLoads := ["ld `d0, {off}(`s0)", "fld `d0, {off}(`s0)"],
+        spillStores := ["sd `s0, {off}(`s1)", "fsd `s0, {off}(`s1)"],
+        plain := [{ first := [.lit "li `d0, ", .int] }, { first := [.lit "la `d0, ", .sym] },
+                  { first := [.lit "li t6, ", .int, .lit "\n    fmv.d.x `d0, t6"] }],
         frame := [{ first := [.lit "addi `d0, `s0, ", .int] },
                   { first := [slotLit "addi `d0, `s0, {off}", .int] }] }
   | "aarch64" => some
-      { fp := 30, spillLoad := "ldr `d0, [`s0, {off}]", spillStore := "str `s0, [`s1, {off}]",
+      { fp := 30, spillLoads := ["ldr `d0, [`s0, {off}]"], spillStores := ["str `s0, [`s1, {off}]"],
         plain := [{ first := [.lit "mov `d0, #", .int] },
                   { first := [.lit "movz `d0, #", .int, .optInt ", lsl #"],
                     more := [.lit "\n    movk `d0, #", .int, .optInt ", lsl #"] },
                   { first := [.lit "movn `d0, #", .int, .optInt ", lsl #"],
                     more := [.lit "\n    movk `d0, #", .int, .optInt ", lsl #"] },
-                  { first := [.lit "adrp `d0, ", .sym, .lit "\n    add `d0, `d0, :lo12:", .sym] }],
+                  { first := [.lit "adrp `d0, ", .sym, .lit "\n    add `d0, `d0, :lo12:", .sym] },
+                  { first := [.lit "adrp x16, ", .sym, .lit "\n    ldr `d0, [x16, :lo12:", .sym, .lit "]"] }],
         frame := [{ first := [.lit "add `d0, `s0, #", .int] },
                   { first := [slotLit "add `d0, `s0, {off}", .int] }] }
   | "x86_64" => some
-      { fp := 6, spillLoad := "mov `d0, qword ptr [`s0{off}]", spillStore := "mov qword ptr [`s1{off}], `s0",
+      { fp := 6,
+        spillLoads := ["mov `d0, qword ptr [`s0{off}]", "movsd `d0, qword ptr [`s0{off}]"],
+        spillStores := ["mov qword ptr [`s1{off}], `s0", "movsd qword ptr [`s1{off}], `s0"],
         plain := [{ first := [.lit "xor `d0.d, `d0.d"] }, { first := [.lit "mov `d0, ", .int] },
                   { first := [.lit "mov `d0.d, ", .int] }, { first := [.lit "movabs `d0, ", .int] },
-                  { first := [.lit "lea `d0, [rip + ", .sym, .lit "]"] }],
+                  { first := [.lit "lea `d0, [rip + ", .sym, .lit "]"] },
+                  { first := [.lit "xorpd `d0, `d0"] },
+                  { first := [.lit "movsd `d0, qword ptr [rip + ", .sym, .lit "]"] }],
         frame := [{ first := [.lit "lea `d0, [`s0]"] },
                   { first := [slotLit "lea `d0, [`s0{off}]", .int] }] }
   | _ => none
@@ -329,7 +339,8 @@ theorem assign_not_mem {V : Type} [Inhabited V] (e : Temp → V) (x : Temp) :
 
 /-! ## コピーの値 -/
 
-/-- (a) の形の命令の値はメモリによらない（`sem` についての仮定。表が正しいことを信用する）。 -/
+/-- (a) の形の命令の値はメモリによらない（`sem` についての仮定。表が正しいことを信用する）。
+    リテラルプールから読む形では、`M` を書き換わりうるメモリと読んで成り立つ（プールは `.rodata`）。 -/
 def RematPure {V M : Type} (sem : Sem V M) (ra : RematArch) : Prop :=
   ∀ a us, rematOk ra a us = true → ∀ (m1 m2 : M) vs, (sem a m1 vs).2.1 = (sem a m2 vs).2.1
 
@@ -552,8 +563,8 @@ structure AlignEnv where
   spilled : Temp → Bool
   /-- fp と、スピルの load・store の asm（`RematArch`）。 -/
   fp : Temp
-  spillLoad : String
-  spillStore : String
+  spillLoads : List String
+  spillStores : List String
 
 namespace AlignEnv
 
@@ -563,16 +574,16 @@ variable (env : AlignEnv)
 def newTemp (t : Temp) : Bool := decide (32 ≤ t) && !env.inInput t && (env.owner t).isNone
 
 /-- asm が `tmpl` に `input` の名指さないスロットを付けたものか。 -/
-def spillAsm (tmpl a : String) : Bool :=
+def spillAsm (tmpls : List String) (a : String) : Bool :=
   match slotOfAsm a with
-  | some n => decide (a = tmpl ++ " @slot " ++ n) && !env.inputSlot n
+  | some n => tmpls.any (fun tmpl => decide (a = tmpl ++ " @slot " ++ n)) && !env.inputSlot n
   | none => false
 
 /-- スピルのコード：`input` の名指さないスロットへの、機械のスピルの load（fp から新しい temp へ）か
     store（新しい temp を fp からへ）。`jumps` はなく、ほかの temp を読み書きしない。 -/
 def spillCode : Instr → Bool
-  | .oper a [d] [b] none => env.spillAsm env.spillLoad a && decide (b = env.fp) && env.newTemp d
-  | .oper a [] [u, b] none => env.spillAsm env.spillStore a && decide (b = env.fp) && env.newTemp u
+  | .oper a [d] [b] none => env.spillAsm env.spillLoads a && decide (b = env.fp) && env.newTemp d
+  | .oper a [] [u, b] none => env.spillAsm env.spillStores a && decide (b = env.fp) && env.newTemp u
   | _ => false
 
 /-- spill で作った新しい temp（`input` になく、コピーでもなく、スピルのコードが読み書きする仮想 temp）。 -/
@@ -675,8 +686,8 @@ def mkEnv (ra : RematArch) (q p : Prog) (rs : List RematEntry) (removed : List T
       removed := rm.contains
       spilled := fun _ => false
       fp := ra.fp
-      spillLoad := ra.spillLoad
-      spillStore := ra.spillStore }
+      spillLoads := ra.spillLoads
+      spillStores := ra.spillStores }
   let sp : Std.HashSet Temp := p.foldl (fun s i =>
     if base.spillCode i then ((i.defs ++ i.uses).filter (32 ≤ ·)).foldl (·.insert ·) s else s) {}
   { base with spilled := sp.contains }
@@ -699,11 +710,11 @@ def inputChecks (ra : RematArch) (p q : Prog) (rs : List RematEntry) (removed : 
     素朴な割付けの証明書だけで、そこには作り直しも仮想 temp もない（IRC の証明書から `input` を
     `remat`・`removed` ごと落としても、仮想 temp が残るので拒否される）。 -/
 def rematChecks (target : String) (p : Prog) (input : Option Prog) (removed : List Temp)
-    (rs : List RematEntry) : List (String × Bool) :=
+    (rs : List RematEntry) (physical : Nat := 32) : List (String × Bool) :=
   copyChecks target p rs ++ match input with
     | none => [("rematerialisation without input", rs.isEmpty && removed.isEmpty),
                ("certificate without input names a virtual temp",
-                 p.all fun i => (i.defs ++ i.uses).all fun t => decide (t < 32))]
+                 p.all fun i => (i.defs ++ i.uses).all fun t => decide (t < physical))]
     | some q => match rematArchOf target with
       | none => [("rematerialisation on an unknown target", false)]
       | some ra => inputChecks ra p q rs removed
@@ -791,8 +802,8 @@ theorem originOk_spec {r : RematEntry} (h : originOk q r = true) :
     鎖の temp の値は、元の命令を `e0` で実行した値（どのメモリででも同じ）か、鎖のどれかの temp の
     入口の値。鎖の temp は全て仮想 temp なので、後者は「まだどこでも定義していない仮想 temp」の値で、
     引数レジスタなど入口で意味のある値ではない。 -/
-theorem origin_value {target : String} {p : Prog} {removed : List Temp} {rs : List RematEntry}
-    (hc : (rematChecks target p (some q) removed rs).all (·.2) = true)
+theorem origin_value {target : String} {p : Prog} {removed : List Temp} {rs : List RematEntry} {physical : Nat}
+    (hc : (rematChecks target p (some q) removed rs physical).all (·.2) = true)
     (hpure : ∀ ra, rematArchOf target = some ra → RematPure sem ra)
     {r : RematEntry} (hr : r ∈ rs) {pc : Nat} {e : Temp → V} {m : M}
     (hreach : Reach sem q e0 m0 pc e m) :
@@ -819,8 +830,8 @@ theorem origin_value {target : String} {p : Prog} {removed : List Temp} {rs : Li
 end Origin
 
 /-- 検査が通れば、`instrs` は `input` から (h) の書き換えだけでできている。 -/
-theorem aligned_of_checks {target : String} {p q : Prog} {removed : List Temp} {rs : List RematEntry}
-    (hc : (rematChecks target p (some q) removed rs).all (·.2) = true) :
+theorem aligned_of_checks {target : String} {p q : Prog} {removed : List Temp} {rs : List RematEntry} {physical : Nat}
+    (hc : (rematChecks target p (some q) removed rs physical).all (·.2) = true) :
     ∃ ra, rematArchOf target = some ra ∧ Aligned (mkEnv ra q p rs removed) q p := by
   simp only [rematChecks, List.all_append, Bool.and_eq_true] at hc
   cases ha : rematArchOf target with

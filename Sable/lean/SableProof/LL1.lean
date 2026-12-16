@@ -15,7 +15,7 @@ inductive T where
   | kFor | kTo | kDownto | kWith | kString | kPacked | kArray | kRecord | kSet | kNil
   | kNot | kDiv | kMod | kAnd | kOr | kXor | kShl | kShr | kIn
   | lparen | rparen | semi | comma | dot | colon | eq | assign | lbrack | rbrack | dotdot
-  | caret | atSign | plus | minus | star | ne | lt | le | gt | ge
+  | caret | atSign | plus | minus | star | slash | ne | lt | le | gt | ge
   | eof
   deriving DecidableEq, Repr
 
@@ -32,7 +32,7 @@ inductive N where
   | CaseElse | ForDir | Designators | CaseArm | CaseLabels | CaseLabel | CaseRange
   | Expr | OptRel | RelOp | SimpleExpr | Sign | AddTerms | AddOp | Term | MulFactors | MulOp
   | Factor | ParenTail | OptElems | Elems | Elem | ElemRange
-  | Designator | Selectors | Selector | Exprs | Args | ArgList | Arg | OptWidth
+  | Designator | Selectors | Selector | Exprs | Args | ArgList | Arg | OptWidth | OptDecimals
   deriving DecidableEq, Repr
 
 inductive Sym where
@@ -161,10 +161,16 @@ def part6 : Grammar := [
   (Args, [lparen, Arg, ArgList, rparen]),
   (ArgList, [comma, Arg, ArgList]), (ArgList, []),
   (Arg, [Expr, OptWidth]),
-  (OptWidth, [colon, Expr]), (OptWidth, []) ]
+  (OptWidth, [colon, Expr, OptDecimals]), (OptWidth, []) ]
+
+open T N in
+/-- 実数（doc/23-real.md）：割り算の `/` と、`Write` の `x:幅:桁`。 -/
+def part7 : Grammar := [
+  (MulOp, [slash]),
+  (OptDecimals, [colon, Expr]), (OptDecimals, []) ]
 
 /-- 共通部分（typedConst と factor の括弧以外）。 -/
-def common : Grammar := part0 ++ part1 ++ part2 ++ part3 ++ part4 ++ part5 ++ part6
+def common : Grammar := part0 ++ part1 ++ part2 ++ part3 ++ part4 ++ part5 ++ part6 ++ part7
 
 open T N in
 /-- 設計書に書かれたとおりの文法：

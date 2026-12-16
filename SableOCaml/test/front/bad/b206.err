@@ -1,3 +1,0 @@
-bad/b206.pas:3:9: a var argument must be a variable
-bad/b206.pas:3:23: Read needs variables
-bad/b206.pas:3:36: inc needs an ordinal variable

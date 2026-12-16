@@ -1,1 +1,1 @@
-program p; begin WriteLn('ab') end.
+program T; begin x := 1 end.

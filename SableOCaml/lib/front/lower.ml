@@ -66,7 +66,64 @@ type ms = {
   link_slot : (int, int) Hashtbl.t;                 (* rid -> slot *)
   mutable next_slot : int;
   prefix : string;                                  (* "U$" in unit U *)
+  mutable fsig : (string * Q.fsig) list;            (* in order of first note *)
 }
+
+(* Note a routine with a real argument or result (Module.fsig). *)
+let sign ms label args result =
+  if List.mem true args || result then
+    if List.mem_assoc label ms.fsig then
+      ms.fsig <- List.map (fun (k, v) -> if k = label then (k, (args, result)) else (k, v)) ms.fsig
+    else ms.fsig <- ms.fsig @ [ (label, (args, result)) ]
+
+(* Which of r's arguments are reals (the hidden result buffer of a string
+   function first), and whether its result is one. *)
+let signature (r : routine_sym) =
+  ((if returns_string r then [ false ] else [])
+   @ List.map (fun (p : var_sym) -> p.vty == TReal && not (is_ref p)) r.params,
+   match r.result_ty with Some TReal -> true | _ -> false)
+
+(* The routines of SysReal (runtime/sysreal.pas) that compiled code calls. *)
+module Sysreal = struct
+  type t = Sin | Cos | Arctan | Exp | Ln | Int | Frac | Round | Write_real | Str_real
+
+  (* The name SysReal declares it by. *)
+  let name = function
+    | Sin -> "Sin"
+    | Cos -> "Cos"
+    | Arctan -> "ArcTan"
+    | Exp -> "Exp"
+    | Ln -> "Ln"
+    | Int -> "Int"
+    | Frac -> "Frac"
+    | Round -> "Round"
+    | Write_real -> "WriteReal"
+    | Str_real -> "StrReal"
+
+  (* Which arguments are reals, and whether the result is one. *)
+  let signature = function
+    | Sin | Cos | Arctan | Exp | Ln | Int | Frac -> ([ true ], true)
+    | Round -> ([ true ], false)
+    | Write_real -> ([ true; false; false ], false)
+    | Str_real -> ([ true; false; false; false; false ], false)
+
+  (* WriteReal and StrReal are procedures; the others return a value. *)
+  let has_result = function
+    | Write_real | Str_real -> false
+    | Sin | Cos | Arctan | Exp | Ln | Int | Frac | Round -> true
+
+  (* The routine that computes a builtin real function. *)
+  let of_builtin : Builtin.t -> t = function
+    | Sin -> Sin
+    | Cos -> Cos
+    | Arctan -> Arctan
+    | Exp -> Exp
+    | Ln -> Ln
+    | Round -> Round
+    | Int -> Int
+    | Frac -> Frac
+    | b -> invalid_arg ("Sysreal.of_builtin " ^ Builtin.to_string b)
+end
 
 let new_slot ms (owner : routine_sym) size align name =
   let s = ms.next_slot in
@@ -117,8 +174,11 @@ let rec encode_init (info : info) (init : expr) (t : ty) : string =
   | _ -> (
       let v = Hashtbl.find info.consts init.eid in
       match t with
+      | TReal ->
+          let x = match v with CReal x -> x | CInt n -> Int64.to_float n | CStr _ -> assert false in
+          le64 (Int64.bits_of_float x)
       | TString { maxlen } ->
-          let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) in
+          let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) | CReal _ -> assert false in
           let raw = if String.length s > maxlen then String.sub s 0 maxlen else s in
           let b = String.make 1 (Char.chr (String.length raw)) ^ raw in
           b ^ String.make (maxlen + 1 - String.length b) '\000'
@@ -189,6 +249,16 @@ let rt fl (fn : Rt.t) args =
   | None -> assert false
 
 let rt_proc fl (fn : Rt.t) args = ignore (call fl ~result:false (Rt.label fn) args)
+
+(* A call of SysReal's fn: the result, if it has one. *)
+let lib fl (fn : Sysreal.t) args =
+  let label = real_unit ^ "$" ^ Sysreal.name fn in
+  let a, r = Sysreal.signature fn in
+  sign fl.ms label a r;
+  call fl ~result:(Sysreal.has_result fn) label args
+
+let fbin fl op a = Q.Temp (bin fl op a (Q.Imm 0L))
+let real_imm x = Q.Imm (Q.real_bits x)
 
 let slot_addr ?base fl slot =
   let d = tmp fl in
@@ -399,6 +469,9 @@ and cond fl (e : expr) (t : int) (f : int) =
       | Binary (op, l, r) when is_rel op -> (
           let lt = ty fl l and rt_ = ty fl r in
           match lt, rt_ with
+          | _ when lt == TReal || rt_ == TReal ->
+              let c = real_compare fl op l r in
+              end_ fl (Q.Branch { rel = Q.NE; a = c; b = imm 0L; then_ = t; else_ = f })
           | _ when is_scalar lt && is_scalar rt_ && (match lt with TSet _ -> false | _ -> true) ->
               let a = value fl l in
               let b = value fl r in
@@ -513,11 +586,12 @@ and in_ fl l r t f =
 (* A scalar's value, or an aggregate's address. *)
 and value ?(want_result = true) fl (e : expr) : Q.operand =
   match const_opt fl e, ty_opt fl e with
+  | Some (CReal x), Some _ -> real_imm x
   | Some v, Some t ->
       let is_str = match t with TString _ -> true | _ -> false in
-      if is_str || (match v with CStr s -> String.length s <> 1 | CInt _ -> false) then begin
+      if is_str || (match v with CStr s -> String.length s <> 1 | CInt _ | CReal _ -> false) then begin
         let a = tmp fl in
-        let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) in
+        let s = match v with CStr s -> s | CInt n -> String.make 1 (Char.chr (Int64.to_int n land 255)) | CReal _ -> assert false in
         emit fl (Q.Addr { dst = a; sym = string_label fl.ms s });
         Q.Temp a
       end
@@ -539,7 +613,8 @@ and value ?(want_result = true) fl (e : expr) : Q.operand =
       | NilLit -> imm 0L
       | Unary (op, x) ->
           let xv = value fl x in
-          if op = Neg then Q.Temp (bin fl Q.SUB (imm 0L) xv)
+          if op = Neg && ty fl x == TReal then fbin fl Q.FNEG xv      (* -0.0 for 0.0: not 0 - x *)
+          else if op = Neg then Q.Temp (bin fl Q.SUB (imm 0L) xv)
           else if op = Pos then xv
           else if (match base_of (ty fl x) with TBool -> true | _ -> false) then Q.Temp (bin fl Q.XOR xv (imm 1L))
           else Q.Temp (bin fl Q.XOR xv (imm (-1L)))
@@ -574,6 +649,44 @@ and as_bool fl (e : expr) : Q.operand =
   jump_to fl join;
   Q.Temp d
 
+(* The value of e as a real: an integer is converted (Turbo Pascal's rule for
+   mixed arithmetic, assignments to a real and value arguments). *)
+and real_value fl (e : expr) : Q.operand =
+  if ty fl e == TReal then value fl e
+  else
+    match const_opt fl e with
+    | Some (CInt v) -> real_imm (Int64.to_float v)
+    | _ -> fbin fl Q.I2F (value fl e)
+
+(* 0 or 1, for a comparison with a real on either side. A NaN compares false
+   with everything (and <> true); > and >= swap the operands. *)
+and real_compare fl op l r : Q.operand =
+  let a = real_value fl l in
+  let b = real_value fl r in
+  let fb o x y = Q.Temp (bin fl o x y) in
+  match op with
+  | Eq -> fb Q.FEQ a b
+  | Ne -> Q.Temp (bin fl Q.XOR (fb Q.FEQ a b) (imm 1L))
+  | Lt -> fb Q.FLT a b
+  | Le -> fb Q.FLE a b
+  | Gt -> fb Q.FLT b a
+  | _ -> fb Q.FLE b a
+
+(* x, its width and its decimals for SysReal's WriteReal and StrReal: no
+   width is 17, no decimals -1 (scientific notation). *)
+and real_format fl (a : arg) : Q.operand list =
+  let w = match a.width with Some w -> value fl w | None -> imm 17L in
+  let d = match a.decimals with Some d -> value fl d | None -> imm (-1L) in
+  [ real_value fl a.aexpr; w; d ]
+
+(* Trunc: run-time error 207 unless -2^63 <= x < 2^63 (a NaN fails both). *)
+and trunc fl x : Q.operand =
+  let lo = bin fl Q.FLE (real_imm (-9223372036854775808.0)) x in
+  emit fl (Q.Check { code = 207; rel = Q.NE; a = tw lo; b = imm 0L });
+  let hi = bin fl Q.FLT x (real_imm 9223372036854775808.0) in
+  emit fl (Q.Check { code = 207; rel = Q.NE; a = tw hi; b = imm 0L });
+  fbin fl Q.F2I x
+
 (* A binary operator's value: Boolean results that need branches go through
    [as_bool]; strings and sets in memory use the runtime. *)
 and binary fl e op l r : Q.operand =
@@ -583,6 +696,7 @@ and binary fl e op l r : Q.operand =
   if (match base_of rest with TBool -> true | _ -> false)
      && (List.mem op [ And; Or; In ] || (is_rel op && not scalar_cmp))
   then as_bool fl e
+  else if is_rel op && (lt == TReal || rt_ == TReal) then real_compare fl op l r
   else if is_rel op then begin
     let a = value fl l in
     let b = value fl r in
@@ -590,6 +704,11 @@ and binary fl e op l r : Q.operand =
   end
   else
     match rest with
+    | TReal ->
+        let fop = match op with Add -> Q.FADD | Sub -> Q.FSUB | Mul -> Q.FMUL | _ -> Q.FDIV in
+        let a = real_value fl l in
+        let b = real_value fl r in
+        Q.Temp (bin fl fop a b)
     | TString _ ->
         let a = string_addr fl l in
         let b = string_addr fl r in
@@ -723,6 +842,7 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
                 if is_small_set p.vty then v else tw (as_temp fl v)
               end
               else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
+              else if p.vty == TReal then real_value fl a.aexpr
               else if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
                 (* passing a value parameter is an assignment: a wider value wraps to the byte *)
                 match value fl a.aexpr with
@@ -734,6 +854,7 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
         | _ -> []
       in
       let argv = List.map tw (Option.to_list result) @ zip args r.params in
+      (let a, res = signature r in sign fl.ms r.label a res);
       let link =
         if has_link r then begin
           let parent = match r.parent with Some p -> p | None -> assert false in
@@ -766,6 +887,7 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
       List.iter
         (fun a ->
           let t = ty fl a.aexpr in
+          if t == TReal then ignore (lib fl Write_real (real_format fl a)) else
           let w = match a.width with Some w -> value fl w | None -> imm 0L in
           match t with
           | TString _ ->
@@ -819,6 +941,13 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
   | Exit ->
       end_ fl (Q.Jump { target = fl.exit.id });
       imm 0L
+  | Runerror ->
+      (* a check that always fails: the code is a constant (semant) *)
+      let code = match const_opt fl (first ()) with Some (CInt c) -> Int64.to_int c | _ -> assert false in
+      emit fl (Q.Check { code; rel = Q.NE; a = imm 0L; b = imm 0L });
+      imm 0L
+  | Realbits -> fbin fl Q.F2B (real_value fl (first ()))
+  | Bitsreal -> fbin fl Q.B2F (value fl (first ()))
   | Halt ->
       let v = match first_arg with Some x -> value fl x | None -> imm 0L in
       rt_proc fl Rt.Halt [ v ];
@@ -836,9 +965,16 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
       let x = first () in
       match ty fl (argn 1) with
       | TString { maxlen } ->
-          let v = value fl x in
-          let ad = address fl (argn 1) in
-          rt_proc fl Rt.Int_str [ v; tw ad; imm_i maxlen ];
+          let ad () = address fl (argn 1) in
+          if ty fl x == TReal then begin
+            (* the format before the string's address, as Python evaluates them *)
+            let format = real_format fl (List.hd args) in
+            ignore (lib fl Str_real (format @ [ tw (ad ()); imm_i maxlen ]))
+          end
+          else begin
+            let v = value fl x in
+            rt_proc fl Rt.Int_str [ v; tw (ad ()); imm_i maxlen ]
+          end;
           imm 0L
       | _ -> assert false)
   | (Chr | Cast) when size_of (ty fl e) = 1 && size_of (ty fl (first ())) <> 1 -> (
@@ -850,6 +986,23 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
   | Succ | Pred ->
       let op = if name = Succ then Q.ADD else Q.SUB in
       tw (bin fl op (value fl (first ())) (imm 1L))
+  | Abs when ty fl (first ()) == TReal -> fbin fl Q.FABS (value fl (first ()))
+  | Sqr when ty fl (first ()) == TReal ->
+      let v = as_temp fl (value fl (first ())) in
+      tw (bin fl Q.FMUL (tw v) (tw v))
+  | Sqrt ->
+      let v = real_value fl (first ()) in
+      (* Sqrt(-0.0) is -0.0; a negative or a NaN: run-time error 207 *)
+      let ok = bin fl Q.FLE (imm 0L) v in
+      emit fl (Q.Check { code = 207; rel = Q.NE; a = tw ok; b = imm 0L });
+      fbin fl Q.FSQRT v
+  | Trunc -> trunc fl (real_value fl (first ()))
+  | Sin | Cos | Arctan | Exp | Ln | Round | Int | Frac ->
+      (* SysReal's function of that name *)
+      let v = real_value fl (first ()) in
+      (match lib fl (Sysreal.of_builtin name) [ v ] with
+       | Some d -> tw d
+       | None -> assert false)
   | Abs ->
       (* |v| = (v xor s) - s, where s = v >> 63 is 0 or -1 *)
       let v = value fl (first ()) in
@@ -952,7 +1105,7 @@ and assign fl tgt v rc =
       let a = address fl tgt in
       rt_proc fl Rt.Str_assign [ tw a; imm_i maxlen; tw src ]
   | _ when is_scalar tt ->
-      let x = (match tt with TSet _ -> set_value fl v tt | _ -> value fl v) in
+      let x = (match tt with TSet _ -> set_value fl v tt | TReal -> real_value fl v | _ -> value fl v) in
       if rc then range_check fl x tt;
       store fl tgt x tt
   | _ ->
@@ -1114,7 +1267,10 @@ let bind_locals fl =
 (* Lower one routine to a Quad function: the entry (static link, parameters,
    locals, unit initialisation), the body, and the exit block that returns. *)
 let run ms (r : routine_sym) : Q.function_ =
-  let f = Q.mk_function ~name:r.label ~params:[] ~entry:0 ~next_temp:32 ~next_block:0 () in
+  (* with reals, temps 32..63 are the floating-point registers (doc/23-real.md) *)
+  let fregs = ms.info.reals in
+  let first_temp = if fregs then 64 else 32 in
+  let f = Q.mk_function ~fregs ~name:r.label ~params:[] ~entry:0 ~next_temp:first_temp ~next_block:0 () in
   let cur = Q.new_block f in
   f.entry <- cur.id;
   let exit = Q.new_block f in
@@ -1175,7 +1331,7 @@ let lower_ex (info : info) : lowered =
   let ms =
     { info; data = []; strings = Hashtbl.create 16; nstrings = 0; slots = Hashtbl.create 32; slot_owner = [];
       var_slot = Hashtbl.create 32; link_slot = Hashtbl.create 8; next_slot = 1;
-      prefix = (if info.unit <> "" then info.unit ^ "$" else "") }
+      prefix = (if info.unit <> "" then info.unit ^ "$" else ""); fsig = [] }
   in
   (* Every escaping variable gets its storage before any routine is lowered,
      because nested routines must know the slots of their parents. *)
@@ -1216,7 +1372,8 @@ let lower_ex (info : info) : lowered =
     end
     else []
   in
+  List.iter (fun r -> let a, res = signature r in sign ms r.label a res) info.routines;
   let funcs = List.map (run ms) info.routines in
-  { m = { Q.functions = funcs; data = List.rev ms.data; main = main.label; exports }; exports }
+  { m = { Q.functions = funcs; data = List.rev ms.data; main = main.label; exports; fsig = ms.fsig }; exports }
 
 let lower info = (lower_ex info).m

@@ -1,1 +1,1 @@
-bad/b166.pas:1:24: circular unit reference: S -> S
+bad/b166.pas:3:11: 'P' is already declared in this scope

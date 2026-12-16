@@ -1,1 +1,1 @@
-program p; const Msg = 'hello'; begin Msg[1] := 'j' end.
+program p; var x: Integer; begin x := 
