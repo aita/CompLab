@@ -25,6 +25,8 @@ from .assem import Instr, LabelI, MoveI
 
 
 def successors(code: list[Instr]) -> list[list[int]]:
+    """The positions each instruction can go to next. A jump to a label that is
+    not in ``code`` (a call, a return) leads nowhere."""
     where = {i.label: k for k, i in enumerate(code) if isinstance(i, LabelI)}
     succ: list[list[int]] = []
     for k, i in enumerate(code):
@@ -37,34 +39,37 @@ def successors(code: list[Instr]) -> list[list[int]]:
 
 
 def liveness(code: list[Instr]) -> list[set[int]]:
-    """live-out of every instruction."""
+    """The temps live out of every instruction."""
     succ = successors(code)
-    use = [set(R.uses(i)) for i in code]
-    dfn = [set(R.defs(i)) for i in code]
+    used = [set(R.uses(i)) for i in code]
+    defined = [set(R.defs(i)) for i in code]
     live_in: list[set[int]] = [set() for _ in code]
     live_out: list[set[int]] = [set() for _ in code]
+
     changed = True
     while changed:                       # backwards order converges in a few rounds
         changed = False
         for n in range(len(code) - 1, -1, -1):
-            out: set[int] = set()
+            new_out: set[int] = set()
             for s in succ[n]:
-                out |= live_in[s]
-            inn = use[n] | (out - dfn[n])
-            if out != live_out[n] or inn != live_in[n]:
-                live_out[n], live_in[n] = out, inn
+                new_out |= live_in[s]
+            new_in = used[n] | (new_out - defined[n])
+            if new_out != live_out[n] or new_in != live_in[n]:
+                live_out[n], live_in[n] = new_out, new_in
                 changed = True
     return live_out
 
 
 @dataclass(slots=True)
 class Graph:
+    """An interference graph: its temps, its edges, and the moves between temps."""
     nodes: set[int]
     adj: set[tuple[int, int]]            # both directions
     moves: list[MoveI]
 
 
 def interference(code: list[Instr], live_out: list[set[int]]) -> Graph:
+    """The interference graph of ``code``, by Appel's rule (see the module docstring)."""
     nodes: set[int] = set()
     adj: set[tuple[int, int]] = set()
     moves: list[MoveI] = []
@@ -72,7 +77,7 @@ def interference(code: list[Instr], live_out: list[set[int]]) -> Graph:
         nodes |= set(R.defs(i)) | set(R.uses(i))
         live = out
         if isinstance(i, MoveI):
-            live = out - {i.src}
+            live = out - {i.src}         # a move's ends may share a register
             moves.append(i)
         for d in R.defs(i):
             for x in live:
