@@ -17,7 +17,7 @@ from .source import Pos
 # they are the source text itself rather than an Enum.
 type UnaryOp = Literal["-", "+", "not"]
 type RelOp = Literal["=", "<>", "<", "<=", ">", ">="]
-type BinaryOp = Literal["+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr",
+type BinaryOp = Literal["+", "-", "*", "/", "div", "mod", "and", "or", "xor", "shl", "shr",
                         "=", "<>", "<", "<=", ">", ">=", "in"]
 
 # How a parameter is passed: by value, by reference (var), or read-only (const).
@@ -37,6 +37,13 @@ class IntLit:
     """An integer literal."""
     pos: Pos
     value: int
+
+
+@node
+class RealLit:
+    """A real literal, such as 1.5 or 2e10."""
+    pos: Pos
+    value: float        # the double nearest to the literal
 
 
 @node
@@ -100,6 +107,7 @@ class Arg:
     pos: Pos
     expr: Expr
     width: Expr | None  # Write(x:5)
+    decimals: Expr | None = None    # Write(x:8:3), fixed notation for a real
 
 
 @node
@@ -133,7 +141,7 @@ class AddrOf:
     operand: Expr
 
 
-type Expr = IntLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf | InitList
+type Expr = IntLit | RealLit | StrLit | NilLit | Name | Field | Index | Deref | Call | Unary | Binary | SetCons | AddrOf | InitList
 
 
 # Statements.

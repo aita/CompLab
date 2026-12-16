@@ -1,1 +1,1 @@
-program p; begin x := € end.
+unit B; interface uses C; implementation end.

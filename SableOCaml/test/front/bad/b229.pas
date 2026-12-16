@@ -1,1 +1,1 @@
-﻿program p; begin end.
+unit C; interface uses A; implementation end.

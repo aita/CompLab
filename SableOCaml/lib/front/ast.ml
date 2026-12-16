@@ -16,14 +16,14 @@ type unop = Neg | Pos | Not
 type binop =
   | Eq | Ne | Lt | Le | Gt | Ge | In
   | Add | Sub | Or | Xor
-  | Mul | Div | Mod | And | Shl | Shr
+  | Mul | RDiv | Div | Mod | And | Shl | Shr
 
 let unop_text = function Neg -> "-" | Pos -> "+" | Not -> "not"
 
 let binop_text = function
   | Eq -> "=" | Ne -> "<>" | Lt -> "<" | Le -> "<=" | Gt -> ">" | Ge -> ">=" | In -> "in"
   | Add -> "+" | Sub -> "-" | Or -> "or" | Xor -> "xor"
-  | Mul -> "*" | Div -> "div" | Mod -> "mod" | And -> "and" | Shl -> "shl" | Shr -> "shr"
+  | Mul -> "*" | RDiv -> "/" | Div -> "div" | Mod -> "mod" | And -> "and" | Shl -> "shl" | Shr -> "shr"
 
 (* The comparisons =, <>, <, <=, >, >= (not "in"). *)
 let is_rel = function Eq | Ne | Lt | Le | Gt | Ge -> true | _ -> false
@@ -32,6 +32,7 @@ type expr = { eid : int; epos : pos; e : edesc }
 
 and edesc =
   | IntLit of int64 option          (* None: above Integer's maximum *)
+  | RealLit of float                (* the double nearest to the literal *)
   | StrLit of string                (* one byte per character *)
   | NilLit
   | Name of name
@@ -45,7 +46,7 @@ and edesc =
   | AddrOf of expr
   | InitList of expr list           (* an aggregate (1, 2, 3) *)
 
-and arg = { apos : pos; aexpr : expr; width : expr option }
+and arg = { apos : pos; aexpr : expr; width : expr option; decimals : expr option (* Write(x:8:3) *) }
 
 type stmt = { sid : int; spos : pos; s : sdesc }
 

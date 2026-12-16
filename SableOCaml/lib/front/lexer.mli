@@ -35,6 +35,7 @@ end
 type tok =
   | IDENT of string        (** lower case *)
   | INT of int64 option    (** [None]: above Integer's maximum *)
+  | REAL of float          (** 1.5, 2e10, 1.0E-3: the nearest double *)
   | STRING of string       (** the decoded text, one byte per character *)
   | DIRECTIVE of string    (** {$R+} -> "R+" *)
   | KEYWORD of Kw.t

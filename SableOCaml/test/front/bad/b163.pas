@@ -1,1 +1,1 @@
-program M; uses A; begin end.
+program p; type S = 'ab'..'cd'; begin end.

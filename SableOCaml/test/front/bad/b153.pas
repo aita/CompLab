@@ -1,1 +1,1 @@
-program T; begin while True do end.
+program P; uses Sablert; begin WriteLn(Sablert.Y) end.

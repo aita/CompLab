@@ -1,1 +1,1 @@
-unit U; interface procedure P(a: Integer); implementation procedure P(var a: Integer); begin end; end.
+program p; var i: Integer; begin i := Round(1e19); i := Trunc(-1e30) end.

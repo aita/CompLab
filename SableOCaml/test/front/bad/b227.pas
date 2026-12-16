@@ -1,1 +1,1 @@
-program p; begin x := ² end.
+program M; uses A; begin end.

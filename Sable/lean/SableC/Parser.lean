@@ -44,7 +44,7 @@ private def addOp? : TokKind → Option BinOp
 
 /-- 乗法演算子の字句なら、その演算子（`/` は含まない：Sable に実数はない）。 -/
 private def mulOp? : TokKind → Option BinOp
-  | .sym .star => some .mul | .kw .div => some .div | .kw .mod => some .mod | .kw .and => some .and
+  | .sym .star => some .mul | .sym .slash => some .rdiv | .kw .div => some .div | .kw .mod => some .mod | .kw .and => some .and
   | .kw .shl => some .shl | .kw .shr => some .shr
   | _ => none
 
@@ -187,8 +187,6 @@ partial def term : ParseM Expr := do
     let r ← factor
     e := .binary (← fresh) t.pos op e r
     setH (← grow (max h (← getH) + 1) t.pos)
-  if ← atSym .slash then
-    fail "'/' is real division, and Sable has no Real; use 'div'"
   return e
 
 /-- factor：定数、指示子、括弧と集成体、not、@、集合の構成子。 -/
@@ -200,6 +198,10 @@ partial def factor : ParseM Expr := do
     skip
     setH 1
     return .intLit (← fresh) p v
+  | .real b =>
+    skip
+    setH 1
+    return .realLit (← fresh) p b
   | .string s =>
     skip
     setH 1
@@ -238,7 +240,6 @@ partial def factor : ParseM Expr := do
     let h := elems.foldl (fun m x => max m x.2) 0
     setH (← grow (h + 1) p)
     return .setCons (← fresh) p (elems.toList.map (·.1))
-  | .sym .slash => fail "'/' is real division, and Sable has no Real; use 'div'"
   | _ => fail s!"expression expected but {t.describe} found"
 
 /-- h は二つの式の高い方。 -/
@@ -289,16 +290,22 @@ partial def designator : ParseM Expr := do
   setH h
   return e
 
-/-- h は式と幅の高い方。 -/
+/-- h は式と幅と小数の桁数のいちばん高いもの。 -/
 partial def arg : ParseM Arg := do
   let p := (← tok).pos
   let e ← expr
-  unless ← atSym .colon do return .mk p e none
+  unless ← atSym .colon do return .mk p e none none
   skip
   let h ← getH
   let width ← expr
-  setH (max h (← getH))
-  return .mk p e (some width)
+  let mut h := max h (← getH)
+  let mut decimals := none
+  if ← atSym .colon then
+    skip
+    decimals := some (← expr)
+    h := max h (← getH)
+  setH h
+  return .mk p e (some width) decimals
 
 end
 

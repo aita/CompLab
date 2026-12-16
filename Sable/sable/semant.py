@@ -14,12 +14,14 @@ temp and is subject to SSA and register allocation.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 
 from . import ast as A
 from . import types as T
+from .quad import is_check_code
 from .source import CompileError, Pos
 from .types import PType
 
@@ -93,7 +95,7 @@ class ConstSym:
     """A constant: an enumeration member, a declared constant, true, maxint..."""
     name: str
     type: PType
-    value: int | str | A.SetCons      # a set constant is kept as its constructor
+    value: ConstValue | A.SetCons    # a set constant is kept as its constructor
 
 
 @dataclass(eq=False, slots=True)
@@ -126,6 +128,9 @@ class UnitSym:
     init: str                     # the label of its initialisation, U$.init
 
 
+# The value of a constant: a Char is a str of one character, a Boolean an int.
+type ConstValue = int | str | float
+
 type Symbol = VarSym | RoutineSym | ConstSym | TypeSym | BuiltinSym | WithField | UnitSym
 
 # Finds and reads the interface of the unit a uses clause names; raises a
@@ -134,10 +139,21 @@ type UnitLoader = Callable[[A.Name], UnitSym]
 
 # Builtins that are procedures; the others are functions.
 BUILTIN_PROCEDURES = ("write", "writeln", "read", "readln", "inc", "dec", "str", "halt",
-                      "new", "dispose", "break", "continue", "exit")
+                      "new", "dispose", "break", "continue", "exit", "runerror")
+
+# The builtin functions of a real (an integer argument is converted).
+REAL_FUNCTIONS = ("sqrt", "sin", "cos", "arctan", "exp", "ln", "trunc", "round", "int", "frac")
 
 BUILTINS = """write writeln read readln inc dec ord chr succ pred low high length
-copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit""".split()
+copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit
+sqrt sin cos arctan exp ln trunc round int frac pi""".split()
+
+# The routines of the real-number library (sable/runtime/sysreal.pas), a unit
+# that every module that uses Real uses without saying so (doc/23-real.md).
+REAL_UNIT = "SysReal"
+# Built-ins that only SysReal sees: a real's bits as an integer and back, and a
+# run-time error of a constant code.
+REAL_UNIT_BUILTINS = ("realbits", "bitsreal", "runerror")
 
 
 @dataclass(slots=True)
@@ -145,7 +161,7 @@ class Info:
     """Everything the analysis learned, keyed by AST node."""
     types: dict[A.Expr, PType] = field(default_factory=dict)
     refs: dict[A.Name, Symbol] = field(default_factory=dict)
-    consts: dict[A.Expr, int | str] = field(default_factory=dict)
+    consts: dict[A.Expr, ConstValue] = field(default_factory=dict)
     calls: dict[A.Expr, RoutineSym | BuiltinSym] = field(default_factory=dict)
     set_ctx: dict[A.SetCons, T.SetT] = field(default_factory=dict)
     with_types: dict[A.With, list[T.RecordT]] = field(default_factory=dict)
@@ -157,6 +173,7 @@ class Info:
     unit: str = ""                # a unit's name as declared; "" for the main program
     inits: list[str] = field(default_factory=list)        # U$.init of each unit in uses, in order
     exports: list[VarSym | RoutineSym] = field(default_factory=list)  # a unit's interface: .globl
+    reals: bool = False           # the module uses Real: it has floating-point registers and uses SysReal
 
     def share(self) -> Info:
         """A new Info for another unit of the same compilation: the side tables
@@ -184,8 +201,9 @@ class Scope:
         return None
 
 
-def ordinal_value(v: int | str) -> int:
+def ordinal_value(v: ConstValue) -> int:
     """The ordinal number of a constant: a Char is stored as a one-character str."""
+    assert not isinstance(v, float)
     return ord(v) if isinstance(v, str) else v
 
 
@@ -201,7 +219,8 @@ class Checker:
         self.loops = 0
         top = Scope(None, None)
         builtin_types: list[tuple[str, PType]] = [("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE),
-                                                  ("char", T.CHAR), ("boolean", T.BOOLEAN)]
+                                                  ("char", T.CHAR), ("boolean", T.BOOLEAN), ("real", T.REAL),
+                                                  ("double", T.REAL)]
         for name, t in builtin_types:
             top.names[name] = TypeSym(name, t)
         top.names["false"] = ConstSym("false", T.BOOLEAN, 0)
@@ -270,6 +289,9 @@ class Checker:
         """The first half of a unit: its uses and its interface. What the interface
         declares is what a user of the unit sees; raises on an error."""
         name = u.name.text
+        if name == REAL_UNIT:
+            for b in REAL_UNIT_BUILTINS:
+                self.scope.names[b] = BuiltinSym(b)
         init = RoutineSym("init", f"{name}$.init", 0, None, pos=u.pos, unit=name, defined=True)
         self.info.unit = name
         self.info.main = init
@@ -471,6 +493,8 @@ class Checker:
             case A.TName(name=n, unit=u):
                 sym = self.lookup_in(u, n)
                 if isinstance(sym, TypeSym):
+                    if has_real(sym.type):
+                        self.info.reals = True
                     return sym.type
                 return self.err(te.pos, f"'{n if u is None else u + '.' + n}' is not a type")
             case A.TString(length=None):
@@ -575,7 +599,7 @@ class Checker:
                 tt = self.lvalue(tgt, s)
                 vt = self.expr(val, tt)
                 if not T.assignable(tt, vt):
-                    self.err(s.pos, f"cannot assign {T.show(vt)} to {T.show(tt)}")
+                    self.err(s.pos, f"cannot assign {T.show(vt)} to {T.show(tt)}{trunc_hint(tt, vt)}")
             case A.CallStmt(call=c):
                 self.expr(c, stmt=True)
                 if c not in self.info.calls:
@@ -793,6 +817,8 @@ class Checker:
         a procedure call statement."""
         a = self.unalias(e)
         t = self.expr_(a, want, stmt)
+        if isinstance(t, T.RealT):
+            self.info.reals = True
         self.info.types[a] = t
         if a is not e:
             self.info.types[e] = t
@@ -833,9 +859,17 @@ class Checker:
         u = self.scope.lookup(unit)
         return u.names.get(name) if isinstance(u, UnitSym) else None
 
-    def const(self, e: A.Expr, v: int | str) -> None:
+    def const(self, e: A.Expr, v: ConstValue) -> None:
         """Record that e is a constant with value v."""
         self.info.consts[e] = v
+
+    def real_const(self, e: A.Expr, v: float) -> None:
+        """A real constant expression's value: an infinity (or a NaN) is an error,
+        as a literal too large is (lexer.real_value)."""
+        if math.isinf(v) or math.isnan(v):
+            self.err(e.pos, "real constant out of range")
+        else:
+            self.const(e, v)
 
     def expr_(self, e: A.Expr, want: PType | None, stmt: bool) -> PType:
         """The type of e, which is not an alias U.x."""
@@ -847,6 +881,9 @@ class Checker:
                     return self.err(e.pos, "integer constant out of range")
                 self.const(e, v)
                 return T.INTEGER
+            case A.RealLit(value=v):
+                self.const(e, v)
+                return T.REAL
             case A.StrLit(value=s):
                 self.const(e, s)
                 if len(s) == 1:
@@ -911,7 +948,7 @@ class Checker:
         return self.err(e.pos, "bad expression")
 
     def unary(self, e: A.Unary, want: PType | None) -> PType:
-        """-x and +x on integers; not on Booleans and (bitwise) on integers."""
+        """-x and +x on integers and reals; not on Booleans and (bitwise) on integers."""
         op, x = e.op, e.operand
         xt = self.expr(x, want)
         xv = self.info.consts.get(x)
@@ -928,6 +965,11 @@ class Checker:
                     self.const(e, ~xv)
                 return T.INTEGER
             return self.err(e.pos, f"'not' on {T.show(xt)}")
+
+        if isinstance(xt, T.RealT):
+            if isinstance(xv, (int, float)):
+                self.const(e, -float(xv) if op == "-" else float(xv))
+            return T.REAL
 
         if not isinstance(T.base_of(xt), T.IntT):
             return self.err(e.pos, f"'{op}' on {T.show(xt)}")
@@ -1000,6 +1042,8 @@ class Checker:
                 return self.err(e.pos, f"{T.show(lt)} is not an element type of {T.show(rt)}")
             return T.BOOLEAN
         if op in ("=", "<>", "<", "<=", ">", ">="):
+            if isinstance(lt, T.RealT) or isinstance(rt, T.RealT):
+                return self.real_comparison(e, lt, rt, lv, rv)
             return self.comparison(e, lt, rt, lv, rv)
 
         if op in ("and", "or", "xor") and isinstance(lb, T.BoolT) and isinstance(rb, T.BoolT):
@@ -1022,6 +1066,12 @@ class Checker:
             # A set in memory on either side makes the result one: no element is lost.
             return rt if T.is_small_set(lt) and not T.is_small_set(rt) else lt
 
+        if op in ("+", "-", "*", "/") and T.is_numeric(lt) and T.is_numeric(rt) and (
+                op == "/" or isinstance(lt, T.RealT) or isinstance(rt, T.RealT)):
+            return self.real_arithmetic(e, lv, rv)
+        if op in ("div", "mod") and (isinstance(lt, T.RealT) or isinstance(rt, T.RealT)):
+            return self.err(e.pos, f"'{op}' is integer division; '/' divides reals")
+
         if isinstance(lb, T.IntT) and isinstance(rb, T.IntT) and op in (
                 "+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"):
             if isinstance(lv, int) and isinstance(rv, int):
@@ -1032,7 +1082,27 @@ class Checker:
             return T.INTEGER
         return self.err(e.pos, f"operator '{op}' on {T.show(lt)} and {T.show(rt)}")
 
-    def comparison(self, e: A.Binary, lt: PType, rt: PType, lv: int | str | None, rv: int | str | None) -> PType:
+    def real_arithmetic(self, e: A.Binary, lv: ConstValue | None, rv: ConstValue | None) -> PType:
+        """+ - * / with a real on either side, or / on integers: an integer
+        operand is converted to a real first."""
+        if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+            x, y = float(lv), float(rv)
+            if e.op == "/" and y == 0:
+                return self.err(e.pos, "division by zero in a constant expression")
+            self.real_const(e, real_fold(e.op, x, y))
+        return T.REAL
+
+    def real_comparison(self, e: A.Binary, lt: PType, rt: PType,
+                        lv: ConstValue | None, rv: ConstValue | None) -> PType:
+        """A comparison with a real on one side: the other side must be a number."""
+        if not (T.is_numeric(lt) and T.is_numeric(rt)):
+            return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
+        if isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+            self.const(e, int(compare(e.op, float(lv), float(rv))))
+        return T.BOOLEAN
+
+    def comparison(self, e: A.Binary, lt: PType, rt: PType,
+                   lv: ConstValue | None, rv: ConstValue | None) -> PType:
         """=, <>, <, <=, >, >= on ordinals, strings, pointers (= and <> only)
         and sets (no < or >)."""
         op = e.op
@@ -1114,7 +1184,7 @@ class Checker:
             self.err(e.pos, f"'{r.name}' takes {len(r.params)} arguments, {len(args)} given")
         for a, p in zip(args, r.params):
             if a.width is not None:
-                self.err(a.pos, "a width is allowed only in Write")
+                self.err(a.pos, "a width is allowed only in Write and Str")
             at = self.expr(a.expr, p.type)
             if p.mode == "var":
                 if not self.is_designator(a.expr):
@@ -1125,10 +1195,20 @@ class Checker:
                     self.no_const(a.expr)
                 self.address_taken(a.expr)
             elif not T.assignable(p.type, at):
-                self.err(a.pos, f"argument of type {T.show(at)} for {T.show(p.type)}")
+                self.err(a.pos, f"argument of type {T.show(at)} for {T.show(p.type)}{trunc_hint(p.type, at)}")
             elif p.mode == "const" and not T.is_scalar(p.type) and self.is_designator(a.expr):
                 self.address_taken(a.expr)
         return r.result if r.result is not None else T.ERROR
+
+    def format_args(self, a: A.Arg, t: PType) -> None:
+        """``x:w`` and ``x:w:d`` in Write and Str: integers; ``:d`` only for a real."""
+        for x in (a.width, a.decimals):
+            if x is not None:
+                xt = self.expr(x)
+                if not isinstance(T.base_of(xt), (T.IntT, T.ErrorT)):
+                    self.err(x.pos, "width must be an integer" if x is a.width else "decimals must be an integer")
+        if a.decimals is not None and not isinstance(t, (T.RealT, T.ErrorT)):
+            self.err(a.decimals.pos, "decimals are allowed only for a real")
 
     def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...], stmt: bool) -> PType:
         """The type of a call of a builtin, checking its arguments."""
@@ -1141,10 +1221,11 @@ class Checker:
             self.builtin_write(args)
             return T.ERROR
 
-        # Only Write takes a width.
-        for a in args:
-            if a.width is not None:
-                self.err(a.pos, "a width is allowed only in Write")
+        # Only Write and Str take a width (Str checks its own).
+        if name != "str":
+            for a in args:
+                if a.width is not None:
+                    self.err(a.pos, "a width is allowed only in Write and Str")
 
         if name in BUILTIN_PROCEDURES:
             self.builtin_procedure(e, name, args)
@@ -1170,16 +1251,14 @@ class Checker:
         return False
 
     def builtin_write(self, args: tuple[A.Arg, ...]) -> None:
-        """Write and WriteLn take ordinals (not enumerations) and strings, each with a width."""
+        """Write and WriteLn take ordinals (not enumerations), strings and
+        reals, each with a width (and a real with its decimals)."""
         for a in args:
             t = self.expr(a.expr)
             writable = (T.is_ordinal(t) and not isinstance(T.base_of(t), T.EnumT)) or is_stringish(t)
-            if not writable and not isinstance(t, T.ErrorT):
+            if not writable and not isinstance(t, (T.ErrorT, T.RealT)):
                 self.err(a.pos, f"cannot write a {T.show(t)}")
-            if a.width is not None:
-                wt = self.expr(a.width)
-                if not isinstance(T.base_of(wt), (T.IntT, T.ErrorT)):
-                    self.err(a.width.pos, "width must be an integer")
+            self.format_args(a, t)
 
     def builtin_procedure(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> None:
         """The builtin procedures other than Write."""
@@ -1201,6 +1280,12 @@ class Checker:
 
         elif name == "exit":
             self.arity(e, name, args, 0, 0)
+
+        elif name == "runerror":
+            if self.arity(e, name, args, 1, 1):
+                self.expr(args[0].expr)
+                if not is_check_code(self.info.consts.get(args[0].expr)):
+                    self.err(args[0].pos, "RunError needs the constant code of a run-time error")
 
         elif name in ("inc", "dec"):
             if self.arity(e, name, args, 1, 2):
@@ -1229,8 +1314,11 @@ class Checker:
         elif name == "str":
             if self.arity(e, name, args, 2, 2):
                 t = self.expr(args[0].expr)
-                if not isinstance(T.base_of(t), (T.IntT, T.ErrorT)):
-                    self.err(args[0].pos, "Str converts an integer")
+                if not isinstance(T.base_of(t), (T.IntT, T.ErrorT, T.RealT)):
+                    self.err(args[0].pos, "Str converts an integer or a real")
+                self.format_args(args[0], t)
+                if args[1].width is not None:
+                    self.err(args[1].pos, "a width is allowed only in Write and Str")
                 st = self.expr(args[1].expr)
                 if not isinstance(st, (T.StringT, T.ErrorT)) or not self.is_designator(args[1].expr):
                     self.err(args[1].pos, "Str needs a string variable")
@@ -1266,6 +1354,13 @@ class Checker:
     def builtin_function(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> PType:
         """The builtin functions of one argument (Copy and Pos take more), folded
         when the argument is a constant."""
+        if name == "pi":
+            self.arity(e, name, args, 0, 0)
+            self.const(e, math.pi)
+            return T.REAL
+        if name in ("realbits", "bitsreal"):
+            return self.builtin_bits(e, name, args)
+
         max_args = 3 if name == "copy" else 2 if name == "pos" else 1
         if not self.arity(e, name, args, 1, max_args):
             return T.ERROR
@@ -1296,6 +1391,9 @@ class Checker:
                 nv = wrap(ordinal_value(v) + (1 if name == "succ" else -1))
                 self.const(e, chr(nv) if isinstance(b, T.CharT) and 0 <= nv <= 255 else nv)
             return t
+
+        if name in REAL_FUNCTIONS or (name in ("abs", "sqr") and isinstance(t, T.RealT)):
+            return self.real_function(e, name, t, v)
 
         if name in ("abs", "sqr"):
             if not isinstance(b, T.IntT):
@@ -1346,10 +1444,94 @@ class Checker:
 
         return self.err(e.pos, f"unknown builtin {name}")
 
+    def builtin_bits(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> PType:
+        """RealBits(x), a real's bits as an integer, and BitsReal(n), the other
+        way round; only SysReal sees them."""
+        if self.arity(e, name, args, 1, 1):
+            at = self.expr(args[0].expr)
+            allowed = (T.RealT, T.IntT) if name == "realbits" else (T.IntT,)
+            if not isinstance(T.base_of(at), allowed):
+                self.err(args[0].pos, f"{name} of {T.show(at)}")
+        self.info.reals = True
+        return T.INTEGER if name == "realbits" else T.REAL
+
+    def real_function(self, e: A.Expr, name: str, t: PType, v: ConstValue | None) -> PType:
+        """Abs and Sqr of a real, and the functions of reals (Sqrt, Sin, ...,
+        Trunc, Round), folded when the argument is a constant."""
+        if name in ("abs", "sqr"):
+            if isinstance(v, float):
+                self.real_const(e, abs(v) if name == "abs" else v * v)
+            return T.REAL
+
+        if not T.is_numeric(t):
+            return self.err(e.pos, f"{name} needs a real")
+        # An integer argument is converted to a real.
+        self.info.reals = True
+        x = float(v) if isinstance(v, (int, float)) else None
+
+        if name in ("trunc", "round"):
+            if x is not None:
+                n = real_round(x) if name == "round" else real_trunc(x)
+                if n is None:
+                    return self.err(e.pos, "integer constant out of range")
+                self.const(e, n)
+            return T.INTEGER
+
+        if x is not None and name in ("int", "frac"):
+            self.real_const(e, real_int(x) if name == "int" else x - real_int(x))
+        return T.REAL
+
 
 def align_up(n: int, a: int) -> int:
     """n rounded up to a multiple of a."""
     return (n + a - 1) // a * a
+
+
+def has_real(t: PType) -> bool:
+    """Whether a value of type t is or holds a real (the module then uses SysReal)."""
+    match t:
+        case T.RealT():
+            return True
+        case T.ArrayT(elem=el):
+            return has_real(el)
+        case T.RecordT(fields=fs):
+            return any(has_real(ft) for _, ft in fs.values())
+    return False
+
+
+def trunc_hint(dst: PType, src: PType) -> str:
+    """A real is never made an integer without saying how."""
+    if isinstance(src, T.RealT) and T.is_ordinal(dst):
+        return ": use Trunc or Round"
+    return ""
+
+
+def real_int(x: float) -> float:
+    """Int(x): x with its fraction cut off, as a real; the sign of a zero stays
+    (Int(-0.5) is -0.0), and NaN, the infinities and every x of 2^52 or more,
+    which have no fraction, are themselves. SysReal's Int computes the same."""
+    if not abs(x) < 4503599627370496.0:
+        return x
+    r = float(math.trunc(x))
+    return r if r != 0 else math.copysign(0.0, x)
+
+
+def real_trunc(x: float) -> int | None:
+    """Trunc(x); None outside the Integer range (or for a NaN): run-time error 207."""
+    if not -9223372036854775808.0 <= x < 9223372036854775808.0:
+        return None
+    return math.trunc(x)
+
+
+def real_round(x: float) -> int | None:
+    """Round(x): to the nearest integer, a half away from zero (Turbo Pascal's);
+    None outside the Integer range. Exact: x - Int(x) has no rounding error."""
+    t = real_int(x)
+    if x - t >= 0.5:
+        t += 1.0
+    elif x - t <= -0.5:
+        t -= 1.0
+    return real_trunc(t)
 
 
 def same_heading(a: A.Routine, b: A.Routine) -> bool:
@@ -1389,8 +1571,8 @@ def wrap(v: int) -> int:
     return v - (1 << 64) if v >> 63 else v
 
 
-def compare(op: str, a: int, b: int) -> bool:
-    """a op b for a relational operator."""
+def compare(op: str, a: float, b: float) -> bool:
+    """a op b for a relational operator, on integers or reals."""
     match op:
         case "=":
             return a == b
@@ -1405,6 +1587,20 @@ def compare(op: str, a: int, b: int) -> bool:
         case ">=":
             return a >= b
     raise ValueError(f"not a relational operator: {op}")
+
+
+def real_fold(op: str, x: float, y: float) -> float:
+    """x op y for + - * / on reals; the caller has ruled out a zero divisor."""
+    match op:
+        case "+":
+            return x + y
+        case "-":
+            return x - y
+        case "*":
+            return x * y
+        case "/":
+            return x / y
+    raise ValueError(f"not an operator on reals: {op}")
 
 
 def fold(op: str, a: int, b: int) -> int | None:

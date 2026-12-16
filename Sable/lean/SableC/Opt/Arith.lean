@@ -10,6 +10,7 @@
   x86-64 の逆数（`magic`）は Lean の後半（RISC-V）には要らない。
 -/
 import SableC.Opt.Dom
+import SableC.Real
 
 namespace SableC.Opt
 
@@ -241,12 +242,41 @@ def zeroCheck : Quad → Bool
 
 end Arith
 
+/-- c（ビット v）が ±2^k で 1/c が double なら 1/c のビット（Python の `real_reciprocal`）。 -/
+def realReciprocal (v : Int) : Option Int :=
+  let u := Real.u64 v
+  let e := (u >>> 52) % 2048
+  let m := u % 2 ^ 52
+  -- 有限で 0 でなく、仮数（frexp）がちょうど ±0.5：正規数なら仮数部が 0、非正規数なら仮数部が 2 の冪
+  let pow2 := e != 2047 && (if e == 0 then m != 0 && m &&& (m - 1) == 0 else m == 0)
+  if !pow2 then none
+  else
+    let c := Real.toFloat v
+    let r := 1.0 / c
+    if r.isFinite && r * c == 1.0 then some (Real.bits r) else none
+
 open Arith in
 /-- I：2 の冪での掛け算・割り算・剰余（Python の `divconst`）。 -/
-def divconst (f0 : Fn) : Fn × Bool := Id.run do
+def divconst (f0' : Fn) : Fn × Bool := Id.run do
+  let mut f0 := f0'
+  let mut changed := false
+  -- 実数を ±2^k で割るのは逆数を掛けるのと同じ
+  for b in f0'.order do
+    let blk := f0.blk b
+    if blk.body.any fun q => match q with | .bin _ .fdiv _ (.imm _) => true | _ => false then
+      let mut body : Array Quad := #[]
+      let mut any := false
+      for q in blk.body do
+        match q with
+        | .bin d .fdiv a (.imm v) => match realReciprocal v with
+          | some r => body := body.push (.bin d .fmul a (.imm r)); any := true
+          | none => body := body.push q
+        | _ => body := body.push q
+      if any then
+        changed := true
+        f0 := f0.set { blk with body }
   let mut f := f0
   let mut rg : Option Ranges := none
-  let mut changed := false
   let tested := testedAgainstZero f0
   for b in f0.order do
     let blk := f.blk b

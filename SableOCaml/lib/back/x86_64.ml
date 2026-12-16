@@ -170,6 +170,59 @@ let binop s d op_ a b =
            C.op s (alu op_ ^ " `d0, `s1") [ t ] [ t; rb ]);
       C.mv s d t
 
+(* ------------------------------------------------------------------ reals *)
+
+let xmm = Array.of_list (List.init 16 (Printf.sprintf "xmm%d") @ List.init 16 (fun n -> Printf.sprintf "-x%d" (n + 16)))
+
+let fconst_asm v =
+  if v = 0L then ("xorpd `d0, `d0", []) else (Printf.sprintf "movsd `d0, qword ptr [rip + %s]" (C.literal v), [])
+
+let cross _ = "movq `d0, `s0"
+
+let fbinop (s : C.sel) d op_ a b =
+  match op_ with
+  | FADD | FSUB | FMUL | FDIV ->
+    let ins = match op_ with FADD -> "addsd" | FSUB -> "subsd" | FMUL -> "mulsd" | _ -> "divsd" in
+    C.into s d true (fun r ->
+        let rb = C.freg s b in
+        let t = if rb = r then C.ftmp s else r in  (* movapd t, a must not overwrite b *)
+        C.move_to s t a;
+        C.op s (ins ^ " `d0, `s1") [ t ] [ t; rb ];
+        C.mv s r t)
+  | FEQ | FLT | FLE ->
+    let ins = match op_ with FEQ -> "cmpeqsd" | FLT -> "cmpltsd" | _ -> "cmplesd" in
+    let rb = C.freg s b in
+    let t = C.ftmp s in
+    C.move_to s t a;
+    C.op s (ins ^ " `d0, `s1") [ t ] [ t; rb ];
+    C.into s d false (fun r -> C.op s "movq `d0, `s0\n    and `d0, 1" [ r ] [ t ])
+  | FNEG | FABS ->
+    let mask = C.literal (if op_ = FNEG then Int64.min_int else Int64.max_int) in
+    let ins = if op_ = FNEG then "xorpd" else "andpd" in
+    C.into s d true (fun r ->
+        C.move_to s r a;
+        C.op s (Printf.sprintf "%s `d0, xmmword ptr [rip + %s]" ins mask) [ r ] [ r ])
+  | FSQRT -> C.into s d true (fun r -> let ra = C.freg s a in C.op s "sqrtsd `d0, `s0" [ r ] [ ra ])
+  | I2F -> C.into s d true (fun r -> let ra = C.reg s a in C.op s "cvtsi2sd `d0, `s0" [ r ] [ ra ])
+  | F2I -> C.into s d false (fun r -> let ra = C.freg s a in C.op s "cvttsd2si `d0, `s0" [ r ] [ ra ])
+  | _ -> invalid_arg "fbinop"
+
+let fload (s : C.sel) d b o =
+  if fits32l o then C.op s (Printf.sprintf "movsd `d0, qword ptr [`s0%s]" (disp (Int64.to_int o))) [ d ] [ b ]
+  else let t = C.reg s (Imm o) in C.op s "movsd `d0, qword ptr [`s0 + `s1]" [ d ] [ b; t ]
+
+let fstore (s : C.sel) sr b o =
+  let b, o =
+    if not (fits32l o) then begin
+      let t = C.tmp s in
+      li s t o;
+      C.op s "add `d0, `s1" [ t ] [ t; b ];
+      (t, 0)
+    end
+    else (b, Int64.to_int o)
+  in
+  C.op s (Printf.sprintf "movsd qword ptr [`s1%s], `s0" (disp o)) [] [ sr; b ]
+
 let quad (s : C.sel) q =
   match q with
   | Bin { dst; op = op_; a; b } -> binop s dst op_ a b
@@ -227,21 +280,37 @@ let rec target : Target.t =
     (* callee-saved: the naive allocator saves them itself *)
     naive_scratch = [ rbx; num "r12"; num "r13" ];
     move_asm = "mov `d0, `s0";
+    fnames = xmm;
+    fargs = List.init 8 (fun i -> 32 + i);
+    ftemps = List.init 8 (fun i -> 40 + i);
+    fcallee = [];
+    fmove_asm = "movapd `d0, `s0";
+    fnaive_scratch = [ 45; 46; 47 ];
     prelude = [ "    .intel_syntax noprefix"; "    .text" ];
-    format = (fun colour i -> Target.generic_format target colour i);
+    format = (fun phys colour i -> Target.generic_format target phys colour i);
     select =
-      (fun f callee_saved _long tune ->
+      (fun fsig f callee_saved _long tune ->
+        let fpu, callee_saved = C.prepare f callee_saved fsig in
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg = (fun s off a -> quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 }));
-                call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch });
+                call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch;
+                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore });
     out_of_reach = (fun _ _ _ -> false);
     (* xor r32, r32 (a zero) writes the flags: safe while every flags reader is in
        the same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py) *)
-    remat = Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea" ] ~frame_ops:[ "lea" ];
+    remat =
+      (fun phys i ->
+        (match i with
+         | Oper { asm; dst = [ d ]; src = []; jumps = None; _ } ->
+           d >= phys && String.starts_with ~prefix:("movsd `d0, qword ptr [rip + " ^ C.pool_prefix) asm
+         | _ -> false)
+        || Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea"; "xorpd" ] ~frame_ops:[ "lea" ] phys i);
     remat_size = Target.lines_size;
-    spill_load = (fun r slot -> oper ~slot "mov `d0, qword ptr [`s0{off}]" [ r ] [ rbp ]);
-    spill_store = (fun r slot -> oper ~slot "mov qword ptr [`s1{off}], `s0" [] [ r; rbp ]);
+    spill_load =
+      (fun r slot real -> oper ~slot ((if real then "movsd" else "mov") ^ " `d0, qword ptr [`s0{off}]") [ r ] [ rbp ]);
+    spill_store =
+      (fun r slot real -> oper ~slot ((if real then "movsd" else "mov") ^ " qword ptr [`s1{off}], `s0") [] [ r; rbp ]);
     emit_function =
       (fun globl _light f code colour offsets ->
         (* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the

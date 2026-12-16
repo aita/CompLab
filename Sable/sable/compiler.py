@@ -110,10 +110,14 @@ class ModuleCompiler:
         self.trace: dict[str, Any] | None = {"functions": []} if opt.trace else None
         from .target import get as get_target
         self.tg = get_target(opt.target)
+
+        # The callee-saved registers the allocator may use, of both classes.
         if opt.regalloc == "irc":
             self.callee = [r for r in self.tg.callee if r in self.tg.colours(opt.k)]
+            self.fcallee = [r for r in self.tg.fcallee if r in self.tg.fcolours(opt.k)]
         else:
             self.callee = []
+            self.fcallee = []
 
     def run(self) -> Output:
         """Compile every routine, then emit the module."""
@@ -149,17 +153,17 @@ class ModuleCompiler:
         opt, tg = self.opt, self.tg
         r = _Routine({}, {"name": f.name}, {"name": f.name})
         tidy(f)
-        self.dumps["quad"].append(Q.show_function(f))
+        self.dumps["quad"].append(self.show(f))
         if self.trace is not None:
-            r.trace["quad"] = Q.show_function(f)
+            r.trace["quad"] = self.show(f)
         if opt.optimize:
             self.optimise(f, r)
 
         slots = dict(f.slots)
         instrs, res = self.select_and_allocate(f, r, slots)
-        self.dumps["asm"].append("\n".join(tg.format_instr(i) for i in instrs))
+        self.dumps["asm"].append("\n".join(tg.format_instr(i, None, f.phys) for i in instrs))
         colours = self.colours[f.name]
-        self.dumps["alloc"].append("\n".join(tg.format_instr(i, colours) for i in self.code[f.name]))
+        self.dumps["alloc"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
         if opt.optimize and opt.regalloc == "irc":
             assert res is not None
             self.peephole_and_schedule(f, r, res, slots)
@@ -168,6 +172,10 @@ class ModuleCompiler:
         self.certs.append(r.cert)
         if self.trace is not None:
             self.trace["functions"].append(r.trace)
+
+    def show(self, f: Q.Function) -> str:
+        """A routine as its dumps print it, its real constants as reals."""
+        return Q.show_function(f, self.m.fsig)
 
     def optimise(self, f: Q.Function, r: _Routine) -> None:
         """-O: promotion, SSA, the optimisations, out of SSA, and shrink-wrapping."""
@@ -181,17 +189,17 @@ class ModuleCompiler:
         if self.trace is not None:
             from .trace import dom_trace
             r.trace["dom"] = dom_trace(f, d)
-            r.trace["ssa"] = Q.show_function(f)
-        self.dumps["ssa"].append(Q.show_function(f))
+            r.trace["ssa"] = self.show(f)
+        self.dumps["ssa"].append(self.show(f))
 
         before = sum(len(b.body) + len(b.phis) for b in f.blocks.values())
         st["inplace"] = self.places[f.name]
         st["tail"], st["inlined"] = self.calls[f.name]
         st.update(optimize(f))
         st["quads"] = (before, sum(len(b.body) + len(b.phis) for b in f.blocks.values()))
-        self.dumps["opt"].append(Q.show_function(f))
+        self.dumps["opt"].append(self.show(f))
         if self.trace is not None:
-            r.trace["opt"] = Q.show_function(f)
+            r.trace["opt"] = self.show(f)
 
         d = dominators(f)
         r.cert["dom"] = dom_cert(f, d)
@@ -205,7 +213,7 @@ class ModuleCompiler:
             r.wrap = shrink_wrap(f)
             if r.wrap is None:
                 restore(f, r.unwrapped)       # what peel_entry did, if it led nowhere
-        self.dumps["dessa"].append(Q.show_function(f))
+        self.dumps["dessa"].append(self.show(f))
 
     def select_and_allocate(self, f: Q.Function, r: _Routine,
                             slots: dict[int, Q.Slot]) -> tuple[list[R.Instr], AllocResult | None]:
@@ -224,36 +232,47 @@ class ModuleCompiler:
         long_branches = False
         while True:
             ftune = None if self.tune is None else replace(self.tune, wrap=r.wrap)
-            instrs = tg.select(f, self.callee, long_branches, ftune)
+            callee = self.callee + self.fcallee if f.fregs else self.callee
+            instrs = tg.select(f, callee, long_branches, ftune, self.m.fsig)
             if opt.regalloc == "naive":
                 from . import naive
-                from .regalloc import certificate
                 self.code[f.name] = naive.allocate(f, instrs, tg)
                 self.colours[f.name] = {}
-                r.cert["regalloc"] = certificate(self.code[f.name], {}, tg.colours(tg.kmax), tg.name)
+                r.cert["regalloc"] = self.naive_certificate(f)
             else:
                 from .regalloc import allocate
                 if self.trace is not None:
-                    r.trace["select"] = [tg.format_instr(i) for i in instrs]
+                    r.trace["select"] = [tg.format_instr(i, None, f.phys) for i in instrs]
                 res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg, tuned=opt.optimize)
                 self.code[f.name], self.colours[f.name] = res.code, res.colour
                 r.cert["regalloc"] = res.cert
                 r.stats.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
                 if self.trace is not None:
                     from .trace import regalloc_trace
-                    r.trace["regalloc"] = regalloc_trace(instrs, res, tg)
+                    r.trace["regalloc"] = regalloc_trace(instrs, res, tg, f.phys)
 
             if r.wrap is not None and not wrap_ok(f, self.code[f.name], tg.fp):
                 r.wrap = None             # the routine as it was before shrink_wrap
                 assert r.unwrapped is not None
                 restore(f, r.unwrapped)
-                self.dumps["dessa"][-1] = Q.show_function(f)
+                self.dumps["dessa"][-1] = self.show(f)
             elif long_branches or not tg.out_of_reach(f, self.code[f.name], self.colours[f.name]):
                 return instrs, res
             else:
                 long_branches = True
             f.slots.clear()
             f.slots.update(slots)
+
+    def naive_certificate(self, f: Q.Function) -> dict[str, Any]:
+        """The certificate of the naive allocator's code. With reals in it, the
+        registers come in two classes (doc/23-real.md)."""
+        from .regalloc import certificate
+        tg = self.tg
+        code = self.code[f.name]
+        uses_fregs = f.fregs and any(32 <= t < 64 or t in f.freal
+                                     for i in code for t in (*R.defs(i), *R.uses(i)))
+        classes = [tg.colours(tg.kmax), tg.fallocatable] if uses_fregs else None
+        return certificate(code, {}, tg.colours(tg.kmax), tg.name, None, classes=classes, phys=f.phys)
 
     def peephole_and_schedule(self, f: Q.Function, r: _Routine, res: AllocResult,
                               slots: dict[int, Q.Slot]) -> None:
@@ -266,12 +285,13 @@ class ModuleCompiler:
         copies = {t for _, cs in res.rebuilt.values() for t in cs}
         spills = set(f.slots) - set(slots)
         self.code[f.name], r.stats["peephole"] = peephole(self.code[f.name], colours, tg, copies, spills)
-        self.dumps["peep"].append("\n".join(tg.format_instr(i, colours) for i in self.code[f.name]))
+        self.dumps["peep"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
         self.code[f.name], r.stats["scheduled"] = schedule(self.code[f.name], tg, colours)
-        self.dumps["sched"].append("\n".join(tg.format_instr(i, colours) for i in self.code[f.name]))
+        self.dumps["sched"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
         if self.trace is not None:
             from .regalloc import apply_colour
-            r.trace["sched"] = [tg.format_instr(i) for i in apply_colour(self.code[f.name], colours)]
+            allocated = apply_colour(self.code[f.name], colours)
+            r.trace["sched"] = [tg.format_instr(i, None, f.phys) for i in allocated]
 
 
 # Assembling, linking and running.

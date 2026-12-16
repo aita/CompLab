@@ -87,6 +87,11 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
     let colours_k = Target.colours target k in
     match regalloc with Irc -> List.filter (fun r -> List.mem r colours_k) target.callee | Naive -> []
   in
+  let fcallee =
+    let fcolours_k = Target.fcolours target k in
+    match regalloc with Irc -> List.filter (fun r -> List.mem r fcolours_k) target.fcallee | Naive -> []
+  in
+  let show f = Fclass.show_function ~fsig:m.fsig f in
   let tune =
     if optimize then Some { Target.default_tuning with near = near_routines m; saved = List.length (callee_saved ()) }
     else None
@@ -96,13 +101,13 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
   let optimise (f : Quad.function_) =
     Option.iter (fun p -> ignore (Promote.rewrite p f)) promotion;
     ignore (Ssa_build.build f);
-    dump "ssa" (Quad.show_function f);
+    dump "ssa" (show f);
     let before = count_quads f in
     let tail, inlined = List.assoc f.name calls in
     let head = [ ("inplace", Int (List.assoc f.name places)); ("tail", Int tail); ("inlined", Int inlined) ] in
     let passes = List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f) in
     let quads = ("quads", Pair (before, count_quads f)) in
-    dump "opt" (Quad.show_function f);
+    dump "opt" (show f);
     Ssa_destruct.destruct f;
     Cfg.tidy f;
     let merged = ("merged", Int (Ssa_destruct.merge_latch_copies f)) in
@@ -116,14 +121,14 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
       end
       else None
     in
-    dump "dessa" (Quad.show_function f);
+    dump "dessa" (show f);
     (head @ passes @ [ quads; merged ], wrap)
   in
   let stats =
     List.map
       (fun (f : Quad.function_) ->
         Cfg.tidy f;
-        dump "quad" (Quad.show_function f);
+        dump "quad" (show f);
         let st, wrap = if optimize then optimise f else ([], None) in
         let callee = callee_saved () in
         let saved = Ordered_table.bindings f.slots in
@@ -139,7 +144,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
         in
         let rec attempt ~long ~wrap =
           let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = Option.map fst wrap }) tune in
-          let instrs = target.select f callee long ftune in
+          let instrs = target.select m.fsig f (if f.fregs then callee @ fcallee else callee) long ftune in
           let final, colour, irc =
             match regalloc with
             | Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
@@ -165,13 +170,13 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
             [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ]
           | None -> []
         in
-        dump "asm" (String.concat "\n" (List.map (fun i -> Target.format_instr target i) instrs));
-        dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) final));
+        dump "asm" (String.concat "\n" (List.map (fun i -> Target.format_instr ~phys:(Quad.phys f) target i) instrs));
+        dump "alloc" (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour ~phys:(Quad.phys f) target i) final));
         (* -O: the peephole optimiser, then scheduling, over the allocated code
            (doc/21-backopt.md §17, §18) *)
         let final, post_stats =
           if optimize && regalloc = Irc then begin
-            let show code = String.concat "\n" (List.map (fun i -> Target.format_instr ~colour target i) code) in
+            let show code = String.concat "\n" (List.map (fun i -> Target.format_instr ~colour ~phys:(Quad.phys f) target i) code) in
             let spills =
               List.filter_map (fun (s, _) -> if List.mem_assoc s saved then None else Some s) (Ordered_table.bindings f.slots)
             in

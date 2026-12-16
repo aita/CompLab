@@ -49,6 +49,16 @@ Run-time errors are allowed and are part of the behaviour compared: a
 divisor that is 0 when the program runs gives error 200, and under ``{$R+}``
 an index out of range gives error 201.
 
+* **Reals.** A quarter of the programs have Real variables, fields,
+  parameters and results (doc/23-real.md): arithmetic mixed with integers,
+  the built-in functions, comparisons, Trunc and Round, and Write with a
+  width and decimals. Sable folds a real constant expression too, and rejects
+  one that overflows, a constant real division by zero, and a constant Trunc
+  or Round out of the Integer range: the model folds reals as IEEE 754 does
+  (Python's float) and steers around those (``Gen.steer``: such an operation
+  becomes a literal). At run time anything goes: infinities, NaN, and error 207 for Sqrt or Ln
+  of a bad argument or a Trunc out of range.
+
 ``Program.pascal(hoist=True)`` prints the same program with every literal in
 an expression replaced by a variable that the main program sets to it first:
 what the semantic analysis folds in one is computed at run time in the other.
@@ -56,6 +66,7 @@ what the semantic analysis folds in one is computed at run time in the other.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -97,7 +108,7 @@ class Ty:
 
     @property
     def scalar(self) -> bool:
-        return self.kind in ("int", "byte", "bool", "char", "set")
+        return self.kind in ("int", "byte", "bool", "char", "set", "real")
 
     def decl(self) -> str:
         match self.kind:
@@ -127,14 +138,18 @@ CHAR = Ty("char", "Char")
 SET = Ty("set", "TSet", hi=63)         # one word
 BSET = Ty("set", "TBig", hi=255)       # 32 bytes in memory: in-place updates (doc/21-backopt.md §6)
 STRING = Ty("str", "String", maxlen=255)      # the type of a concatenation or a Copy
+REAL = Ty("real", "Real")
 SCALARS = (INT, BOOL, CHAR, BYTE)
+# what the semantic analysis folds a constant expression to: an integer (also a
+# Boolean, an enumeration member), a character or string, or a real
+type Const = int | str | float | None
 
 
 # ---------------------------------------------------------------- expressions
 
 PREC = {"=": 0, "<>": 0, "<": 0, "<=": 0, ">": 0, ">=": 0, "in": 0,
         "+": 1, "-": 1, "or": 1, "xor": 1,
-        "*": 2, "div": 2, "mod": 2, "and": 2, "shl": 2, "shr": 2}
+        "*": 2, "/": 2, "div": 2, "mod": 2, "and": 2, "shl": 2, "shr": 2}
 FACTOR = 3
 
 
@@ -156,7 +171,7 @@ class Expr:
     def show(self, p: "Printer") -> tuple[str, int]:
         raise NotImplementedError
 
-    def const(self) -> int | str | None:
+    def const(self) -> Const:
         """The value the semantic analysis folds this to, or None."""
         return None
 
@@ -182,8 +197,61 @@ class Lit(Expr):
             return f"(-{MAXINT} - 1)"
         return str(self.value) if self.value >= 0 else f"(-{-self.value})"
 
-    def const(self) -> int | str | None:
+    def const(self) -> Const:
         return chr(self.value) if self.ty.kind == "char" else self.value
+
+
+@dataclass
+class RLit(Expr):
+    value: float                      # a real literal: small, finite
+    ty: Ty = REAL
+
+    def show(self, p: "Printer") -> tuple[str, int]:
+        if p.hoist:
+            return p.hoisted(self), FACTOR
+        return self.text(), FACTOR
+
+    def text(self) -> str:
+        t = repr(abs(self.value))
+        return t if self.value >= 0 and not math.copysign(1, self.value) < 0 else f"(-{t})"
+
+    def const(self) -> Const:
+        return self.value
+
+
+def real_fold(op: str, a: float, b: float) -> Const:
+    """A real operation as the semantic analysis folds it: None where it is
+    an error (the generator steers around those) or not a constant."""
+    match op:
+        case "+":
+            r = a + b
+        case "-":
+            r = a - b
+        case "*":
+            r = a * b
+        case "/":
+            if b == 0:
+                return None
+            r = a / b
+        case "=":
+            return int(a == b)
+        case "<>":
+            return int(a != b)
+        case "<":
+            return int(a < b)
+        case "<=":
+            return int(a <= b)
+        case ">":
+            return int(a > b)
+        case ">=":
+            return int(a >= b)
+        case _:
+            return None
+    return r if math.isfinite(r) else None
+
+
+def as_real(v: Const) -> float | None:
+    return float(v) if isinstance(v, (int, float)) else None
 
 
 @dataclass
@@ -194,7 +262,7 @@ class SLit(Expr):
     def show(self, p: "Printer") -> tuple[str, int]:
         return str_lit(self.value), FACTOR
 
-    def const(self) -> int | str | None:
+    def const(self) -> Const:
         return self.value
 
 
@@ -256,8 +324,10 @@ class Un(Expr):
         # A unary minus may only begin a simple expression: give it its own parentheses.
         return f"(-{p.at(self.x, 2)})", FACTOR
 
-    def const(self) -> int | str | None:
+    def const(self) -> Const:
         v = self.x.const()
+        if isinstance(v, float) and self.op == "-":
+            return -v
         if not isinstance(v, int) or isinstance(self.x, SLit):
             return None
         if self.op == "not":
@@ -325,7 +395,7 @@ class Bin(Expr):
             return f"{p.at(self.l, 1)} {self.op} {p.at(self.r, 1)}", 0
         return f"{p.at(self.l, k)} {self.op} {p.at(self.r, k + 1)}", k
 
-    def const(self) -> int | str | None:
+    def const(self) -> Const:
         if self.op == "in" or self.l.ty.kind in ("set", "str") or self.r.ty.kind in ("set", "str"):
             if self.op == "+" and self.ty.kind == "str":
                 a, b = self.l.const(), self.r.const()
@@ -335,15 +405,63 @@ class Bin(Expr):
         a, b = self.l.const(), self.r.const()
         if a is None or b is None:
             return None
+        if self.op == "/" or REAL in (self.l.ty, self.r.ty):
+            x, y = as_real(a), as_real(b)
+            return None if x is None or y is None else real_fold(self.op, x, y)
+        assert not isinstance(a, float) and not isinstance(b, float)
         return fold(self.op, ordinal(a), ordinal(b))
 
 
 # builtins the semantic analysis folds when the argument is constant
-def _fold_builtin(name: str, args: list[Expr]) -> int | str | None:
-    if name not in ("Ord", "Chr", "Succ", "Pred", "Abs", "Sqr", "Odd", "UpCase", "Length"):
+def real_int(x: float) -> float:
+    """Int(x), as the semantic analysis folds it: the sign of a zero stays, and
+    NaN, the infinities and every x of 2^52 or more are themselves."""
+    if not abs(x) < 4503599627370496.0:
+        return x
+    r = float(math.trunc(x))
+    return r if r != 0 else math.copysign(0.0, x)
+
+
+def real_round(x: float) -> int | None:
+    """Round(x): to the nearest, halves away from zero; None outside the Integer range."""
+    t = real_int(x)
+    if x - t >= 0.5:
+        t += 1.0
+    elif x - t <= -0.5:
+        t -= 1.0
+    return real_trunc(t)
+
+
+def real_trunc(x: float) -> int | None:
+    """Trunc(x); None outside the Integer range or for a NaN."""
+    if not -9223372036854775808.0 <= x < 9223372036854775808.0:
+        return None
+    return math.trunc(x)
+
+
+def _fold_builtin(name: str, args: list[Expr]) -> Const:
+    if name == "Pi":
+        return math.pi
+    if name not in ("Ord", "Chr", "Succ", "Pred", "Abs", "Sqr", "Odd", "UpCase", "Length",
+                    "Trunc", "Round", "Int", "Frac"):
         return None
     v = args[0].const()
     if v is None:
+        return None
+    if isinstance(v, float) or name in ("Trunc", "Round", "Int", "Frac"):
+        x = as_real(v)
+        assert x is not None
+        match name:
+            case "Abs":
+                return abs(x)
+            case "Sqr":
+                return x * x if math.isfinite(x * x) else None
+            case "Int":
+                return real_int(x)
+            case "Frac":
+                return x - real_int(x)
+            case "Trunc" | "Round":
+                return real_trunc(x) if name == "Trunc" else real_round(x)
         return None
     match name:
         case "Ord":
@@ -382,7 +500,7 @@ class Call(Expr):
             return self.name, FACTOR
         return f"{self.name}({', '.join(p.at(a, 0) for a in self.args)})", FACTOR
 
-    def const(self) -> int | str | None:
+    def const(self) -> Const:
         return _fold_builtin(self.name, self.args)
 
 
@@ -442,7 +560,7 @@ class CallS(Stmt):
 
 @dataclass
 class Write(Stmt):
-    args: list[tuple[Expr, int | None]]
+    args: list[tuple[Expr, int | str | None]]     # a width, or "w:d" for a real
     ln: bool
 
     def lines(self, p: "Printer", ind: str) -> list[str]:
@@ -653,7 +771,7 @@ class Program:
 class Printer:
     def __init__(self, hoist: bool) -> None:
         self.hoist = hoist
-        self.hoisted_vars: list[tuple[str, Lit]] = []
+        self.hoisted_vars: list[tuple[str, Lit | RLit]] = []
         self.names: dict[tuple[str, str], str] = {}
 
     def at(self, e: Expr, level: int) -> str:
@@ -661,7 +779,7 @@ class Printer:
         s, k = e.show(self)
         return s if k >= level else f"({s})"
 
-    def hoisted(self, lit: Lit) -> str:
+    def hoisted(self, lit: Lit | RLit) -> str:
         key = (lit.ty.decl(), lit.text())  # te1m0 and te2m0 are both 0
         if key not in self.names:
             self.names[key] = f"k{len(self.names) + 1}"
@@ -706,12 +824,15 @@ WIDE = [1000003, 77777, -77771, 91, -93, 4294967295, 12345678901, 98765432101, -
 class Gen:
     """One program, drawn piece by piece from ``draw``."""
 
-    def __init__(self, draw: Callable[[st.SearchStrategy[Any]], Any], max_routines: int = 4) -> None:
+    def __init__(self, draw: Callable[[st.SearchStrategy[Any]], Any], max_routines: int = 4,
+                 reals: bool | None = None) -> None:
         self.draw = draw
         self.n = 0
         self.types: list[Ty] = [SET]
         self.frames: list[Frame] = []
         self.rcheck = False
+        self.reals = False                # this program has Real variables
+        self.want_reals = reals           # None: a quarter of the programs
         self.max_routines = max_routines
         self.routine_count = 0
 
@@ -763,7 +884,7 @@ class Gen:
             self.types.append(BSET)
         for _ in range(self.int_(0, 5)):
             k = self.int_(0, 6)
-            small = [INT, CHAR, BOOL, BYTE] + [t for t in self.types if t.kind in ("enum", "sub")]
+            small = [INT, CHAR, BOOL, BYTE] + ([REAL] if self.reals else []) + [t for t in self.types if t.kind in ("enum", "sub")]
             if k <= 1:
                 elem = self.pick(small + [t for t in self.types if t.kind in ("rec", "arr", "set")])
                 # index bounds far from 0 now and then: the base is folded into addresses
@@ -789,7 +910,7 @@ class Gen:
                 self.types.append(Ty("ptr", self.fresh("TP"), elem=self.pick(to)))
 
     def any_type(self) -> Ty:
-        return self.pick(list(SCALARS) + self.types)
+        return self.pick(list(SCALARS) + ([REAL] if self.reals else []) + self.types)
 
     def enums(self) -> list[Ty]:
         return [t for t in self.types if t.kind == "enum"]
@@ -801,7 +922,9 @@ class Gen:
 
     # ------------------------------------------------------------ expressions
 
-    def lit(self, ty: Ty) -> Lit:
+    def lit(self, ty: Ty) -> Lit | RLit:
+        if ty.kind == "real":
+            return self.rlit()
         if ty.kind == "bool":
             return Lit(BOOL, self.int_(0, 1))
         if ty.kind == "char":
@@ -822,6 +945,16 @@ class Gen:
         if k == 8:
             return Lit(INT, self.pick(WIDE))
         return Lit(INT, self.int_(MININT, MAXINT))
+
+    def rlit(self) -> RLit:
+        """A small real literal: a short decimal, a power of two or ten, a zero."""
+        k = self.int_(0, 9)
+        if k <= 3:
+            return RLit(self.int_(-400, 400) / self.pick([4, 8, 10, 100]))
+        if k <= 6:
+            return RLit(self.pick([0.0, -0.0, 0.5, 1.0, -1.0, 2.0, 3.0, 0.1, 0.25, 1e-3, 1e6, 1.5e10,
+                                   2.5e-7, 4503599627370496.5, 0.49999999999999994, 1e15 + 0.5]))
+        return RLit(self.int_(-(1 << 20), 1 << 20) * 2.0 ** self.int_(-40, 20))
 
     def designators(self, ty: Ty, assignable: bool, index_strings: bool = True) -> list[tuple[VarInfo, list[Any]]]:
         """Paths from a visible variable to a place of type ``ty``."""
@@ -974,7 +1107,62 @@ class Gen:
                 return self.set_expr(d, ty)
             case "str":
                 return self.str_expr(d)
+            case "real":
+                return self.real_expr(d)
         raise AssertionError(ty)
+
+    def rexpr(self, d: int) -> Expr:
+        """An expression whose type is Real (not an Integer promoted to one)."""
+        e = self.expr(REAL, d)
+        if e.ty is not REAL:
+            e = Bin("+", e, RLit(0.0), REAL)
+        return e
+
+    def steer(self, e: Expr) -> Expr:
+        """``e`` unless the semantic analysis would reject it: a constant real
+        operation that overflows or divides by zero, a constant Trunc or Round out
+        of the Integer range. Those operations fold whenever their operands are
+        constants; Sqrt, Sin and the others are never folded."""
+        if isinstance(e, Bin):
+            parts = [e.l, e.r]
+        elif isinstance(e, Un):
+            parts = [e.x]
+        elif isinstance(e, Call) and e.name in ("Abs", "Sqr", "Int", "Frac", "Trunc", "Round"):
+            parts = e.args
+        else:
+            return e
+        if all(p.const() is not None for p in parts) and e.const() is None:
+            return self.rlit() if e.ty is REAL else Lit(INT, self.int_(-3, 3))
+        return e
+
+    def real_expr(self, d: int) -> Expr:
+        k = self.int_(0, 11)
+        if k <= 3:
+            # mostly real operands, now and then an integer one, which is converted
+            a = self.rexpr(d - 1) if self.chance(80) else self.expr(INT, d - 1)
+            b = self.rexpr(d - 1) if self.chance(80) or a.ty is not REAL else self.expr(INT, d - 1)
+            return self.steer(Bin(self.pick(["+", "-", "*"]), a, b, REAL))
+        if k == 4:
+            a = self.rexpr(d - 1) if self.chance(70) else self.expr(INT, d - 1)
+            b = self.rexpr(d - 1) if self.chance(70) else self.expr(INT, d - 1)
+            v = b.const()
+            if isinstance(v, (int, float)) and v == 0:
+                b = RLit(self.pick([2.0, 0.5, -4.0, 3.0, 10.0]))     # a constant 0 divisor is an error
+            return self.steer(Bin("/", a, b, REAL))
+        if k == 5:
+            return self.steer(Un("-", self.rexpr(d - 1), REAL))
+        if k <= 7:
+            name = self.pick(["Abs", "Sqr", "Int", "Frac", "Sqrt", "Sin", "Cos", "ArcTan", "Exp", "Ln"])
+            x = self.rexpr(d - 1) if name in ("Abs", "Sqr") or self.chance(80) else self.expr(INT, d - 1)
+            if name in ("Sqrt", "Ln") and self.chance(70):
+                x = self.steer(Call("Abs", [x], x.ty))     # mostly valid: otherwise error 207
+            return self.steer(Call(name, [x], REAL))
+        if k == 8:
+            return Call("Pi", [], REAL)
+        if k == 9:
+            return self.expr(INT, d - 1)      # converted where a real is wanted
+        c = self.call_user(d, REAL)
+        return c if c is not None else self.rlit()
 
     def nonzero(self, e: Expr) -> Expr:
         v = e.const()
@@ -1011,13 +1199,16 @@ class Gen:
             return Call("Length", [s], INT)
         if k == 10:
             return Call("Pos", [self.str_operand(d - 1), self.str_operand(d - 1)], INT)
+        if k == 11 and self.reals:
+            return self.steer(Call(self.pick(["Trunc", "Round"]), [self.rexpr(d - 1)], INT))
         c = self.call_user(d, INT)
         return c if c is not None else self.lit(INT)
 
     def bool_expr(self, d: int) -> Expr:
         k = self.int_(0, 11)
         if k <= 3:
-            t = self.pick([INT, INT, CHAR, BOOL] + self.enums() + self.pointers())
+            t = self.pick([INT, INT, CHAR, BOOL] + ([REAL, REAL] if self.reals else [])
+                          + self.enums() + self.pointers())
             op = self.pick(["=", "<>"] if t.kind == "ptr" else ["=", "<>", "<", "<=", ">", ">="])
             return Bin(op, self.expr(t, d - 1), self.expr(t, d - 1), BOOL)
         if k <= 5:
@@ -1164,7 +1355,7 @@ class Gen:
         return self.shuffle()
 
     def assign(self, d: int) -> Stmt:
-        ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET]
+        ty = self.pick([INT, INT, INT, BOOL, CHAR, BYTE, SET] + ([REAL, REAL] if self.reals else [])
                        + [t for t in self.types if t.kind in ("str", "enum", "sub", "ptr") or t is BSET])
         if ty.kind == "ptr" and ty not in self.pointers():
             ty = INT
@@ -1196,11 +1387,16 @@ class Gen:
         return Assign(tgt, self.expr(v.ty, 2))
 
     def write(self) -> Stmt:
-        args: list[tuple[Expr, int | None]] = []
+        args: list[tuple[Expr, int | str | None]] = []
         for _ in range(self.int_(0, 3)):
-            t = self.pick([INT, INT, BOOL, CHAR, STRING])
-            e = self.expr(t, 3) if t.kind != "str" else self.str_operand(2)
-            args.append((e, self.int_(0, 12) if self.chance(20) else None))
+            t = self.pick([INT, INT, BOOL, CHAR, STRING] + ([REAL, REAL] if self.reals else []))
+            if t is REAL:
+                e = self.rexpr(3)
+                w = self.int_(0, 24)
+                args.append((e, f"{w}:{self.int_(0, 12)}" if self.chance(40) else w if self.chance(40) else None))
+            else:
+                e = self.expr(t, 3) if t.kind != "str" else self.str_operand(2)
+                args.append((e, self.int_(0, 12) if self.chance(20) else None))
             if self.chance(70):
                 args.append((Lit(CHAR, 32), None))
         return Write(args, self.chance(80))
@@ -1522,7 +1718,7 @@ class Gen:
             return self.small_routine("tail")
         self.routine_count += 1
         is_fn = self.chance(50)
-        result = self.pick([INT, INT, BOOL, CHAR] + [t for t in self.types if t.kind in ("str", "enum")]) \
+        result = self.pick([INT, INT, BOOL, CHAR] + ([REAL] if self.reals else []) + [t for t in self.types if t.kind in ("str", "enum")]) \
             if is_fn else None
         params = [Param("", "d", INT)]
         # now and then more than 8, so that the ninth and later go on the stack
@@ -1616,7 +1812,7 @@ class Gen:
         aggregate (sets are shown by the loops after them, and not inside one)."""
         t = e.ty
         sp: list[tuple[Expr, int | None]] = [(Lit(CHAR, 32), None)]
-        if t.kind in ("int", "byte", "sub", "bool", "char", "str"):
+        if t.kind in ("int", "byte", "sub", "bool", "char", "str", "real"):
             return [(e, None)] + sp
         if t.kind == "enum":
             return [(Call("Ord", [e], INT), None)] + sp
@@ -1639,6 +1835,7 @@ class Gen:
 
     def program(self) -> Program:
         self.rcheck = self.chance(50)
+        self.reals = self.chance(25) if self.want_reals is None else self.want_reals
         self.gen_types()
         self.globals: list[tuple[str, Ty]] = []
         main = Frame(None)
@@ -1661,7 +1858,7 @@ class Gen:
         # Print every global at the end: the final state is part of the output.
         shown = [(n, t) for n, t in self.globals if t.kind != "ptr"] + \
             [(n, t) for n, t in self.globals if t.kind == "ptr"]  # last: p^ may fail with 204
-        finals: list[tuple[Expr, int | None]] = []
+        finals: list[tuple[Expr, int | str | None]] = []
         for n, t in shown:
             finals += self.shown(Var(n, t), 0)
         if finals:
@@ -1679,5 +1876,5 @@ class Gen:
 
 
 @st.composite
-def programs(draw: st.DrawFn, max_routines: int = 6) -> Program:
-    return Gen(draw, max_routines).program()
+def programs(draw: st.DrawFn, max_routines: int = 6, reals: bool | None = None) -> Program:
+    return Gen(draw, max_routines, reals).program()

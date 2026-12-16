@@ -1,1 +1,1 @@
-bad/b203.pas:1:42: cannot assign to this expression
+bad/b203.pas:2:1: expression expected but end of file found

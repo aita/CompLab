@@ -4,6 +4,7 @@
   `{$` で始まる注釈はコンパイラ指令で、それ自体が一つの字句になる。
 -/
 import SableC.Source
+import SableC.Real
 
 namespace SableC
 
@@ -73,6 +74,8 @@ end Punct
 inductive TokKind where
   | ident (name : String)
   | int (value : Int)
+  /-- 実数の字句（`1.5`、`2e10`）：最も近い double のビット列。 -/
+  | real (bits : Int)
   | string (value : String)
   | directive (body : String)
   | kw (k : Kw)
@@ -265,9 +268,26 @@ def next : LexM Token := do
     let low := text.toLower
     return ⟨(Kw.ofString? low).elim (.ident low) .kw, text, p⟩
   if c.isDigit then
-    -- "1..10" の最初の点を食べないように数字だけ読む
     readWhile Char.isDigit
+    -- "1..10" の最初の点を食べない：実数は点の後に数字がある
+    let isD (o : Option Char) : Bool := match o with | some c => c.isDigit | none => false
+    let mut real := false
+    if (← peek) == some '.' && isD (← peek 1) then
+      real := true
+      advance
+      readWhile Char.isDigit
+    let e ← peek
+    if e == some 'e' || e == some 'E' then
+      let s1 ← peek 1
+      if isD s1 || ((s1 == some '+' || s1 == some '-') && isD (← peek 2)) then
+        real := true
+        advance 2
+        readWhile Char.isDigit
     let text ← slice start (← get).i
+    if real then
+      match Real.ofLiteral text with
+      | some b => return ⟨.real b, text, p⟩
+      | none => fail p "real constant out of range"
     return ⟨.int text.toNat!, text, p⟩
   if c == '$' then
     advance

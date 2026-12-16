@@ -47,7 +47,7 @@ PROGS = BENCH / "programs"
 OCAML = ROOT.parent / "SableOCaml" / "_build" / "default" / "bin" / "sablec.exe"
 LEAN = ROOT / "lean" / ".lake" / "build" / "bin" / "sablec"
 
-NAMES = ["sieve", "matmul", "sort", "fib", "queens", "nbody", "words", "sets", "nested", "calls"]
+NAMES = ["sieve", "matmul", "sort", "fib", "queens", "nbody", "words", "sets", "nested", "calls", "aobench"]
 SABLE = {"O": [], "O0": ["-O0"], "k9": ["--k", "9"], "naive": ["--regalloc", "naive"]}
 GCC = {"gcc-O0": ["-O0"], "gcc-O1": ["-O1"], "gcc-O2": ["-O2"]}
 QEMU = {"riscv64": "qemu-riscv64", "aarch64": "qemu-aarch64"}
@@ -87,8 +87,11 @@ def build_sable(src: Path, cfg: str, target: str, out: Path) -> Path:
 def build_gcc(src: Path, cfg: str, target: str, out: Path) -> Path:
     exe = out / f"{src.stem}.{cfg}.{target}"
     cc = CROSS_GCC[target]
-    check(sh([cc, *GCC[cfg], "-static", "-w", "-o", str(exe), str(src)]), f"{cc} {cfg} {src.name}")
-    check(sh([cc, *GCC[cfg], "-w", "-S", "-o", str(exe) + ".s", str(src)]), f"{cc} -S {cfg} {src.name}")
+    # no fused multiply-add (GNU C contracts a*b+c by default where the machine has one):
+    # every real operation rounded once, as Sable's, so that both print the same (doc/23-real.md)
+    fp = ["-ffp-contract=off"]
+    check(sh([cc, *GCC[cfg], *fp, "-static", "-w", "-o", str(exe), str(src), "-lm"]), f"{cc} {cfg} {src.name}")
+    check(sh([cc, *GCC[cfg], *fp, "-w", "-S", "-o", str(exe) + ".s", str(src)]), f"{cc} -S {cfg} {src.name}")
     return exe
 
 
@@ -209,11 +212,14 @@ def check_other_compilers(work: Path) -> dict[str, str]:
             continue
         bad = []
         for name in NAMES:
-            s = work / f"{name}.{tag}.s"
+            d = work / f"{name}.{tag}"         # a program that uses Real comes with sysreal.s
+            d.mkdir(exist_ok=True)
+            s = d / "a.s"
             check(sh([str(exe), str(PROGS / f"{name}.pas"), *(["-O"] if tag == "ocaml" else []), "-o", str(s)]),
                   f"{tag} {name}")
             x = work / f"{name}.{tag}.exe"
-            check(sh([sys.executable, "-m", "sable.asm", str(s), "-o", str(x)]), f"link {tag} {name}")
+            units = [str(d / "sysreal.s")] if (d / "sysreal.s").exists() else []
+            check(sh([sys.executable, "-m", "sable.asm", str(s), *units, "-o", str(x)]), f"link {tag} {name}")
             p = sh([QEMU["riscv64"], str(x)], PROGS / f"{name}.small.in")
             if p.returncode != 0 or p.stdout != (PROGS / f"{name}.small.out").read_bytes():
                 bad.append(name)

@@ -1,6 +1,5 @@
-program T;
-var i, s: Integer;
+program P;
+uses Half;
 begin
-  for i := 1 to 10 do s := s + i * i;
-  WriteLn(s)
+  WriteLn(H(3.0):0:2, ' ', Sqrt(H(8.0)):0:1)
 end.

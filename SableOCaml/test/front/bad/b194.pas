@@ -1,1 +1,1 @@
-program M; uses U; begin WriteLn(U.secret, secret) end.
+program p; var x: Real; begin Read(x) end.

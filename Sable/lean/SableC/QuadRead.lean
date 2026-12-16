@@ -104,7 +104,12 @@ private def function (j : Json) : R Function := do
       blocks := ← (← arr (← field j "blocks")).mapM block
       slots := ← (← arr (← field j "slots")).mapM slot
       nextTemp := ← fNat j "next_temp"
-      nextBlock := ← fNat j "next_block" }
+      nextBlock := ← fNat j "next_block"
+      fregs := ← match j.getObjVal? "fregs" with
+        | .ok v => match v.getBool? with
+          | .ok b => pure b
+          | .error _ => throw "fregs must be a boolean"
+        | .error _ => pure false }
   catch e => throw s!"{name}: {e}"
 
 private def data (j : Json) : R Data := do
@@ -123,9 +128,21 @@ private def module (j : Json) : R Module := do
   match j.getObjVal? "version" >>= (·.getNat?) with
   | .ok 1 => pure ()
   | _ => throw "Quad JSON version must be 1"
+  let bool (v : Json) : R Bool := match v.getBool? with
+    | .ok b => pure b
+    | .error _ => throw "fsig: a boolean expected"
+  -- 実数の引数・結果を持つ手続き（doc/23-real.md）
+  let fsig ← match j.getObjVal? "fsig" with
+    | .ok (.obj kvs) => kvs.foldM (init := ({} : Std.HashMap String FSig)) fun m k v => do
+        let a ← arr v
+        if a.size != 2 then throw "fsig: [args, result] expected"
+        return m.insert k ((← (← arr a[0]!).mapM bool).toList, ← bool a[1]!)
+    | .ok _ => throw "fsig must be an object"
+    | .error _ => pure {}
   return { functions := ← (← arr (← field j "functions")).mapM function
            data := ← (← arr (← field j "data")).mapM data
-           main := ← fStr j "main" }
+           main := ← fStr j "main"
+           fsig }
 
 def parse (text : String) : R Module := do
   module (← Json.parse text)

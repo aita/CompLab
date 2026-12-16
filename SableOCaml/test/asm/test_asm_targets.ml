@@ -117,6 +117,7 @@ let program t (lines : string list QCheck.Gen.t) pad : string QCheck.Gen.t =
 let x86_line : string QCheck.Gen.t =
   let open QCheck.Gen in
   let r64 = oneofa X64.reg64 and r32 = oneofa X64.reg32 and r8 = oneofa X64.reg8 in
+  let xmm = oneofa X64.xmm in
   let imm = oneof [ oneofl [ 0; 1; -1; 127; 128; -128; -129; 255; 256; 0x7fffffff; -0x80000000 ];
                     int_range (-0x80000000) 0x7fffffff ] in
   let disp = oneof [ oneofl [ 0; 1; -1; 127; 128; -128; -129; 4096 ]; int_range (-300) 300 ] in
@@ -157,6 +158,15 @@ let x86_line : string QCheck.Gen.t =
     map2 (fun j l -> sp "%s %s" j l) (oneof [ return "jmp"; map (( ^ ) "j") cc ]) (oneofl labels);
     map (fun l -> "call " ^ l) (oneofl labels);
     map3 (fun o m r -> sp "%s %s, %s" o m r) alu (mem "byte") r8;
+    (* the reals' SSE2 instructions (doc/23-real.md) *)
+    map3 (fun o a b -> sp "%s %s, %s" o a b)
+      (oneofl [ "addsd"; "subsd"; "mulsd"; "divsd"; "sqrtsd"; "cmpeqsd"; "cmpltsd"; "cmplesd" ]) xmm (oneof [ xmm; mem "qword" ]);
+    map3 (fun o a b -> sp "%s %s, %s" o a b) (oneofl [ "xorpd"; "andpd"; "movapd" ]) xmm (oneof [ xmm; mem "xmmword" ]);
+    map3 (fun x m st -> if st then sp "movsd %s, %s" m x else sp "movsd %s, %s" x m) xmm (mem "qword") bool;
+    map3 (fun x a k -> match k with
+        | 0 -> sp "movq %s, %s" a x | 1 -> sp "movq %s, %s" x a | 2 -> sp "cvtsi2sd %s, %s" x a
+        | _ -> sp "cvttsd2si %s, %s" a x) xmm r64 (int_range 0 3);
+    map3 (fun x a m -> if a = "" then sp "cvtsi2sd %s, %s" x m else sp "cvttsd2si %s, %s" a m) xmm (oneofl [ ""; "rax"; "r9" ]) (mem "qword");
   ]
 
 let a64_line : string QCheck.Gen.t =
@@ -164,6 +174,7 @@ let a64_line : string QCheck.Gen.t =
   let xr = map (Printf.sprintf "x%d") (int_range 0 30) in
   let xz = oneof [ xr; return "xzr" ] in
   let wr = oneof [ map (Printf.sprintf "w%d") (int_range 0 30); return "wzr" ] in
+  let dr = map (Printf.sprintf "d%d") (int_range 0 31) in
   let cond = oneofl [ "eq"; "ne"; "hs"; "lo"; "mi"; "pl"; "vs"; "vc"; "hi"; "ls"; "ge"; "lt"; "gt"; "le" ] in
   (* a bitmask immediate: a rotated run of ones in an element, repeated *)
   let bitmask =
@@ -224,6 +235,23 @@ let a64_line : string QCheck.Gen.t =
     map3 (fun op d l -> sp "%s %s, %s" op d l) (oneofl [ "cbz"; "cbnz" ]) xr (oneofl labels);
     map2 (fun d l -> sp "adrp %s, %s\n    add %s, %s, :lo12:%s" d l d d l) xr (oneofl labels);
     (xr >>= fun d -> xz >>= fun m -> oneofl [ "ret"; "nop"; "svc #0"; sp "neg %s, %s" d m; sp "mov %s, %s" d m; "ret x3" ]);
+    (* the reals' instructions (doc/23-real.md) *)
+    (dr >>= fun a -> dr >>= fun b -> dr >>= fun c -> xr >>= fun x -> xz >>= fun z ->
+     oneofl [ sp "fadd %s, %s, %s" a b c; sp "fsub %s, %s, %s" a b c; sp "fmul %s, %s, %s" a b c;
+              sp "fdiv %s, %s, %s" a b c; sp "fneg %s, %s" a b; sp "fabs %s, %s" a b; sp "fsqrt %s, %s" a b;
+              sp "fmov %s, %s" a b; sp "fcmp %s, %s" a b; sp "scvtf %s, %s" a z; sp "fcvtzs %s, %s" x a;
+              sp "fmov %s, %s" a z; sp "fmov %s, %s" z a ]);
+    (oneofl [ "ldr"; "str" ] >>= fun op -> dr >>= fun t -> oneof [ xr; return "sp" ] >>= fun base ->
+     int_range 0 5 >>= fun mode -> int_range 0 4095 >>= fun u -> int_range (-256) 255 >>= fun i -> xr >>= fun m ->
+     oneofl [ 0; 3 ] >|= fun sh ->
+     match mode with
+     | 0 -> sp "%s %s, [%s, #%d]" op t base (u * 8)
+     | 1 -> sp "%s %s, [%s, #%d]" op t base i
+     | 2 -> sp "%s %s, [%s, #%d]!" op t base i
+     | 3 -> sp "%s %s, [%s], #%d" op t base i
+     | 4 -> sp "%s %s, [%s, %s, lsl #%d]" op t base m sh
+     | _ -> sp "%s %s, [%s, %s]" op t base m);
+    map3 (fun op t (n, i) -> sp "%s %s, [%s, #%d]" op t n i) (oneofl [ "ldur"; "stur" ]) dr (pair xr (int_range (-256) 255));
   ]
 
 let random_same t lines pad =

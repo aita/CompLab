@@ -9,21 +9,43 @@ module Q = Sable_ir.Quad
 
 let internal exn = "internal error: " ^ Printexc.to_string exn
 
-(* ------------------------------------------------------------ one string *)
-
-let front_string (text : string) : Semant.info * Lower.lowered =
-  let prog = Parser.parse text in
-  let info = Semant.check prog in
-  (info, Lower.lower_ex info)
-
-(* The Quad module of a program, or its diagnostics as Python prints them
-   ("line:col: message", one per line, sorted). *)
-let compile_string (text : string) : (Q.module_, string) result =
-  match front_string text with
-  | _, l -> Ok l.m
-  | exception Compile_error ds -> Error (format_diags ds)
-  | exception (Stack_overflow | Out_of_memory as e) -> raise e
-  | exception e -> Error (internal e)
+(* One module from several, for the interpreter (Python's driver.merge).
+   Labels are already distinct; frame slots are numbered per module, so each
+   module's are moved past the previous ones'. The input modules are changed. *)
+let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
+  let module OT = Sable_ir.Ordered_table in
+  let move b (f : Q.function_) =
+    if b = 0 then f
+    else begin
+      let slots = OT.create () in
+      OT.iter (fun s v -> OT.replace slots (s + b) v) f.slots;
+      List.iter
+        (fun (blk : Q.block) ->
+          List.iter (function Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + b) | _ -> ()) blk.body)
+        (Q.blocks f);
+      { f with slots }
+    end
+  in
+  (* base: the slots of the modules before; top: the highest slot of this one *)
+  let _, parts =
+    List.fold_left_map
+      (fun base (m : Q.module_) ->
+        let top = List.fold_left (fun top (f : Q.function_) -> List.fold_left max top (OT.keys f.slots)) 0 m.functions in
+        (base + top, (List.map (move base) m.functions, m.data)))
+      0 modules
+  in
+  (* fsig: Python's dict.update, module after module *)
+  let fsig =
+    List.fold_left
+      (fun acc (m : Q.module_) ->
+        List.fold_left
+          (fun acc (k, v) ->
+            if List.mem_assoc k acc then List.map (fun (k', v') -> if k' = k then (k, v) else (k', v')) acc
+            else acc @ [ (k, v) ])
+          acc m.fsig)
+      [] modules
+  in
+  { Q.functions = List.concat_map fst parts; data = List.concat_map snd parts; main; exports = []; fsig }
 
 (* ------------------------------------------------------------------ paths *)
 
@@ -143,6 +165,19 @@ let implementation us (u : unit_state) : checked =
   let info = at u.upath (fun () -> Semant.unit_implementation u.checker u.ast) in
   checked ~name:u.ast.uname.text ~path:u.upath ~is_unit:true ~uses:(uses_of us u.ast.iuses) info
 
+(* SysReal (runtime/sysreal.pas), checked and lowered as a unit of this
+   compilation: the routines that every module using Real calls. *)
+let real_unit us : part =
+  match Parser.parse_comp_unit Sysreal_src.text with
+  | Ast.Unit u ->
+      let c = implementation us (interface us u "sysreal.pas") in
+      c.finish (Lower.lower_ex c.cinfo)
+  | Ast.Program _ -> assert false
+
+let new_units ?(search = []) ?(full = true) () =
+  { include_ = List.map norm_path search; full; tables = Semant.new_info (); loaded = Hashtbl.create 8; order = [];
+    stack = [] }
+
 (* Check and lower a source file: a program with every unit it uses, directly
    or not, or a unit. The first part is the file's own; the units follow,
    each after the units it uses. With [full] false (sablec -c) the units
@@ -150,10 +185,7 @@ let implementation us (u : unit_state) : checked =
    is returned, as Python's front_file(full=False). *)
 let front_file ?(search = []) ?(full = true) (path : string) : part list =
   let path = norm_path path in
-  let us =
-    { include_ = List.map norm_path search; full; tables = Semant.new_info (); loaded = Hashtbl.create 8; order = [];
-      stack = [] }
-  in
+  let us = new_units ~search ~full () in
   let ast = at path (fun () -> Parser.parse_comp_unit (read_file path)) in
   let parts =
     match ast with
@@ -167,7 +199,17 @@ let front_file ?(search = []) ?(full = true) (path : string) : part list =
         let root = checked ~name:p.pname ~path ~is_unit:false ~uses:(uses_of us p.uses) info in
         root :: List.map (implementation us) (if full then List.rev us.order else [])
   in
-  List.map (fun c -> c.finish (Lower.lower_ex c.cinfo)) parts
+  let parts = List.map (fun c -> c.finish (Lower.lower_ex c.cinfo)) parts in
+  (* a module that uses Real uses SysReal; it uses no unit, so it comes first
+     after the root (units come after the units they use: link_dynamic) *)
+  if full && List.exists (fun p -> p.info.Semant.reals) parts
+     && not (List.exists (fun p -> p.name = Semant.real_unit) parts) then begin
+    let parts = List.map (fun p -> if p.info.Semant.reals then { p with uses = p.uses @ [ Semant.real_unit ] } else p) parts in
+    match parts with
+    | root :: rest -> root :: real_unit us :: rest
+    | [] -> parts
+  end
+  else parts
 
 let format_located path ds =
   String.concat "\n" (List.map (fun (p, m) -> Printf.sprintf "%s:%s: %s" path (show_pos p) m) ds)
@@ -189,29 +231,21 @@ let lowered p = p.lowered
 let compile_program ~(search : string list) (path : string) : ((string * Q.module_) list, string) result =
   Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
 
-(* One module from several, for the interpreter (Python's driver.merge).
-   Labels are already distinct; frame slots are numbered per module, so each
-   module's are moved past the previous ones'. The input modules are changed. *)
-let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
-  let module OT = Sable_ir.Ordered_table in
-  let move b (f : Q.function_) =
-    if b = 0 then f
-    else begin
-      let slots = OT.create () in
-      OT.iter (fun s v -> OT.replace slots (s + b) v) f.slots;
-      List.iter
-        (fun (blk : Q.block) ->
-          List.iter (function Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + b) | _ -> ()) blk.body)
-        (Q.blocks f);
-      { f with slots }
-    end
-  in
-  (* base: the slots of the modules before; top: the highest slot of this one *)
-  let _, parts =
-    List.fold_left_map
-      (fun base (m : Q.module_) ->
-        let top = List.fold_left (fun top (f : Q.function_) -> List.fold_left max top (OT.keys f.slots)) 0 m.functions in
-        (base + top, (List.map (move base) m.functions, m.data)))
-      0 modules
-  in
-  { Q.functions = List.concat_map fst parts; data = List.concat_map snd parts; main; exports = [] }
+(* ------------------------------------------------------------ one string *)
+
+let front_string (text : string) : Semant.info * Lower.lowered =
+  let prog = Parser.parse text in
+  let info = Semant.check prog in
+  (info, Lower.lower_ex info)
+
+(* The Quad module of a program, or its diagnostics as Python prints them
+   ("line:col: message", one per line, sorted). *)
+let compile_string (text : string) : (Q.module_, string) result =
+  match front_string text with
+  | info, l ->
+      (* a program that uses Real comes with SysReal, merged into its module *)
+      if info.Semant.reals then Ok (merge [ l.m; (real_unit (new_units ())).lowered.m ]) else Ok l.m
+  | exception Compile_error ds -> Error (format_diags ds)
+  | exception (Stack_overflow | Out_of_memory as e) -> raise e
+  | exception e -> Error (internal e)
+

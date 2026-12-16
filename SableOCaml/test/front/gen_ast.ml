@@ -43,7 +43,7 @@ let rec designator st d rc : expr =
     | 2 -> mk (Deref (b, rc))
     | _ -> mk (Call (b, List.init (1 + rint st 3) (fun _ -> arg st (d - 1) rc)))
 
-and arg st d rc = { apos = pos0; aexpr = expr st d rc; width = (if chance st 4 then Some (expr st d rc) else None) }
+and arg st d rc = { apos = pos0; aexpr = expr st d rc; width = (if chance st 4 then Some (expr st d rc) else None); decimals = None }
 
 and expr st d rc : expr =
   if d <= 0 then
@@ -184,7 +184,7 @@ let rec ne (e : expr) : expr =
     | Field (b, f, t) -> Field (ne b, f, t)
     | Index (b, i, rc) -> Index (ne b, ne i, rc)
     | Deref (b, rc) -> Deref (ne b, rc)
-    | Call (f, args) -> Call (ne f, List.map (fun a -> { apos = pos0; aexpr = ne a.aexpr; width = Option.map ne a.width }) args)
+    | Call (f, args) -> Call (ne f, List.map (fun a -> { apos = pos0; aexpr = ne a.aexpr; width = Option.map ne a.width; decimals = Option.map ne a.decimals }) args)
     | Unary (op, x) -> Unary (op, ne x)
     | Binary (op, l, r) -> Binary (op, ne l, ne r)
     | SetCons el -> SetCons (List.map (fun (a, b) -> (ne a, Option.map ne b)) el)

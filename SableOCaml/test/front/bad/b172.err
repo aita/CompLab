@@ -1,1 +1,5 @@
-bad/b172.pas:1:24: unit 'A' not found
+bad/b172.pas:2:13: constant set element out of range
+bad/b172.pas:2:28: constant set element out of range
+bad/b172.pas:2:32: constant set element out of range
+bad/b172.pas:2:43: constant set element out of range
+bad/b172.pas:2:62: constant set element out of range

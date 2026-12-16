@@ -19,6 +19,7 @@ class K(Enum):
     """The kind of a token."""
     IDENT = auto()
     INT = auto()
+    REAL = auto()        # 1.5, 2e10, 1.0E-3 — the value is the nearest double
     STRING = auto()      # 'abc'#13'x' — the value is the decoded text
     DIRECTIVE = auto()   # {$R+} — the value is "R+"
     KEYWORD = auto()     # the value is the word, lower case
@@ -47,11 +48,11 @@ SYMBOLS = (":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
 class Token:
     """One token: its kind, its value, the text it was read from, and where."""
     kind: K
-    value: str | int
+    value: str | int | float
     text: str
     pos: Pos
 
-    def is_(self, kind: K, value: str | int | None = None) -> bool:
+    def is_(self, kind: K, value: str | int | float | None = None) -> bool:
         """Is this a token of this kind (and, if given, with this value)?"""
         return self.kind is kind and (value is None or self.value == value)
 
@@ -130,11 +131,7 @@ class Lexer:
             return Token(kind, low, text, p)
 
         if is_digit(c):
-            while is_digit(self.peek()):
-                self.advance()
-            # "1..10" must not swallow the first dot
-            digits = self.s[start:self.i]
-            return Token(K.INT, decimal_int(digits), digits, p)
+            return self.number(start, p)
 
         if c == "$":
             self.advance()
@@ -153,6 +150,37 @@ class Lexer:
                 self.advance(len(sym))
                 return Token(K.SYM, sym, sym, p)
         raise self.fail(p, f"unexpected character {show_char(c)}")
+
+    def number(self, start: int, p: Pos) -> Token:
+        """An integer or a real literal; ``start`` is the index of its first digit."""
+        while is_digit(self.peek()):
+            self.advance()
+        real = False
+
+        # "1..10" must not swallow the first dot: a real has a digit after it.
+        if self.peek() == "." and is_digit(self.peek(1)):
+            real = True
+            self.advance()
+            while is_digit(self.peek()):
+                self.advance()
+
+        # An exponent needs a digit, after an optional sign.
+        if self.peek() in ("e", "E") and self.exponent_follows():
+            real = True
+            self.advance(2)
+            while is_digit(self.peek()):
+                self.advance()
+
+        text = self.s[start:self.i]
+        if real:
+            return Token(K.REAL, real_value(text, p), text, p)
+        return Token(K.INT, decimal_int(text), text, p)
+
+    def exponent_follows(self) -> bool:
+        """Does an exponent's digit (after an optional sign) follow the 'e'?"""
+        if is_digit(self.peek(1)):
+            return True
+        return self.peek(1) in ("+", "-") and is_digit(self.peek(2))
 
     def skip_space(self) -> None:
         """Skip blanks and line ends."""
@@ -242,6 +270,18 @@ def decimal_int(digits: str) -> int:
     a value above every range (the 64-bit integers included)."""
     sig = digits.lstrip("0") or "0"
     return int(sig) if len(sig) <= INT_DIGITS else 1 << 64
+
+
+def real_value(text: str, p: Pos) -> float:
+    """The double nearest to a decimal literal (ties to even, as IEEE 754 rounds).
+
+    Python's float() rounds correctly; so do OCaml's float_of_string (strtod)
+    and Lean's Float.ofScientific, the other two implementations. A literal
+    past the largest double is an error rather than an infinity."""
+    v = float(text)
+    if v == float("inf"):
+        raise CompileError([(p, "real constant out of range")])
+    return v
 
 
 def big_str(digits: str) -> str:

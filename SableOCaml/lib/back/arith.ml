@@ -265,10 +265,30 @@ let tested_against_zero (f : function_) =
     (blocks f);
   fun t -> Hashtbl.mem ok t && not (Hashtbl.mem bad t)
 
+(** The bits of 1/c when c (bits v) is ±2^k and 1/c is a double (arith.py real_reciprocal). *)
+let real_reciprocal v =
+  let c = to_real v in
+  if (not (Float.is_finite c)) || c = 0.0 || Float.abs (fst (Float.frexp c)) <> 0.5 then None
+  else
+    let r = 1.0 /. c in
+    if Float.is_finite r && r *. c = 1.0 then Some (real_bits r) else None
+
 (** I: multiplication, division and remainder by a power of two. *)
 let divconst (f : function_) : bool =
   let rg = ref None in
   let changed = ref false in
+  List.iter
+    (fun blk ->
+      blk.body <-
+        List.map
+          (function
+            | Bin { dst; op = FDIV; a; b = Imm v } as q -> (
+              match real_reciprocal v with
+              | Some r -> changed := true; Bin { dst; op = FMUL; a; b = Imm r }
+              | None -> q)
+            | q -> q)
+          blk.body)
+    (blocks f);
   let tested = tested_against_zero f in
   List.iter
     (fun blk ->

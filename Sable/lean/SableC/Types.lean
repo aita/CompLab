@@ -19,6 +19,8 @@ inductive TyD where
   | int
   | bool
   | char
+  /-- IEEE 754 の binary64（8 バイト、浮動小数点のレジスタに入る。doc/23-real.md）。 -/
+  | real
   | enum (name : String) (members : Array String)
   | subrange (base : Ty) (lo hi : Int) (name : String)      -- base は Int・Char・Bool か列挙型
   | array (index elem : Ty) (name : String)
@@ -34,12 +36,12 @@ inductive TyD where
 
 /-- 型の種類（Python の `type(t)`）。 -/
 inductive TyKind where
-  | int | bool | char | enum | subrange | array | record | set | pointer | string | nil | error
+  | int | bool | char | real | enum | subrange | array | record | set | pointer | string | nil | error
   deriving Repr, DecidableEq, Inhabited
 
 /-- 型の中身の種類。 -/
 def TyD.kind : TyD → TyKind
-  | .int => .int | .bool => .bool | .char => .char | .enum .. => .enum | .subrange .. => .subrange
+  | .int => .int | .bool => .bool | .char => .char | .real => .real | .enum .. => .enum | .subrange .. => .subrange
   | .array .. => .array | .record .. => .record | .set .. => .set | .pointer .. => .pointer
   | .string _ => .string | .nil => .nil | .error => .error
 
@@ -54,10 +56,11 @@ def STRING : Ty := 3
 def NIL : Ty := 4
 def ERROR : Ty := 5
 def BYTE : Ty := 6
+def REAL : Ty := 7
 
 /-- 前もって作る型の表。 -/
 def initialTypes : TyTab :=
-  #[.int, .bool, .char, .string 255, .nil, .error, .subrange INTEGER 0 255 "Byte"]
+  #[.int, .bool, .char, .string 255, .nil, .error, .subrange INTEGER 0 255 "Byte", .real]
 
 namespace TyTab
 variable (ts : TyTab)
@@ -81,6 +84,7 @@ def isPointer (t : Ty) : Bool := ts.kind t == .pointer
 def isString (t : Ty) : Bool := ts.kind t == .string
 def isNil (t : Ty) : Bool := ts.kind t == .nil
 def isError (t : Ty) : Bool := ts.kind t == .error
+def isReal (t : Ty) : Bool := ts.kind t == .real
 
 /-- 順序型（整数・Boolean・Char・列挙・部分範囲）。 -/
 def isOrdinal (t : Ty) : Bool :=
@@ -133,7 +137,12 @@ def isSmallSet (t : Ty) : Bool :=
 /-- 一つのレジスタに入り、一つの値としてコピーされるもの。 -/
 def isScalar (t : Ty) : Bool :=
   if ts.isSet t then ts.isSmallSet t
-  else ts.isOrdinal t || ts.isPointer t || ts.isNil t || ts.isError t
+  else ts.isOrdinal t || ts.isReal t || ts.isPointer t || ts.isNil t || ts.isError t
+
+/-- 整数（の部分範囲）か実数：+ - * / のオペランド。 -/
+def isNumeric (t : Ty) : Bool :=
+  let b := ts.baseOf t
+  ts.isInt b || ts.isReal b
 
 /- 次の三つは表の中の型をたどる（配列の要素、レコードの欄、ポインタの行き先）。構造に沿った再帰では
    ないので `partial` のままにする（意味解析が作る表に循環はない）。 -/
@@ -141,7 +150,7 @@ def isScalar (t : Ty) : Bool :=
 /-- バイト数。 -/
 partial def sizeOf (t : Ty) : Int :=
   match ts.get t with
-  | .int | .pointer .. | .nil | .error => 8
+  | .int | .real | .pointer .. | .nil | .error => 8
   | .bool | .char => 1
   | .enum _ m => if m.size ≤ 256 then 1 else 8
   | .subrange _ lo hi _ => if 0 ≤ lo && hi ≤ 255 then 1 else 8
@@ -162,7 +171,7 @@ partial def alignOf (t : Ty) : Int :=
 /-- メッセージでの型の書き方（Python の `str(t)`）。 -/
 partial def showTy (t : Ty) : String :=
   match ts.get t with
-  | .int => "Integer" | .bool => "Boolean" | .char => "Char"
+  | .int => "Integer" | .bool => "Boolean" | .char => "Char" | .real => "Real"
   | .enum n _ => if n != "" then n else "?"
   | .subrange _ lo hi n => if n != "" then n else s!"{lo}..{hi}"
   | .array ix el n => if n != "" then n else s!"array[{showTy ix}] of {showTy el}"
@@ -184,6 +193,8 @@ def assignable (dst src : Ty) : Bool :=
   if ts.isError dst || ts.isError src then true
   else if dst == src then true
   else if ts.isOrdinal dst && ts.isOrdinal src then ts.sameOrdinalFamily dst src
+  -- 実数が要る所で整数は実数になる。逆はない
+  else if ts.isReal dst then let b := ts.baseOf src; ts.isReal b || ts.isInt b
   else if ts.isString dst then
     ts.isString src || ts.isChar src || (ts.isSubrange src && ts.isChar (ts.baseOf src))
   else if ts.isPointer dst then

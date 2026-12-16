@@ -61,6 +61,7 @@ end
 type tok =
   | IDENT of string        (* lower case *)
   | INT of int64 option
+  | REAL of float          (* 1.5, 2e10, 1.0E-3: the nearest double *)
   | STRING of string       (* the decoded text, one byte per character *)
   | DIRECTIVE of string    (* {$R+} -> "R+" *)
   | KEYWORD of Kw.t
@@ -265,7 +266,24 @@ let rec next st : token =
     else if is_digit c then begin
       skip_while st is_digit;
       let ds = Array.to_list (Array.sub st.s start (st.i - start)) in
-      { tok = INT (dec_value ds); text = text st start st.i; pos = p }
+      (* "1..10" must not swallow the first dot: a real has a digit after it *)
+      let real = ref false in
+      if peek st 0 = 46 && is_digit (peek st 1) then begin
+        real := true; advance st 1; skip_while st is_digit
+      end;
+      let e = peek st 0 in
+      if (e = 101 || e = 69)
+         && (is_digit (peek st 1) || ((peek st 1 = 43 || peek st 1 = 45) && is_digit (peek st 2))) then begin
+        real := true; advance st 2; skip_while st is_digit
+      end;
+      let t = text st start st.i in
+      if !real then begin
+        (* strtod rounds correctly, as Python's float() does *)
+        let v = float_of_string t in
+        if v = Float.infinity then raise (error p "real constant out of range");
+        { tok = REAL v; text = t; pos = p }
+      end
+      else { tok = INT (dec_value ds); text = t; pos = p }
     end
     else if c = 36 then begin
       advance st 1;

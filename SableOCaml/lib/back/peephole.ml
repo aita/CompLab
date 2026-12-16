@@ -54,7 +54,8 @@ let fits32 n = -(1 lsl 31) <= n && n < 1 lsl 31
 type rules = { tg : Target.t; colour : colour; fixed : int list; spills : int list; load : string; store : string }
 
 let plain r ts = List.for_all (fun t -> not (List.mem (reg r.colour t) r.fixed)) ts
-let move r d s = Move { asm = r.tg.move_asm; dst = d; src = s }
+(* of the floating-point registers' kind if d is in one: AArch64 spills both kinds with the same asm *)
+let move r d s = Move { asm = (if reg r.colour d >= 32 then r.tg.fmove_asm else r.tg.move_asm); dst = d; src = s }
 
 (* ------------------------------------------------------------- window 1 *)
 
@@ -184,8 +185,8 @@ let peephole (code : instr list) (colour : colour) (tg : Target.t) (spills : int
   let sp = match tg.name with "riscv64" -> [ 2 ] | "x86_64" -> [ 5 ] | _ -> [] in
   let asm_of = function Oper { asm; _ } -> asm | _ -> "" in
   let r =
-    { tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills; load = asm_of (tg.spill_load 0 0);
-      store = asm_of (tg.spill_store 0 0) }
+    { tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills; load = asm_of (tg.spill_load 0 0 false);
+      store = asm_of (tg.spill_store 0 0 false) }
   in
   let pairs = [ fold r; lea r; index r; scaled r ] in
   let n = ref 0 in
