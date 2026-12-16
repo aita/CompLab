@@ -59,15 +59,24 @@ val evaluate : op -> int64 -> int64 -> int64
 
 (** One operand (the second is [Imm 0]). *)
 val is_unary : op -> bool
+
+(** The result is a real. *)
 val real_result : op -> bool
+
+(** The operands are reals. *)
 val real_operands : op -> bool
 
 (** Every NaN an operator makes. *)
 val nan_bits : int64
+
+(** The double whose bits these are. *)
 val to_real : int64 -> float
 
 (** The bits of a double; every NaN is [nan_bits]. *)
 val real_bits : float -> int64
+
+(** f2i: the double truncated; outside the 64-bit integers (or a NaN), the
+    smallest integer. *)
 val real_to_int : float -> int64
 
 (** A real constant as Python's repr writes the double. *)
