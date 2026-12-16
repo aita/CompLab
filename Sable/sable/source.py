@@ -8,6 +8,7 @@ from pathlib import Path
 
 @dataclass(frozen=True, slots=True)
 class Pos:
+    """A line and column in the source, both counted from 1."""
     line: int
     col: int
 
@@ -15,6 +16,7 @@ class Pos:
         return f"{self.line}:{self.col}"
 
 
+# The position of something that has no place in the source.
 NOWHERE = Pos(0, 0)
 
 
@@ -34,4 +36,5 @@ def read_source(path: Path) -> str:
 
 
 def error(pos: Pos, msg: str) -> CompileError:
+    """A CompileError with a single diagnostic, ready to raise."""
     return CompileError([(pos, msg)])

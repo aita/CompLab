@@ -16,22 +16,32 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 
 from . import ast as A
 from . import types as T
 from .source import CompileError, Pos
 from .types import PType
 
-# ------------------------------------------------------------------- symbols
+# The symbols a name can refer to.
+
+
+class VarKind(Enum):
+    """What declared a variable."""
+    LOCAL = auto()                # a var declaration
+    PARAM = auto()                # a parameter
+    RESULT = auto()               # a function's result, set by assigning to its name
+    TYPEDCONST = auto()           # const k: T = ...; an initialised static variable
 
 
 @dataclass(eq=False, slots=True)
 class VarSym:
+    """A variable, parameter, function result or typed constant."""
     name: str
     type: PType
-    level: int
-    kind: str                     # "local", "param", "result", "typedconst"
-    mode: str = "val"             # for params: "val", "var", "const"
+    level: int                    # the nesting level of the routine that declares it
+    kind: VarKind
+    mode: A.ParamMode = "val"     # how a parameter is passed
     escapes: bool = False
     init: A.Init | None = None    # for typed constants
     owner: RoutineSym | None = None
@@ -39,12 +49,18 @@ class VarSym:
     @property
     def is_ref(self) -> bool:
         """Holds the address of the value rather than the value."""
-        return self.kind == "param" and (self.mode == "var" or (
+        return self.kind is VarKind.PARAM and (self.mode == "var" or (
             self.mode == "const" and not T.is_scalar(self.type)))
+
+    @property
+    def is_const_param(self) -> bool:
+        """A const parameter, which may not be changed."""
+        return self.kind is VarKind.PARAM and self.mode == "const"
 
 
 @dataclass(eq=False, slots=True)
 class RoutineSym:
+    """A procedure or function, or the main program (level 0)."""
     name: str
     label: str
     level: int
@@ -63,15 +79,18 @@ class RoutineSym:
 
     @property
     def has_link(self) -> bool:
+        """Nested in another routine: it receives its parent's frame as a static link."""
         return self.level >= 2
 
     @property
     def returns_string(self) -> bool:
+        """A string function: the caller passes a buffer for the result."""
         return isinstance(self.result, T.StringT)
 
 
 @dataclass(eq=False, slots=True)
 class ConstSym:
+    """A constant: an enumeration member, a declared constant, true, maxint..."""
     name: str
     type: PType
     value: int | str | A.SetCons      # a set constant is kept as its constructor
@@ -79,12 +98,14 @@ class ConstSym:
 
 @dataclass(eq=False, slots=True)
 class TypeSym:
+    """A type name."""
     name: str
     type: PType
 
 
 @dataclass(eq=False, slots=True)
 class BuiltinSym:
+    """A predefined procedure or function, such as WriteLn or Ord."""
     name: str
 
 
@@ -110,6 +131,10 @@ type Symbol = VarSym | RoutineSym | ConstSym | TypeSym | BuiltinSym | WithField 
 # Finds and reads the interface of the unit a uses clause names; raises a
 # CompileError (unit not found, circular reference, ...) if it cannot.
 type UnitLoader = Callable[[A.Name], UnitSym]
+
+# Builtins that are procedures; the others are functions.
+BUILTIN_PROCEDURES = ("write", "writeln", "read", "readln", "inc", "dec", "str", "halt",
+                      "new", "dispose", "break", "continue", "exit")
 
 BUILTINS = """write writeln read readln inc dec ord chr succ pred low high length
 copy pos str upcase abs sqr odd sizeof halt new dispose break continue exit""".split()
@@ -142,12 +167,15 @@ class Info:
 
 
 class Scope:
+    """The names declared at one level, with a link to the enclosing scope."""
+
     def __init__(self, parent: Scope | None, routine: RoutineSym | None) -> None:
         self.parent = parent
         self.routine = routine
         self.names: dict[str, Symbol] = {}
 
     def lookup(self, name: str) -> Symbol | None:
+        """The symbol a name refers to here, searching outwards; None if undeclared."""
         s: Scope | None = self
         while s is not None:
             if name in s.names:
@@ -157,10 +185,13 @@ class Scope:
 
 
 def ordinal_value(v: int | str) -> int:
+    """The ordinal number of a constant: a Char is stored as a one-character str."""
     return ord(v) if isinstance(v, str) else v
 
 
 class Checker:
+    """Checks one program or unit, filling in an Info."""
+
     def __init__(self, info: Info | None = None, load: UnitLoader | None = None) -> None:
         self.info = info if info is not None else Info()
         self.load = load
@@ -182,12 +213,14 @@ class Checker:
         self.scope = top
 
     def err(self, pos: Pos, msg: str) -> PType:
+        """Record an error; the result is the error type, for the caller to return."""
         self.errors.append((pos, msg))
         return T.ERROR
 
-    # ------------------------------------------------------------- program
+    # Programs, units and declarations.
 
     def program(self, prog: A.Program) -> Info:
+        """Check a whole program; raises CompileError with every error found."""
         main = RoutineSym("main", "sable_main", 0, None, pos=prog.pos)
         self.info.main = main
         self.info.routines.append(main)
@@ -201,18 +234,18 @@ class Checker:
         return self.info
 
     def raise_errors(self) -> None:
+        """Raise the errors collected so far, sorted by position, if any."""
         if self.errors:
             raise CompileError(sorted(self.errors, key=lambda e: (e[0].line, e[0].col)))
 
     def check_defined(self, main: RoutineSym) -> None:
+        """Every forward or interface heading must have got its body."""
         for r in self.info.routines:
             if not r.defined and r is not main:
                 if r.iface is not None:
                     self.err(r.pos, f"'{r.iface.name.text}' is declared in the interface but not implemented")
                 else:
                     self.err(r.pos, f"forward routine '{r.name}' is never defined")
-
-    # ----------------------------------------------------------------- units
 
     def use_units(self, names: tuple[A.Name, ...]) -> None:
         """uses A, B: a scope for each unit's interface, in order, inside the
@@ -268,11 +301,15 @@ class Checker:
         return self.info
 
     def block(self, b: A.Block, r: RoutineSym) -> None:
+        """The declarations and statements of routine r."""
         self.decls(b.decls, r)
         self.routine = r
         self.compound(b.body)
 
     def decls(self, decls: tuple[A.Decl, ...], r: RoutineSym) -> None:
+        """Declare each declaration in the current scope, in order."""
+        # Pointers to types not declared yet (^Node before Node), resolved
+        # at the end of the group or before the next routine.
         pending: list[tuple[T.PointerT, str, Pos]] = []
         for d in decls:
             match d:
@@ -286,7 +323,7 @@ class Checker:
                     # A unit's variables are always in memory: another object may read them.
                     in_unit = r.level == 0 and r.unit != ""
                     for n in d.names:
-                        v = VarSym(n.id, t, r.level, "local", owner=r,
+                        v = VarSym(n.id, t, r.level, VarKind.LOCAL, owner=r,
                                    escapes=not T.is_scalar(t) or in_unit)
                         self.declare(n, v)
                         r.locals.append(v)
@@ -296,6 +333,7 @@ class Checker:
         self.resolve_pointers(pending)
 
     def resolve_pointers(self, pending: list[tuple[T.PointerT, str, Pos]]) -> None:
+        """Fill in the target of each forward pointer type, now that its name must be declared."""
         for p, name, pos in pending:
             sym = self.scope.lookup(name)
             if isinstance(sym, TypeSym):
@@ -306,6 +344,7 @@ class Checker:
         pending.clear()
 
     def declare(self, name: A.Name, sym: Symbol) -> None:
+        """Add a name to the current scope; declaring it twice is an error."""
         prev = self.scope.names.get(name.id)
         # A routine may follow its own heading (forward, or in a unit's interface), not a body.
         if prev is not None and not (
@@ -314,6 +353,7 @@ class Checker:
         self.scope.names[name.id] = sym
 
     def const_decl(self, d: A.ConstDecl, r: RoutineSym) -> None:
+        """A constant, or a typed constant (an initialised variable)."""
         if d.type is None:
             if isinstance(d.value, A.InitList):
                 self.err(d.value.pos, "a parenthesised list needs a type: write 'const name: T = (...)'")
@@ -332,13 +372,15 @@ class Checker:
                 v = 0
             self.declare(d.name, ConstSym(d.name.id, t, v))
             return
+
         t = self.type_expr(d.type, "", [])
         self.check_init(d.value, t)
-        v = VarSym(d.name.id, t, 0, "typedconst", escapes=True, init=d.value, owner=r)
+        v = VarSym(d.name.id, t, 0, VarKind.TYPEDCONST, escapes=True, init=d.value, owner=r)
         self.declare(d.name, v)
         self.info.globals.append(v)
 
     def check_init(self, init: A.Init, t: PType) -> None:
+        """A typed constant's value: a constant of type t, or a list for an array."""
         if isinstance(init, A.InitList):
             if not isinstance(t, T.ArrayT):
                 self.err(init.pos, "a parenthesised list initialises only an array")
@@ -359,42 +401,17 @@ class Checker:
             self.err(init.pos, "constant out of range")
 
     def routine_decl(self, d: A.Routine, parent: RoutineSym) -> None:
+        """A routine's heading, and its body if it has one."""
         prev = self.scope.names.get(d.name.id)
         if isinstance(prev, RoutineSym) and not prev.defined and prev.level == parent.level + 1:
             r = prev                  # the body of a forward declaration
-            if r.iface is not None and d.body is not None and not same_heading(r.iface, d):
-                self.err(d.pos, f"'{d.name.text}' does not match its heading in the interface")
-            elif r.iface is None and d.body is not None and r.decl is not None and not (
-                    same_heading(r.decl, d) or not d.params and same_heading(replace(r.decl, params=()), d)):
-                # As in Turbo Pascal, the body may leave out the parameter list.
-                self.err(d.pos, f"'{d.name.text}' does not match its forward declaration")
+            self.check_heading_again(r, d)
         else:
-            if parent.level > 0:
-                label = f"{parent.label}.{d.name.text}"
-            elif parent.unit:
-                label = f"{parent.unit}${d.name.text}"
-            else:
-                label = "P." + d.name.text
-            r = RoutineSym(d.name.id, label,
-                           parent.level + 1, parent, decl=d, pos=d.pos, unit=parent.unit)
-            self.declare(d.name, r)
-            parent.nested.append(r)
-            self.info.routines.append(r)
-            for g in d.params:
-                t = self.type_expr(g.type, "", [])
-                for n in g.names:
-                    v = VarSym(n.id, t, r.level, "param", g.mode, owner=r)
-                    v.escapes = not v.is_ref and not T.is_scalar(t)   # copied into the frame
-                    r.params.append(v)
-            if d.result is not None:
-                rt = self.type_expr(d.result, "", [])
-                if not (T.is_scalar(rt) or isinstance(rt, T.StringT)):
-                    self.err(d.result.pos, "a function returns a scalar, a pointer or a string")
-                r.result = rt
-                r.result_var = VarSym(d.name.id, rt, r.level, "result", owner=r,
-                                      escapes=isinstance(rt, T.StringT))
+            r = self.new_routine(d, parent)
         if d.body is None:
             return
+
+        # The body, in a scope of its own that holds the parameters.
         r.defined = True
         r.decl = d
         outer_scope, outer_routine = self.scope, self.routine
@@ -406,9 +423,50 @@ class Checker:
         r.body = d.body.body
         self.scope, self.routine = outer_scope, outer_routine
 
-    # ---------------------------------------------------------------- types
+    def check_heading_again(self, r: RoutineSym, d: A.Routine) -> None:
+        """The body of a forward or interface routine must repeat its heading."""
+        if r.iface is not None and d.body is not None and not same_heading(r.iface, d):
+            self.err(d.pos, f"'{d.name.text}' does not match its heading in the interface")
+        elif r.iface is None and d.body is not None and r.decl is not None and not (
+                same_heading(r.decl, d) or not d.params and same_heading(replace(r.decl, params=()), d)):
+            # As in Turbo Pascal, the body may leave out the parameter list.
+            self.err(d.pos, f"'{d.name.text}' does not match its forward declaration")
+
+    def new_routine(self, d: A.Routine, parent: RoutineSym) -> RoutineSym:
+        """Declare a routine met for the first time: its label, parameters and result."""
+        if parent.level > 0:
+            label = f"{parent.label}.{d.name.text}"
+        elif parent.unit:
+            label = f"{parent.unit}${d.name.text}"
+        else:
+            label = "P." + d.name.text
+        r = RoutineSym(d.name.id, label,
+                       parent.level + 1, parent, decl=d, pos=d.pos, unit=parent.unit)
+        self.declare(d.name, r)
+        parent.nested.append(r)
+        self.info.routines.append(r)
+
+        for g in d.params:
+            t = self.type_expr(g.type, "", [])
+            for n in g.names:
+                v = VarSym(n.id, t, r.level, VarKind.PARAM, g.mode, owner=r)
+                v.escapes = not v.is_ref and not T.is_scalar(t)   # copied into the frame
+                r.params.append(v)
+
+        if d.result is not None:
+            rt = self.type_expr(d.result, "", [])
+            if not (T.is_scalar(rt) or isinstance(rt, T.StringT)):
+                self.err(d.result.pos, "a function returns a scalar, a pointer or a string")
+            r.result = rt
+            r.result_var = VarSym(d.name.id, rt, r.level, VarKind.RESULT, owner=r,
+                                  escapes=isinstance(rt, T.StringT))
+        return r
+
+    # Types.
 
     def type_expr(self, te: A.TypeExpr, name: str, pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
+        """The type a type expression denotes; name is the name it is declared
+        with ("" if none), and a pointer to a type not declared yet goes on pending."""
         match te:
             case A.TName(name=n, unit=u):
                 sym = self.lookup_in(u, n)
@@ -454,24 +512,7 @@ class Checker:
                     return self.err(te.pos, "array is too large")
                 return T.ArrayT(it, et, name)
             case A.TRecord(fields=groups):
-                rec = T.RecordT(name=name)
-                off = 0
-                for names, fte in groups:
-                    ft = self.type_expr(fte, "", pending)
-                    if isinstance(ft, T.ErrorT):
-                        continue
-                    a = T.align_of(ft)
-                    for n in names:
-                        off = (off + a - 1) // a * a
-                        if n.id in rec.fields:
-                            self.err(n.pos, f"duplicate field '{n.text}'")
-                        rec.fields[n.id] = (off, ft)
-                        off += T.size_of(ft)
-                rec.align = a = max((T.align_of(ft) for _, ft in rec.fields.values()), default=1)
-                rec.size = max(1, (off + a - 1) // a * a)
-                if rec.size > 1 << 26:      # as for arrays: sizes stay far from 2^63
-                    return self.err(te.pos, "record is too large")
-                return rec
+                return self.record_type(te, name, groups, pending)
             case A.TSet(base=b):
                 bt = self.type_expr(b, "", pending)
                 if isinstance(bt, T.ErrorT):
@@ -496,13 +537,39 @@ class Checker:
                 return p
         return self.err(te.pos, "bad type")
 
-    # ------------------------------------------------------------- statements
+    def record_type(self, te: A.TRecord, name: str, groups: tuple[tuple[tuple[A.Name, ...], A.TypeExpr], ...],
+                    pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
+        """Lay out a record: each field at the next offset aligned for its type."""
+        rec = T.RecordT(name=name)
+        off = 0
+        for names, fte in groups:
+            ft = self.type_expr(fte, "", pending)
+            if isinstance(ft, T.ErrorT):
+                continue
+            a = T.align_of(ft)
+            for n in names:
+                off = align_up(off, a)
+                if n.id in rec.fields:
+                    self.err(n.pos, f"duplicate field '{n.text}'")
+                rec.fields[n.id] = (off, ft)
+                off += T.size_of(ft)
+
+        # The record is aligned for its most demanding field, and padded to a multiple of that.
+        rec.align = max((T.align_of(ft) for _, ft in rec.fields.values()), default=1)
+        rec.size = max(1, align_up(off, rec.align))
+        if rec.size > 1 << 26:      # as for arrays: sizes stay far from 2^63
+            return self.err(te.pos, "record is too large")
+        return rec
+
+    # Statements.
 
     def compound(self, c: A.Compound) -> None:
+        """Check each statement of a compound statement."""
         for s in c.stmts:
             self.stmt(s)
 
     def stmt(self, s: A.Stmt) -> None:
+        """Check one statement."""
         match s:
             case A.Assign(target=tgt, value=val):
                 tt = self.lvalue(tgt, s)
@@ -510,12 +577,9 @@ class Checker:
                 if not T.assignable(tt, vt):
                     self.err(s.pos, f"cannot assign {T.show(vt)} to {T.show(tt)}")
             case A.CallStmt(call=c):
-                t = self.expr(c, stmt=True)
-                if c in self.info.calls and isinstance(self.info.calls[c], RoutineSym):
-                    pass
-                elif c not in self.info.calls:
+                self.expr(c, stmt=True)
+                if c not in self.info.calls:
                     self.err(s.pos, "a statement must be an assignment or a procedure call")
-                _ = t
             case A.Compound():
                 self.compound(s)
             case A.If(cond=c, then=th, else_=el):
@@ -534,69 +598,87 @@ class Checker:
                     self.stmt(x)
                 self.loops -= 1
                 self.condition(c)
-            case A.For(var=v, lo=lo, hi=hi, body=b):
-                sym = self.scope.lookup(v.id)
-                self.info.refs[v] = sym if sym is not None else ConstSym("?", T.ERROR, 0)
-                vt = T.ERROR
-                if not isinstance(sym, VarSym) or sym.kind == "typedconst" or sym.is_ref:
-                    self.err(v.pos, "the control variable must be a simple variable")
-                elif sym.kind == "param" and sym.mode == "const":
-                    self.err(v.pos, f"cannot modify the const parameter '{v.text}'")
-                elif not T.is_ordinal(sym.type):
-                    self.err(v.pos, "the control variable must be of an ordinal type")
-                else:
-                    vt = sym.type
-                    self.info.for_vars[s] = sym
-                    self.touch(sym, v.pos)
-                for e in (lo, hi):
-                    et = self.expr(e, vt)
-                    if not T.assignable(vt, et):
-                        self.err(e.pos, f"bound of type {T.show(et)} for a {T.show(vt)} variable")
-                self.loops += 1
-                self.stmt(b)
-                self.loops -= 1
-            case A.Case(expr=e, arms=arms, else_=el):
-                et = self.expr(e)
-                if not T.is_ordinal(et) and not isinstance(et, T.ErrorT):
-                    self.err(e.pos, "case selector must be ordinal")
-                seen: list[tuple[int, int]] = []
-                for arm in arms:
-                    for lo, hi in arm.labels:
-                        a = self.case_label(lo, et)
-                        b = self.case_label(hi, et) if hi is not None else a
-                        if a is None or b is None:
-                            continue
-                        if a > b:
-                            self.err(lo.pos, "empty range in a case label")
-                            continue
-                        for (c, d) in seen:
-                            if a <= d and c <= b:
-                                self.err(lo.pos, "duplicate case label")
-                        seen.append((a, b))
-                    self.stmt(arm.body)
-                if el is not None:
-                    for x in el:
-                        self.stmt(x)
-            case A.With(records=recs, body=b):
-                outer = self.scope
-                self.scope = Scope(self.scope, self.routine)
-                rts: list[T.RecordT] = []
-                for k, r in enumerate(recs):
-                    rt = self.expr(r)
-                    if not isinstance(rt, T.RecordT):
-                        if not isinstance(rt, T.ErrorT):
-                            self.err(r.pos, "with needs a record")
-                        rts.append(T.RecordT())
-                        continue
-                    self.address_taken(r)
-                    rts.append(rt)
-                    for fname, (off, ft) in rt.fields.items():
-                        self.scope.names[fname] = WithField(s, k, off, ft)
-                self.info.with_types[s] = rts
-                self.stmt(b)
-                self.scope = outer
+            case A.For():
+                self.for_stmt(s)
+            case A.Case():
+                self.case_stmt(s)
+            case A.With():
+                self.with_stmt(s)
             case A.Empty():
                 pass
+
+    def for_stmt(self, s: A.For) -> None:
+        """The control variable must be a local ordinal variable; the bounds fit its type."""
+        v = s.var
+        sym = self.scope.lookup(v.id)
+        self.info.refs[v] = sym if sym is not None else ConstSym("?", T.ERROR, 0)
+        vt = T.ERROR
+        if not isinstance(sym, VarSym) or sym.kind is VarKind.TYPEDCONST or sym.is_ref:
+            self.err(v.pos, "the control variable must be a simple variable")
+        elif sym.is_const_param:
+            self.err(v.pos, f"cannot modify the const parameter '{v.text}'")
+        elif not T.is_ordinal(sym.type):
+            self.err(v.pos, "the control variable must be of an ordinal type")
+        else:
+            vt = sym.type
+            self.info.for_vars[s] = sym
+            self.touch(sym, v.pos)
+
+        for e in (s.lo, s.hi):
+            et = self.expr(e, vt)
+            if not T.assignable(vt, et):
+                self.err(e.pos, f"bound of type {T.show(et)} for a {T.show(vt)} variable")
+
+        self.loops += 1
+        self.stmt(s.body)
+        self.loops -= 1
+
+    def case_stmt(self, s: A.Case) -> None:
+        """An ordinal selector, and constant labels that do not overlap."""
+        et = self.expr(s.expr)
+        if not T.is_ordinal(et) and not isinstance(et, T.ErrorT):
+            self.err(s.expr.pos, "case selector must be ordinal")
+
+        seen: list[tuple[int, int]] = []      # the label ranges so far
+        for arm in s.arms:
+            for lo, hi in arm.labels:
+                a = self.case_label(lo, et)
+                b = self.case_label(hi, et) if hi is not None else a
+                if a is None or b is None:
+                    continue
+                if a > b:
+                    self.err(lo.pos, "empty range in a case label")
+                    continue
+                for (c, d) in seen:
+                    if a <= d and c <= b:
+                        self.err(lo.pos, "duplicate case label")
+                seen.append((a, b))
+            self.stmt(arm.body)
+
+        if s.else_ is not None:
+            for x in s.else_:
+                self.stmt(x)
+
+    def with_stmt(self, s: A.With) -> None:
+        """The body is checked in a scope where each record's fields are names."""
+        outer = self.scope
+        self.scope = Scope(self.scope, self.routine)
+        rts: list[T.RecordT] = []
+        for k, r in enumerate(s.records):
+            rt = self.expr(r)
+            if not isinstance(rt, T.RecordT):
+                if not isinstance(rt, T.ErrorT):
+                    self.err(r.pos, "with needs a record")
+                rts.append(T.RecordT())
+                continue
+            self.address_taken(r)
+            rts.append(rt)
+            for fname, (off, ft) in rt.fields.items():
+                self.scope.names[fname] = WithField(s, k, off, ft)
+        self.info.with_types[s] = rts
+
+        self.stmt(s.body)
+        self.scope = outer
 
     def case_label(self, e: A.Expr, sel: PType) -> int | None:
         """The label's value; None if it has none (the error is reported)."""
@@ -612,11 +694,13 @@ class Checker:
         return ordinal_value(v)
 
     def condition(self, e: A.Expr) -> None:
+        """An if, while or until condition must be a Boolean."""
         t = self.expr(e)
         if not isinstance(T.base_of(t), (T.BoolT, T.ErrorT)):
             self.err(e.pos, f"Boolean expected, {T.show(t)} found")
 
     def lvalue(self, e: A.Expr, s: A.Stmt | None = None) -> PType:
+        """The type of an assignment's target, which must be a variable that may change."""
         n = self.unalias(e)
         if isinstance(n, A.Name):
             sym = self.lookup_name(n)
@@ -628,7 +712,7 @@ class Checker:
                 return sym.result_var.type
             if isinstance(sym, ConstSym) or isinstance(sym, RoutineSym) or isinstance(sym, UnitSym):
                 return self.err(n.pos, f"cannot assign to '{n.text}'")
-            if isinstance(sym, VarSym) and sym.kind == "param" and sym.mode == "const":
+            if isinstance(sym, VarSym) and sym.is_const_param:
                 return self.err(n.pos, f"cannot assign to the const parameter '{n.text}'")
         t = self.expr(e)
         if not self.is_designator(e):
@@ -645,7 +729,7 @@ class Checker:
             match self.info.alias.get(e, e):
                 case A.Name() as n:
                     sym = self.info.refs.get(n)
-                    if isinstance(sym, VarSym) and sym.kind == "param" and sym.mode == "const":
+                    if isinstance(sym, VarSym) and sym.is_const_param:
                         return n
                     return None
                 case A.Field(base=b) | A.Index(base=b):
@@ -660,6 +744,7 @@ class Checker:
             self.err(c.pos, f"cannot modify the const parameter '{c.text}'")
 
     def inside(self, r: RoutineSym) -> bool:
+        """Is the routine being checked r, or nested in r?"""
         x = self.routine
         while x is not None:
             if x is r:
@@ -668,6 +753,7 @@ class Checker:
         return False
 
     def is_designator(self, e: A.Expr) -> bool:
+        """Does e denote a variable (or part of one), which has an address?"""
         match self.info.alias.get(e, e):
             case A.Name() as n:
                 return isinstance(self.info.refs.get(n), (VarSym, WithField))
@@ -680,7 +766,7 @@ class Checker:
     def touch(self, v: VarSym, pos: Pos) -> None:
         """A use of a variable: if from another routine, it escapes."""
         if self.routine is not None and v.owner is not None and v.owner is not self.routine \
-                and v.kind != "typedconst":
+                and v.kind is not VarKind.TYPEDCONST:
             v.escapes = True
 
     def address_taken(self, e: A.Expr) -> None:
@@ -699,9 +785,12 @@ class Checker:
                 case _:
                     return
 
-    # ------------------------------------------------------------ expressions
+    # Expressions.
 
     def expr(self, e: A.Expr, want: PType | None = None, stmt: bool = False) -> PType:
+        """The type of e, recorded in the side tables. ``want`` is the type
+        expected (it gives a set constructor its type); ``stmt`` is true for
+        a procedure call statement."""
         a = self.unalias(e)
         t = self.expr_(a, want, stmt)
         self.info.types[a] = t
@@ -713,7 +802,7 @@ class Checker:
                 self.info.calls[e] = self.info.calls[a]
         return t
 
-    # ------------------------------------------------------- qualified names
+    # Names qualified by a unit, U.x.
 
     def unalias(self, e: A.Expr) -> A.Expr:
         """``U.x`` where ``U`` names a unit (and no other name hides it) is the
@@ -731,6 +820,7 @@ class Checker:
         return n
 
     def lookup_name(self, n: A.Name) -> Symbol | None:
+        """The symbol a name refers to: in its unit's interface if it was qualified."""
         u = self.qual.get(n)
         if u is not None:
             return u.names.get(n.id)
@@ -744,9 +834,11 @@ class Checker:
         return u.names.get(name) if isinstance(u, UnitSym) else None
 
     def const(self, e: A.Expr, v: int | str) -> None:
+        """Record that e is a constant with value v."""
         self.info.consts[e] = v
 
     def expr_(self, e: A.Expr, want: PType | None, stmt: bool) -> PType:
+        """The type of e, which is not an alias U.x."""
         match e:
             case A.InitList():
                 return self.err(e.pos, "a parenthesised list is only the value of a typed constant")
@@ -804,59 +896,12 @@ class Checker:
                 return bt.target
             case A.Call():
                 return self.call(e, stmt)
-            case A.Unary(op=op, operand=x):
-                xt = self.expr(x, want)
-                xv = self.info.consts.get(x)
-                if isinstance(xt, T.ErrorT):
-                    return xt
-                if op == "not":
-                    if isinstance(T.base_of(xt), T.BoolT):
-                        if xv is not None:
-                            self.const(e, 1 - ordinal_value(xv))
-                        return T.BOOLEAN
-                    if isinstance(T.base_of(xt), T.IntT):
-                        if isinstance(xv, int):
-                            self.const(e, ~xv)
-                        return T.INTEGER
-                    return self.err(e.pos, f"'not' on {T.show(xt)}")
-                if not isinstance(T.base_of(xt), T.IntT):
-                    return self.err(e.pos, f"'{op}' on {T.show(xt)}")
-                if isinstance(xv, int):
-                    self.const(e, wrap(-xv if op == "-" else xv))
-                return T.INTEGER
+            case A.Unary():
+                return self.unary(e, want)
             case A.Binary():
                 return self.binary(e, want)
-            case A.SetCons(elems=elems):
-                base: PType | None = None
-                for lo, hi in elems:
-                    for x in (lo, hi):
-                        if x is None:
-                            continue
-                        xt = self.expr(x)
-                        if not T.is_ordinal(xt) and not isinstance(xt, T.ErrorT):
-                            self.err(x.pos, "set elements must be ordinal")
-                        elif base is None or isinstance(base, T.ErrorT):
-                            base = T.base_of(xt)
-                        elif not T.same_ordinal_family(base, xt):
-                            self.err(x.pos, "set elements of different types")
-                if isinstance(want, T.SetT):
-                    st = want
-                else:
-                    st = T.SetT(T.SubrangeT(base, 0, 255) if base is not None and not isinstance(base, (T.ErrorT, T.EnumT, T.BoolT)) else (base or T.ERROR))
-                self.info.set_ctx[e] = st
-                if not isinstance(st.base, T.ErrorT):
-                    # A constant element must be one of the set's (a variable one is dropped).
-                    slo, shi = T.bounds(st.base)
-                    for lo, hi in elems:
-                        for x in (lo, hi):
-                            v = self.info.consts.get(x) if x is not None else None
-                            if x is not None and v is not None and T.is_ordinal(self.info.types[x]) \
-                                    and T.same_ordinal_family(self.info.types[x], st.base) \
-                                    and not slo <= ordinal_value(v) <= shi:
-                                msg = "constant set element out of range"
-                                if (x.pos, msg) not in self.errors:     # a constructor may be checked twice
-                                    self.err(x.pos, msg)
-                return st
+            case A.SetCons():
+                return self.set_cons(e, want)
             case A.AddrOf(operand=x):
                 xt = self.expr(x)
                 if not self.is_designator(x):
@@ -865,8 +910,76 @@ class Checker:
                 return T.PointerT(xt)
         return self.err(e.pos, "bad expression")
 
+    def unary(self, e: A.Unary, want: PType | None) -> PType:
+        """-x and +x on integers; not on Booleans and (bitwise) on integers."""
+        op, x = e.op, e.operand
+        xt = self.expr(x, want)
+        xv = self.info.consts.get(x)
+        if isinstance(xt, T.ErrorT):
+            return xt
+
+        if op == "not":
+            if isinstance(T.base_of(xt), T.BoolT):
+                if xv is not None:
+                    self.const(e, 1 - ordinal_value(xv))
+                return T.BOOLEAN
+            if isinstance(T.base_of(xt), T.IntT):
+                if isinstance(xv, int):
+                    self.const(e, ~xv)
+                return T.INTEGER
+            return self.err(e.pos, f"'not' on {T.show(xt)}")
+
+        if not isinstance(T.base_of(xt), T.IntT):
+            return self.err(e.pos, f"'{op}' on {T.show(xt)}")
+        if isinstance(xv, int):
+            self.const(e, wrap(-xv if op == "-" else xv))
+        return T.INTEGER
+
+    def set_cons(self, e: A.SetCons, want: PType | None) -> PType:
+        """A set constructor takes the set type wanted where it stands, if any;
+        otherwise the type of its elements decides."""
+        # The elements must all be of one ordinal type.
+        base: PType | None = None
+        for lo, hi in e.elems:
+            for x in (lo, hi):
+                if x is None:
+                    continue
+                xt = self.expr(x)
+                if not T.is_ordinal(xt) and not isinstance(xt, T.ErrorT):
+                    self.err(x.pos, "set elements must be ordinal")
+                elif base is None or isinstance(base, T.ErrorT):
+                    base = T.base_of(xt)
+                elif not T.same_ordinal_family(base, xt):
+                    self.err(x.pos, "set elements of different types")
+
+        # Integers and characters make a set of 0..255; an enumeration or
+        # Boolean a set of that type.
+        if isinstance(want, T.SetT):
+            st = want
+        elif base is not None and not isinstance(base, (T.ErrorT, T.EnumT, T.BoolT)):
+            st = T.SetT(T.SubrangeT(base, 0, 255))
+        else:
+            st = T.SetT(base or T.ERROR)
+        self.info.set_ctx[e] = st
+
+        if not isinstance(st.base, T.ErrorT):
+            # A constant element must be one of the set's (a variable one is dropped).
+            slo, shi = T.bounds(st.base)
+            for lo, hi in e.elems:
+                for x in (lo, hi):
+                    v = self.info.consts.get(x) if x is not None else None
+                    if x is not None and v is not None and T.is_ordinal(self.info.types[x]) \
+                            and T.same_ordinal_family(self.info.types[x], st.base) \
+                            and not slo <= ordinal_value(v) <= shi:
+                        msg = "constant set element out of range"
+                        if (x.pos, msg) not in self.errors:     # a constructor may be checked twice
+                            self.err(x.pos, msg)
+        return st
+
     def binary(self, e: A.Binary, want: PType | None) -> PType:
+        """The type of a binary operation, and its value if both sides are constants."""
         op = e.op
+        # A set constructor on one side takes its type from the other side.
         lt = self.expr(e.left, want if op in ("+", "-", "*") else None)
         if op == "in":
             rt = self.expr(e.right)
@@ -874,10 +987,12 @@ class Checker:
             rt = self.expr(e.right, lt if isinstance(lt, T.SetT) else None)
             if isinstance(rt, T.SetT) and isinstance(e.left, A.SetCons):
                 lt = self.expr(e.left, rt)
+
         lv, rv = self.info.consts.get(e.left), self.info.consts.get(e.right)
         if isinstance(lt, T.ErrorT) or isinstance(rt, T.ErrorT):
             return T.ERROR
         lb, rb = T.base_of(lt), T.base_of(rt)
+
         if op == "in":
             if not isinstance(rt, T.SetT):
                 return self.err(e.pos, "'in' needs a set on the right")
@@ -885,26 +1000,15 @@ class Checker:
                 return self.err(e.pos, f"{T.show(lt)} is not an element type of {T.show(rt)}")
             return T.BOOLEAN
         if op in ("=", "<>", "<", "<=", ">", ">="):
-            if T.is_ordinal(lt) and T.is_ordinal(rt):
-                if not T.same_ordinal_family(lt, rt):
-                    return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
-                if lv is not None and rv is not None:
-                    a, b = ordinal_value(lv), ordinal_value(rv)
-                    self.const(e, int({"=": a == b, "<>": a != b, "<": a < b, "<=": a <= b,
-                                       ">": a > b, ">=": a >= b}[op]))
-                return T.BOOLEAN
-            if is_stringish(lt) and is_stringish(rt):
-                return T.BOOLEAN
-            if isinstance(lt, (T.PointerT, T.NilT)) and isinstance(rt, (T.PointerT, T.NilT)) and op in ("=", "<>"):
-                return T.BOOLEAN
-            if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("=", "<>", "<=", ">="):
-                return T.BOOLEAN
-            return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
+            return self.comparison(e, lt, rt, lv, rv)
+
         if op in ("and", "or", "xor") and isinstance(lb, T.BoolT) and isinstance(rb, T.BoolT):
             if lv is not None and rv is not None:
-                a, b = ordinal_value(lv), ordinal_value(rv)
-                self.const(e, {"and": a & b, "or": a | b, "xor": a ^ b}[op])
+                folded = fold(op, ordinal_value(lv), ordinal_value(rv))
+                assert folded is not None
+                self.const(e, folded)
             return T.BOOLEAN
+
         if op == "+" and is_stringish(lt) and is_stringish(rt) and (
                 isinstance(lt, T.StringT) or isinstance(rt, T.StringT)
                 or isinstance(e.left, A.StrLit) or isinstance(e.right, A.StrLit)):
@@ -913,9 +1017,11 @@ class Checker:
                     self.err(e.pos, "string constant longer than 255 characters")
                 self.const(e, (lv + rv)[:255])
             return T.STRING
+
         if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
             # A set in memory on either side makes the result one: no element is lost.
             return rt if T.is_small_set(lt) and not T.is_small_set(rt) else lt
+
         if isinstance(lb, T.IntT) and isinstance(rb, T.IntT) and op in (
                 "+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"):
             if isinstance(lv, int) and isinstance(rv, int):
@@ -926,7 +1032,26 @@ class Checker:
             return T.INTEGER
         return self.err(e.pos, f"operator '{op}' on {T.show(lt)} and {T.show(rt)}")
 
+    def comparison(self, e: A.Binary, lt: PType, rt: PType, lv: int | str | None, rv: int | str | None) -> PType:
+        """=, <>, <, <=, >, >= on ordinals, strings, pointers (= and <> only)
+        and sets (no < or >)."""
+        op = e.op
+        if T.is_ordinal(lt) and T.is_ordinal(rt):
+            if not T.same_ordinal_family(lt, rt):
+                return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
+            if lv is not None and rv is not None:
+                self.const(e, int(compare(op, ordinal_value(lv), ordinal_value(rv))))
+            return T.BOOLEAN
+        if is_stringish(lt) and is_stringish(rt):
+            return T.BOOLEAN
+        if isinstance(lt, (T.PointerT, T.NilT)) and isinstance(rt, (T.PointerT, T.NilT)) and op in ("=", "<>"):
+            return T.BOOLEAN
+        if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("=", "<>", "<=", ">="):
+            return T.BOOLEAN
+        return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
+
     def name(self, e: A.Name, stmt: bool) -> PType:
+        """The type of a name used as a value; a routine's name alone is a call."""
         sym = self.lookup_name(e)
         if sym is None:
             return self.err(e.pos, f"'{e.text}' is not declared")
@@ -954,6 +1079,7 @@ class Checker:
         return T.ERROR
 
     def call(self, e: A.Call, stmt: bool) -> PType:
+        """A call with arguments: of a routine, a builtin, or a type (a cast)."""
         fn = self.unalias(e.fn)
         if not isinstance(fn, A.Name):
             return self.err(e.pos, "only a routine can be called")
@@ -981,6 +1107,7 @@ class Checker:
         return self.err(e.pos, f"'{fn.text}' is not a routine")
 
     def check_args(self, e: A.Expr, r: RoutineSym, args: tuple[A.Arg, ...], stmt: bool) -> PType:
+        """The arguments of a call of a declared routine, against its parameters."""
         if r.result is None and not stmt:
             return self.err(e.pos, f"procedure '{r.name}' used as a value")
         if len(args) != len(r.params):
@@ -1004,35 +1131,58 @@ class Checker:
         return r.result if r.result is not None else T.ERROR
 
     def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...], stmt: bool) -> PType:
-        def arity(lo: int, hi: int) -> bool:
-            if not lo <= len(args) <= hi:
-                self.err(e.pos, f"{name} takes {lo}..{hi} arguments" if lo != hi else f"{name} takes {lo} argument(s)")
-                return False
-            return True
-
-        def no_width() -> None:
-            for a in args:
-                if a.width is not None:
-                    self.err(a.pos, "a width is allowed only in Write")
-
-        procs = ("write", "writeln", "read", "readln", "inc", "dec", "str", "halt",
-                 "new", "dispose", "break", "continue", "exit")
-        if name in procs and not stmt:
+        """The type of a call of a builtin, checking its arguments."""
+        if name in BUILTIN_PROCEDURES and not stmt:
             return self.err(e.pos, f"'{name}' is a procedure")
-        if name not in procs and stmt:
+        if name not in BUILTIN_PROCEDURES and stmt:
             self.err(e.pos, f"'{name}' is a function; its value is unused")
+
         if name in ("write", "writeln"):
-            for a in args:
-                t = self.expr(a.expr)
-                if not (T.is_ordinal(t) and not isinstance(T.base_of(t), T.EnumT)) and not is_stringish(t) \
-                        and not isinstance(t, T.ErrorT):
-                    self.err(a.pos, f"cannot write a {T.show(t)}")
-                if a.width is not None:
-                    wt = self.expr(a.width)
-                    if not isinstance(T.base_of(wt), (T.IntT, T.ErrorT)):
-                        self.err(a.width.pos, "width must be an integer")
+            self.builtin_write(args)
             return T.ERROR
-        no_width()
+
+        # Only Write takes a width.
+        for a in args:
+            if a.width is not None:
+                self.err(a.pos, "a width is allowed only in Write")
+
+        if name in BUILTIN_PROCEDURES:
+            self.builtin_procedure(e, name, args)
+            return T.ERROR
+        if name == "sizeof":
+            if self.arity(e, name, args, 1, 1):
+                self.builtin_sizeof(e, args[0])
+            return T.INTEGER
+        if name in ("low", "high"):
+            if self.arity(e, name, args, 1, 1):
+                return self.builtin_low_high(e, name, args[0])
+            return T.ERROR
+        return self.builtin_function(e, name, args)
+
+    def arity(self, e: A.Expr, name: str, args: tuple[A.Arg, ...], lo: int, hi: int) -> bool:
+        """Does the call have lo..hi arguments? If not, report it."""
+        if lo <= len(args) <= hi:
+            return True
+        if lo != hi:
+            self.err(e.pos, f"{name} takes {lo}..{hi} arguments")
+        else:
+            self.err(e.pos, f"{name} takes {lo} argument(s)")
+        return False
+
+    def builtin_write(self, args: tuple[A.Arg, ...]) -> None:
+        """Write and WriteLn take ordinals (not enumerations) and strings, each with a width."""
+        for a in args:
+            t = self.expr(a.expr)
+            writable = (T.is_ordinal(t) and not isinstance(T.base_of(t), T.EnumT)) or is_stringish(t)
+            if not writable and not isinstance(t, T.ErrorT):
+                self.err(a.pos, f"cannot write a {T.show(t)}")
+            if a.width is not None:
+                wt = self.expr(a.width)
+                if not isinstance(T.base_of(wt), (T.IntT, T.ErrorT)):
+                    self.err(a.width.pos, "width must be an integer")
+
+    def builtin_procedure(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> None:
+        """The builtin procedures other than Write."""
         if name in ("read", "readln"):
             for a in args:
                 t = self.expr(a.expr)
@@ -1043,17 +1193,17 @@ class Checker:
                 else:
                     self.no_const(a.expr)
                 self.address_taken(a.expr)
-            return T.ERROR
-        if name in ("break", "continue"):
-            arity(0, 0)
+
+        elif name in ("break", "continue"):
+            self.arity(e, name, args, 0, 0)
             if self.loops == 0:
                 self.err(e.pos, f"{name} outside a loop")
-            return T.ERROR
-        if name == "exit":
-            arity(0, 0)
-            return T.ERROR
-        if name in ("inc", "dec"):
-            if arity(1, 2):
+
+        elif name == "exit":
+            self.arity(e, name, args, 0, 0)
+
+        elif name in ("inc", "dec"):
+            if self.arity(e, name, args, 1, 2):
                 t = self.expr(args[0].expr)
                 if not self.is_designator(args[0].expr) or not T.is_ordinal(t) and not isinstance(t, T.ErrorT):
                     self.err(args[0].pos, f"{name} needs an ordinal variable")
@@ -1063,21 +1213,21 @@ class Checker:
                     nt = self.expr(args[1].expr)
                     if not isinstance(T.base_of(nt), (T.IntT, T.ErrorT)):
                         self.err(args[1].pos, "the step must be an integer")
-            return T.ERROR
-        if name == "halt":
-            if arity(0, 1) and args:
+
+        elif name == "halt":
+            if self.arity(e, name, args, 0, 1) and args:
                 self.expr(args[0].expr)
-            return T.ERROR
-        if name in ("new", "dispose"):
-            if arity(1, 1):
+
+        elif name in ("new", "dispose"):
+            if self.arity(e, name, args, 1, 1):
                 t = self.expr(args[0].expr)
                 if not isinstance(t, (T.PointerT, T.ErrorT)) or not self.is_designator(args[0].expr):
                     self.err(args[0].pos, f"{name} needs a pointer variable")
                 elif name == "new":
                     self.no_const(args[0].expr)
-            return T.ERROR
-        if name == "str":
-            if arity(2, 2):
+
+        elif name == "str":
+            if self.arity(e, name, args, 2, 2):
                 t = self.expr(args[0].expr)
                 if not isinstance(T.base_of(t), (T.IntT, T.ErrorT)):
                     self.err(args[0].pos, "Str converts an integer")
@@ -1087,52 +1237,58 @@ class Checker:
                 else:
                     self.no_const(args[1].expr)
                 self.address_taken(args[1].expr)
-            return T.ERROR
-        if name == "sizeof":
-            if arity(1, 1):
-                a = self.unalias(args[0].expr)
-                if isinstance(a, A.Name) and isinstance(self.lookup_name(a), TypeSym):
-                    sym = self.lookup_name(a)
-                    assert isinstance(sym, TypeSym)
-                    self.const(e, T.size_of(sym.type))
-                else:
-                    self.const(e, T.size_of(self.expr(a)))
+
+    def builtin_sizeof(self, e: A.Expr, arg: A.Arg) -> None:
+        """SizeOf(T) or SizeOf(x): a constant."""
+        a = self.unalias(arg.expr)
+        sym = self.lookup_name(a) if isinstance(a, A.Name) else None
+        if isinstance(sym, TypeSym):
+            self.const(e, T.size_of(sym.type))
+        else:
+            self.const(e, T.size_of(self.expr(a)))
+
+    def builtin_low_high(self, e: A.Expr, name: str, arg: A.Arg) -> PType:
+        """Low and High of an ordinal type, an array's index type or a string: constants."""
+        a = self.unalias(arg.expr)
+        sym = self.lookup_name(a) if isinstance(a, A.Name) else None
+        t = sym.type if isinstance(sym, TypeSym) else self.expr(a)
+        if isinstance(t, T.ArrayT):
+            t = t.index
+        if isinstance(t, T.StringT):
+            self.const(e, 0 if name == "low" else t.maxlen)
             return T.INTEGER
-        if name in ("low", "high"):
-            if arity(1, 1):
-                a = self.unalias(args[0].expr)
-                sym = self.lookup_name(a) if isinstance(a, A.Name) else None
-                t = sym.type if isinstance(sym, TypeSym) else self.expr(a)
-                if isinstance(t, T.ArrayT):
-                    t = t.index
-                if isinstance(t, T.StringT):
-                    self.const(e, 0 if name == "low" else t.maxlen)
-                    return T.INTEGER
-                if not T.is_ordinal(t):
-                    return self.err(e.pos, f"{name} of {T.show(t)}")
-                lo, hi = T.bounds(t)
-                self.const(e, lo if name == "low" else hi)
-                return t
-            return T.ERROR
-        if not arity(1, 3 if name == "copy" else 2 if name == "pos" else 1):
+        if not T.is_ordinal(t):
+            return self.err(e.pos, f"{name} of {T.show(t)}")
+        lo, hi = T.bounds(t)
+        self.const(e, lo if name == "low" else hi)
+        return t
+
+    def builtin_function(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> PType:
+        """The builtin functions of one argument (Copy and Pos take more), folded
+        when the argument is a constant."""
+        max_args = 3 if name == "copy" else 2 if name == "pos" else 1
+        if not self.arity(e, name, args, 1, max_args):
             return T.ERROR
         t = self.expr(args[0].expr)
         v = self.info.consts.get(args[0].expr)
         if isinstance(t, T.ErrorT):
             return t
         b = T.base_of(t)
+
         if name == "ord":
             if not T.is_ordinal(t):
                 return self.err(e.pos, "Ord needs an ordinal")
             if v is not None:
                 self.const(e, ordinal_value(v))
             return T.INTEGER
+
         if name == "chr":
             if not isinstance(b, T.IntT):
                 return self.err(e.pos, "Chr needs an integer")
             if isinstance(v, int):
                 self.const(e, chr(v & 255))
             return T.CHAR
+
         if name in ("succ", "pred"):
             if not T.is_ordinal(t):
                 return self.err(e.pos, f"{name} needs an ordinal")
@@ -1140,30 +1296,35 @@ class Checker:
                 nv = wrap(ordinal_value(v) + (1 if name == "succ" else -1))
                 self.const(e, chr(nv) if isinstance(b, T.CharT) and 0 <= nv <= 255 else nv)
             return t
+
         if name in ("abs", "sqr"):
             if not isinstance(b, T.IntT):
                 return self.err(e.pos, f"{name} needs an integer")
             if isinstance(v, int):
                 self.const(e, wrap(abs(v) if name == "abs" else v * v))
             return T.INTEGER
+
         if name == "odd":
             if not isinstance(b, T.IntT):
                 return self.err(e.pos, "Odd needs an integer")
             if isinstance(v, int):
                 self.const(e, v & 1)
             return T.BOOLEAN
+
         if name == "upcase":
             if not isinstance(b, T.CharT):
                 return self.err(e.pos, "UpCase needs a Char")
             if isinstance(v, str):
                 self.const(e, v.upper() if "a" <= v <= "z" else v)
             return T.CHAR
+
         if name == "length":
             if not is_stringish(t):
                 return self.err(e.pos, "Length needs a string")
             if isinstance(v, str):
                 self.const(e, len(v))
             return T.INTEGER
+
         if name == "copy":
             if len(args) != 3:
                 return self.err(e.pos, "Copy takes 3 arguments")
@@ -1174,6 +1335,7 @@ class Checker:
                 if not isinstance(T.base_of(at), (T.IntT, T.ErrorT)):
                     self.err(a.pos, "Copy's position and count are integers")
             return T.STRING
+
         if name == "pos":
             if len(args) != 2:
                 return self.err(e.pos, "Pos takes 2 arguments")
@@ -1181,7 +1343,13 @@ class Checker:
             if not is_stringish(t) or not is_stringish(st):
                 self.err(e.pos, "Pos needs strings")
             return T.INTEGER
+
         return self.err(e.pos, f"unknown builtin {name}")
+
+
+def align_up(n: int, a: int) -> int:
+    """n rounded up to a multiple of a."""
+    return (n + a - 1) // a * a
 
 
 def same_heading(a: A.Routine, b: A.Routine) -> bool:
@@ -1211,15 +1379,37 @@ def same_for_var(p: PType, a: PType) -> bool:
 
 
 def is_stringish(t: PType) -> bool:
+    """A string, a Char, or a subrange of Char: what a string operation accepts."""
     return isinstance(t, (T.StringT, T.CharT)) or (isinstance(t, T.SubrangeT) and isinstance(T.base_of(t), T.CharT))
 
 
 def wrap(v: int) -> int:
+    """v as a 64-bit two's-complement integer."""
     v &= (1 << 64) - 1
     return v - (1 << 64) if v >> 63 else v
 
 
+def compare(op: str, a: int, b: int) -> bool:
+    """a op b for a relational operator."""
+    match op:
+        case "=":
+            return a == b
+        case "<>":
+            return a != b
+        case "<":
+            return a < b
+        case "<=":
+            return a <= b
+        case ">":
+            return a > b
+        case ">=":
+            return a >= b
+    raise ValueError(f"not a relational operator: {op}")
+
+
 def fold(op: str, a: int, b: int) -> int | None:
+    """The value of a op b on 64-bit integers, wrapping as the machine does;
+    None for a division by zero (or an operator that is not arithmetic)."""
     match op:
         case "+":
             return wrap(a + b)
@@ -1251,4 +1441,5 @@ def fold(op: str, a: int, b: int) -> int | None:
 
 
 def check(prog: A.Program) -> Info:
+    """Check a program; raises CompileError with every error found."""
     return Checker().program(prog)

@@ -14,6 +14,7 @@ designator rule reads all of them and the semantic analysis looks them up.
 from __future__ import annotations
 
 import sys
+from typing import cast
 
 from . import ast as A
 from .lexer import BLANKS, K, Token, lex
@@ -35,6 +36,8 @@ MAX_HEIGHT = 1000
 
 
 class Parser:
+    """A recursive-descent parser over the token list of one source text."""
+
     def __init__(self, text: str) -> None:
         self.toks = [t for t in lex(text)]
         self.i = 0
@@ -45,13 +48,15 @@ class Parser:
         sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
         self.skip_directives()
 
-    # ----------------------------------------------------------- token stream
+    # Looking at and consuming tokens.
 
     @property
     def tok(self) -> Token:
+        """The token at the cursor."""
         return self.toks[self.i]
 
     def skip_directives(self) -> None:
+        """Consume the directives at the cursor; {$R+} and {$R-} switch range checks."""
         while self.toks[self.i].kind is K.DIRECTIVE:
             text = str(self.toks[self.i].value).upper()
             for part in text.split(","):
@@ -61,6 +66,7 @@ class Parser:
             self.i += 1
 
     def advance(self) -> Token:
+        """Consume the token at the cursor (never the EOF) and return it."""
         t = self.toks[self.i]
         if t.kind is not K.EOF:
             self.i += 1
@@ -68,9 +74,11 @@ class Parser:
         return t
 
     def fail(self, msg: str, pos: Pos | None = None) -> CompileError:
+        """A syntax error at pos (default: the cursor), for the caller to raise."""
         return CompileError([(pos or self.tok.pos, msg)])
 
     def enter(self) -> None:
+        """One level deeper; too deep is an error."""
         self.depth += 1
         if self.depth > MAX_DEPTH:
             raise self.fail("too deeply nested")
@@ -82,22 +90,27 @@ class Parser:
         return h
 
     def at_kw(self, *words: str) -> bool:
+        """Is the cursor at one of these keywords?"""
         return self.tok.kind is K.KEYWORD and self.tok.value in words
 
     def at_sym(self, *syms: str) -> bool:
+        """Is the cursor at one of these symbols?"""
         return self.tok.kind is K.SYM and self.tok.value in syms
 
     def kw(self, word: str) -> Token:
+        """Consume this keyword, or fail."""
         if not self.at_kw(word):
             raise self.fail(f"'{word}' expected but {self.tok} found")
         return self.advance()
 
     def sym(self, s: str) -> Token:
+        """Consume this symbol, or fail."""
         if not self.at_sym(s):
             raise self.fail(f"'{s}' expected but {self.tok} found")
         return self.advance()
 
     def ident(self) -> A.Name:
+        """Consume an identifier, or fail."""
         t = self.tok
         if t.kind is not K.IDENT:
             raise self.fail(f"identifier expected but {t} found")
@@ -105,13 +118,14 @@ class Parser:
         return A.Name(t.pos, str(t.value), t.text)
 
     def ident_list(self) -> tuple[A.Name, ...]:
+        """identList = ident { "," ident }."""
         names = [self.ident()]
         while self.at_sym(","):
             self.advance()
             names.append(self.ident())
         return tuple(names)
 
-    # ---------------------------------------------------------------- program
+    # Programs, units and declarations.
 
     def comp_unit(self, iface_only: bool = False) -> A.CompUnit:
         """compUnit = program | unit ."""
@@ -120,16 +134,19 @@ class Parser:
         return self.program()
 
     def program(self) -> A.Program:
+        """program = "program" ident [ "(" identList ")" ] ";" [ usesClause ] block "."."""
         p = self.kw("program").pos
         name = self.ident()
-        if self.at_sym("("):
+        if self.at_sym("("):            # program P(input, output): the names are ignored
             self.advance()
             self.ident_list()
             self.sym(")")
         self.sym(";")
+
         uses: tuple[A.Name, ...] = ()
         if self.at_kw("uses"):
             uses = self.uses_clause()
+
         block = self.block()
         self.sym(".")
         self.eof()
@@ -157,15 +174,19 @@ class Parser:
         p = self.kw("unit").pos
         name = self.ident()
         self.sym(";")
+
         self.kw("interface")
         uses: tuple[A.Name, ...] = ()
         if self.at_kw("uses"):
             uses = self.uses_clause()
         iface = self.decls(headings=True)
+
         self.kw("implementation")
         if iface_only:
             return A.Unit(p, name, uses, tuple(iface), None, None)
         impl = self.decls()
+
+
         init: A.Compound | None = None
         if self.at_kw("begin"):
             init = self.compound()
@@ -176,6 +197,7 @@ class Parser:
         return A.Unit(p, name, uses, tuple(iface), tuple(impl), init)
 
     def block(self) -> A.Block:
+        """block = { decl } compound."""
         p = self.tok.pos
         decls = self.decls()
         return A.Block(p, tuple(decls), self.compound())
@@ -206,6 +228,7 @@ class Parser:
                 return decls
 
     def const_decl(self) -> A.ConstDecl:
+        """constDecl = ident "=" expr ";" | ident ":" type "=" typedConst ";"."""
         name = self.ident()
         if self.at_sym(":"):
             self.advance()
@@ -220,6 +243,7 @@ class Parser:
         return A.ConstDecl(name.pos, name, None, value)
 
     def typed_const(self) -> A.Init:
+        """The value of a typed constant."""
         # typedConst = expr. An aggregate (1, 2, 3) is a factor: a
         # parenthesised list of expressions, which semantic analysis reads
         # by the type it is expected to have. Written as the design first had
@@ -228,6 +252,7 @@ class Parser:
         return self.expr()
 
     def type_decl(self) -> A.TypeDecl:
+        """typeDecl = ident "=" type ";"."""
         name = self.ident()
         self.sym("=")
         ty = self.type_()
@@ -235,62 +260,35 @@ class Parser:
         return A.TypeDecl(name.pos, name, ty)
 
     def var_decl(self) -> A.VarDecl:
+        """varDecl = identList ":" type ";"."""
         names = self.ident_list()
         self.sym(":")
         ty = self.type_()
         self.sym(";")
         return A.VarDecl(names[0].pos, names, ty)
 
-    # ------------------------------------------------------------------ types
+    # Types.
 
     def type_(self) -> A.TypeExpr:
+        """A type, one level of nesting deeper."""
         self.enter()
         t = self.type_inner()
         self.depth -= 1
         return t
 
     def type_inner(self) -> A.TypeExpr:
+        """type = string type | array | record | set | pointer | simpleType."""
         p = self.tok.pos
         if self.at_kw("string"):
-            self.advance()
-            if self.at_sym("["):
-                self.advance()
-                n = self.expr()
-                self.sym("]")
-                return A.TString(p, n)
-            return A.TString(p, None)
+            return self.string_type()
         if self.at_kw("packed"):
             self.advance()
             if not self.at_kw("array"):
                 raise self.fail("'array' expected after 'packed'")
         if self.at_kw("array"):
-            self.advance()
-            self.sym("[")
-            dims = [self.simple_type()]
-            while self.at_sym(","):
-                self.advance()
-                dims.append(self.simple_type())
-            self.sym("]")
-            self.kw("of")
-            elem = self.type_()
-            for d in reversed(dims):
-                elem = A.TArray(p, d, elem)
-            return elem
+            return self.array_type(p)
         if self.at_kw("record"):
-            self.advance()
-            fields: list[tuple[tuple[A.Name, ...], A.TypeExpr]] = []
-            if self.tok.kind is K.IDENT:
-                names = self.ident_list()
-                self.sym(":")
-                fields.append((names, self.type_()))
-                while self.at_sym(";"):
-                    self.advance()
-                    if self.tok.kind is K.IDENT:
-                        names = self.ident_list()
-                        self.sym(":")
-                        fields.append((names, self.type_()))
-            self.kw("end")
-            return A.TRecord(p, tuple(fields))
+            return self.record_type()
         if self.at_kw("set"):
             self.advance()
             self.kw("of")
@@ -304,7 +302,58 @@ class Parser:
             return A.TPointer(p, n.id)
         return self.simple_type()
 
+    def string_type(self) -> A.TString:
+        """string [ "[" expr "]" ]."""
+        p = self.tok.pos
+        self.advance()
+        if self.at_sym("["):
+            self.advance()
+            n = self.expr()
+            self.sym("]")
+            return A.TString(p, n)
+        return A.TString(p, None)
+
+    def array_type(self, p: Pos) -> A.TypeExpr:
+        """array "[" simpleType { "," simpleType } "]" of type, at p
+        (where 'packed' is, if it was written).
+
+        array[A, B] of T is array[A] of array[B] of T."""
+        self.advance()
+        self.sym("[")
+        dims = [self.simple_type()]
+        while self.at_sym(","):
+            self.advance()
+            dims.append(self.simple_type())
+        self.sym("]")
+        self.kw("of")
+
+        elem = self.type_()
+        for d in reversed(dims):
+            elem = A.TArray(p, d, elem)
+        return elem
+
+    def record_type(self) -> A.TRecord:
+        """record [ fieldGroup { ";" [ fieldGroup ] } ] end."""
+        p = self.tok.pos
+        self.advance()
+        fields: list[tuple[tuple[A.Name, ...], A.TypeExpr]] = []
+        if self.tok.kind is K.IDENT:
+            fields.append(self.field_group())
+            while self.at_sym(";"):
+                self.advance()
+                if self.tok.kind is K.IDENT:
+                    fields.append(self.field_group())
+        self.kw("end")
+        return A.TRecord(p, tuple(fields))
+
+    def field_group(self) -> tuple[tuple[A.Name, ...], A.TypeExpr]:
+        """fieldGroup = identList ":" type."""
+        names = self.ident_list()
+        self.sym(":")
+        return (names, self.type_())
+
     def simple_type(self) -> A.TypeExpr:
+        """simpleType = enumeration | constant ".." constant | typeName."""
         p = self.tok.pos
         if self.at_sym("("):                     # conflict 2: always an enumeration
             self.advance()
@@ -321,9 +370,10 @@ class Parser:
             return A.TName(p, lo.name, lo.base.id)          # U.T
         raise self.fail("type expected", p)
 
-    # --------------------------------------------------------------- routines
+    # Procedure and function declarations.
 
     def routine(self) -> A.Routine:
+        """routine = heading ( "forward" | block ) ";"."""
         h = self.heading()
         body: A.Block | None
         if self.at_kw("forward"):
@@ -356,15 +406,17 @@ class Parser:
         return A.Routine(name.pos, name, tuple(params), result, None)
 
     def param_group(self) -> A.Param:
+        """paramGroup = [ "var" | "const" ] identList ":" typeRef."""
         p = self.tok.pos
-        mode = "val"
+        mode: A.ParamMode = "val"
         if self.at_kw("var", "const"):
-            mode = str(self.advance().value)
+            mode = cast(A.ParamMode, self.advance().value)
         names = self.ident_list()
         self.sym(":")
         return A.Param(p, mode, names, self.type_ref())
 
     def type_ref(self) -> A.TypeExpr:
+        """typeRef = "string" | [ ident "." ] ident: the type of a parameter or result."""
         p = self.tok.pos
         if self.at_kw("string"):
             self.advance()
@@ -375,15 +427,17 @@ class Parser:
             return A.TName(p, self.ident().id, n.id)
         return A.TName(p, n.id)
 
-    # ------------------------------------------------------------- statements
+    # Statements.
 
     def compound(self) -> A.Compound:
+        """compound = "begin" stmtSeq "end"."""
         p = self.kw("begin").pos
         stmts = self.stmt_seq()
         self.kw("end")
         return A.Compound(p, stmts)
 
     def stmt_seq(self) -> tuple[A.Stmt, ...]:
+        """stmtSeq = stmt { ";" stmt }; empty statements are dropped."""
         stmts = [self.stmt()]
         while self.at_sym(";"):
             self.advance()
@@ -391,12 +445,14 @@ class Parser:
         return tuple(s for s in stmts if not isinstance(s, A.Empty))
 
     def stmt(self) -> A.Stmt:
+        """A statement, one level of nesting deeper."""
         self.enter()
         s = self.stmt_inner()
         self.depth -= 1
         return s
 
     def stmt_inner(self) -> A.Stmt:
+        """stmt = assignment | call | compound | if | case | while | repeat | for | with | empty."""
         t = self.tok
         p = t.pos
         if t.kind is K.IDENT:
@@ -409,15 +465,7 @@ class Parser:
         if self.at_kw("begin"):
             return self.compound()
         if self.at_kw("if"):
-            self.advance()
-            cond = self.expr()
-            self.kw("then")
-            then = self.stmt()
-            else_: A.Stmt | None = None
-            if self.at_kw("else"):                # conflict 1: the innermost if takes it
-                self.advance()
-                else_ = self.stmt()
-            return A.If(p, cond, then, else_)
+            return self.if_stmt()
         if self.at_kw("case"):
             return self.case()
         if self.at_kw("while"):
@@ -431,28 +479,49 @@ class Parser:
             self.kw("until")
             return A.Repeat(p, body, self.expr())
         if self.at_kw("for"):
-            self.advance()
-            var = self.ident()
-            self.sym(":=")
-            lo = self.expr()
-            if self.at_kw("to", "downto"):
-                down = self.advance().value == "downto"
-            else:
-                raise self.fail("'to' or 'downto' expected")
-            hi = self.expr()
-            self.kw("do")
-            return A.For(p, var, lo, hi, down, self.stmt())
+            return self.for_stmt()
         if self.at_kw("with"):
-            self.advance()
-            recs = [self.designator()]
-            while self.at_sym(","):
-                self.advance()
-                recs.append(self.designator())
-            self.kw("do")
-            return A.With(p, tuple(recs), self.stmt())
+            return self.with_stmt()
         return A.Empty(p)
 
+    def if_stmt(self) -> A.If:
+        """if expr then stmt [ else stmt ]."""
+        p = self.kw("if").pos
+        cond = self.expr()
+        self.kw("then")
+        then = self.stmt()
+        else_: A.Stmt | None = None
+        if self.at_kw("else"):                # conflict 1: the innermost if takes it
+            self.advance()
+            else_ = self.stmt()
+        return A.If(p, cond, then, else_)
+
+    def for_stmt(self) -> A.For:
+        """for ident := expr ( to | downto ) expr do stmt."""
+        p = self.kw("for").pos
+        var = self.ident()
+        self.sym(":=")
+        lo = self.expr()
+        if self.at_kw("to", "downto"):
+            down = self.advance().value == "downto"
+        else:
+            raise self.fail("'to' or 'downto' expected")
+        hi = self.expr()
+        self.kw("do")
+        return A.For(p, var, lo, hi, down, self.stmt())
+
+    def with_stmt(self) -> A.With:
+        """with designator { "," designator } do stmt."""
+        p = self.kw("with").pos
+        recs = [self.designator()]
+        while self.at_sym(","):
+            self.advance()
+            recs.append(self.designator())
+        self.kw("do")
+        return A.With(p, tuple(recs), self.stmt())
+
     def case(self) -> A.Case:
+        """case = "case" expr "of" caseArm { ";" caseArm } [ ";" ] [ "else" stmtSeq ] "end"."""
         p = self.kw("case").pos
         e = self.expr()
         self.kw("of")
@@ -469,6 +538,7 @@ class Parser:
         return A.Case(p, e, tuple(arms), else_)
 
     def case_arm(self) -> A.CaseArm:
+        """caseArm = caseLabel { "," caseLabel } ":" stmt."""
         p = self.tok.pos
         labels = [self.case_label()]
         while self.at_sym(","):
@@ -478,30 +548,34 @@ class Parser:
         return A.CaseArm(p, tuple(labels), self.stmt())
 
     def case_label(self) -> tuple[A.Expr, A.Expr | None]:
+        """caseLabel = expr [ ".." expr ]."""
         lo = self.expr()
         if self.at_sym(".."):
             self.advance()
             return (lo, self.expr())
         return (lo, None)
 
-    # ------------------------------------------------------------ expressions
+    # Expressions. Each sets self.h to the height of the tree it returns.
 
     def expr(self) -> A.Expr:
+        """expr = simpleExpr [ relOp simpleExpr ]."""
         self.enter()
         left = self.simple_expr()
         if self.at_sym(*REL_OPS) or self.at_kw("in"):
             t = self.advance()
             h = self.h
-            left = A.Binary(t.pos, str(t.value), left, self.simple_expr())
+            left = A.Binary(t.pos, binary_op(t), left, self.simple_expr())
             self.h = self.grow(max(h, self.h) + 1, t.pos)
         self.depth -= 1
         return left
 
     def simple_expr(self) -> A.Expr:
+        """simpleExpr = [ "+" | "-" ] term { addOp term }."""
         p = self.tok.pos
-        sign: str | None = None
+        sign: A.UnaryOp | None = None
         if self.at_sym("+", "-"):
-            sign = str(self.advance().value)
+            sign = cast(A.UnaryOp, self.advance().value)
+
         e = self.term()
         if sign is not None:
             e = A.Unary(p, sign, e)
@@ -509,22 +583,24 @@ class Parser:
         while self.at_sym(*ADD_OPS) or self.at_kw(*ADD_WORDS):
             t = self.advance()
             h = self.h
-            e = A.Binary(t.pos, str(t.value), e, self.term())
+            e = A.Binary(t.pos, binary_op(t), e, self.term())
             self.h = self.grow(max(h, self.h) + 1, t.pos)
         return e
 
     def term(self) -> A.Expr:
+        """term = factor { mulOp factor }."""
         e = self.factor()
         while self.at_sym(*MUL_OPS) or self.at_kw(*MUL_WORDS):
             t = self.advance()
             h = self.h
-            e = A.Binary(t.pos, str(t.value), e, self.factor())
+            e = A.Binary(t.pos, binary_op(t), e, self.factor())
             self.h = self.grow(max(h, self.h) + 1, t.pos)
         if self.at_sym("/"):
             raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         return e
 
     def factor(self) -> A.Expr:
+        """factor = literal | designator | "(" ... ")" | "not" factor | "@" designator | setCons."""
         t = self.tok
         p = t.pos
         if t.kind is K.INT:
@@ -543,22 +619,7 @@ class Parser:
         if t.kind is K.IDENT:
             return self.designator()
         if self.at_sym("("):
-            # factor = "(" expr {"," expr} ")": one expression is a
-            # parenthesised expression, several are an aggregate.
-            self.advance()
-            e = self.expr()
-            if self.at_sym(","):
-                items: list[A.Init] = [e]
-                h = self.h
-                while self.at_sym(","):
-                    self.advance()
-                    items.append(self.expr())
-                    h = max(h, self.h)
-                self.sym(")")
-                self.h = self.grow(h + 1, p)
-                return A.InitList(p, tuple(items))
-            self.sym(")")
-            return e
+            return self.paren()
         if self.at_kw("not"):
             self.advance()
             self.enter()
@@ -572,22 +633,45 @@ class Parser:
             self.h = self.grow(self.h + 1, p)
             return A.AddrOf(p, d)
         if self.at_sym("["):
-            self.advance()
-            elems: list[tuple[A.Expr, A.Expr | None]] = []
-            h = 0
-            if not self.at_sym("]"):
-                elems.append(self.set_elem())
-                h = self.h
-                while self.at_sym(","):
-                    self.advance()
-                    elems.append(self.set_elem())
-                    h = max(h, self.h)
-            self.sym("]")
-            self.h = self.grow(h + 1, p)
-            return A.SetCons(p, tuple(elems))
+            return self.set_cons()
         if self.at_sym("/"):
             raise self.fail("'/' is real division, and Sable has no Real; use 'div'")
         raise self.fail(f"expression expected but {t} found")
+
+    def paren(self) -> A.Expr:
+        """factor = "(" expr {"," expr} ")": one expression is a
+        parenthesised expression, several are an aggregate."""
+        p = self.sym("(").pos
+        e = self.expr()
+        if not self.at_sym(","):
+            self.sym(")")
+            return e
+
+        items: list[A.Init] = [e]
+        h = self.h
+        while self.at_sym(","):
+            self.advance()
+            items.append(self.expr())
+            h = max(h, self.h)
+        self.sym(")")
+        self.h = self.grow(h + 1, p)
+        return A.InitList(p, tuple(items))
+
+    def set_cons(self) -> A.SetCons:
+        """setCons = "[" [ setElem { "," setElem } ] "]"."""
+        p = self.sym("[").pos
+        elems: list[tuple[A.Expr, A.Expr | None]] = []
+        h = 0
+        if not self.at_sym("]"):
+            elems.append(self.set_elem())
+            h = self.h
+            while self.at_sym(","):
+                self.advance()
+                elems.append(self.set_elem())
+                h = max(h, self.h)
+        self.sym("]")
+        self.h = self.grow(h + 1, p)
+        return A.SetCons(p, tuple(elems))
 
     def set_elem(self) -> tuple[A.Expr, A.Expr | None]:
         """Sets self.h to the higher of the two expressions."""
@@ -601,6 +685,7 @@ class Parser:
         return (lo, None)
 
     def designator(self) -> A.Expr:
+        """designator = ident { "." ident | "[" expr { "," expr } "]" | "^" | "(" args ")" }."""
         e: A.Expr = self.ident()
         h = 1
         while True:
@@ -652,10 +737,14 @@ class Parser:
         return A.Arg(p, e, width)
 
 
+def binary_op(t: Token) -> A.BinaryOp:
+    """The operator a token spells; the caller has checked that it is one."""
+    return cast(A.BinaryOp, t.value)
+
+
 def parse(text: str) -> A.Program:
-    p = Parser(text)
-    prog = p.program()
-    return prog
+    """Parse a program (not a unit); raises CompileError on the first error."""
+    return Parser(text).program()
 
 
 def parse_comp_unit(text: str, iface_only: bool = False) -> A.CompUnit:

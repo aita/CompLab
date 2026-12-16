@@ -30,7 +30,7 @@ from . import ast as A
 from . import quad as Q
 from . import types as T
 from .quad import Imm, Op, Operand, Temp
-from .semant import BuiltinSym, ConstSym, Info, RoutineSym, VarSym, WithField, ordinal_value
+from .semant import BuiltinSym, ConstSym, Info, RoutineSym, VarKind, VarSym, WithField, ordinal_value
 from .source import Pos, error
 from .types import PType
 
@@ -95,7 +95,7 @@ def global_label(v: VarSym) -> str:
     """G.x and C.k in the main program; U$x and U$.C.k in unit U."""
     unit = v.owner.unit if v.owner is not None else ""
     pre = f"{unit}$" if unit else ""
-    if v.kind != "typedconst":
+    if v.kind is not VarKind.TYPEDCONST:
         return f"{pre}{v.name}" if unit else "G." + v.name
     # A typed constant belongs to its routine: two routines may each have their own `k`.
     # In a unit, under the compiler's own U$. names, apart from every routine's U$R.
@@ -126,14 +126,14 @@ def lower(info: Info) -> Q.Module:
     # because nested routines must know the slots of their parents.
     for r in info.routines:
         for v in [*r.locals, *r.params, *([r.result_var] if r.result_var else [])]:
-            if v.kind == "param" and v.is_ref:
+            if v.kind is VarKind.PARAM and v.is_ref:
                 if v.escapes:
                     ms.var_slot[v] = ms.new_slot(r, 8, 8, v.name)
             elif r.level == 0:
                 if v.escapes:
                     ms.data.append(Q.Data(global_label(v), T.size_of(v.type), max(T.align_of(v.type), 8), None))
-            elif v.escapes or (v.kind == "result" and r.returns_string):
-                if v.kind == "result" and r.returns_string:
+            elif v.escapes or (v.kind is VarKind.RESULT and r.returns_string):
+                if v.kind is VarKind.RESULT and r.returns_string:
                     ms.var_slot[v] = ms.new_slot(r, 8, 8, "result")
                 else:
                     ms.var_slot[v] = ms.new_slot(r, T.size_of(v.type), T.align_of(v.type), v.name)
@@ -266,7 +266,7 @@ class FnLower:
         if r.result_var is not None:
             locals_.append(r.result_var)
         for v in locals_:
-            if v.kind == "result" and r.returns_string:
+            if v.kind is VarKind.RESULT and r.returns_string:
                 s = self.ms.var_slot[v]
                 assert self.result_ptr is not None
                 self.emit(Q.Store(self.slot_addr(s), 0, self.result_ptr, 8))
@@ -323,12 +323,12 @@ class FnLower:
     def var_loc(self, v: VarSym) -> Loc:
         if v in self.loc:
             return self.loc[v]
-        if v.kind == "typedconst" or (v.owner is not None and v.owner.level == 0):
+        if v.kind is VarKind.TYPEDCONST or (v.owner is not None and v.owner.level == 0):
             return Global(global_label(v))
         if v in self.ms.var_slot:
             s = self.ms.var_slot[v]
             assert v.owner is not None
-            if v.is_ref or (v.kind == "result" and v.owner.returns_string):
+            if v.is_ref or (v.kind is VarKind.RESULT and v.owner.returns_string):
                 return Ref(Frame(s, v.owner.level))
             return Frame(s, v.owner.level)
         raise AssertionError(f"no location for {v.name}")
