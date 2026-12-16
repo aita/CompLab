@@ -116,7 +116,8 @@ def strip_comment(s: str) -> str:
 
 
 def split_operands(s: str) -> list[str]:
-    """Operands, split at commas outside strings."""
+    """Operands, split at commas outside strings; a comma with nothing after it
+    leaves an empty last operand, which the caller rejects."""
     parts, cur, q = [], "", False
     for i, c in enumerate(s):
         if c == '"' and (i == 0 or s[i - 1] != "\\"):
@@ -126,7 +127,7 @@ def split_operands(s: str) -> list[str]:
             cur = ""
         else:
             cur += c
-    if cur.strip():
+    if cur.strip() or parts:
         parts.append(cur.strip())
     return parts
 
@@ -223,6 +224,8 @@ def assemble(text: str) -> Object:
         op, _, rest = s.partition(" ")
         op = op.strip()
         args = split_operands(rest.strip())
+        if "" in args:                           # "a,,b" or "a," (GNU as: illegal operands)
+            raise AsmError(no, f"missing operand: {s}")
         try:
             if op.startswith("."):
                 sec = directive(obj, sec, no, op, args)

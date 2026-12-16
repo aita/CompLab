@@ -61,7 +61,7 @@ let split s =
       if c = ']' then decr depth;
       if c = ',' && !depth = 0 then (out := strip (Buffer.contents cur) :: !out; Buffer.clear cur)
       else Buffer.add_char cur c) s;
-  if strip (Buffer.contents cur) <> "" then out := strip (Buffer.contents cur) :: !out;
+  if strip (Buffer.contents cur) <> "" || !out <> [] then out := strip (Buffer.contents cur) :: !out;
   List.rev !out
 
 let is_word c = X64.is_word c
