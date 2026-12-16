@@ -31,9 +31,12 @@ model says the run finishes sooner than in the old one.
 
 from __future__ import annotations
 
+from enum import Enum
+
 from .assem import Instr, LabelI, MoveI, Oper, defs, uses
 from .target import Target
 
+# The latencies, in cycles, of a load, a multiplication and a division.
 LOAD, MUL, DIV = 3, 3, 12
 
 RISCV_LOADS = frozenset({"ld", "lw", "lwu", "lh", "lhu", "lb", "lbu", "fld"})
@@ -43,12 +46,20 @@ DIVS = frozenset({"div", "divu", "rem", "remu", "divw", "remw", "sdiv", "udiv"})
 STOPS = frozenset({"call", "jal", "jalr", "bl", "blr", "ret", "ecall", "syscall"})
 
 
+class Access(Enum):
+    """How an instruction touches memory."""
+    NONE = 0
+    LOAD = 1
+    STORE = 2
+
+
 def lines(asm: str) -> list[list[str]]:
     """The words of each line of an instruction."""
     return [line.split() for line in asm.split("\n") if line.split()]
 
 
 def barrier(i: Instr) -> bool:
+    """Whether ``i`` ends a run and must stay where it is."""
     if isinstance(i, LabelI):
         return True
     if isinstance(i, MoveI):
@@ -57,65 +68,79 @@ def barrier(i: Instr) -> bool:
             or any(w[0] in STOPS or w[0].endswith(":") for w in lines(i.asm)))
 
 
-def memory(tg: Target, i: Instr) -> str:
-    """"store", "load" or "" (no memory)."""
+def memory(tg: Target, i: Instr) -> Access:
+    """Whether ``i`` stores, loads (and does not store), or leaves memory alone."""
     if not isinstance(i, Oper):
-        return ""
+        return Access.NONE
     ops = [w[0] for w in lines(i.asm)]
     if tg.name == "riscv64":
         load, store = any(op in RISCV_LOADS for op in ops), any(op in RISCV_STORES for op in ops)
     else:
         load, store = any(op.startswith("ld") for op in ops), any(op.startswith("st") for op in ops)
-    return "store" if store else "load" if load else ""
+    return Access.STORE if store else Access.LOAD if load else Access.NONE
 
 
 def latency(tg: Target, i: Instr) -> int:
+    """The cycles until ``i``'s result can be read: the slowest of its lines."""
     if not isinstance(i, Oper):
         return 1
-    n = LOAD if memory(tg, i) == "load" else 1
+    n = LOAD if memory(tg, i) is Access.LOAD else 1
     for w in lines(i.asm):
         n = max(n, MUL if w[0] in MULS else DIV if w[0] in DIVS else 1)
     return n
 
 
-def schedule_run(run: list[Instr], tg: Target, colour: dict[int, int]) -> tuple[list[Instr], int]:
-    """The run in its new order, and how many instructions left their places."""
-    n = len(run)
-    if n < 2:
-        return run, 0
-    reg = [({colour.get(t, t) for t in defs(i)}, {colour.get(t, t) for t in uses(i)}) for i in run]
+type Edges = list[list[tuple[int, int]]]     # per instruction: (the other one, the delay)
+
+
+def dependences(run: list[Instr], tg: Target, colour: dict[int, int], lat: list[int]) -> tuple[Edges, Edges]:
+    """The dependence graph of a run: each instruction's successors and
+    predecessors, with the cycles the later one must wait."""
+    regs = [({colour.get(t, t) for t in defs(i)}, {colour.get(t, t) for t in uses(i)}) for i in run]
     mem = [memory(tg, i) for i in run]
     slot = [i.slot if isinstance(i, Oper) else None for i in run]
-    lat = [latency(tg, i) for i in run]
-    succ: list[list[tuple[int, int]]] = [[] for _ in run]
-    pred: list[list[tuple[int, int]]] = [[] for _ in run]
-    for j in range(n):
+    succ: Edges = [[] for _ in run]
+    pred: Edges = [[] for _ in run]
+    for j in range(len(run)):
         for k in range(j):
-            (dk, uk), (dj, uj) = reg[k], reg[j]
-            if dk & uj:
-                e = lat[k]
-            elif (dk & dj or uk & dj
-                  or (mem[k] and mem[j] and "store" in (mem[k], mem[j])
-                      and not (slot[k] is not None and slot[j] is not None and slot[k] != slot[j]))):
-                e = 1
+            (defs_k, uses_k), (defs_j, uses_j) = regs[k], regs[j]
+            both_memory = mem[k] is not Access.NONE and mem[j] is not Access.NONE
+            one_stores = Access.STORE in (mem[k], mem[j])
+            other_slots = slot[k] is not None and slot[j] is not None and slot[k] != slot[j]
+            if defs_k & uses_j:                                     # read after write
+                delay = lat[k]
+            elif (defs_k & defs_j or uses_k & defs_j                # write after write or read
+                  or (both_memory and one_stores and not other_slots)):
+                delay = 1
             else:
                 continue
-            succ[k].append((j, e))
-            pred[j].append((k, e))
+            succ[k].append((j, delay))
+            pred[j].append((k, delay))
+    return succ, pred
+
+
+def finish_time(order: list[int], pred: Edges, lat: list[int]) -> int:
+    """The cycle at which the last instruction of ``order`` has its result,
+    one instruction issued per cycle at the earliest."""
+    start = [0] * len(lat)
+    cycle = end = 0
+    for j in order:
+        s = max([cycle] + [start[p] + delay for p, delay in pred[j]])
+        start[j], cycle, end = s, s + 1, max(end, s + lat[j])
+    return end
+
+
+def list_schedule(succ: Edges, pred: Edges, lat: list[int]) -> list[int]:
+    """The order in which the list scheduler issues the instructions."""
+    n = len(lat)
+
+    # The priority: the longest path from the instruction to the end of the run.
     prio = [0] * n
     for j in range(n - 1, -1, -1):
-        prio[j] = max([lat[j]] + [e + prio[s] for s, e in succ[j]])
+        prio[j] = max([lat[j]] + [delay + prio[s] for s, delay in succ[j]])
 
-    def length(order: list[int]) -> int:
-        start = [0] * n
-        t = end = 0
-        for j in order:
-            s = max([t] + [start[p] + e for p, e in pred[j]])
-            start[j], t, end = s, s + 1, max(end, s + lat[j])
-        return end
-
-    waiting = [len(pred[j]) for j in range(n)]
-    earliest = [0] * n
+    waiting = [len(pred[j]) for j in range(n)]      # predecessors not yet issued
+    earliest = [0] * n                              # the cycle its operands are ready
     done = [False] * n
     order: list[int] = []
     cycle = 0
@@ -125,17 +150,28 @@ def schedule_run(run: list[Instr], tg: Target, colour: dict[int, int]) -> tuple[
         if not ready:
             cycle = min(earliest[j] for j in free)
             continue
-        pick = ready[0]
+        pick = ready[0]                             # the highest priority, the earliest on a tie
         for j in ready[1:]:
             if prio[j] > prio[pick]:
                 pick = j
         order.append(pick)
         done[pick] = True
-        for s, e in succ[pick]:
+        for s, delay in succ[pick]:
             waiting[s] -= 1
-            earliest[s] = max(earliest[s], cycle + e)
+            earliest[s] = max(earliest[s], cycle + delay)
         cycle += 1
-    if length(order) < length(list(range(n))):
+    return order
+
+
+def schedule_run(run: list[Instr], tg: Target, colour: dict[int, int]) -> tuple[list[Instr], int]:
+    """The run in its new order, and how many instructions left their places."""
+    n = len(run)
+    if n < 2:
+        return run, 0
+    lat = [latency(tg, i) for i in run]
+    succ, pred = dependences(run, tg, colour, lat)
+    order = list_schedule(succ, pred, lat)
+    if finish_time(order, pred, lat) < finish_time(list(range(n)), pred, lat):
         return [run[j] for j in order], sum(1 for p, j in enumerate(order) if p != j)
     return run, 0
 
