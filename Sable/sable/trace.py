@@ -18,6 +18,7 @@ from .target import Target
 
 
 def dom_trace(f: Q.Function, d: DomInfo) -> dict[str, Any]:
+    """The blocks, the dominator tree and the dominance frontiers of f."""
     blocks = []
     for b in d.rpo:
         blk = f.blocks[b]
@@ -33,13 +34,18 @@ def dom_trace(f: Q.Function, d: DomInfo) -> dict[str, Any]:
 
 
 def regalloc_trace(selected: list[R.Instr], res: Result, target: Target | None = None) -> dict[str, Any]:
+    """The allocator's rounds (its events and interference graph each) and its result."""
     fmt = R.format_instr if target is None else target.format_instr
+
+    # The events, split into rounds; a "round" event starts the next one.
     rounds: list[dict[str, Any]] = []
     for ev in res.events:
         if ev.kind == "round":
             rounds.append({"events": []})
             continue
         rounds[-1]["events"].append([ev.kind, ev.node, ev.other, ev.note])
+
+    # Each round's graph, with lists for tuples and string keys, as JSON wants.
     for r, g in zip(rounds, res.graphs):
         g = dict(g)
         g["edges"] = [list(e) for e in g["edges"]]
@@ -47,6 +53,7 @@ def regalloc_trace(selected: list[R.Instr], res: Result, target: Target | None =
         g["precolored"] = {str(k): v for k, v in g["precolored"].items()}
         g["cost"] = {str(k): v for k, v in g["cost"].items()}
         r["graph"] = g
+
     live = liveness(res.code)
     return {
         "names": R.NAMES if target is None else target.regs,

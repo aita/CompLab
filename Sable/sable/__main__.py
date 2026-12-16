@@ -13,13 +13,20 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from .compiler import (STAGES, Options, checker, compile_module, link, link_dynamic, link_many, link_own,
+from .compiler import (STAGES, Options, Output, checker, compile_module, link, link_dynamic, link_many, link_own,
                        link_units, run_exe)
 from .source import CompileError, read_source
 
+if TYPE_CHECKING:
+    from . import quad as Q
+    from .driver import Part
+    from .target import Target
 
-def main(argv: list[str] | None = None) -> int:
+
+def argument_parser() -> argparse.ArgumentParser:
+    """The command line's options."""
     ap = argparse.ArgumentParser(prog="sable", description="A Turbo-Pascal-like language to RISC-V (RV64IM), "
                                  "AArch64 and x86-64.")
     ap.add_argument("source", nargs="?", help="a .pas program, or Quad IR as .json (from --emit-quad)")
@@ -57,6 +64,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--emit-quad", metavar="JSON", help="write the Quad IR, as lowered, as JSON (lean/QUAD.md)")
     ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
     ap.add_argument("--port", type=int, default=8000)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line; returns the exit code."""
+    ap = argument_parser()
     a = ap.parse_args(argv)
     from .target import get as get_target
     tg = get_target(a.target)
@@ -79,6 +92,7 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("-c compiles to assembly only")
     if a.dynamic and a.toolchain == "gnu":
         ap.error("--dynamic needs Sable's own linker (--toolchain sable)")
+
     src = Path(a.source)
     try:
         text = read_source(src)
@@ -92,7 +106,8 @@ def main(argv: list[str] | None = None) -> int:
     bad = dumps - set(STAGES)
     if bad:
         ap.error(f"unknown stage(s) {', '.join(sorted(bad))}")
-    from .driver import Part
+
+    # The front end: the Quad module(s) to compile.
     parts: list[Part] = []          # the program (or unit) and the units it uses
     alone = False                   # one module, written without the runtime
     try:
@@ -111,32 +126,16 @@ def main(argv: list[str] | None = None) -> int:
             from .quadjson import module_json
             Path(a.emit_quad).write_text(json.dumps(module_json(m)))
         if a.interp:
-            from .quadinterp import FUEL, Interp, OutOfFuel
-            it = Interp(m, sys.stdin.buffer.read(), FUEL)
-            try:
-                r = it.run()
-            except OutOfFuel:
-                sys.stdout.buffer.write(bytes(it.rt.out))
-                print(f"sable: --interp: stopped after {FUEL} steps", file=sys.stderr)
-                return 124
-            sys.stdout.buffer.write(r.output)
-            if r.fault:     # what the machine code does: SIGSEGV
-                print(f"sable: --interp: {r.fault}", file=sys.stderr)
-            return r.code
+            return interpret(m)
         opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None, a.target)
         outs = [compile_module(p.module, opts) for p in parts] if parts else [compile_module(m, opts)]
     except CompileError as e:
         for p, msg in e.diags:
             print(f"{e.path or src}:{p}: {msg}", file=sys.stderr)
         return 1
+
+    print_dumps(dumps, outs, a.stats)
     out = outs[0]
-    for s in STAGES:
-        if any(s in dumps and s in o.dumps for o in outs):
-            print(f"==== {s} ====\n" + "\n\n".join(o.dumps[s] for o in outs if s in o.dumps) + "\n")
-    if a.stats:
-        for o in outs:
-            for name, st in o.stats.items():
-                print(name, " ".join(f"{k}={v}" for k, v in st.items()), file=sys.stderr)
     asm_path = Path(a.output) if a.output else src.with_suffix(".s")
     asm_path.write_text(out.program if alone else out.asm)
     for p, o in zip(parts[1:], outs[1:]):     # each unit's assembly next to the program's
@@ -144,7 +143,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.viz:
         from .viz.page import write_page
         assert all(o.trace is not None for o in outs)
-        write_page(Path(a.viz), src.name, text, {"functions": [f for o in outs if o.trace for f in o.trace["functions"]]})
+        functions = [f for o in outs if o.trace for f in o.trace["functions"]]
+        write_page(Path(a.viz), src.name, text, {"functions": functions})
+
     cert_path = Path(a.cert) if a.cert else None
     if a.verify and cert_path is None:
         cert_path = Path(tempfile.mkdtemp()) / "cert.json"
@@ -152,60 +153,111 @@ def main(argv: list[str] | None = None) -> int:
         cert_path.write_text(json.dumps({**out.cert, "functions": [f for o in outs for f in o.cert["functions"]]}))
     if a.verify:
         assert cert_path is not None
-        chk = checker()
-        if chk is None:
-            print("sable-check not found: build it with 'lake build' in lean/, or set SABLE_CHECK", file=sys.stderr)
-            return 2
-        p = subprocess.run([str(chk), str(cert_path)], capture_output=True, text=True)
-        sys.stderr.write(p.stdout + p.stderr)
-        if p.returncode != 0:
-            print("certificate REJECTED", file=sys.stderr)
-            return 3
-        print("certificate accepted", file=sys.stderr)
+        code = verify(cert_path)
+        if code != 0:
+            return code
+
     exe_path = Path(a.exe) if a.exe else None
     if a.run and exe_path is None:
         exe_path = asm_path.with_suffix("") if asm_path.suffix else asm_path.with_suffix(".exe")
     if exe_path is not None:
-        from .asm import AsmError, LinkError
-        try:
-            if a.target != "riscv64" and a.toolchain == "gnu":
-                tg.link_exe([out.asm] + [o.program for o in outs[1:]], exe_path, "gnu")
-            elif a.target != "riscv64":
-                exe_path.write_bytes(link_units([o.program for o in outs], a.target))
-            elif a.dynamic:
-                link_dynamic(out.program, exe_path, parts[0].uses if parts else [],
-                             [(p.name, o.program, p.uses) for p, o in zip(parts[1:], outs[1:])],
-                             a.dynamic_linker, a.rpath)
-            elif len(outs) > 1 and a.toolchain == "gnu":
-                link_many([out.asm] + [o.program for o in outs[1:]], exe_path)
-            elif len(outs) > 1:
-                exe_path.write_bytes(link_units([o.program for o in outs]))
-            elif a.toolchain == "gnu":
-                link(out.asm, exe_path)
-            else:
-                exe_path.write_bytes(link_own(out.program))
-            exe_path.chmod(0o755)
-        except (AsmError, LinkError) as e:
-            print(f"sable: {e}", file=sys.stderr)
-            return 4
-        except (subprocess.CalledProcessError, FileNotFoundError) as e:
-            print(f"sable: {e}", file=sys.stderr)
-            return 4
+        code = write_executable(a, tg, exe_path, parts, outs)
+        if code != 0:
+            return code
     if a.run:
         assert exe_path is not None
-        stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
-        try:
-            stdout, code = run_exe(exe_path, stdin) if a.target == "riscv64" else tg.run(exe_path, stdin)
-        except subprocess.TimeoutExpired as e:
-            # what the program wrote before the limit, then why it stopped
-            sys.stdout.buffer.write(e.stdout or b"")
-            sys.stdout.flush()
-            sys.stderr.buffer.write(e.stderr or b"")
-            print(f"sable: the program did not finish in {e.timeout:g} s", file=sys.stderr)
-            return 124
-        sys.stdout.buffer.write(stdout)
-        return code
+        return run_program(a.target, tg, exe_path)
     return 0
+
+
+def interpret(m: Q.Module) -> int:
+    """--interp: run the module in the Quad interpreter, on this process's input."""
+    from .quadinterp import FUEL, Interp, OutOfFuel
+    it = Interp(m, sys.stdin.buffer.read(), FUEL)
+    try:
+        r = it.run()
+    except OutOfFuel:
+        sys.stdout.buffer.write(bytes(it.rt.out))
+        print(f"sable: --interp: stopped after {FUEL} steps", file=sys.stderr)
+        return 124
+    sys.stdout.buffer.write(r.output)
+    if r.fault:     # what the machine code does: SIGSEGV
+        print(f"sable: --interp: {r.fault}", file=sys.stderr)
+    return r.code
+
+
+def print_dumps(dumps: set[str], outs: list[Output], stats: bool) -> None:
+    """--dump: each stage asked for, for all modules; --stats: what the passes did, on stderr."""
+    for s in STAGES:
+        if any(s in dumps and s in o.dumps for o in outs):
+            print(f"==== {s} ====\n" + "\n\n".join(o.dumps[s] for o in outs if s in o.dumps) + "\n")
+    if stats:
+        for o in outs:
+            for name, st in o.stats.items():
+                print(name, " ".join(f"{k}={v}" for k, v in st.items()), file=sys.stderr)
+
+
+def verify(cert_path: Path) -> int:
+    """--verify: check the certificate with the Lean checker; 0 if it is accepted."""
+    chk = checker()
+    if chk is None:
+        print("sable-check not found: build it with 'lake build' in lean/, or set SABLE_CHECK", file=sys.stderr)
+        return 2
+    p = subprocess.run([str(chk), str(cert_path)], capture_output=True, text=True)
+    sys.stderr.write(p.stdout + p.stderr)
+    if p.returncode != 0:
+        print("certificate REJECTED", file=sys.stderr)
+        return 3
+    print("certificate accepted", file=sys.stderr)
+    return 0
+
+
+def write_executable(a: argparse.Namespace, tg: Target, exe_path: Path, parts: list[Part],
+                     outs: list[Output]) -> int:
+    """--exe (and --run): assemble and link, with the toolchain and linking asked for; 0 if it worked."""
+    from .asm import AsmError, LinkError
+    out = outs[0]
+    try:
+        if a.target != "riscv64" and a.toolchain == "gnu":
+            tg.link_exe([out.asm] + [o.program for o in outs[1:]], exe_path, "gnu")
+        elif a.target != "riscv64":
+            exe_path.write_bytes(link_units([o.program for o in outs], a.target))
+        elif a.dynamic:
+            link_dynamic(out.program, exe_path, parts[0].uses if parts else [],
+                         [(p.name, o.program, p.uses) for p, o in zip(parts[1:], outs[1:])],
+                         a.dynamic_linker, a.rpath)
+        elif len(outs) > 1 and a.toolchain == "gnu":
+            link_many([out.asm] + [o.program for o in outs[1:]], exe_path)
+        elif len(outs) > 1:
+            exe_path.write_bytes(link_units([o.program for o in outs]))
+        elif a.toolchain == "gnu":
+            link(out.asm, exe_path)
+        else:
+            exe_path.write_bytes(link_own(out.program))
+        exe_path.chmod(0o755)
+    except (AsmError, LinkError) as e:
+        print(f"sable: {e}", file=sys.stderr)
+        return 4
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        print(f"sable: {e}", file=sys.stderr)
+        return 4
+    return 0
+
+
+def run_program(target: str, tg: Target, exe_path: Path) -> int:
+    """--run: run the executable on this process's input; its exit code."""
+    stdin = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
+    try:
+        stdout, code = run_exe(exe_path, stdin) if target == "riscv64" else tg.run(exe_path, stdin)
+    except subprocess.TimeoutExpired as e:
+        # what the program wrote before the limit, then why it stopped
+        sys.stdout.buffer.write(e.stdout or b"")
+        sys.stdout.flush()
+        sys.stderr.buffer.write(e.stderr or b"")
+        print(f"sable: the program did not finish in {e.timeout:g} s", file=sys.stderr)
+        return 124
+    sys.stdout.buffer.write(stdout)
+    return code
 
 
 if __name__ == "__main__":
