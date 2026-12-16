@@ -85,14 +85,15 @@ let strip_comment s =
   in
   go 0 false
 
-(* split at commas outside quotes; an empty last operand is dropped *)
+(* split at commas outside quotes; a comma with nothing after it leaves an empty
+   last operand, which the caller rejects *)
 let split_operands s =
   let n = String.length s in
   let piece a b = strip (String.sub s a (b - a)) in
   let rec go i start quoted acc =
     if i = n then
       let last = piece start n in
-      List.rev (if last <> "" then last :: acc else acc)
+      List.rev (if last <> "" || acc <> [] then last :: acc else acc)
     else
       let quoted = if is_quote s i then not quoted else quoted in
       if s.[i] = ',' && not quoted then go (i + 1) (i + 1) quoted (piece start i :: acc)
@@ -581,6 +582,7 @@ let pass1_line st no raw =
       | None -> (s, "")
     in
     let args = split_operands (strip rest) in
+    if List.mem "" args then fail "missing operand: %s" s;
     match directive_of_string op with
     | Some d -> directive st d args
     | None when String.length op > 0 && op.[0] = '.' -> fail "unknown directive %s" op

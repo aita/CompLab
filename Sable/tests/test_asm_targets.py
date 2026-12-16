@@ -445,3 +445,14 @@ def test_elf_header(target: str, em: int) -> None:
     exe = link_own(res[0].program, target)
     assert exe[:4] == b"\x7fELF" and int.from_bytes(exe[18:20], "little") == em
     assert int.from_bytes(exe[16:18], "little") == 2            # ET_EXEC
+
+
+@pytest.mark.parametrize("target,ins", [("riscv64", "fadd.d fa0, fa1, fa2"), ("aarch64", "add x0, x1, x2"),
+                                        ("x86_64", "add rax, rbx")])
+@pytest.mark.parametrize("tail", [",", ", ", ",,"])
+def test_missing_operand(target: str, ins: str, tail: str) -> None:
+    """A comma with no operand after it is an error, as in GNU as (review 8)."""
+    with pytest.raises(AsmError, match="missing operand"):
+        assemble(f"    .text\nf:\n    {ins}{tail}\n", target)
+    with pytest.raises(AsmError, match="missing operand"):
+        assemble(f"    .data\n    .byte 1,{tail}2\n" if tail == ",," else f"    .data\n    .byte 1{tail}\n", target)

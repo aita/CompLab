@@ -84,28 +84,37 @@ CLASSES: dict[str, dict[str, str]] = {
 }
 
 
+# Mnemonics whose two "a" positions still need a floating-point register in at least
+# one of them (Coloring.lean's needsFloat): there is no ``fmov x9, x9``.
+NEEDS_FLOAT = {"aarch64": {"fmov"}, "x86_64": {"movq"}}
+
+
 def places(target: str, asm: str) -> list[tuple[bool, int, str]]:
     """(a definition?, index, class) of each `dK and `sK of an asm, line by line
     (Coloring.lean's ``placesOf``): inside [...] or (...) an address, so integer."""
+    return [p for ln in asm.split("\n") for p in places_line(target, ln)]
+
+
+def places_line(target: str, ln: str) -> list[tuple[bool, int, str]]:
+    """The places of one line (Coloring.lean's ``placesLine``)."""
     out = []
-    for ln in asm.split("\n"):
-        ln = ln.lstrip()
-        mnemonic, _, rest = ln.partition(" ")
-        cls = CLASSES[target].get(mnemonic, "")
-        depth = n = 0
-        for k, ch in enumerate(rest):
-            if ch == "`" and rest[k + 1:k + 2] in ("d", "s"):
-                digits = ""
-                for c in rest[k + 2:]:
-                    if not c.isdigit():
-                        break
-                    digits += c
-                out.append((rest[k + 1] == "d", int(digits or "0"), cls[n] if depth == 0 and n < len(cls) else "i"))
-                n += depth == 0
-            elif ch in "[(":
-                depth += 1
-            elif ch in "])":
-                depth = max(depth - 1, 0)
+    ln = ln.lstrip()
+    mnemonic, _, rest = ln.partition(" ")
+    cls = CLASSES[target].get(mnemonic, "")
+    depth = n = 0
+    for k, ch in enumerate(rest):
+        if ch == "`" and rest[k + 1:k + 2] in ("d", "s"):
+            digits = ""
+            for c in rest[k + 2:]:
+                if not c.isdigit():
+                    break
+                digits += c
+            out.append((rest[k + 1] == "d", int(digits or "0"), cls[n] if depth == 0 and n < len(cls) else "i"))
+            n += depth == 0
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth = max(depth - 1, 0)
     return out
 
 
@@ -164,6 +173,12 @@ def check_metadata(c: dict[str, Any]) -> None:
             ops = d if is_def else u
             r = col(ops[n]) if n < len(ops) else 0
             assert in_class(cl, r), f"instr {k}: {asm!r} has register {r} where its class is {cl}"
+        target = c.get("target", "riscv64")
+        for ln in asm.split("\n"):
+            if ln.lstrip().partition(" ")[0] in NEEDS_FLOAT.get(target, set()):
+                regs = [col((d if is_def else u)[n]) if n < len(d if is_def else u) else 0
+                        for is_def, n, cl in places_line(target, ln) if cl == "a"]
+                assert any(in_class("f", r) for r in regs), f"instr {k}: {ln.strip()!r} without a floating-point register"
         for piece in asm.split("`")[1:]:
             digits = ""
             for ch in piece[1:]:

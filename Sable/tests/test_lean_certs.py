@@ -45,7 +45,8 @@ def test_run_sh() -> None:
                                      ("real_ok", True), ("bad_real_move", False), ("bad_real_classes", False),
                                      ("bad_real_operclass", False), ("bad_physical", False),
                                      ("real_remat_ok", True), ("bad_remat_pool", False),
-                                     ("real_remat_ok_aarch64", True), ("bad_remat_pool_pair", False)])
+                                     ("real_remat_ok_aarch64", True), ("bad_remat_pool_pair", False),
+                                     ("bad_fmov_int", False)])
 def test_python_mirror(name: str, ok: bool) -> None:
     cert = json.loads((LEAN / "tests" / f"{name}.json").read_text())
     rejected = False

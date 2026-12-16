@@ -60,6 +60,8 @@ expect real_remat_ok.json       0 "P.Down regalloc ok"
 expect bad_remat_pool.json      1 "regalloc FAIL: rematerialised instruction is not a pure shape of the target$"
 expect real_remat_ok_aarch64.json 0 "P.Ten regalloc ok"
 expect bad_remat_pool_pair.json 1 "regalloc FAIL: rematerialised instruction is not a pure shape of the target$"
+# 第 8 回の見直し：AArch64 の fmov の両方に整数のレジスタ（fmov x9, x9）。SysReal$RemPio2 の temp 114 を d18 から x9 に
+expect bad_fmov_int.json        1 "regalloc FAIL: register of the wrong class in result$"
 expect mixed.json               1 "Gcd2 regalloc FAIL"
 expect mixed.json               1 "Gcd regalloc ok"
 echo "$pass passed, $fail failed"

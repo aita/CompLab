@@ -38,7 +38,7 @@ let split_plain s =
       end;
       if c = ',' && !depth = 0 && not !in_string then finish ()
       else Buffer.add_char cur c) s;
-  if strip (Buffer.contents cur) <> "" then finish ();
+  if strip (Buffer.contents cur) <> "" || !out <> [] then finish ();
   List.rev !out
 
 let isa : Machine.t -> isa = function
@@ -255,6 +255,7 @@ let assemble src machine =
             | None -> (s, "") in
           let op = strip op and rest = strip rest in
           let args = if op <> "" && op.[0] = '.' then split_plain rest else m.split rest in
+          if List.mem "" args then err no ("missing operand: " ^ s);
           let arg k = match List.nth_opt args k with Some a -> a | None -> raise (Bad_line "list index out of range") in
           try
             if Hashtbl.mem macros op then begin

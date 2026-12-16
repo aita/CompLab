@@ -129,7 +129,7 @@ def classesOk (cl : List (List Temp)) (alloc : List Temp) : Bool :=
   あることを確かめます（move は `moveOk`）。定理 `regalloc_classes` がその意味です。 -/
 
 /-- レジスタのクラス。`any` は両方のクラスのレジスタを取る命令（AArch64 の `ldr`・`str`・`fmov`、
-    x86-64 の `movq`）の位置で、どちらのレジスタでもよい。 -/
+    x86-64 の `movq`）の位置で、どちらのレジスタでもよい（`fmov`・`movq` は `needsFloat` も見る）。 -/
 inductive RegClass where
   | int
   | float
@@ -182,15 +182,33 @@ def placesGo (cls : List RegClass) : Nat → Nat → List Char → List (Bool ×
     placesGo cls depth' n rest
   | _, _, [] => []
 
-/-- asm の全ての置き場所の（定義か、添字、クラス）。行ごとに、先頭の語が命令名。 -/
-def placesOf (target asm : String) : List (Bool × Nat × RegClass) :=
-  (asm.splitOn "\n").flatMap fun ln =>
-    let cs := ln.trimLeft.toList
-    placesGo (operandClasses target (String.mk (cs.takeWhile (· != ' ')))) 0 0 (cs.dropWhile (· != ' '))
+/-- 1 行の命令名。 -/
+def mnemonicOf (ln : String) : String :=
+  String.mk (ln.trimLeft.toList.takeWhile (· != ' '))
 
-/-- 一般命令の置き場所に入ったレジスタが、どれもその位置のクラスのもの。 -/
+/-- 1 行の全ての置き場所の（定義か、添字、クラス）。先頭の語が命令名。 -/
+def placesLine (target ln : String) : List (Bool × Nat × RegClass) :=
+  let cs := ln.trimLeft.toList
+  placesGo (operandClasses target (mnemonicOf ln)) 0 0 (cs.dropWhile (· != ' '))
+
+/-- asm の全ての置き場所の（定義か、添字、クラス）。行ごとに `placesLine`。 -/
+def placesOf (target asm : String) : List (Bool × Nat × RegClass) :=
+  (asm.splitOn "\n").flatMap (placesLine target)
+
+/-- 両方の位置が `any` でも、少なくとも一方は浮動小数点のレジスタの命令（AArch64 の `fmov`、
+    x86-64 の `movq`）：`fmov x9, x9` のような整数どうしの形は無い。 -/
+def needsFloat : String → String → Bool
+  | "aarch64", "fmov" | "x86_64", "movq" => true
+  | _, _ => false
+
+/-- 一般命令の置き場所に入ったレジスタが、どれもその位置のクラスのもの。`needsFloat` の命令では、
+    番地の外の置き場所の少なくとも 1 つが浮動小数点のレジスタ。 -/
 def classOk (target asm : String) (ds us : List Temp) : Bool :=
-  (placesOf target asm).all fun (isDef, k, cl) => cl.has ((if isDef then ds else us).getD k 0)
+  let reg := fun (isDef : Bool) (k : Nat) => (if isDef then ds else us).getD k 0
+  (placesOf target asm).all (fun (isDef, k, cl) => cl.has (reg isDef k)) &&
+  (asm.splitOn "\n").all fun ln =>
+    !needsFloat target (mnemonicOf ln) ||
+    (placesLine target ln).any fun (isDef, k, cl) => cl == .any && RegClass.float.has (reg isDef k)
 
 /-- 割付後の 1 命令のレジスタのクラス：一般命令は `classOk`、move は `moveOk`。 -/
 def instrClassOk (a : Arch) (target : String) : Instr → Bool

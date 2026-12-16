@@ -123,7 +123,7 @@ def split(s: str) -> list[str]:
             cur = ""
         else:
             cur += c
-    if cur.strip():
+    if cur.strip() or out:
         out.append(cur.strip())
     return out
 

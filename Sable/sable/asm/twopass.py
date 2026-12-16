@@ -116,7 +116,7 @@ def split_plain(s: str) -> list[str]:
             cur = ""
         else:
             cur += c
-    if cur.strip():
+    if cur.strip() or out:
         out.append(cur.strip())
     return out
 
@@ -228,6 +228,8 @@ def assemble(text: str, machine: str) -> Object:
         op, _, rest = s.partition(" ")
         op = op.strip()
         args = m.split(rest.strip()) if not op.startswith(".") else split_plain(rest.strip())
+        if "" in args:                           # "a,,b" or "a," (GNU as: missing operand)
+            raise AsmError(no, f"missing operand: {s}")
         try:
             if op in macros:
                 expansions += 1
