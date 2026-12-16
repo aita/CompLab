@@ -102,12 +102,16 @@ I_OPS = {"addi": (0x13, 0), "slti": (0x13, 2), "sltiu": (0x13, 3), "xori": (0x13
 SHIFTS = {"slli": (0x13, 1, 0x00, 6), "srli": (0x13, 5, 0x00, 6), "srai": (0x13, 5, 0x10, 6),
           "slliw": (0x1B, 1, 0x00, 5), "srliw": (0x1B, 5, 0x00, 5), "sraiw": (0x1B, 5, 0x20, 5)}
 # The D extension (OP-FP, 0x53): funct7 and funct3 of the instructions on two
-# doubles; with no rounding mode written, funct3 is 7 (dynamic), as GNU as has it.
+# doubles. A funct3 of 7 is a rounding mode (fadd.d rd, rs1, rs2, rtz): with
+# none written it stays 7 (dynamic), as GNU as has it.
 FP_OPS = {"fadd.d": (0x01, 7), "fsub.d": (0x05, 7), "fmul.d": (0x09, 7), "fdiv.d": (0x0D, 7),
           "fsgnj.d": (0x11, 0), "fsgnjn.d": (0x11, 1), "fsgnjx.d": (0x11, 2)}
 FP_CMPS = {"feq.d": 2, "flt.d": 1, "fle.d": 0}            # funct7 0x51: x[rd] = f[rs1] op f[rs2]
 FP_SIGN = {"fmv.d": 0, "fneg.d": 1, "fabs.d": 2}          # fsgnj*.d rd, rs, rs
 ROUNDING = {"rne": 0, "rtz": 1, "rdn": 2, "rup": 3, "rmm": 4, "dyn": 7}
+# the rest, each with two operands; those that round take a rounding mode after them
+FP_OTHERS = ("fld", "fsd", "fsqrt.d", "fcvt.d.l", "fcvt.l.d", "fmv.x.d", "fmv.d.x")
+FP_ROUNDING = ("fsqrt.d", "fcvt.d.l", "fcvt.l.d")
 LOADS = {"lb": 0, "lh": 1, "lw": 2, "ld": 3, "lbu": 4, "lhu": 5, "lwu": 6}
 STORES = {"sb": 0, "sh": 1, "sw": 2, "sd": 3}
 BRANCHES = {"beq": 0, "bne": 1, "blt": 4, "bge": 5, "bltu": 6, "bgeu": 7}

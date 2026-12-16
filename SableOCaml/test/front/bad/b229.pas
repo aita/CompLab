@@ -1,1 +1,1 @@
-unit C; interface uses A; implementation end.
+unit B; interface uses C; implementation end.

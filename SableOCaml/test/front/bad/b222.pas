@@ -1,1 +1,1 @@
-program a; begin writeln(#$) end.
+program l; begin while true do end.

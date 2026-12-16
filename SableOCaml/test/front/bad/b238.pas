@@ -1,1 +1,1 @@
-unit C; interface uses A; implementation begin Write('C') end.
+unit B; interface uses A; implementation begin Write('B') end.

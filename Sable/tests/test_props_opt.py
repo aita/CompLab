@@ -21,8 +21,6 @@ test_props_programs.py's, on the same programs.
 
 from __future__ import annotations
 
-import copy
-import functools
 import subprocess
 import tempfile
 from pathlib import Path
@@ -31,13 +29,10 @@ import pytest
 from hypothesis import given, note, settings
 from hypothesis import strategies as st
 
-from sable import driver
-from sable.asm import Object, assemble, link
-from sable.compiler import Options, Output, TargetName, compile_module, run_exe, runtime_object
-from sable.driver import front_file
-from sable.semant import REAL_UNIT
+from sable.compiler import Options, TargetName, run_exe
 from sable.target import get
 from tests.props import PROFILE, examples
+from tests.props.build import compile_parts, executable, merged, parts_of, warm
 from tests.props.gen import Program, programs
 from tests.props.oracle import reference
 
@@ -60,28 +55,11 @@ def random_k() -> st.SearchStrategy[int | None]:
     return st.integers(9, 27) if PROFILE == "thorough" else st.none()
 
 
-@functools.cache
-def real_unit(target: TargetName, optimize: bool, k: int) -> tuple[Output, Object]:
-    """SysReal compiled and assembled at one configuration.
-
-    SysReal is the same unit in every compilation (lowered on its own, with
-    labels of its own: doc/23-real.md §3), so it is compiled once per run
-    rather than once per example and configuration. It is most of the code of
-    a small program that uses Real: compiled twelve times per example, as when
-    the program was merged with it, it alone put such an example past the 5 s
-    deadline."""
-    part = driver.real_unit(driver.Units())
-    out = compile_module(part.module, Options(optimize=optimize, k=k, target=target))
-    return out, assemble(out.program, target)
-
-
 @pytest.fixture(scope="module", autouse=True)
 def compiled_real_unit() -> None:
-    """Fills ``real_unit`` before the properties run: the first example that
-    uses Real would otherwise pay for it inside its deadline."""
-    for t in MACHINES:
-        for opt in configs(t, None).values():
-            real_unit(t, opt.optimize, opt.k)
+    """SysReal for every configuration below, before the examples are timed (tests/props/build.py)."""
+    warm(opt for t in MACHINES for opt in configs(t, None).values())
+    warm(Options(optimize=o, k=get(t).kmax, target=t) for t in MACHINES for o in (True, False))
 
 
 @pytest.mark.slow
@@ -89,26 +67,18 @@ def compiled_real_unit() -> None:
 @settings(max_examples=examples(8))
 @given(programs(), random_k())
 def test_every_target_agrees_with_interpreter(p: Program, k: int | None) -> None:
-    """As the command line builds it: the program's module and SysReal's
-    (when it uses Real) compiled and assembled each on its own, then linked
-    with the runtime by Sable's linker."""
+    """As the command line builds it: the program's module and SysReal's (when
+    it uses Real) compiled and assembled each on its own, then linked with the
+    runtime by Sable's linker."""
     with tempfile.TemporaryDirectory() as tmp:
-        pas = Path(tmp) / "gen.pas"
-        pas.write_text(p.pascal())
-        parts = front_file(pas, [])
-        want = reference(driver.merge([q.module for q in parts]))
+        parts = parts_of(p.pascal(), Path(tmp))
+        want = reference(merged(parts))
         note(f"interpreter: exit {want[1]}, output {want[0]!r}")
         for t in TARGETS:
             tg = get(t)
             for name, opt in configs(t, k).items():
-                o = compile_module(copy.deepcopy(parts[0].module), opt)   # compiling changes the module
-                objs = [assemble(o.program, t)]
-                if len(parts) > 1:
-                    assert [q.name for q in parts[1:]] == [REAL_UNIT]
-                    objs.append(real_unit(t, opt.optimize, opt.k)[1])
                 exe = Path(tmp) / f"{t}-{name}"
-                exe.write_bytes(link(objs + [runtime_object("crt0.s", t), runtime_object("rt.s", t)]))
-                exe.chmod(0o755)
+                executable(parts, opt, exe)
                 got = run_exe(exe, b"") if t == "riscv64" else tg.run(exe, b"")
                 assert got == want, f"{t} {name}"
                 exe.unlink()
@@ -123,12 +93,9 @@ IMPLS = [(n, b, ts) for n, b, ts in [("OCaml", OCAML, ["riscv64", "aarch64", "x8
 @settings(max_examples=examples(10))
 @given(programs())
 def test_three_implementations_agree(p: Program) -> None:
-    src = p.pascal()
     with tempfile.TemporaryDirectory() as tmp:
+        parts = parts_of(p.pascal(), Path(tmp))
         pas = Path(tmp) / "gen.pas"
-        pas.write_text(src)
-        parts = front_file(pas, [])
-        assert [q.name for q in parts[1:]] in ([], [REAL_UNIT])
         for t in MACHINES:
             for flag in ("-O", "-O0"):
                 impls = [(n, b) for n, b, ts in IMPLS if t in ts]
@@ -137,8 +104,7 @@ def test_three_implementations_agree(p: Program) -> None:
                 # as the command line compiles it: a program that uses Real and SysReal
                 # (doc/23-real.md §3) each to its own .s
                 opts = Options(optimize=flag == "-O", k=get(t).kmax, target=t)   # sablec's K
-                outs = [compile_module(copy.deepcopy(parts[0].module), opts)]
-                outs += [real_unit(t, opts.optimize, opts.k)[0] for _ in parts[1:]]
+                outs = compile_parts(parts, opts)
                 for name, exe in impls:
                     out = Path(tmp) / name / "a.s"
                     out.parent.mkdir(exist_ok=True)

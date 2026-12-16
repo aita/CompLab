@@ -1,1 +1,1 @@
-program M; uses Y; begin WriteLn(w) end.
+unit Y; interface uses X; const w = X.v; implementation end.

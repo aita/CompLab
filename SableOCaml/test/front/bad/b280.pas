@@ -1,1 +1,1 @@
-program p; procedure implementation; begin end; begin end.
+program p; var interface: Integer; begin end.

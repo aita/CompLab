@@ -9,7 +9,8 @@
 
   (a) 元の命令は `jumps` のない `oper` で、定義は 1 つ、使用は空か fp だけ、asm は対象の機械の
       「作り直せる形」の表（`rematArchOf`、データ）のどれかに合う（書き換わるメモリを読まない。
-      実数の定数をリテラルプール（`.rodata`、どの命令も書かない）から読む形だけはメモリを読む）。
+      実数の定数をリテラルプール（`.rodata`、どの命令も書かない）から読む形だけはメモリを読むが、
+      その番地はプールのラベル `__sable_real_…` に限る）。
   (b) コピーの temp を定義する命令は全て、元の命令と定義先だけが違う `oper`。
   (c) コピーの temp を使う命令はちょうど 1 つで、全ての定義より後ろにあり、最初の定義の次から
       その使用までにラベルがない（よそから飛び込めない）。作り直した temp そのものは `instrs` に
@@ -32,12 +33,17 @@ namespace Sable
 /-! ## 作り直せる形の表 -/
 
 /-- asm の形の一片。`int` は省略可能な `-` と 1 つ以上の数字、`sym` は 1 つ以上の名前の文字、
-    `optInt s` は「`s` と `int`」があってもなくてもよい。 -/
+    `optInt s` は「`s` と `int`」があってもなくてもよい。`pool` はリテラルプールのラベル
+    （`__sable_real_` と、値のビットの 16 桁の 16 進数。`sable/target/common.py` の `literal`）、
+    `samePool s` はプールのラベル、`s`、もう一度同じラベル（AArch64 の `adrp` と `:lo12:`）。
+    プールの形の記号をプールのラベルに限るので、書き換わるメモリ（大域変数）を読む命令は通らない。 -/
 inductive Piece where
   | lit (s : String)
   | int
   | sym
   | optInt (s : String)
+  | pool
+  | samePool (s : String)
   deriving Repr, DecidableEq
 
 /-- asm の形：`first` に合い、残りは `more` の 0 回以上の繰返し（`more = []` なら残りなし）。 -/
@@ -85,7 +91,7 @@ def rematArchOf : String → Option RematArch
                   { first := [.lit "movn `d0, #", .int, .optInt ", lsl #"],
                     more := [.lit "\n    movk `d0, #", .int, .optInt ", lsl #"] },
                   { first := [.lit "adrp `d0, ", .sym, .lit "\n    add `d0, `d0, :lo12:", .sym] },
-                  { first := [.lit "adrp x16, ", .sym, .lit "\n    ldr `d0, [x16, :lo12:", .sym, .lit "]"] }],
+                  { first := [.lit "adrp x16, ", .samePool "\n    ldr `d0, [x16, :lo12:", .lit "]"] }],
         frame := [{ first := [.lit "add `d0, `s0, #", .int] },
                   { first := [slotLit "add `d0, `s0, {off}", .int] }] }
   | "x86_64" => some
@@ -96,7 +102,7 @@ def rematArchOf : String → Option RematArch
                   { first := [.lit "mov `d0.d, ", .int] }, { first := [.lit "movabs `d0, ", .int] },
                   { first := [.lit "lea `d0, [rip + ", .sym, .lit "]"] },
                   { first := [.lit "xorpd `d0, `d0"] },
-                  { first := [.lit "movsd `d0, qword ptr [rip + ", .sym, .lit "]"] }],
+                  { first := [.lit "movsd `d0, qword ptr [rip + ", .pool, .lit "]"] }],
         frame := [{ first := [.lit "lea `d0, [`s0]"] },
                   { first := [slotLit "lea `d0, [`s0{off}]", .int] }] }
   | _ => none
@@ -114,6 +120,20 @@ def matchInt (cs : List Char) : Option (List Char) :=
 def matchLit (s : String) (cs : List Char) : Option (List Char) :=
   if s.toList.isPrefixOf cs then some (cs.drop s.toList.length) else none
 
+/-- リテラルプールのラベルの接頭辞（`sable/target/common.py` の `POOL`）。 -/
+def poolPrefix : String := "__sable_real_"
+
+/-- 16 進数の数字（小文字。ラベルは値のビットを `016x` で書く）。 -/
+def isLowerHex (ch : Char) : Bool := ch.isDigit || ('a' ≤ ch && ch ≤ 'f')
+
+/-- プールのラベル 1 つ：接頭辞と 16 桁の 16 進数。その後ろに名前の文字が続けばラベルではない。 -/
+def matchPool (cs : List Char) : Option (List Char) :=
+  match matchLit poolPrefix cs with
+  | some r =>
+    if (r.take 16).length = 16 && (r.take 16).all isLowerHex && !((r.drop 16).head?.any isSymChar)
+    then some (r.drop 16) else none
+  | none => none
+
 def matchPiece : Piece → List Char → Option (List Char)
   | .lit s, cs => matchLit s cs
   | .int, cs => matchInt cs
@@ -123,6 +143,10 @@ def matchPiece : Piece → List Char → Option (List Char)
   | .optInt s, cs => match matchLit s cs with
     | some r => matchInt r
     | none => some cs
+  | .pool, cs => matchPool cs
+  | .samePool s, cs => match matchPool cs with
+    | some r => (matchLit s r).bind (matchLit (String.mk (cs.take (cs.length - r.length))))
+    | none => none
 
 def matchPieces : List Piece → List Char → Option (List Char)
   | [], cs => some cs

@@ -1,1 +1,1 @@
-program p; procedure q(a: Integer.Foo); begin end; begin end.
+program p; uses Nowhere, nowhere; begin end.

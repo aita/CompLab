@@ -2,13 +2,19 @@
 # Compare the OCaml back end with Python Sable on every example, in every
 # configuration, on RISC-V, AArch64 and x86-64: byte-identical assembly and dumps.
 #   test/back/compare.sh [ORACLE_DIR...]
-# The oracle files come from test/back/oracle.py (run here if the directory is missing).
+# The oracle files come from test/back/oracle.py. Without a directory, it is
+# run here into a new one, on every example of Sable/examples: an oracle left
+# from an earlier run would not have the examples added since (the Real
+# examples were missed that way), so none is reused.
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
 if [ $# -eq 0 ]; then
-  set -- "${TMPDIR:-/tmp}/sable-oracle"
-  [ -d "$1" ] || PYTHONPATH="$HERE/../../../Sable${PYTHONPATH:+:$PYTHONPATH}" python3 "$HERE/oracle.py" "$1"
+  set -- "$(mktemp -d "${TMPDIR:-/tmp}/sable-oracle.XXXXXX")"
+  PYTHONPATH="$HERE/../../../Sable${PYTHONPATH:+:$PYTHONPATH}" python3 "$HERE/oracle.py" "$1"
+  for pas in "$HERE"/../../../Sable/examples/*.pas; do
+    [ -e "$1/$(basename "$pas" .pas).json" ] || { echo "no oracle for $(basename "$pas")"; exit 1; }
+  done
 fi
 (cd "$ROOT" && dune build ./test/back/backc.exe)
 BACKC="$ROOT/_build/default/test/back/backc.exe"

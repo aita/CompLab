@@ -1,1 +1,1 @@
-bad/b270.pas:1:1: unexpected character 'ï'
+bad/b270.pas:1:39: unexpected character U+20AC

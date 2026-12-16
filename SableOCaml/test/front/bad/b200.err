@@ -1,1 +1,1 @@
-bad/b200.pas:2:1: 'end' expected but end of file found
+bad/b200.pas:1:22: unterminated string

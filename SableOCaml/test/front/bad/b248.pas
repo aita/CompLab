@@ -1,1 +1,1 @@
-unit X; interface const v = 2; implementation end.
+unit X; interface const v = 1; implementation end.

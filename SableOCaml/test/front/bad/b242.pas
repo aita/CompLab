@@ -1,1 +1,1 @@
-unit B; interface const n = 2; implementation end.
+unit A; interface const n = 1; type T = Integer; implementation end.

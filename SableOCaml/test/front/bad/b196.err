@@ -1,1 +1,3 @@
-bad/b196.pas:1:56: 'RealBits' is not declared
+bad/b196.pas:1:21: subrange bounds must be ordinal
+bad/b196.pas:1:59: succ needs an ordinal
+bad/b196.pas:1:72: Ord needs an ordinal

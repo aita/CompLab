@@ -1,4 +1,7 @@
-bad/b265.pas:1:21: subrange bounds must be ordinal
-bad/b265.pas:2:17: case label of type string[2] for a Char selector
-bad/b265.pas:2:37: index of type string[2] for 1..3
-bad/b265.pas:2:51: index of type string[1] for 1..3
+bad/b265.pas:4:10: cannot assign to this expression
+bad/b265.pas:4:27: '@' needs a variable
+bad/b265.pas:4:38: a var argument must be a variable
+bad/b265.pas:4:52: Read needs variables
+bad/b265.pas:4:65: inc needs an ordinal variable
+bad/b265.pas:4:75: cannot assign to this expression
+bad/b265.pas:4:100: cannot assign to this expression

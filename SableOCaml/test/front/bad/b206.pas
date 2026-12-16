@@ -1,5 +1,1 @@
-program q;
-begin
-  { コメント </script>  😀 }
-  WriteLn(1)
-end.
+program a; var x: Integer; begin x := 'a' end.

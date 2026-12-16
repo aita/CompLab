@@ -1,1 +1,1 @@
-bad/b284.pas:1:19: 'integer.foo' is not a type
+bad/b284.pas:1:27: 'integer.foo' is not a type

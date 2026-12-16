@@ -1301,7 +1301,10 @@ class Checker:
 
         elif name == "halt":
             if self.arity(e, name, args, 0, 1) and args:
-                self.expr(args[0].expr)
+                t = self.expr(args[0].expr)
+                if isinstance(t, T.RealT):      # the exit code would be the low byte of its bits
+                    self.err(args[0].pos, f"argument of type {T.show(t)} for {T.show(T.INTEGER)}"
+                                          f"{trunc_hint(T.INTEGER, t)}")
 
         elif name in ("new", "dispose"):
             if self.arity(e, name, args, 1, 1):

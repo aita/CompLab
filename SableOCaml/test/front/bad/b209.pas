@@ -1,1 +1,1 @@
-program T; begin while True do end.
+program T; begin x := 1 end.

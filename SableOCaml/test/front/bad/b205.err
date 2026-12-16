@@ -1,1 +1,1 @@
-bad/b205.pas:1:34: cannot assign Char to Integer
+bad/b205.pas:4:1: expression expected but end of file found

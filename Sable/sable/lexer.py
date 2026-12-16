@@ -275,8 +275,10 @@ def decimal_int(digits: str) -> int:
 def real_value(text: str, p: Pos) -> float:
     """The double nearest to a decimal literal (ties to even, as IEEE 754 rounds).
 
-    Python's float() rounds correctly; so do OCaml's float_of_string (strtod)
-    and Lean's Float.ofScientific, the other two implementations. A literal
+    Python's float() rounds correctly; so does OCaml's float_of_string (strtod).
+    The Lean sablec does not rely on Float.ofScientific, which need not round
+    correctly: it rounds with exact arithmetic on naturals (lean/SableC/Real.lean,
+    ofDecimal). A literal
     past the largest double is an error rather than an infinity."""
     v = float(text)
     if v == float("inf"):

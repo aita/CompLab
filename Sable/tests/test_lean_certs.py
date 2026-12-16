@@ -4,8 +4,10 @@ The broken ones include forged instruction metadata: a call whose defs are cut t
 a0, a conditional branch without its taken label in jumps, an addi labelled move;
 and forged rematerialisation (doc/08-regalloc.md §12): a load built again, a copy
 that differs from its original (asm or slot), a label between a copy and its use,
-fp redefined. The Python mirror of the regalloc checks (tests/certcheck.py) must
-agree. A compiler whose ``Target.remat`` also takes loads miscompiles, and its
+fp redefined, a load from a global in the literal pool's shape; and a real temp
+coloured with an integer register, or temps made registers by a forged
+``physical`` (doc/23-real.md §5). The Python mirror of the regalloc checks
+(tests/certcheck.py) must agree. A compiler whose ``Target.remat`` also takes loads miscompiles, and its
 certificate is rejected."""
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from typing import Any
 import pytest
 
 from sable.compiler import checker
-from tests.certcheck import asm_labels, check_regalloc
+from tests.certcheck import asm_labels, check_regalloc, places
 
 LEAN = Path(__file__).resolve().parent.parent / "lean"
 
@@ -40,7 +42,10 @@ def test_run_sh() -> None:
                                      ("bad_remat_missing", False), ("bad_remat_copies", False),
                                      ("bad_remat_entry", False), ("bad_spill_write", False),
                                      ("bad_spill_jump", False), ("bad_no_input", False),
-                                     ("real_ok", True), ("bad_real_move", False), ("bad_real_classes", False)])
+                                     ("real_ok", True), ("bad_real_move", False), ("bad_real_classes", False),
+                                     ("bad_real_operclass", False), ("bad_physical", False),
+                                     ("real_remat_ok", True), ("bad_remat_pool", False),
+                                     ("real_remat_ok_aarch64", True), ("bad_remat_pool_pair", False)])
 def test_python_mirror(name: str, ok: bool) -> None:
     cert = json.loads((LEAN / "tests" / f"{name}.json").read_text())
     rejected = False
@@ -50,6 +55,16 @@ def test_python_mirror(name: str, ok: bool) -> None:
         except AssertionError:
             rejected = True
     assert rejected != ok
+
+
+def test_places_read_the_classes() -> None:
+    """The class of each place of an asm (Coloring.lean's ``placesOf``): by the
+    mnemonic and the register position; an address is an integer register."""
+    assert places("riscv64", "feq.d `d0, `s0, `s1") == [(True, 0, "i"), (False, 0, "f"), (False, 1, "f")]
+    assert places("riscv64", "fld `d0, {off}(`s0)") == [(True, 0, "f"), (False, 0, "i")]
+    assert places("x86_64", "movsd qword ptr [`s1+8], `s0") == [(False, 1, "i"), (False, 0, "f")]
+    assert places("aarch64", "cmp `s1, #0\n    fcvtzs `d0, `s0") == [(False, 1, "i"), (True, 0, "i"), (False, 0, "f")]
+    assert places("aarch64", "ldr `d0, [`s0, #8]") == [(True, 0, "a"), (False, 0, "i")]
 
 
 def test_asm_labels_inside_names() -> None:

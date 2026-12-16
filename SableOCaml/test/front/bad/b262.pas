@@ -1,1 +1,1 @@
-unit B; interface uses A; const w = v; implementation end.
+unit A; interface const v = 1; implementation end.

@@ -1,1 +1,1 @@
-program p; var x: Integer; begin x := 
+program p; begin 

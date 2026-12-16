@@ -1,0 +1,5 @@
+bad/b287.pas:1:31: 'x.y' is not a type
+bad/b287.pas:1:54: 'q.r' is not a type
+bad/b287.pas:1:77: 'z.w' is not a type
+bad/b287.pas:2:15: 'x.t' is not a type
+bad/b287.pas:2:21: 'y.u' is not a type

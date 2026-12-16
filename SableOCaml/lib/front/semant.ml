@@ -871,7 +871,12 @@ and builtin_args c e (name : Builtin.t) args arity arg : ty =
       end;
       TError
   | Halt ->
-      if arity 0 1 && n > 0 then ignore (expr c (arg 0));
+      if arity 0 1 && n > 0 then begin
+        let t = expr c (arg 0) in
+        (* the exit code would be the low byte of the real's bits *)
+        if t == TReal then
+          err_ c (List.hd args).apos (Printf.sprintf "argument of type %s for %s%s" (show t) (show TInt) (trunc_hint TInt t))
+      end;
       TError
   | New | Dispose ->
       if arity 1 1 then begin

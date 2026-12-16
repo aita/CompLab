@@ -1,1 +1,1 @@
-bad/b228.pas:1:24: unit 'C' not found
+bad/b228.pas:1:17: unit 'A' not found

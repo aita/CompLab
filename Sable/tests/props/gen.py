@@ -50,7 +50,8 @@ divisor that is 0 when the program runs gives error 200, and under ``{$R+}``
 an index out of range gives error 201.
 
 * **Reals.** A quarter of the programs have Real variables, fields,
-  parameters and results (doc/23-real.md): arithmetic mixed with integers,
+  parameters and results (doc/23-real.md), now and then nine to eleven Real
+  parameters (real temps past the eighth go on the stack): arithmetic mixed with integers,
   the built-in functions, comparisons, Trunc and Round, and Write with a
   width and decimals. Sable folds a real constant expression too, and rejects
   one that overflows, a constant real division by zero, and a constant Trunc
@@ -1721,10 +1722,12 @@ class Gen:
         result = self.pick([INT, INT, BOOL, CHAR] + ([REAL] if self.reals else []) + [t for t in self.types if t.kind in ("str", "enum")]) \
             if is_fn else None
         params = [Param("", "d", INT)]
-        # now and then more than 8, so that the ninth and later go on the stack
-        for _ in range(self.int_(8, 11) if self.chance(10) else self.int_(0, 3)):
-            mode = self.pick(["", "", "var", "const"])
-            ty = self.any_type()
+        # now and then more than 8, so that the ninth and later go on the stack; with
+        # reals, now and then 9 to 11 Real values, so that real temps go there too
+        many_reals = self.reals and self.chance(5)
+        for _ in range(self.int_(9, 11) if many_reals else self.int_(8, 11) if self.chance(10) else self.int_(0, 3)):
+            mode = "" if many_reals else self.pick(["", "", "var", "const"])
+            ty = REAL if many_reals else self.any_type()
             if ty.kind == "str" and mode == "":
                 mode = "const"            # a value string parameter's tail is not known
             params.append(Param(mode, self.fresh("p"), ty))

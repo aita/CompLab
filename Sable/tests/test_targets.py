@@ -447,28 +447,27 @@ def test_x86_flags_consumers_carry_their_compare() -> None:
 def test_random_programs_agree_on_every_target() -> None:
     from hypothesis import given, settings
     from tests.props import examples
+    from tests.props.build import executable, merged, parts_of, warm
     from tests.props.gen import Program, programs
     from tests.props.oracle import reference
-    from sable.driver import front
 
     live = [t for t in ["riscv64", *TARGETS] if get(t).available()]
     if not live:
         pytest.skip("no toolchain")
+    configs = {t: {"O": Options(k=get(t).kmax, target=t), "O-Kmin": Options(k=get(t).kmin, target=t),
+                   "O0-naive": Options(optimize=False, regalloc="naive", target=t)} for t in live}
+    warm(opt for cs in configs.values() for opt in cs.values())     # SysReal, outside the deadline
 
     @settings(max_examples=examples(30))
     @given(programs())
     def prop(p: Program) -> None:
-        src = p.pascal()
-        _, m = front(src)
-        want = reference(m)
         with tempfile.TemporaryDirectory() as tmp:
+            parts = parts_of(p.pascal(), Path(tmp))
+            want = reference(merged(parts))
             for t in live:
                 tg = get(t)
-                for name, opt in {"O": Options(k=tg.kmax, target=t), "O-Kmin": Options(k=tg.kmin, target=t),
-                                  "O0-naive": Options(optimize=False, regalloc="naive", target=t)}.items():
-                    _, m = front(src)
-                    o = compile_module(m, opt)
+                for name, opt in configs[t].items():
                     exe = Path(tmp) / f"{t}-{name}"
-                    tg.link_exe([o.asm], exe)
+                    executable(parts, opt, exe)
                     assert tg.run(exe, b"") == want, f"{t} {name}"
     prop()

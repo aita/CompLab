@@ -1,1 +1,1 @@
-bad/b254.pas:1:17: unit 'Stack' not found
+bad/b254.pas:1:33: 'Push' is declared in the interface but not implemented

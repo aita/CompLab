@@ -120,6 +120,9 @@ val rounding : (string * int) list
 (** The D extension's other instructions *)
 val fp_others : string list
 
+(** Those of [fp_others] that round: a rounding mode may follow their two operands. *)
+val fp_rounding : string list
+
 (** {1 Numbers} *)
 
 (** Sign-extends the low [bits] bits (bits <= 62). *)

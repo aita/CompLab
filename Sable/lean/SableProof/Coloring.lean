@@ -119,6 +119,85 @@ def classesOk (cl : List (List Temp)) (alloc : List Temp) : Bool :=
   | [ki, kf] => ki ++ kf == alloc && ki.all (fun r => decide (r < 32)) && kf.all (fun r => decide (32 ≤ r))
   | _ => false
 
+/-! ### レジスタのクラス
+
+  一般命令の asm は、置き場所 `` `dK ``・`` `sK `` ごとに、そこに書けるレジスタのクラスが決まっています
+  （`fmul.d` の 3 つは浮動小数点のレジスタ、`feq.d` の定義は整数のレジスタ）。証明書は temp ごとの
+  クラスを持たないので、検査器はクラスを asm から読みます：各行の命令名と、置き場所が左から何番目の
+  レジスタの位置か（番地の `[…]`・`(…)` の中は整数のレジスタ）から、対象の機械の表 `operandClasses`
+  で引きます。割付後の命令列 `result` の全ての命令で、置き場所に入った色がそのクラスのレジスタで
+  あることを確かめます（move は `moveOk`）。定理 `regalloc_classes` がその意味です。 -/
+
+/-- レジスタのクラス。`any` は両方のクラスのレジスタを取る命令（AArch64 の `ldr`・`str`・`fmov`、
+    x86-64 の `movq`）の位置で、どちらのレジスタでもよい。 -/
+inductive RegClass where
+  | int
+  | float
+  | any
+  deriving Repr, DecidableEq
+
+/-- 色 `r` がクラスのレジスタか：整数のレジスタは 0..31、浮動小数点のレジスタは 32..63（`moveOk` と同じ）。 -/
+def RegClass.has : RegClass → Temp → Bool
+  | .int, r => decide (r < 32)
+  | .float, r => decide (32 ≤ r ∧ r < 64)
+  | .any, _ => true
+
+/-- 対象の機械の命令名ごとに、レジスタの位置（番地の中でない置き場所を左から数えたもの）のクラス。
+    表にない命令と、並びより後ろの位置は整数のレジスタ。命令名は Python の命令選択
+    （`sable/select.py`、`sable/target/*.py`）が浮動小数点のレジスタに使うもの全て。 -/
+def operandClasses : String → String → List RegClass
+  | "riscv64", "fadd.d" | "riscv64", "fsub.d" | "riscv64", "fmul.d" | "riscv64", "fdiv.d"
+  | "riscv64", "fsgnj.d" | "riscv64", "fsgnjn.d" | "riscv64", "fsgnjx.d" | "riscv64", "fsqrt.d"
+  | "riscv64", "fneg.d" | "riscv64", "fabs.d" | "riscv64", "fmv.d" | "riscv64", "fld" | "riscv64", "fsd" =>
+    [.float, .float, .float]
+  | "riscv64", "feq.d" | "riscv64", "flt.d" | "riscv64", "fle.d" => [.int, .float, .float]
+  | "riscv64", "fcvt.d.l" | "riscv64", "fmv.d.x" => [.float, .int]
+  | "riscv64", "fcvt.l.d" | "riscv64", "fmv.x.d" => [.int, .float]
+  | "aarch64", "fadd" | "aarch64", "fsub" | "aarch64", "fmul" | "aarch64", "fdiv"
+  | "aarch64", "fneg" | "aarch64", "fabs" | "aarch64", "fsqrt" | "aarch64", "fcmp" =>
+    [.float, .float, .float]
+  | "aarch64", "scvtf" => [.float, .int]
+  | "aarch64", "fcvtzs" => [.int, .float]
+  | "aarch64", "fmov" | "aarch64", "ldr" | "aarch64", "str" | "aarch64", "ldur" | "aarch64", "stur" =>
+    [.any, .any]
+  | "x86_64", "addsd" | "x86_64", "subsd" | "x86_64", "mulsd" | "x86_64", "divsd" | "x86_64", "sqrtsd"
+  | "x86_64", "cmpeqsd" | "x86_64", "cmpltsd" | "x86_64", "cmplesd" | "x86_64", "movsd"
+  | "x86_64", "movapd" | "x86_64", "xorpd" | "x86_64", "andpd" => [.float, .float]
+  | "x86_64", "cvtsi2sd" => [.float, .int]
+  | "x86_64", "cvttsd2si" => [.int, .float]
+  | "x86_64", "movq" => [.any, .any]
+  | _, _ => []
+
+/-- `placesOf` の本体：命令名の後ろを左から 1 文字ずつ読み、置き場所ごとに（定義か、添字、クラス）。
+    `depth` は開いている `[`・`(` の数（その中は番地で整数）、`n` はここまでのレジスタの位置の数。 -/
+def placesGo (cls : List RegClass) : Nat → Nat → List Char → List (Bool × Nat × RegClass)
+  | depth, n, '`' :: k :: rest =>
+    if k == 'd' || k == 's' then
+      let idx := (String.mk (rest.takeWhile Char.isDigit)).toNat?.getD 0
+      (k == 'd', idx, if depth = 0 then cls.getD n .int else .int) ::
+        placesGo cls depth (if depth = 0 then n + 1 else n) rest
+    else placesGo cls depth n (k :: rest)
+  | depth, n, c :: rest =>
+    let depth' := if c == '[' || c == '(' then depth + 1 else if c == ']' || c == ')' then depth - 1 else depth
+    placesGo cls depth' n rest
+  | _, _, [] => []
+
+/-- asm の全ての置き場所の（定義か、添字、クラス）。行ごとに、先頭の語が命令名。 -/
+def placesOf (target asm : String) : List (Bool × Nat × RegClass) :=
+  (asm.splitOn "\n").flatMap fun ln =>
+    let cs := ln.trimLeft.toList
+    placesGo (operandClasses target (String.mk (cs.takeWhile (· != ' ')))) 0 0 (cs.dropWhile (· != ' '))
+
+/-- 一般命令の置き場所に入ったレジスタが、どれもその位置のクラスのもの。 -/
+def classOk (target asm : String) (ds us : List Temp) : Bool :=
+  (placesOf target asm).all fun (isDef, k, cl) => cl.has ((if isDef then ds else us).getD k 0)
+
+/-- 割付後の 1 命令のレジスタのクラス：一般命令は `classOk`、move は `moveOk`。 -/
+def instrClassOk (a : Arch) (target : String) : Instr → Bool
+  | .oper asm ds us _ => classOk target asm ds us
+  | .move asm d s => moveOk a asm d s
+  | .label _ => true
+
 /-- 戻らない実行時エラーの手続き（`__rt_error1` など）。呼んだ後のレジスタは問題にならない。 -/
 def noReturnPrefix : String := "__rt_error"
 
@@ -171,6 +250,7 @@ def metaChecks (c : RegallocCert) : List (String × Bool) :=
               ((a.callerSaved ++ a.fcallerSaved).filter fun r => decide (r ∈ c.allocatable)).all
                 fun r => decide (r ∈ ds)
           | _ => true),
+      ("register of the wrong class in result", c.result.all (instrClassOk a c.target)),
       ("physical is neither 32 nor 64", decide (c.physical = 32 ∨ c.physical = 64)),
       ("classes are not the integer and the floating-point registers", classesOk c.classes c.allocatable),
       ("asm placeholder out of range",
@@ -571,6 +651,37 @@ theorem regalloc_sound_regs {V M : Type} [Inhabited V] (cert : RegallocCert)
     have h32 := h x hx
     simp only [colorOf, h32, if_true]
     exact hentry x h32
+
+/-! ## 割付後のレジスタのクラス
+
+  `regalloc_sound` の意味論にはレジスタの名前空間が 1 つしかないので、それだけでは浮動小数点の値に
+  整数のレジスタを塗った証明書も通ります（意味論の上では値は保たれ、実機では組み立てられないか、
+  ビットを運ぶだけになる）。検査「register of the wrong class in result」がそれを除きます：受理されれば、
+  `result` の全ての命令で、asm の置き場所に入ったレジスタはその位置のクラスのもの。 -/
+
+/-- 検査器が受理すれば、対象の機械は既知で、`result` の全ての命令のレジスタのクラスが正しい
+    （一般命令は asm の表 `operandClasses` のとおり、move は自分のクラスの 2 つのレジスタの間）。 -/
+theorem regalloc_classes (cert : RegallocCert) (hc : checkRegalloc cert = true) :
+    ∃ a, archOf cert.target = some a ∧ ∀ y ∈ cert.result, instrClassOk a cert.target y = true := by
+  have hall : ∀ q ∈ regallocChecks cert, q.2 = true := by
+    unfold checkRegalloc at hc; simpa [List.all_eq_true] using hc
+  cases ha : archOf cert.target with
+  | none =>
+    have := hall ("unknown target", false) (by simp [regallocChecks, metaChecks, ha])
+    cases this
+  | some a =>
+    have h := hall ("register of the wrong class in result", cert.result.all (instrClassOk a cert.target))
+      (by simp [regallocChecks, metaChecks, ha])
+    exact ⟨a, rfl, by simpa [List.all_eq_true] using h⟩
+
+/-- 健全性をまとめて：入口でレジスタの中身が同じなら、`result` は `instrs` と同じ観測列を出し
+    （`regalloc_sound_regs`）、そのレジスタはどれもクラスが正しい（`regalloc_classes`）。 -/
+theorem regalloc_sound_classes {V M : Type} [Inhabited V] (cert : RegallocCert)
+    (hc : checkRegalloc cert = true) (sem : Sem V M) (fuel : Nat) (e e' : Temp → V) (m : M)
+    (hentry : ∀ x, x < cert.physical → e' x = e x) :
+    run sem cert.result fuel 0 e' m = run sem cert.instrs fuel 0 e m ∧
+      ∃ a, archOf cert.target = some a ∧ ∀ y ∈ cert.result, instrClassOk a cert.target y = true :=
+  ⟨regalloc_sound_regs cert hc sem fuel e e' m hentry, regalloc_classes cert hc⟩
 
 /-! ## 再実体化：コピーは元の命令の値を運ぶ
 

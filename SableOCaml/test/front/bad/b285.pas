@@ -1,1 +1,1 @@
-program p; type P = ^Integer.Foo; begin end.
+program p; var x: Integer.Foo; begin end.

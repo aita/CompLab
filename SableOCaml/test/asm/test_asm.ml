@@ -321,6 +321,22 @@ let out_of_reach () =
   | _ -> false
   | exception Linker.Link_error m -> String.length m > 0 && contains m "out of reach"
 
+(** The D extension as GNU as has it: a rounding mode written after fadd.d and
+    the like goes in funct3; one operand too many is an error (Python's
+    tests/test_asm.py has the same lines). *)
+let fp_rounding () =
+  let word line = Elfbuf.get_u32 (Assembler.assemble ("    " ^ line ^ "\n")).Assembler.sections.(Assembler.text) 0 in
+  let rejected line = match Assembler.assemble ("    " ^ line ^ "\n") with
+    | _ -> false
+    | exception Assembler.Asm_error (_, m) -> contains m "too many operands" in
+  List.for_all (fun (line, w) -> word line = w)
+    [ "fadd.d fa0, fa1, fa2, rtz", 0x02C59553; "fsub.d ft0, ft1, ft2, rne", 0x0A208053;
+      "fmul.d fa0, fa1, fa2, rmm", 0x12C5C553; "fdiv.d fa0, fa1, fa2, dyn", 0x1AC5F553;
+      "fadd.d fa0, fa1, fa2", 0x02C5F553; "fsqrt.d fa0, fa1, rup", 0x5A05B553; "fcvt.l.d a0, fa0, rtz", 0xC2251553 ]
+  && List.for_all rejected
+    [ "fmv.d fa0, fa1, fa2"; "fsgnj.d fa0, fa1, fa2, rtz"; "feq.d a0, fa1, fa2, rtz"; "fmv.x.d a0, fa0, rtz";
+      "fld fa0, 0(sp), 5"; "fadd.d fa0, fa1, fa2, rtz, rne"; "fsqrt.d fa0, fa1, rup, rtz" ]
+
 (* ------------------------------------------------- dynamic linker invariants *)
 
 (* Random libraries: lib k defines g<k>_<n> and calls / takes the address of
@@ -391,6 +407,7 @@ let dynamic_invariants =
 let () =
   let unit_ok = out_of_reach () in
   if not unit_ok then (prerr_endline "FAIL: a far branch is not reported out of reach"; exit 1);
+  if not (fp_rounding ()) then (prerr_endline "FAIL: a rounding mode or an extra operand of the D extension"; exit 1);
   exit (QCheck_base_runner.run_tests ~verbose:true
           ([ li_computes; li_assembles; roundtrip; text_form ]
            @ (if have_gnu () then [ same_as_gnu ] else (print_endline "GNU binutils not found: skipped"; []))

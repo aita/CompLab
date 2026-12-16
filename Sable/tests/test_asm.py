@@ -98,6 +98,33 @@ def test_absurd_directives_are_errors(line: str, msg: str) -> None:
         assemble(".data\n" + line + "\n")
 
 
+# (line, word) as GNU as encodes them: a rounding mode in funct3, 7 (dynamic) if none is written
+FP_ROUNDED = [("fadd.d fa0, fa1, fa2, rtz", 0x02C59553), ("fsub.d ft0, ft1, ft2, rne", 0x0A208053),
+              ("fmul.d fa0, fa1, fa2, rmm", 0x12C5C553), ("fdiv.d fa0, fa1, fa2, dyn", 0x1AC5F553),
+              ("fadd.d fa0, fa1, fa2", 0x02C5F553), ("fsqrt.d fa0, fa1, rup", 0x5A05B553),
+              ("fcvt.l.d a0, fa0, rtz", 0xC2251553)]
+
+
+@pytest.mark.parametrize("line, word", FP_ROUNDED)
+def test_fp_rounding_mode(line: str, word: int) -> None:
+    assert bytes(assemble(f"    {line}\n").sections[".text"]) == word.to_bytes(4, "little")
+
+
+@pytest.mark.parametrize("line, msg", [
+    ("fadd.d fa0, fa1, fa2, xyz", "not a rounding mode: xyz"),
+    ("fmv.d fa0, fa1, fa2", "too many operands: fmv.d takes 2$"),
+    ("fsgnj.d fa0, fa1, fa2, rtz", "too many operands: fsgnj.d takes 3$"),
+    ("feq.d a0, fa1, fa2, rtz", "too many operands: feq.d takes 3$"),
+    ("fmv.x.d a0, fa0, rtz", "too many operands: fmv.x.d takes 2$"),
+    ("fld fa0, 0(sp), 5", "too many operands: fld takes 2$"),
+    ("fadd.d fa0, fa1, fa2, rtz, rne", "too many operands: fadd.d takes 3 and a rounding mode"),
+    ("fsqrt.d fa0, fa1, rup, rtz", "too many operands: fsqrt.d takes 2 and a rounding mode")])
+def test_fp_operands_gnu_rejects(line: str, msg: str) -> None:
+    """What GNU as rejects: a rounding mode where none is taken, or one operand too many."""
+    with pytest.raises(AsmError, match=msg):
+        assemble(f"    {line}\n")
+
+
 def test_directive_limits_accepted() -> None:
     obj = assemble(".data\n.align 16\n.balign 65536\n.zero 16\n.bss\n.zero 1099511627776\n")
     assert obj.align[".data"] == 65536 and obj.bss_size == 1 << 40
