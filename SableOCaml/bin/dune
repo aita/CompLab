@@ -6,4 +6,4 @@
 (executable
  (name sableas)
  (modules sableas)
- (libraries sable_asm unix))
+ (libraries sable_ir sable_asm unix))

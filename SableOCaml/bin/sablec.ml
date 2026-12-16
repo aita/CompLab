@@ -74,14 +74,6 @@ let options : Pyargparse.option_spec array =
 
 let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then Some i else None) (Array.to_seqi table))
 
-type machine = Riscv64 | Aarch64 | X86_64
-
-(* the --target spelling, which Targets and Toolchain take *)
-let machine_name = function Riscv64 -> "riscv64" | Aarch64 -> "aarch64" | X86_64 -> "x86_64"
-
-let machines = [ Riscv64; Aarch64; X86_64 ]
-let machine_of_name n = List.find_opt (fun m -> machine_name m = n) machines
-
 type toolchain = Sable | Gnu
 
 (* The command line, as argparse leaves it. *)
@@ -93,7 +85,7 @@ type args = {
   optimize : bool;
   regalloc : Sable_back.Back.regalloc;
   k : int option;
-  target : machine;
+  target : Machine.t;
   dump : string;
   stats : bool;
   run : bool;
@@ -132,8 +124,8 @@ let setting i v : setting =
       let r = List.assoc (v' ()) spellings in
       Set (fun a -> { a with regalloc = r })
   | Target_ ->
-      choice i (v' ()) (List.map machine_name machines);
-      let t = Option.get (machine_of_name (v' ())) in
+      choice i (v' ()) (List.map Machine.name Machine.all);
+      let t = Option.get (Machine.of_name (v' ())) in
       Set (fun a -> { a with target = t })
   | K ->
       let k = int_value i (v' ()) in
@@ -220,8 +212,8 @@ type part = { pname : string; is_unit : bool; uses : string list; m : Quad.modul
 
 let main () =
   let a = parse_args (List.tl (Array.to_list Sys.argv)) in
-  let target = machine_name a.target in
-  let tg = Sable_back.Targets.get target in
+  let target = a.target in
+  let tg = Sable_back.Targets.of_machine target in
   let k = match a.k with Some k -> k | None -> Sable_back.Target.kmax tg in
   if k < tg.kmin || k > Sable_back.Target.kmax tg then error (Sable_back.Target.k_error tg);
   let riscv = a.target = Riscv64 in

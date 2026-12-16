@@ -88,7 +88,7 @@ let fold_range lo hi f acc =
   let rec go k acc = if k > hi then acc else go (k + 1) (f k acc) in
   go lo acc
 
-(* ------------------------------------------------------------ reading a .so *)
+(* Reading the symbols a shared object exports. *)
 
 let basename f =
   match String.rindex_opt f '/' with Some i -> String.sub f (i + 1) (String.length f - i - 1) | None -> f
@@ -123,7 +123,7 @@ let read_shared data filename =
   let soname, defines = Array.fold_left read (basename filename, Sset.empty) shdrs in
   { soname; defines }
 
-(* ------------------------------------------------------------------ linking *)
+(* Linking dynamically: PLT stubs, GOT slots, dynamic relocations and sections. *)
 
 type dyn_reloc = { dplace : int; dkind : int; dsym : string; daddend : int }
 
@@ -416,6 +416,6 @@ let link ?entry ?dyn objs =
   match dyn with
   | None -> Linker.link_static ?entry objs
   | Some d ->
-      if (Linker.machine_of (Array.of_list objs)).mname <> "riscv64" then
+      if (Linker.machine_of (Array.of_list objs)).mname <> Sable_ir.Machine.Riscv64 then
         fail "dynamic linking is RISC-V only (ld-sable.so is RISC-V code)";
       link_dynamic ?entry objs d

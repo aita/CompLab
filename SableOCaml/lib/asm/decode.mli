@@ -4,6 +4,7 @@
     model that checks [Isa.li_sequence]) and to print words for debugging.
     The names are those of [Isa]'s tables. *)
 
+(** An instruction: its mnemonic and fields. *)
 type instr =
   | R of string * int * int * int        (** op rd, rs1, rs2 *)
   | I of string * int * int * int        (** op rd, rs1, imm  (addi ... addiw) *)
@@ -18,7 +19,10 @@ type instr =
   | Ecall
   | Ebreak
 
+(** The 32-bit word of an instruction. *)
 val encode : instr -> int
+
+(** The instruction a word encodes, if it is one of [instr]'s. *)
 val decode : int -> instr option
 
 (** GNU-style text, without pseudo-instructions; branch and jump offsets are

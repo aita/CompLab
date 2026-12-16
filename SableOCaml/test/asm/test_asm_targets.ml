@@ -13,14 +13,15 @@
    Byte identity with Python Sable is test/identity/compare.sh. *)
 
 open Sable_asm
+module Machine = Sable_ir.Machine
 
 let count n = match Sys.getenv_opt "QCHECK_COUNT" with Some c -> int_of_string c | None -> n
 
-let prefix = function "aarch64" -> "aarch64-linux-gnu-" | _ -> ""
+let prefix : Machine.t -> string = function Machine.Aarch64 -> "aarch64-linux-gnu-" | Machine.Riscv64 | Machine.X86_64 -> ""
 
 let have_gnu t =
   Sys.command (Printf.sprintf "command -v %sas >/dev/null 2>&1 && %sas --version 2>/dev/null | grep -q '%s'"
-                 (prefix t) (prefix t) (if t = "aarch64" then "aarch64" else "x86_64")) = 0
+                 (prefix t) (prefix t) (Machine.name t)) = 0
 
 let temp_dir () =
   let f = Filename.temp_file "sable_asm" "" in
@@ -104,7 +105,7 @@ let program t (lines : string list QCheck.Gen.t) pad : string QCheck.Gen.t =
   list_repeat 2 (pair (int_range 0 n) pad) >>= fun zeros ->
   list_repeat 2 (pair (int_range 0 n) (int_range 1 5)) >|= fun aligns ->
   let buf = Buffer.create 1024 in
-  if t = "x86_64" then Buffer.add_string buf "    .intel_syntax noprefix\n";
+  if t = Machine.X86_64 then Buffer.add_string buf "    .intel_syntax noprefix\n";
   Buffer.add_string buf "    .text\n    .globl _start\n_start:\n";
   let here i =
     List.iteri (fun k a -> if a = i then Buffer.add_string buf (List.nth labels k ^ ":\n")) at;
@@ -227,7 +228,7 @@ let a64_line : string QCheck.Gen.t =
   ]
 
 let random_same t lines pad =
-  QCheck.Test.make ~name:(t ^ ": random instructions: .text identical to GNU as/ld") ~count:(count 100)
+  QCheck.Test.make ~name:(Machine.name t ^ ": random instructions: .text identical to GNU as/ld") ~count:(count 100)
     (QCheck.make ~print:Fun.id (program t QCheck.Gen.(list_size (int_range 1 40) lines) pad))
     (compare_text t)
 
@@ -238,12 +239,12 @@ let size_of t src = String.length (snd (text_of_elf (Dynamic.link [ Twopass.asse
 let relaxation () =
   let jmp z = Printf.sprintf "    .intel_syntax noprefix\n    .globl _start\n_start:\n    jmp 1f\n    .zero %d\n1:  ret\n" z in
   let back z = Printf.sprintf "    .intel_syntax noprefix\n    .globl _start\n_start:\n1:  .zero %d\n    jmp 1b\n" z in
-  size_of "x86_64" (jmp 127) = 2 + 127 + 1 && size_of "x86_64" (jmp 128) = 5 + 128 + 1
-  && size_of "x86_64" (back 126) = 126 + 2 && size_of "x86_64" (back 127) = 127 + 5
+  size_of Machine.X86_64 (jmp 127) = 2 + 127 + 1 && size_of Machine.X86_64 (jmp 128) = 5 + 128 + 1
+  && size_of Machine.X86_64 (back 126) = 126 + 2 && size_of Machine.X86_64 (back 127) = 127 + 5
 
 (* the reproducers of a review, each against what GNU as 2.42 and ld do *)
 let program_text t src = snd (text_of_elf (Dynamic.link [ Twopass.assemble src t ]))
-let x86_text src = Bytes.to_string (Twopass.assemble ("    .intel_syntax noprefix\n" ^ src) "x86_64").sections.(Assembler.text)
+let x86_text src = Bytes.to_string (Twopass.assemble ("    .intel_syntax noprefix\n" ^ src) Machine.X86_64).sections.(Assembler.text)
 let hex s = String.concat "" (List.init (String.length s) (fun k -> Printf.sprintf "%02x" (Char.code s.[k])))
 
 let relax_larger = "_start:\n jne L1\n .p2align 3\n jb L1\n je L1\n jmp L0\nL0:\n je L1\n .zero 115\n jg L1\n .p2align 4\nL1:\n"
@@ -252,19 +253,19 @@ let relax_smaller =
   ^ " .zero 105\n nop\n jb L4\n jmp L2\n jne L1\n je L3\n jmp L6\n .zero 3\n nop\n jmp L7\n jmp L3\nL6:\n"
 
 let reproducers () =
-  let x86 src = program_text "x86_64" ("    .intel_syntax noprefix\n    .globl _start\n" ^ src) in
-  let fails src = match Twopass.assemble src "aarch64" with _ -> false | exception Assembler.Asm_error _ -> true in
+  let x86 src = program_text Machine.X86_64 ("    .intel_syntax noprefix\n    .globl _start\n" ^ src) in
+  let fails src = match Twopass.assemble src Machine.Aarch64 with _ -> false | exception Assembler.Asm_error _ -> true in
   let nop11 = "66662e0f1f840000000000" in
   (* jumps across alignments: as long as GNU's, neither more nor fewer (as + ld --no-relax, MD5 of .text) *)
   Digest.to_hex (Digest.string (x86 relax_larger)) = "8c323645e3e043bbc3a1d19c9f61dc50"
   && Digest.to_hex (Digest.string (x86 relax_smaller)) = "c1ead16f943d6e70729d5a2a1111194d"
   (* an AArch64 object whose .text is not whole words: the next one's code still starts on a word *)
-  && (let odd = Twopass.assemble "    .text\n    .byte 1\n" "aarch64" in
-      let main = Twopass.assemble "    .globl _start\n_start:\n    mov x0, #7\n    mov x8, #93\n    svc #0\n" "aarch64" in
+  && (let odd = Twopass.assemble "    .text\n    .byte 1\n" Machine.Aarch64 in
+      let main = Twopass.assemble "    .globl _start\n_start:\n    mov x0, #7\n    mov x8, #93\n    svc #0\n" Machine.Aarch64 in
       let e = Elfread.parse (Dynamic.link [ odd; main ]) in
       e.Elfread.e_entry mod 4 = 0)
   (* .bss is counted, not allocated *)
-  && (Twopass.assemble "    .globl _start\n_start:\n    ret\n    .bss\n    .zero 0x10000000000\n" "x86_64").bss_size = 1 lsl 40
+  && (Twopass.assemble "    .globl _start\n_start:\n    ret\n    .bss\n    .zero 0x10000000000\n" Machine.X86_64).bss_size = 1 lsl 40
   && hex (x86_text "    add\t rax, 1\n    .byte\t 1\n") = "4883c00101"
   && hex (x86_text "    mov al, 5\n    mov sil, 1\n    mov r9b, 255\n") = "b00540b60141b1ff"
   (* padding: after data, and from 88 bytes on *)
@@ -274,9 +275,9 @@ let reproducers () =
      = String.concat "" (List.init 40 (fun _ -> "90")) ^ "eb56" ^ String.concat "" (List.init 7 (fun _ -> nop11)) ^ "660f1f840000000000"
   && hex (x86_text (String.concat "" (List.init 126 (fun _ -> "    nop\n")) ^ "    .p2align 8\n"))
      = String.concat "" (List.init 126 (fun _ -> "90")) ^ "e97d000000" ^ String.concat "" (List.init 11 (fun _ -> nop11)) ^ "0f1f4000"
-  && hex (Bytes.to_string (Twopass.assemble "    ret\n    .byte 1\n    .p2align 4\n" "aarch64").sections.(Assembler.text))
+  && hex (Bytes.to_string (Twopass.assemble "    ret\n    .byte 1\n    .p2align 4\n" Machine.Aarch64).sections.(Assembler.text))
      = "c0035fd6" ^ "01000000" ^ "1f2003d5" ^ "1f2003d5"
-  && hex (Bytes.to_string (Twopass.assemble "    ldrb w0, [x1, x2, lsl #0]\n" "aarch64").sections.(Assembler.text)) = "20786238"
+  && hex (Bytes.to_string (Twopass.assemble "    ldrb w0, [x1, x2, lsl #0]\n" Machine.Aarch64).sections.(Assembler.text)) = "20786238"
   (* refused, as by GNU as, rather than turned into another instruction *)
   && List.for_all fails
        [ "mov x0, #0x1ffffffffffffffff"; "mov x0, #0x10000000000000000"; "and x0, x1, #0x10000000000000001";
@@ -284,8 +285,8 @@ let reproducers () =
          "csetm x0, nv"; "ldur x0, [x1, x2]"; "ldur x0, [x1, #8]!"; "ldur x0, [x1], #8" ]
 
 let refusals () =
-  let x = Twopass.assemble "    .intel_syntax noprefix\n    .globl _start\n_start:\n    ret\n" "x86_64" in
-  let a = Twopass.assemble "    .globl _start\n_start:\n    ret\n" "aarch64" in
+  let x = Twopass.assemble "    .intel_syntax noprefix\n    .globl _start\n_start:\n    ret\n" Machine.X86_64 in
+  let a = Twopass.assemble "    .globl _start\n_start:\n    ret\n" Machine.Aarch64 in
   let fails f = match f () with _ -> false | exception Linker.Link_error _ -> true in
   fails (fun () -> Dynamic.link [ x; a ])
   && fails (fun () -> Dynamic.link ~dyn:(Dynamic.executable []) [ x ])
@@ -299,10 +300,10 @@ let () =
   let tests =
     List.concat_map (fun (t, line, pad) ->
         if have_gnu t then begin
-          check (t ^ " runtime") (runtime_same t);
+          check (Machine.name t ^ " runtime") (runtime_same t);
           [ random_same t line pad ]
-        end else (Printf.printf "GNU binutils for %s not found: skipped\n" t; []))
-      [ "x86_64", x86_line, QCheck.Gen.int_range 1 200;
-        "aarch64", a64_line, QCheck.Gen.map (fun v -> 4 * v) (QCheck.Gen.int_range 1 50) ] in
+        end else (Printf.printf "GNU binutils for %s not found: skipped\n" (Machine.name t); []))
+      [ Machine.X86_64, x86_line, QCheck.Gen.int_range 1 200;
+        Machine.Aarch64, a64_line, QCheck.Gen.map (fun v -> 4 * v) (QCheck.Gen.int_range 1 50) ] in
   let r = QCheck_base_runner.run_tests ~verbose:true tests in
   exit (if !ok then r else 1)

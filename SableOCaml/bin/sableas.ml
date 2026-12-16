@@ -4,6 +4,7 @@
    (Pyargparse): the same arguments accepted, the same messages and exit codes. *)
 
 open Sable_asm
+module Machine = Sable_ir.Machine
 
 let usage =
   "usage: sableas [-h] [-o OUTPUT] [--target {riscv64,aarch64,x86_64}]\n\
@@ -55,7 +56,7 @@ let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then So
 type args = {
   srcs : string list;
   out : string;
-  target : string;
+  target : Machine.t;
   entry : string;
   dynamic : bool;
   shared : bool;
@@ -66,7 +67,7 @@ type args = {
 }
 
 let defaults =
-  { srcs = []; out = "a.out"; target = "riscv64"; entry = "_start"; dynamic = false; shared = false; interp = Dynamic.default_interp;
+  { srcs = []; out = "a.out"; target = Riscv64; entry = "_start"; dynamic = false; shared = false; interp = Dynamic.default_interp;
     rpath = []; no_origin = false; soname = "" }
 
 (* What one option on the command line does (-h exits there and then, as argparse). *)
@@ -77,8 +78,9 @@ let setting i v : args -> args =
   | Help -> print_string help; exit 0
   | Output -> fun a -> { a with out = v }
   | Target ->
-      Pyargparse.choice ~options i v [ "riscv64"; "aarch64"; "x86_64" ];
-      fun a -> { a with target = v }
+      Pyargparse.choice ~options i v (List.map Machine.name Machine.all);
+      let target = Option.get (Machine.of_name v) in
+      fun a -> { a with target }
   | Entry -> fun a -> { a with entry = v }
   | Dynamic_ -> fun a -> { a with dynamic = true }
   | Shared -> fun a -> { a with shared = true }
@@ -114,7 +116,7 @@ let main () =
         | Assembler.Asm_error (l, m) -> Printf.eprintf "%s: line %d: %s\n" s l m; exit 1
         | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) ([], []) a.srcs in
   let objs = List.rev objs and libs = List.rev libs in
-  if (a.dynamic || a.shared) && a.target <> "riscv64" then error "--dynamic and --shared are riscv64 only";
+  if (a.dynamic || a.shared) && a.target <> Riscv64 then error "--dynamic and --shared are riscv64 only";
   let dyn =
     if a.dynamic || a.shared then
       Some { Dynamic.shared = a.shared; needed = libs; interp = a.interp;
