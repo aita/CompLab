@@ -122,6 +122,39 @@ def test_sincos_pairs_only_one_value_in_one_block() -> None:
     assert (r.output, r.code) == (want.output, want.code)
 
 
+FOLDED = """program Folded;
+procedure P(c, x: Real);
+var y, s, z: Real;
+begin
+  y := Sin(c); s := Sin(x); c := Cos(x); z := Cos(c);
+  WriteLn(y, s, c, z)
+end;
+begin
+  P(1.0, 2.0)
+end."""
+
+
+def test_sincos_paired_call_kills_its_result() -> None:
+    """A paired call that assigns straight to a variable (``c := Cos(x)`` with
+    no copy, as hand-written Quad IR may have it) ends the open ``Sin(c)``
+    before it: the later ``Cos(c)`` reads the new c (review 9)."""
+    _, m = front(FOLDED)
+    want = run(m, b"")
+    for f in m.functions:
+        for b in f.blocks.values():
+            body = b.body
+            for k in range(len(body) - 1):
+                q, nxt = body[k], body[k + 1]
+                if isinstance(q, Q.Call) and q.fn.endswith("Cos") and isinstance(nxt, Q.Copy) \
+                        and nxt.src == q.dst and q.args[0] != nxt.dst:
+                    body[k:k + 2] = [Q.Call(nxt.dst, q.fn, q.args, q.link)]
+                    break
+    assert run(m, b"").output == want.output
+    sincos_module(m)
+    r = run(m, b"")
+    assert (r.output, r.code) == (want.output, want.code)
+
+
 def test_sincos_only_at_O() -> None:
     """-O0 keeps the two calls."""
     src = "program P; var x: Real; begin x := 0.5; WriteLn(Sin(x), Cos(x)) end."

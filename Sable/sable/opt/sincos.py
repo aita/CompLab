@@ -70,7 +70,8 @@ def pair_block(f: Q.Function, b: Q.Block, slot: int) -> int:
                 del b.body[j]
                 b.body[i:i + 1] = [Q.FrameAddr(a, slot), Q.Call(s, SINCOS, [x, a]), Q.Load(c, a, 0, 8)]
                 del open_[(OTHER[q.fn], x)]
-                open_ = {k: v + 2 if v > i else v for k, v in open_.items()}
+                # the removed call defined q.dst: calls whose argument it is are no longer open
+                open_ = {k: v + 2 if v > i else v for k, v in open_.items() if k[1] != q.dst}
                 n += 1
                 j += 2                  # the quad after the one removed
                 continue
