@@ -51,6 +51,7 @@ from .forest import Loop
 
 
 def defsite(f: Q.Function) -> dict[int, tuple[int, Q.Quad]]:
+    """For each temp, the block that defines it and the instruction."""
     out: dict[int, tuple[int, Q.Quad]] = {}
     for b in f.blocks.values():
         for q in [*b.phis, *b.body]:
@@ -59,9 +60,8 @@ def defsite(f: Q.Function) -> dict[int, tuple[int, Q.Quad]]:
     return out
 
 
-# --------------------------------------------------------------------- LICM
-
 def licm(f: Q.Function, loops: list[Loop]) -> int:
+    """Loop-invariant code motion; returns how many instructions moved."""
     moved = 0
     for l in loops:                                   # innermost first
         assert l.preheader is not None
@@ -73,6 +73,7 @@ def licm(f: Q.Function, loops: list[Loop]) -> int:
                 inside.update(Q.defs(q))
 
         def invariant(o: Operand) -> bool:
+            """An immediate, or a temp defined outside the loop (or hoisted already)."""
             return isinstance(o, Imm) or o not in inside
 
         changed = True
@@ -93,10 +94,9 @@ def licm(f: Q.Function, loops: list[Loop]) -> int:
     return moved
 
 
-# ------------------------------------------------------- induction variables
-
 @dataclass(slots=True)
 class BasicIV:
+    """A basic induction variable i = φ(pre: init, latch: i ± step), and its range if known."""
     phi: Q.Phi
     init: Operand
     step: int
@@ -109,6 +109,7 @@ class BasicIV:
 
 
 def basic_ivs(f: Q.Function, l: Loop, d: DomInfo) -> list[BasicIV]:
+    """The basic induction variables of loop l (one latch only), with their bounds."""
     if len(l.latches) != 1 or l.preheader is None:
         return []
     latch, pre = l.latches[0], l.preheader
@@ -169,6 +170,7 @@ def bound_iv(f: Q.Function, iv: BasicIV, d: DomInfo) -> None:
 
 
 def checkelim(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
+    """Range-check elimination; returns how many checks were removed."""
     removed = 0
     for l in loops:
         ivs = {iv.phi.dst: iv for iv in basic_ivs(f, l, d) if iv.whole is not None}
@@ -177,6 +179,7 @@ def checkelim(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
         where = defsite(f)
 
         def rng(o: Operand, b: int) -> tuple[int, int] | None:
+            """The range of o in block b: of an induction variable, or of one plus or minus a constant."""
             if isinstance(o, Imm):
                 return (o.value, o.value)
             if o in ivs:
@@ -210,9 +213,8 @@ def checkelim(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
     return removed
 
 
-# --------------------------------------------------------- strength reduction
-
 def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
+    """Strength reduction of i × c and i shl k; returns how many."""
     count = 0
     for l in loops:
         ivs = {iv.phi.dst: iv for iv in basic_ivs(f, l, d)}
@@ -232,6 +234,8 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
                     c = Q.signed(1 << (q.b.value & 63))     # 2^63 is an Integer too: -2^63
                 else:
                     continue
+
+                # p starts at init × c and steps by c × step.
                 iv = ivs[q.a]
                 start: Operand
                 if isinstance(iv.init, Imm):
@@ -251,8 +255,6 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
                 count += 1
     return count
 
-
-# ------------------------------------------- induction variables as pointers
 
 def readers(f: Q.Function, t: int) -> list[Q.Quad | Q.Term]:
     """Every instruction (φs and terminators included) that reads ``t``."""
@@ -277,19 +279,11 @@ def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
             if isinstance(q, Q.Copy) and isinstance(q.src, int):
                 copies[q.dst] = q.src
 
-    def root(t: int) -> int:
-        while t in copies:
-            t = copies[t]
-        return t
-
     for l in loops:                                   # innermost first
         basics = basic_ivs(f, l, d)
         if not basics:
             continue
-        assert l.preheader is not None
-        latch, pre = l.latches[0], f.blocks[l.preheader]
-        header = f.blocks[l.header]
-        inside: set[int] = set()
+        inside: set[int] = set()                      # the temps defined in the loop
         for b in l.blocks:
             blk = f.blocks[b]
             for q in [*blk.phis, *blk.body]:
@@ -297,93 +291,126 @@ def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
         # φ -> (start, step, the increment, its block)
         ivs: dict[int, tuple[Operand, int, int, int]] = {
             iv.phi.dst: (iv.init, iv.step, iv.inc, iv.inc_block) for iv in basics}
-        alias: dict[int, int] = {}                    # x -> the pointer that replaced it
-        made_here: list[tuple[int, int]] = []         # (pointer, x)
-        for b in sorted(l.blocks):
-            if not d.dominates(b, latch):
-                continue
-            blk = f.blocks[b]
-            k = 0
-            while k < len(blk.body):
-                q = blk.body[k]
-                k += 1
-                if not (isinstance(q, Q.Bin) and q.op == Op.ADD
-                        and isinstance(q.a, int) and isinstance(q.b, int)):
-                    continue
-                a, c = root(q.a), root(q.b)
-                a, c = alias.get(a, a), alias.get(c, c)
-                if a in ivs and c not in inside:
-                    p, inv = a, c
-                elif c in ivs and a not in inside:
-                    p, inv = c, a
-                else:
-                    continue
-                init, step, inc, ib = ivs[p]
-                us = readers(f, q.dst)
-                offs = {u.off for u in us if isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst}
-                fold = (len(offs) == 1 and 0 not in offs and all(
-                    isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst
-                    and not (isinstance(u, Q.Store) and u.src == q.dst) for u in us))
-                if init == Imm(0):
-                    start = inv
-                else:
-                    start = f.new_temp()
-                    pre.body.append(Q.Bin(start, Op.ADD, inv, init))
-                if fold:
-                    o = next(iter(offs))
-                    moved = f.new_temp()
-                    pre.body.append(Q.Bin(moved, Op.ADD, start, Imm(o)))
-                    start = moved
-                    for u in us:
-                        assert isinstance(u, (Q.Load, Q.Store))
-                        u.off = 0
-                ptr, nxt = f.new_temp(), f.new_temp()
-                header.phis.append(Q.Phi(ptr, {l.preheader: start, latch: nxt}))
-                blk.body[k - 1] = Q.Copy(q.dst, ptr)
-                ibb = f.blocks[ib]
-                at = next(j for j, x in enumerate(ibb.body) if inc in Q.defs(x))
-                ibb.body.insert(at + 1, Q.Bin(nxt, Op.ADD, ptr, Imm(Q.signed(step))))
-                if ib == b and at + 1 < k:
-                    k += 1
-                inside.update((ptr, nxt))
-                ivs[ptr] = (start, step, nxt, ib)
-                alias[q.dst] = ptr
-                made_here.append((ptr, q.dst))
-                made += 1
+
+        made_here = _make_pointers(f, l, d, copies, inside, ivs)
+        made += len(made_here)
+
         # the pointers something still reads, besides a longer sum
         useful = [p for p, x in made_here if readers(f, x) and 0 < abs(ivs[p][1]) < 1 << 20]
-        if not useful:
-            continue
-        for iv in basics:
-            i = iv.phi.dst
-            if abs(iv.step) != 1:
-                continue
-            us = readers(f, i)
-            br = next((u for u in us if isinstance(u, Q.Branch)), None)
-            other = [u for u in us if u is not br]
-            if br is None or len(us) != 2 or not (isinstance(other[0], Q.Bin) and other[0].dst == iv.inc):
-                continue
-            if len(readers(f, iv.inc)) != 1 or readers(f, iv.inc)[0] is not iv.phi:
-                continue
-            if not any(br is f.blocks[b].term for b in l.blocks):
-                continue
-            if br.rel not in (Op.EQ, Op.NE) or (br.a == i) == (br.b == i):
-                continue
-            n = br.b if br.a == i else br.a
-            if isinstance(n, int) and n in inside:
-                continue
-            ptr = useful[0]
-            start, c = ivs[ptr][0], ivs[ptr][1]
-            delta: Operand = n
-            if iv.init != Imm(0):
-                delta = f.new_temp()
-                pre.body.append(Q.Bin(delta, Op.SUB, n, iv.init))
-            scaled = delta
-            if Q.signed(c * iv.step) != 1:
-                scaled = f.new_temp()
-                pre.body.append(Q.Bin(scaled, Op.MUL, delta, Imm(Q.signed(c * iv.step))))
-            end = f.new_temp()
-            pre.body.append(Q.Bin(end, Op.ADD, start, scaled))
-            br.a, br.b = ptr, end
-            tests += 1
+        if useful:
+            tests += _replace_tests(f, l, basics, inside, ivs, useful[0])
     return made, tests
+
+
+def _make_pointers(f: Q.Function, l: Loop, d: DomInfo, copies: dict[int, int], inside: set[int],
+                   ivs: dict[int, tuple[Operand, int, int, int]]) -> list[tuple[int, int]]:
+    """Turn each x = p + inv in loop l into an induction variable of its own;
+    returns (pointer, x) for each. A new pointer goes into ivs and inside."""
+    assert l.preheader is not None
+    latch, pre = l.latches[0], f.blocks[l.preheader]
+    header = f.blocks[l.header]
+
+    def root(t: int) -> int:
+        """The temp at the start of t's chain of copies."""
+        while t in copies:
+            t = copies[t]
+        return t
+
+    alias: dict[int, int] = {}                    # x -> the pointer that replaced it
+    made_here: list[tuple[int, int]] = []         # (pointer, x)
+    for b in sorted(l.blocks):
+        if not d.dominates(b, latch):
+            continue
+        blk = f.blocks[b]
+        k = 0
+        while k < len(blk.body):
+            q = blk.body[k]
+            k += 1
+            if not (isinstance(q, Q.Bin) and q.op == Op.ADD
+                    and isinstance(q.a, int) and isinstance(q.b, int)):
+                continue
+            a, c = root(q.a), root(q.b)
+            a, c = alias.get(a, a), alias.get(c, c)
+            if a in ivs and c not in inside:
+                p, inv = a, c
+            elif c in ivs and a not in inside:
+                p, inv = c, a
+            else:
+                continue
+
+            # The pointer's start; a single offset of every access through x moves into it.
+            init, step, inc, ib = ivs[p]
+            us = readers(f, q.dst)
+            offs = {u.off for u in us if isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst}
+            fold = (len(offs) == 1 and 0 not in offs and all(
+                isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst
+                and not (isinstance(u, Q.Store) and u.src == q.dst) for u in us))
+            if init == Imm(0):
+                start = inv
+            else:
+                start = f.new_temp()
+                pre.body.append(Q.Bin(start, Op.ADD, inv, init))
+            if fold:
+                o = next(iter(offs))
+                moved = f.new_temp()
+                pre.body.append(Q.Bin(moved, Op.ADD, start, Imm(o)))
+                start = moved
+                for u in us:
+                    assert isinstance(u, (Q.Load, Q.Store))
+                    u.off = 0
+
+            ptr, nxt = f.new_temp(), f.new_temp()
+            header.phis.append(Q.Phi(ptr, {l.preheader: start, latch: nxt}))
+            blk.body[k - 1] = Q.Copy(q.dst, ptr)
+            ibb = f.blocks[ib]
+            at = next(j for j, x in enumerate(ibb.body) if inc in Q.defs(x))
+            ibb.body.insert(at + 1, Q.Bin(nxt, Op.ADD, ptr, Imm(Q.signed(step))))
+            if ib == b and at + 1 < k:
+                k += 1
+            inside.update((ptr, nxt))
+            ivs[ptr] = (start, step, nxt, ib)
+            alias[q.dst] = ptr
+            made_here.append((ptr, q.dst))
+    return made_here
+
+
+def _replace_tests(f: Q.Function, l: Loop, basics: list[BasicIV], inside: set[int],
+                   ivs: dict[int, tuple[Operand, int, int, int]], ptr: int) -> int:
+    """Linear-function test replacement onto pointer ptr; returns how many tests."""
+    assert l.preheader is not None
+    pre = f.blocks[l.preheader]
+    tests = 0
+    for iv in basics:
+        i = iv.phi.dst
+        if abs(iv.step) != 1:
+            continue
+        us = readers(f, i)
+        br = next((u for u in us if isinstance(u, Q.Branch)), None)
+        other = [u for u in us if u is not br]
+        if br is None or len(us) != 2 or not (isinstance(other[0], Q.Bin) and other[0].dst == iv.inc):
+            continue
+        if len(readers(f, iv.inc)) != 1 or readers(f, iv.inc)[0] is not iv.phi:
+            continue
+        if not any(br is f.blocks[b].term for b in l.blocks):
+            continue
+        if br.rel not in (Op.EQ, Op.NE) or (br.a == i) == (br.b == i):
+            continue
+        n = br.b if br.a == i else br.a
+        if isinstance(n, int) and n in inside:
+            continue
+
+        # The test becomes ptr = start + (n - init) × c × step.
+        start, c = ivs[ptr][0], ivs[ptr][1]
+        delta: Operand = n
+        if iv.init != Imm(0):
+            delta = f.new_temp()
+            pre.body.append(Q.Bin(delta, Op.SUB, n, iv.init))
+        scaled = delta
+        if Q.signed(c * iv.step) != 1:
+            scaled = f.new_temp()
+            pre.body.append(Q.Bin(scaled, Op.MUL, delta, Imm(Q.signed(c * iv.step))))
+        end = f.new_temp()
+        pre.body.append(Q.Bin(end, Op.ADD, start, scaled))
+        br.a, br.b = ptr, end
+        tests += 1
+    return tests

@@ -47,6 +47,8 @@ frames with another base). A block of n stores costs O(n), not O(n^2).
 
 from __future__ import annotations
 
+from typing import Literal
+
 from .. import quad as Q
 from ..quad import Imm, Op, Operand
 from ..ssa.dom import dominators
@@ -54,11 +56,16 @@ from ..ssa.dom import dominators
 REGION_MAX = 256
 OFFSET_MAX = 1 << 31        # an anchor's offset stays well inside 64 bits
 
-type Obj = tuple[str, int] | tuple[str, str] | tuple[str, int, int]
+# What a location is relative to: ("addr", symbol) a global, ("frame", slot,
+# base) a frame slot (base -1: this routine's frame, otherwise the temp holding
+# the frame pointer), or ("temp", anchor) a pointer we know nothing about.
+type ObjKind = Literal["temp", "addr", "frame"]
+type Obj = tuple[Literal["temp"], int] | tuple[Literal["addr"], str] | tuple[Literal["frame"], int, int]
 type Loc = tuple[Obj, int, int]       # (object or anchor, offset, width)
 
 
 def loadvn(f: Q.Function) -> bool:
+    """Replace loads of values already known by copies; returns whether any changed."""
     d = dominators(f)
     defs: dict[int, Q.Quad] = {}
     for b in f.blocks.values():
@@ -67,6 +74,7 @@ def loadvn(f: Q.Function) -> bool:
                 defs[t] = q
 
     def loc(base: int, off: int, width: int) -> Loc:
+        """The location [base + off] of this width, relative to base's anchor."""
         while True:
             q = defs.get(base)
             if isinstance(q, Q.Copy) and isinstance(q.src, int):
@@ -105,6 +113,7 @@ def loadvn(f: Q.Function) -> bool:
     exit_tables: dict[int, _Table] = {}
     changed = False
     for y in d.preorder():
+        # The table y starts with (see "Across blocks" above).
         table = _Table()
         if y != d.entry:
             x = d.idom[y]
@@ -120,6 +129,7 @@ def loadvn(f: Q.Function) -> bool:
                         table.forget(w)
                     if not table.vals:
                         break
+
         blk = f.blocks[y]
         body: list[Q.Quad] = []
         for q in blk.body:
@@ -163,10 +173,11 @@ def _region(preds: dict[int, list[int]], x: int, y: int) -> set[int] | None:
 
 
 def _inside(x: int) -> bool:
+    """Is the offset small enough for the table's index?"""
     return -OFFSET_MAX < x < OFFSET_MAX
 
 
-def _group(o: Obj) -> tuple[str, int]:
+def _group(o: Obj) -> tuple[ObjKind, int]:
     """Objects that a store to another object overwrites all together or not at all:
     every pointer anchor; the globals; the slots of the frames with one base."""
     if o[0] == "temp":
@@ -188,10 +199,11 @@ class _Table:
         self.vals: dict[Loc, Operand] = {}
         # object -> offset -> the locations there (widths 1 and 8)
         self.objs: dict[Obj, dict[int, set[Loc]]] = {}
-        self.groups: dict[tuple[str, int], set[Obj]] = {}
+        self.groups: dict[tuple[ObjKind, int], set[Obj]] = {}
         self.wild: set[Loc] = set()     # offsets outside ±OFFSET_MAX: alias anything
 
     def copy(self) -> _Table:
+        """An independent copy of the table."""
         t = _Table()
         t.vals = dict(self.vals)
         t.objs = {o: {x: set(ks) for x, ks in offs.items()} for o, offs in self.objs.items()}
@@ -200,6 +212,7 @@ class _Table:
         return t
 
     def put(self, k: Loc, v: Operand) -> None:
+        """Location k holds v."""
         if k not in self.vals:
             o, x, _ = k
             if not _inside(x):
@@ -210,11 +223,13 @@ class _Table:
         self.vals[k] = v
 
     def _drop_obj(self, o: Obj) -> None:
+        """Forget every location of object o (the caller updates the groups)."""
         for ks in self.objs.pop(o).values():
             for k in ks:
                 del self.vals[k]
 
     def forget(self, w: Loc) -> None:
+        """Forget every location a store to w may overwrite."""
         ow, xw, ww = w
         for k in self.wild:
             del self.vals[k]
@@ -224,6 +239,8 @@ class _Table:
             self.objs.clear()
             self.groups.clear()
             return
+
+        # Other objects: whole groups at a time.
         gw = _group(ow)
         for g in list(self.groups):
             # a pointer anchor may be anything; a slot of another frame may be ours
@@ -234,6 +251,7 @@ class _Table:
                     os.discard(o)
                 if not os:
                     del self.groups[g]
+
         offs = self.objs.get(ow)
         if offs is None:
             return
@@ -256,6 +274,7 @@ class _Table:
 
 
 def may_alias(a: Loc, b: Loc) -> bool:
+    """May accesses to locations a and b overlap?"""
     (oa, xa, wa), (ob, xb, wb) = a, b
     if not (-OFFSET_MAX < xa < OFFSET_MAX and -OFFSET_MAX < xb < OFFSET_MAX):
         return True                     # an offset as large as a whole address: anything

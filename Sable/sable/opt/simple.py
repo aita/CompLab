@@ -30,12 +30,12 @@ from ..ssa.dom import dominators
 COMMUTATIVE = {Op.ADD, Op.MUL, Op.AND, Op.OR, Op.XOR, Op.EQ, Op.NE}
 
 
-# ------------------------------------------------------------ copy propagation
-
 def copyprop(f: Q.Function) -> bool:
+    """Copy propagation; returns whether anything changed."""
     changed = False
     kept: set[int] = set()          # copies of an immediate into a base address
     while True:
+        # Each copy, and each φ of a single value, makes its destination an alias.
         alias: dict[int, Operand] = {}
         for b in f.blocks.values():
             for p in b.phis:
@@ -50,6 +50,7 @@ def copyprop(f: Q.Function) -> bool:
         changed = True
 
         def find(o: Operand) -> Operand:
+            """The value at the end of o's chain of aliases."""
             n = 0
             while isinstance(o, int) and o in alias:
                 o = alias[o]
@@ -59,7 +60,7 @@ def copyprop(f: Q.Function) -> bool:
             return o
 
         def find_base(t: int) -> int:
-            # A base must stay a temp: stop at the last temp of the chain.
+            """Like find, but a base must stay a temp: stop at the last temp of the chain."""
             while t in alias:
                 nxt = alias[t]
                 if not isinstance(nxt, int):
@@ -87,6 +88,7 @@ def copyprop(f: Q.Function) -> bool:
 
 
 def _bases(q: Q.Quad | Q.Term) -> list[int]:
+    """The base address an instruction reads, if any."""
     match q:
         case Q.Load(base=b) | Q.Store(base=b):
             return [b]
@@ -95,15 +97,15 @@ def _bases(q: Q.Quad | Q.Term) -> list[int]:
     return []
 
 
-# ------------------------------------------------------- value numbering
-
 def dvnt(f: Q.Function) -> bool:
+    """Dominator-based value numbering; returns whether anything changed."""
     d = dominators(f)
     changed = False
-    table: dict[tuple[object, ...], int] = {}
-    checks: set[tuple[object, ...]] = set()
+    table: dict[tuple[object, ...], int] = {}       # computation -> the temp that holds it
+    checks: set[tuple[object, ...]] = set()         # the checks that dominate this point
 
     def key(q: Q.Quad) -> tuple[object, ...] | None:
+        """What q computes, as a hashable key; None if it is not numbered."""
         match q:
             case Q.Bin(op=op, a=a, b=b):
                 x, y = _k(a), _k(b)
@@ -116,6 +118,7 @@ def dvnt(f: Q.Function) -> bool:
                 return ("frame", s, b)
         return None
 
+    # Walk the dominator tree; leaving a block removes what it added to the tables.
     stack: list[tuple[int, bool, list[tuple[object, ...]], list[tuple[object, ...]]]] = [(f.entry, False, [], [])]
     while stack:
         b, leaving, added, added_checks = stack.pop()
@@ -125,6 +128,7 @@ def dvnt(f: Q.Function) -> bool:
             for k in added_checks:
                 checks.discard(k)
             continue
+
         blk = f.blocks[b]
         body: list[Q.Quad] = []
         for q in blk.body:
@@ -153,12 +157,12 @@ def dvnt(f: Q.Function) -> bool:
 
 
 def _k(o: Operand) -> object:
+    """An operand as part of a key: an immediate is kept apart from a temp of the same number."""
     return ("imm", o.value) if isinstance(o, Imm) else o
 
 
-# ------------------------------------------------------------------- DCE
-
 def dce(f: Q.Function) -> bool:
+    """Dead-code elimination; returns whether anything was removed."""
     defs: dict[int, Q.Quad] = {}
     for b in f.blocks.values():
         for q in [*b.phis, *b.body]:
@@ -168,6 +172,7 @@ def dce(f: Q.Function) -> bool:
     work: list[int] = []
 
     def mark(q: Q.Quad | Q.Term) -> None:
+        """The temps q uses are live."""
         for t in Q.uses(q):
             if t not in live:
                 live.add(t)
@@ -183,6 +188,7 @@ def dce(f: Q.Function) -> bool:
         q = defs.get(t)
         if q is not None:
             mark(q)
+
     changed = False
     for b in f.blocks.values():
         n = len(b.phis) + len(b.body)
@@ -191,6 +197,7 @@ def dce(f: Q.Function) -> bool:
         if isinstance(b.term, Q.Branch) and b.term.then == b.term.else_:
             b.term = Q.Jump(b.term.then)
         changed |= n != len(b.phis) + len(b.body)
+
     # A call whose result is unused keeps the call, not the result.
     for b in f.blocks.values():
         for q in b.body:
@@ -204,9 +211,8 @@ def removable(q: Q.Quad) -> bool:
     return Q.is_pure(q) or isinstance(q, Q.Load)
 
 
-# ----------------------------------------------------------- address folding
-
 def addrfold(f: Q.Function) -> bool:
+    """Address folding; returns whether any load or store changed."""
     sums: dict[int, tuple[int, int]] = {}
     for b in f.blocks.values():
         for q in b.body:
@@ -215,12 +221,13 @@ def addrfold(f: Q.Function) -> bool:
                     sums[q.dst] = (q.a, q.b.value)
                 elif q.op == Op.SUB:
                     sums[q.dst] = (q.a, -q.b.value)
+
     changed = False
     for b in f.blocks.values():
         for q in b.body:
             if isinstance(q, (Q.Load, Q.Store)) and q.base in sums:
                 base, c = sums[q.base]
-                if -2048 <= q.off + c < 2048:
+                if -2048 <= q.off + c < 2048:         # a 12-bit signed offset
                     q.base, q.off = base, q.off + c
                     changed = True
     return changed

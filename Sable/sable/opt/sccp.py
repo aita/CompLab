@@ -20,18 +20,27 @@ and checks that always pass are removed.
 
 from __future__ import annotations
 
-from typing import Literal
+from enum import Enum
 
 from .. import quad as Q
 from ..cfg import remove_unreachable
 from ..quad import Imm, Operand
 
-type Lat = Literal["top", "bot"] | int
-TOP: Lat = "top"
-BOT: Lat = "bot"
+
+class Level(Enum):
+    """The two lattice values that are not a constant."""
+    TOP = "top"         # no definition seen yet
+    BOT = "bot"         # varies
+
+
+# A lattice value: ⊤, a constant, or ⊥.
+type Lat = Level | int
+TOP = Level.TOP
+BOT = Level.BOT
 
 
 def meet(a: Lat, b: Lat) -> Lat:
+    """The greatest lower bound: ⊤ meet x is x; two different constants meet at ⊥."""
     if a == TOP:
         return b
     if b == TOP:
@@ -40,12 +49,14 @@ def meet(a: Lat, b: Lat) -> Lat:
 
 
 class SCCP:
+    """The analysis of one function, then the rewrite it allows."""
+
     def __init__(self, f: Q.Function) -> None:
         self.f = f
-        self.val: dict[int, Lat] = {}
+        self.val: dict[int, Lat] = {}                   # each temp's lattice value; ⊤ if absent
         self.exec_edges: set[tuple[int, int]] = set()
         self.reached: set[int] = set()
-        self.users: dict[int, list[tuple[int, Q.Quad | Q.Term]]] = {}
+        self.users: dict[int, list[tuple[int, Q.Quad | Q.Term]]] = {}   # temp -> (block, quad) using it
         for b in f.blocks.values():
             for q in [*b.phis, *b.body, b.term]:
                 for t in Q.uses(q):
@@ -54,15 +65,19 @@ class SCCP:
             self.val[t] = BOT
         if f.link is not None:
             self.val[f.link] = BOT
+
+        # (-1, entry) is the edge into the function.
         self.edge_work: list[tuple[int, int]] = [(-1, f.entry)]
         self.ssa_work: list[int] = []
 
     def get(self, o: Operand) -> Lat:
+        """The lattice value of an operand; an immediate is its constant."""
         if isinstance(o, Imm):
             return o.value
         return self.val.get(o, TOP)
 
     def set(self, t: int, v: Lat) -> None:
+        """Lower t's value to v (meeting it with the old one); if it changed, revisit t's uses."""
         old = self.get(t)
         new = meet(old, v) if old != TOP else v
         if new != old:
@@ -70,6 +85,7 @@ class SCCP:
             self.ssa_work.append(t)
 
     def visit(self, b: int, q: Q.Quad | Q.Term) -> None:
+        """Evaluate q, in block b, on the lattice."""
         match q:
             case Q.Phi(dst=d, args=args):
                 v: Lat = TOP
@@ -103,6 +119,7 @@ class SCCP:
                 self.edge_work.append((b, t))
 
     def run(self) -> None:
+        """Propagate until both worklists are empty."""
         f = self.f
         while self.edge_work or self.ssa_work:
             while self.edge_work:
@@ -125,10 +142,12 @@ class SCCP:
                         self.visit(b, q)
 
     def rewrite(self) -> bool:
+        """Apply what the analysis found; returns whether anything changed."""
         f = self.f
         changed = False
 
         def sub(o: Operand) -> Operand:
+            """A temp with a constant value becomes the immediate."""
             v = self.get(o)
             return Imm(v) if isinstance(o, int) and isinstance(v, int) else o
 
@@ -153,6 +172,8 @@ class SCCP:
                     continue                            # can never fail
                 body.append(q)
             b.body = body
+
+            # A branch with one executable edge becomes a jump.
             Q.map_operands(b.term, sub)
             t = b.term
             if isinstance(t, Q.Branch):
@@ -170,6 +191,7 @@ class SCCP:
 
 
 def sccp(f: Q.Function) -> bool:
+    """Sparse conditional constant propagation on f; returns whether anything changed."""
     s = SCCP(f)
     s.run()
     return s.rewrite()

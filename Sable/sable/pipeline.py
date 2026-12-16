@@ -27,6 +27,7 @@ def scalar(f: Q.Function) -> None:
 
 
 def loops(f: Q.Function) -> dict[str, int]:
+    """The loop passes, once; for --stats, how many loops and what each pass did."""
     from .loop.forest import loops_with_preheaders
     from .loop.opts import checkelim, ivpointers, licm, strength_reduce
     ls, d = loops_with_preheaders(f)
@@ -38,6 +39,8 @@ def loops(f: Q.Function) -> dict[str, int]:
 
 
 def optimize(f: Q.Function) -> dict[str, int]:
+    """Optimise f, in SSA form: scalar passes, loop passes, scalar passes again,
+    then address folding and dead code. Returns the loop passes' statistics."""
     scalar(f)
     stats = loops(f)
     scalar(f)
