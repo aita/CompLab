@@ -256,6 +256,35 @@ let rt fl (fn : Rt.t) args =
 
 let rt_proc fl (fn : Rt.t) args = ignore (call fl ~result:false (Rt.label fn) args)
 
+(* A record or array of at most this many 8-byte words is copied and zeroed inline. *)
+let inline_words_max = 8
+
+(* The number of 8-byte words of a record or array value that is copied and
+   zeroed by loads and stores of whole words rather than by __rt_memcpy and
+   __rt_memzero: one 8-byte aligned, of a size a multiple of 8 and at most
+   inline_words_max words. Any two values of one type are the same place or
+   do not overlap, so copying word by word is the byte copy. Sets and strings
+   keep their calls, which -O rewrites as whole statements (inplace.ml). *)
+let inline_words t =
+  match t with
+  | (TRecord _ | TArray _) when align_of t >= 8 ->
+      let n = size_of t in
+      if n mod 8 = 0 && 0 < n && n <= 8 * inline_words_max then Some (n / 8) else None
+  | _ -> None
+
+(* Copy a value of type t, not a scalar, from address src to dst: word by
+   word if it is small (inline_words), otherwise with __rt_memcpy. *)
+let copy_block fl dst src t =
+  match inline_words t with
+  | None -> rt_proc fl Rt.Memcpy [ Q.Temp dst; Q.Temp src; imm_i (size_of t) ]
+  | Some n ->
+      for k = 0 to n - 1 do
+        let w = tmp fl in
+        let off = Int64.of_int (8 * k) in
+        emit fl (Q.Load { dst = w; base = src; off; width = 8 });
+        emit fl (Q.Store { base = dst; off; src = Q.Temp w; width = 8 })
+      done
+
 (* A call of SysReal's fn: the result, if it has one. *)
 let lib fl (fn : Sysreal.t) args =
   let label = real_unit ^ "$" ^ Sysreal.name fn in
@@ -1102,7 +1131,7 @@ let rec stmt fl (s : stmt) =
       stmt fl b
   | Empty -> ()
 
-(* target := v: strings and other aggregates are copied by the runtime. *)
+(* target := v: strings are copied by the runtime, other aggregates by copy_block. *)
 and assign fl tgt v rc =
   let tt = ty fl tgt in
   match tt with
@@ -1117,7 +1146,7 @@ and assign fl tgt v rc =
   | _ ->
       let src = as_temp fl (match tt with TSet _ -> set_value fl v tt | _ -> value fl v) in
       let a = address fl tgt in
-      rt_proc fl Rt.Memcpy [ tw a; tw src; imm_i (size_of tt) ]
+      copy_block fl a src tt
 
 (* for v := lo to hi do body, as
      v := lo; if v > hi then goto done;
@@ -1235,7 +1264,7 @@ let bind_params fl =
             else (
               match p.vty with
               | TString { maxlen } -> rt_proc fl Rt.Str_assign [ tw dst; imm_i maxlen; tw pt ]
-              | _ -> rt_proc fl Rt.Memcpy [ tw dst; tw pt; imm_i (size_of p.vty) ])
+              | _ -> copy_block fl dst pt p.vty)
         | None -> Hashtbl.replace fl.loc p.vid (Reg pt))
     r.params
 
@@ -1263,7 +1292,13 @@ let bind_locals fl =
             let a = slot_addr fl s in
             if size_of v.vty <= 8 && is_scalar v.vty then
               emit fl (Q.Store { base = a; off = 0L; src = imm 0L; width = width v.vty })
-            else rt_proc fl Rt.Memzero [ tw a; imm_i (size_of v.vty) ]
+            else (
+              match inline_words v.vty with
+              | Some n ->
+                  for k = 0 to n - 1 do
+                    emit fl (Q.Store { base = a; off = Int64.of_int (8 * k); src = imm 0L; width = 8 })
+                  done
+              | None -> rt_proc fl Rt.Memzero [ tw a; imm_i (size_of v.vty) ])
         | None ->
             let t = tmp fl in
             Hashtbl.replace fl.loc v.vid (Reg t);

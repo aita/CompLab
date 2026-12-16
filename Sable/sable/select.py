@@ -38,6 +38,19 @@ from .quad import Imm, Op, Operand
 if TYPE_CHECKING:
     from .target import Tuning
 
+def short_li(v: int) -> bool:
+    """Whether ``li`` of the 64 bits v is at most two instructions (``lui`` and
+    ``addiw``, or ``addi`` and ``slli``, as ``asm.isa.li_sequence`` expands it).
+    A real constant is then ``li t6`` and ``fmv.d.x``; any other is read from
+    the literal pool with ``la t6`` and ``fld``, three instructions where ``li``
+    takes up to eight."""
+    v = (v + (1 << 63)) % (1 << 64) - (1 << 63)
+    if -(1 << 31) <= v < 1 << 31:
+        return True
+    s = (v & -v).bit_length() - 1          # v ≠ 0: its trailing zeros
+    return s >= 12 and -2048 <= v >> s < 2048
+
+
 # The mnemonics of the D extension's operations, and of the integer ones below.
 FALU = {Op.FADD: "fadd.d", Op.FSUB: "fsub.d", Op.FMUL: "fmul.d", Op.FDIV: "fdiv.d"}
 FCMP = {Op.FEQ: "feq.d", Op.FLT: "flt.d", Op.FLE: "fle.d"}
@@ -139,7 +152,10 @@ class Selector:
         """The instruction that puts the real whose bits are v in `d0, and its sources."""
         if v == 0:
             return "fmv.d.x `d0, `s0", [R.ZERO]
-        return f"li t6, {v}\n    fmv.d.x `d0, t6", []
+        if short_li(v):
+            return f"li t6, {v}\n    fmv.d.x `d0, t6", []
+        from .target.common import literal
+        return f"la t6, {literal(v)}\n    fld `d0, 0(t6)", []        # doc/23-real.md §6
 
     def freg(self, o: Operand) -> int:
         """An operand in a floating-point register."""

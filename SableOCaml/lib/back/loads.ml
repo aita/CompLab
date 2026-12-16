@@ -239,3 +239,70 @@ let loadvn (f : function_) : bool =
       Hashtbl.replace exit_tables y !table)
     (preorder d);
   !changed
+
+(* Remove the stores to the frame slots of f that are written but never read
+   (loads.py deadslots). Once loadvn has turned the loads of a local record
+   into copies of the values stored, the stores are all that is left of it. A
+   slot's stores go when every FrameAddr of it in f has no base and its temp
+   is used only as the base of a Store. No other routine can reach the slot
+   unless f passes its frame pointer as a static link (a FrameAddr of no
+   slot), so a routine that does so keeps all its stores. The slot itself
+   stays in the frame: a routine nested in f still names it, though never
+   with f's frame. *)
+let deadslots (f : function_) : bool =
+  let named = Ordered_table.create () in
+  let passes_frame = ref false in
+  List.iter
+    (fun b ->
+      List.iter
+        (function
+          | FrameAddr { slot = None; _ } -> passes_frame := true
+          | FrameAddr { dst; slot = Some s; base = None } ->
+            let ts = Option.value (Ordered_table.find_opt named s) ~default:[] in
+            Ordered_table.replace named s (dst :: ts)
+          | _ -> ())
+        b.body)
+    (blocks f);
+  if !passes_frame || Ordered_table.length named = 0 then false
+  else begin
+    let owner = Hashtbl.create 16 in
+    Ordered_table.iter (fun s ts -> List.iter (fun t -> Hashtbl.replace owner t s) ts) named;
+    let bad = Hashtbl.create 16 in
+    let mark t = match Hashtbl.find_opt owner t with Some s -> Hashtbl.replace bad s () | None -> () in
+    List.iter
+      (fun b ->
+        List.iter
+          (fun (p : phi) ->
+            mark p.pdst;
+            List.iter (function _, Temp t -> mark t | _, Imm _ -> ()) p.pargs)
+          b.phis;
+        List.iter
+          (fun q ->
+            match q with
+            | FrameAddr { slot = Some _; base = None; _ } -> ()
+            | Store { src; _ } when (match src with Temp t -> not (Hashtbl.mem owner t) | Imm _ -> true) ->
+              List.iter mark (defs q)
+            | _ ->
+              List.iter mark (uses q);
+              List.iter mark (defs q))
+          b.body;
+        List.iter mark (term_uses b.term))
+      (blocks f);
+    let dead = List.filter (fun s -> not (Hashtbl.mem bad s) && Ordered_table.mem f.slots s) (Ordered_table.keys named) in
+    if dead = [] then false
+    else begin
+      let gone = Hashtbl.create 16 in
+      List.iter (fun s -> List.iter (fun t -> Hashtbl.replace gone t ()) (Ordered_table.find named s)) dead;
+      List.iter
+        (fun b ->
+          b.body <-
+            List.filter
+              (function
+                | Store { base; _ } -> not (Hashtbl.mem gone base)
+                | FrameAddr { dst; _ } -> not (Hashtbl.mem gone dst)
+                | _ -> true)
+              b.body)
+        (blocks f);
+      true
+    end
+  end

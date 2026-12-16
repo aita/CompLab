@@ -121,10 +121,29 @@ let mv s d src =
     emit s (Move { asm; dst = d; src })
   end
 
-(* A real constant into `d0: zero from x0, the others through t6. *)
+(* The prefix of the literal pool's labels, and the label of real constant v
+   (its bits) in the module's literal pool (target/common.py literal). *)
+let pool_prefix = "__sable_real_"
+let literal (v : int64) = Printf.sprintf "%s%016Lx" pool_prefix v
+
+(* Whether li of the 64 bits v is at most two instructions (lui and addiw, or
+   addi and slli, as the assembler expands it): a real constant is then li t6
+   and fmv.d.x; any other is read from the literal pool with la t6 and fld,
+   three instructions where li takes up to eight (select.py short_li). *)
+let short_li v =
+  if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then true
+  else
+    let rec tz v n = if Int64.logand v 1L = 1L then n else tz (Int64.shift_right_logical v 1) (n + 1) in
+    let s = tz v 0 in
+    let c = Int64.shift_right v s in
+    s >= 12 && Int64.compare c (-2048L) >= 0 && Int64.compare c 2048L < 0
+
+(* A real constant into `d0: zero from x0, the short ones through t6, the
+   others from the literal pool (doc/23-real.md §6). *)
 let fconst_asm v =
   if v = 0L then ("fmv.d.x `d0, `s0", [ zero ])
-  else (Printf.sprintf "li t6, %Ld\n    fmv.d.x `d0, t6" v, [])
+  else if short_li v then (Printf.sprintf "li t6, %Ld\n    fmv.d.x `d0, t6" v, [])
+  else (Printf.sprintf "la t6, %s\n    fld `d0, 0(t6)" (literal v), [])
 
 (** An operand in a register: zero for 0, otherwise li into a fresh temp. *)
 let const s v =

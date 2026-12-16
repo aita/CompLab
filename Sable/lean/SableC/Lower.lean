@@ -217,6 +217,32 @@ private def rt (fn : String) (args : List Operand) : LowerM Temp := do
 private def rtProc (fn : String) (args : List Operand) : LowerM Unit :=
   discard <| call ("__rt_" ++ fn) args (result := false)
 
+/-- これ以下の語数の記録・配列は、ランタイムを呼ばずにその場で写し、0 にする。 -/
+def inlineWordsMax : Int := 8
+
+/-- `__rt_memcpy`・`__rt_memzero` を呼ばず、8 バイトの読み書きで写し、0 にする記録・配列の値の語の数
+    （Python の `lower.inline_words`）：8 バイトに整列し、大きさが 8 の倍数で `inlineWordsMax` 語以下のもの。
+    同じ型の 2 つの値は同じ場所か重ならないので、語ごとに写してもバイトごとに写したのと同じ。集合と
+    文字列は呼び出しのまま（-O が文ごと書き換える。`Opt/Inplace.lean`）。 -/
+def inlineWords (ts : TyTab) (t : Ty) : Option Nat :=
+  match ts.get t with
+  | .record .. | .array .. =>
+    let n := ts.sizeOf t
+    if ts.alignOf t ≥ 8 && n % 8 == 0 && 0 < n && n ≤ 8 * inlineWordsMax then some (n / 8).toNat else none
+  | _ => none
+
+/-- 型 `t` の（スカラーでない）値を番地 `src` から `dst` へ写す：小さければ語ごとに（`inlineWords`）、
+    でなければ `__rt_memcpy` で。 -/
+private def copyBlock (dst src : Temp) (t : Ty) : LowerM Unit := do
+  let ts ← tys
+  match inlineWords ts t with
+  | none => rtProc "memcpy" [.temp dst, .temp src, imm (ts.sizeOf t)]
+  | some n =>
+    for k in [0:n] do
+      let w ← tmp
+      emit (.load w src (8 * k) 8)
+      emit (.store dst (8 * k) (.temp w) 8)
+
 /-- SysReal の `fn` を呼ぶ：結果があればその temp。 -/
 private def lib (fn : String) (args : List Operand) : LowerM (Option Temp) := do
   let label := "SysReal$" ++ fn
@@ -992,7 +1018,7 @@ private partial def assign (tgt val : A.Expr) (rc : Bool) : LowerM Unit := do
   else
     let src ← asTemp (← if ts.isSet tt then setValue val tt else value val)
     let a ← address tgt
-    rtProc "memcpy" [.temp a, .temp src, imm (ts.sizeOf tt)]
+    copyBlock a src tt
 
 private partial def for_ (n : Nat) (var lo hi : A.Expr) (down : Bool) (body : A.Stmt) : LowerM Unit := do
   let some v := (← info).forVars[n]? | bug "for variable"
@@ -1126,7 +1152,7 @@ private def run (r : RId) : LowerM Function := do
       else if ts.isString P.type then
         rtProc "str_assign" [.temp dst, imm (ts.maxlen P.type), .temp pt]
       else
-        rtProc "memcpy" [.temp dst, .temp pt, imm (ts.sizeOf P.type)]
+        copyBlock dst pt P.type
     else
       setLoc p (.reg pt)
   let locals := R.locals ++ (match R.resultVar with | some v => #[v] | none => #[])
@@ -1148,6 +1174,9 @@ private def run (r : RId) : LowerM Function := do
       let a ← slotAddr s
       if ts.sizeOf V.type ≤ 8 && ts.isScalar V.type then
         emit (.store a 0 (imm 0) (width ts V.type))
+      else if let some n := inlineWords ts V.type then
+        for k in [0:n] do
+          emit (.store a (8 * k) (imm 0) 8)
       else
         rtProc "memzero" [.temp a, imm (ts.sizeOf V.type)]
     else

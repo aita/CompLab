@@ -56,6 +56,7 @@ type sel = {
   fbinop : sel -> int -> op -> operand -> operand -> unit;
   fload : sel -> int -> int -> int64 -> unit;
   fstore : sel -> int -> int -> int64 -> unit;
+  start_block : sel -> block -> unit;  (** called before the quads of each block are selected *)
 }
 
 (* A selector's own state, fresh; the machine's parts are filled in by the
@@ -111,18 +112,20 @@ let const s v =
        Tbl.push s.pending pre (v, t);
        t)
 
+(** The preheader in which to build real constant v for the current block,
+    or None to build it in place (Python's [hoist_to] with [fconsts]). *)
+let fhoist_to s v =
+  match Hashtbl.find_opt s.homes s.cur with
+  | Some pre when not (Hashtbl.mem s.fconsts (pre, v)) -> (
+    match Hashtbl.find s.room pre with
+    | Some room when List.length (Tbl.list s.pending pre) >= room -> None
+    | _ -> Some pre)
+  | x -> x
+
 (** A floating-point register that holds the real whose bits are v: like
     [const], built before the loop at -O. *)
 let fconst s v =
-  let pre =
-    match Hashtbl.find_opt s.homes s.cur with
-    | Some pre when not (Hashtbl.mem s.fconsts (pre, v)) -> (
-      match Hashtbl.find s.room pre with
-      | Some room when List.length (Tbl.list s.pending pre) >= room -> None
-      | _ -> Some pre)
-    | x -> x
-  in
-  match pre with
+  match fhoist_to s v with
   | None ->
     let t = ftmp s in
     let asm, src = s.fconst_asm v in
@@ -323,6 +326,7 @@ let run s =
         List.iter (fun (r, x) -> mv s x r) s.saves
       end;
       s.cur <- b;
+      s.start_block s blk;
       List.iter (quad s) blk.body;
       if IS.mem b pres then Hashtbl.replace at s.count b;
       term s blk.term nxt b;
@@ -385,11 +389,9 @@ let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offse
     ~header:[ Target.globl_line f globl; "    .p2align " ^ string_of_int p2align ]
     ~calls:[ call ] ~prologue ~epilogue:(fun _ -> epilogue) ~frame_offset f code colour offsets
 
-(* The literal pool of real constants: one label per bit pattern. *)
-let pool_prefix = "__sable_real_"
-
-(** The label of real constant v (its bits) in the module's literal pool. *)
-let literal (v : int64) = Printf.sprintf "%s%016Lx" pool_prefix v
+(* The literal pool of real constants: one label per bit pattern (Select.literal). *)
+let pool_prefix = Select.pool_prefix
+let literal = Select.literal
 
 (** The literal pool of the real constants that [lines] read, in .rodata. *)
 let pool (lines : string list) : string list =

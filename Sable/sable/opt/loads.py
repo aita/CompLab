@@ -156,6 +156,47 @@ def loadvn(f: Q.Function) -> bool:
     return changed
 
 
+def deadslots(f: Q.Function) -> bool:
+    """Remove the stores to the frame slots of f that are written but never
+    read; returns whether any went.
+
+    Once ``loadvn`` has turned the loads of a local record into copies of
+    the values stored, the stores are all that is left of it. A slot's
+    stores go when every ``FrameAddr`` of it in f has no base and its temp is
+    used only as the base of a ``Store`` (never stored, passed, compared or
+    copied). No other routine can reach the slot unless f passes its frame
+    pointer as a static link (a ``FrameAddr`` of no slot), so a routine that
+    does so keeps all its stores. The slot itself stays in the frame: a
+    routine nested in f still names it, though never with f's frame."""
+    named: dict[int, set[int]] = {}
+    for b in f.blocks.values():
+        for q in b.body:
+            if isinstance(q, Q.FrameAddr):
+                if q.slot is None:
+                    return False
+                if q.base is None:
+                    named.setdefault(q.slot, set()).add(q.dst)
+    if not named:
+        return False
+    bad: set[int] = set()              # slots whose address goes somewhere other than a store's base
+    owner = {t: sl for sl, ts in named.items() for t in ts}
+    for b in f.blocks.values():
+        for q in [*b.phis, *b.body, b.term]:
+            if isinstance(q, Q.FrameAddr) and q.slot is not None and q.base is None:
+                continue
+            ok = isinstance(q, Q.Store) and q.src not in owner
+            bad.update(owner[t] for t in Q.uses(q) if t in owner and not ok)
+            bad.update(owner[t] for t in Q.defs(q) if t in owner)
+    dead = {sl for sl in named if sl not in bad and sl in f.slots}
+    if not dead:
+        return False
+    gone = {t for sl in dead for t in named[sl]}
+    for b in f.blocks.values():
+        b.body = [q for q in b.body if not (isinstance(q, Q.Store) and q.base in gone
+                                            or isinstance(q, Q.FrameAddr) and q.dst in gone)]
+    return True
+
+
 def _region(preds: dict[int, list[int]], x: int, y: int) -> set[int] | None:
     """The blocks that reach y without passing x (y itself only through a cycle),
     or None if there are more than REGION_MAX of them."""

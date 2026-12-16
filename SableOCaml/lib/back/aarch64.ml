@@ -127,7 +127,59 @@ let cmp s r a b =
     let rb = C.reg s b in
     ("cmp `s0, `s1", [ ra; rb ], r)
 
+(* The conditions of the real comparisons on fcmp's flags, and their
+   negations, true when the operands are unordered: not (a < b) is pl. *)
+let fcond = function FEQ -> "eq" | FLT -> "mi" | FLE -> "ls" | o -> invalid_arg ("fcond " ^ spelling o)
+let not_fcond = function FEQ -> "ne" | FLT -> "pl" | FLE -> "hi" | o -> invalid_arg ("not_fcond " ^ spelling o)
+
+(* How often each temp of the routine is read, the real comparisons of the
+   block that are selected with their test, and those of them seen so far
+   (aarch64.py Selector.counts, fusable, fused). *)
+let counts : (int, int) Hashtbl.t = Hashtbl.create 64
+let fusable : (int, unit) Hashtbl.t = Hashtbl.create 8
+let fused : (int, op * operand * operand) Hashtbl.t = Hashtbl.create 8
+
+(* The real comparisons of blk whose one use is a test against 0 right after
+   them: by the check that follows, or by the block's branch when the
+   comparison is its last quad. Each is selected with its test, fcmp and
+   b.cond on the flags, without cset and cmp. *)
+let fused_compares (s : C.sel) (blk : block) =
+  Hashtbl.reset fusable;
+  let tests d = function
+    | `Q (Check { rel = EQ | NE; a = Temp t; b = Imm 0L; _ }) | `T (Branch { rel = EQ | NE; a = Temp t; b = Imm 0L; _ }) -> t = d
+    | _ -> false
+  in
+  let rec go = function
+    | [] -> ()
+    | q :: rest ->
+      (match q with
+       | Bin { dst; op = FEQ | FLT | FLE; _ }
+         when Option.value (Hashtbl.find_opt counts dst) ~default:0 = 1
+              && tests dst (match rest with n :: _ -> `Q n | [] -> `T blk.term)
+              && s.C.f.fregs && not (C.isf s dst) ->
+         Hashtbl.replace fusable dst ()
+       | _ -> ());
+      go rest
+  in
+  go blk.body
+
+(* For a r b that tests a fused comparison against 0: fcmp and the condition
+   under which a r b holds. *)
+let test s r a b =
+  match (r, a, b) with
+  | (EQ | NE), Temp t, Imm 0L when Hashtbl.mem fused t ->
+    let op_, x, y = Hashtbl.find fused t in
+    Hashtbl.remove fused t;
+    let c = if r = NE then fcond op_ else not_fcond op_ in
+    let rx = C.freg s x in
+    let ry = C.freg s y in
+    Some ("fcmp `s0, `s1\n    b." ^ c, [ rx; ry ])
+  | _ -> None
+
 let branch s r a b target jumps =
+  match test s r a b with
+  | Some (text, src) -> C.op s ~jumps (Printf.sprintf "%s %s" text target) [] src
+  | None ->
   let text, src, r = cmp s r a b in
   C.op s ~jumps (Printf.sprintf "%s\n    b.%s %s" text (cond r) target) [] src
 
@@ -208,12 +260,13 @@ let fbinop (s : C.sel) d op_ a b =
         let ra = C.freg s a in
         let rb = C.freg s b in
         C.op s (ins ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
+  | FEQ | FLT | FLE when Hashtbl.mem fusable d ->
+    Hashtbl.replace fused d (op_, a, b) (* selected with the test that follows (test) *)
   | FEQ | FLT | FLE ->
-    let c = match op_ with FEQ -> "eq" | FLT -> "mi" | _ -> "ls" in
     C.into s d false (fun r ->
         let ra = C.freg s a in
         let rb = C.freg s b in
-        C.op s ("fcmp `s0, `s1\n    cset `d0, " ^ c) [ r ] [ ra; rb ])
+        C.op s ("fcmp `s0, `s1\n    cset `d0, " ^ fcond op_) [ r ] [ ra; rb ])
   | FNEG | FABS | FSQRT ->
     let ins = match op_ with FNEG -> "fneg" | FABS -> "fabs" | _ -> "fsqrt" in
     C.into s d true (fun r ->
@@ -274,8 +327,11 @@ let quad (s : C.sel) q =
   | Check { code; rel; a; b } ->
     (* the check holds: over the [b]; it fails: to the runtime, never to return.
        [b] (±128 MiB), not [b.cond] (±1 MiB): the runtime is after all the text *)
-    let text, src, r = cmp s rel a b in
-    C.op s (Printf.sprintf "%s\n    b.%s 1f\n    b __rt_error%d\n1:" text (cond r) code) [] src
+    (match test s rel a b with
+     | Some (text, src) -> C.op s (Printf.sprintf "%s 1f\n    b __rt_error%d\n1:" text code) [] src
+     | None ->
+       let text, src, r = cmp s rel a b in
+       C.op s (Printf.sprintf "%s\n    b.%s 1f\n    b __rt_error%d\n1:" text (cond r) code) [] src)
   | Phi _ -> failwith "φ reached instruction selection"
 
 (** Fill in a frame slot's offset (negative: slots are below fp). *)
@@ -322,11 +378,21 @@ let rec target : Target.t =
     select =
       (fun fsig f callee_saved _long tune ->
         let fpu, callee_saved = C.prepare f callee_saved fsig in
+        Hashtbl.reset counts;
+        Hashtbl.reset fused;
+        let count t = Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0) in
+        List.iter
+          (fun (blk : block) ->
+            List.iter (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs) blk.phis;
+            List.iter (fun q -> List.iter count (Quad.uses q)) blk.body;
+            List.iter count (Quad.term_uses blk.term))
+          (blocks f);
         C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
                 homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
                 pending = Hashtbl.create 8; li; store_arg;
                 call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch;
-                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore });
+                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore;
+                start_block = fused_compares });
     out_of_reach = (fun _ _ _ -> false);
     remat = Target.remat_with ~fp:fp ~remat_ops:[ "mov"; "movz"; "movn"; "adrp" ] ~frame_ops:[ "add" ];
     remat_size = Target.lines_size;

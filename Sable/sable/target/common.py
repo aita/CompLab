@@ -31,6 +31,7 @@ code.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -298,6 +299,7 @@ class BaseSelector:
                 for s_, x_ in self.saves:
                     self.mv(x_, s_)
             self.cur = b
+            self.start_block(blk)
             for q in blk.body:
                 self.quad(q)
             if b in pres:
@@ -318,6 +320,9 @@ class BaseSelector:
             out[at[p]:at[p]] = self.out
             self.out = out
         return self.out
+
+    def start_block(self, blk: Q.Block) -> None:
+        """Called before the quads of each block are selected."""
 
     def call(self, d: int | None, fn: str, args: list[Operand], lk: Operand | None) -> None:
         """d := fn(args), with the static link ``lk`` for a nested routine."""
@@ -387,6 +392,28 @@ class BaseSelector:
                     self.mv(s, x)
                 src = ([ret] if v is not None else []) + [s for s, _ in self.saves]
                 self.op("ret", [], src, [])
+
+
+def truth_temps(f: Q.Function) -> set[int]:
+    """The temps that are only ever compared with 0 for (in)equality, by a
+    branch or a check: a real comparison into one may leave all ones for
+    true, as ``cmpltsd`` does, rather than 1."""
+    tested: set[int] = set()
+    other: set[int] = set()
+    for b in f.blocks.values():
+        for q in [*b.phis, *b.body, b.term]:
+            us = Q.uses(q)
+            if isinstance(q, (Q.Branch, Q.Check)) and q.rel in (Op.EQ, Op.NE) and q.b == Imm(0) \
+                    and isinstance(q.a, int) and us.count(q.a) == 1:
+                tested.add(q.a)
+                us = [u for u in us if u != q.a]
+            other.update(us)
+    return tested - other
+
+
+def use_counts(f: Q.Function) -> Counter[int]:
+    """How many times each temp of f is read."""
+    return Counter(u for b in f.blocks.values() for q in [*b.phis, *b.body, b.term] for u in Q.uses(q))
 
 
 def needs_frame(f: Q.Function, code: list[Instr], fp: int, call: str) -> bool:
