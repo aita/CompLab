@@ -1,9 +1,15 @@
-(* The targets by name (Sable/sable/target/__init__.py: get). *)
+(* The targets by machine, and by name (Sable/sable/target/__init__.py: get). *)
 
-let names = [ "riscv64"; "aarch64"; "x86_64" ]
+open Sable_ir
 
-let get = function
-  | "riscv64" -> Riscv64.target
-  | "aarch64" -> Aarch64.target
-  | "x86_64" -> X86_64.target
-  | n -> invalid_arg (Printf.sprintf "unknown target '%s': one of %s" n (String.concat ", " names))
+let of_machine : Machine.t -> Target.t = function
+  | Riscv64 -> Riscv64.target
+  | Aarch64 -> Aarch64.target
+  | X86_64 -> X86_64.target
+
+let get name =
+  match Machine.of_name name with
+  | Some m -> of_machine m
+  | None ->
+      let names = List.map Machine.name Machine.all in
+      invalid_arg (Printf.sprintf "unknown target '%s': one of %s" name (String.concat ", " names))

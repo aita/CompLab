@@ -49,7 +49,10 @@ type sel = {
       (** a conditional branch to the label when a rel b; the list holds both successors *)
 }
 
-let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
+let emit s i =
+  s.out <- i :: s.out;
+  s.count <- s.count + 1
+
 let tmp s = new_temp s.f
 let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
 let mv s d src = if d <> src then emit s (Move { asm = s.t.move_asm; dst = d; src })
@@ -66,7 +69,10 @@ let const s v =
     | x -> x
   in
   match pre with
-  | None -> let r = tmp s in s.li s r v; r
+  | None ->
+    let r = tmp s in
+    s.li s r v;
+    r
   | Some pre ->
     (match Hashtbl.find_opt s.consts (pre, v) with
      | Some t -> t
@@ -145,7 +151,13 @@ let run s =
       f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
   in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
-  List.iter (fun r -> let x = tmp s in s.saves <- s.saves @ [ (r, x) ]; if wrap = None then mv s x r) s.callee_saved;
+  (* each callee-saved register into a temp (not before a shrink-wrapped frame) *)
+  List.iter
+    (fun r ->
+      let x = tmp s in
+      s.saves <- s.saves @ [ (r, x) ];
+      if wrap = None then mv s x r)
+    s.callee_saved;
   List.iteri (fun i p -> if i < 8 then mv s p (List.nth t.args i)) f.params;
   (* the caller stored the ninth and later at its sp: our fp *)
   List.iteri (fun i p -> if i >= 8 then s.quad s (Load { dst = p; base = t.fp; off = Int64.of_int (8 * (i - 8)); width = 8 })) f.params;

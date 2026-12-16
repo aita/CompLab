@@ -22,7 +22,10 @@ let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list)
   let slot t =
     match Hashtbl.find_opt slots t with
     | Some s -> s
-    | None -> let s = new_spill_slot f in Hashtbl.replace slots t s; s
+    | None ->
+      let s = new_spill_slot f in
+      Hashtbl.replace slots t s;
+      s
   in
   let scratch = Array.of_list tg.naive_scratch in
   (* Scratch registers the caller expects back (x86-64's) are saved at entry

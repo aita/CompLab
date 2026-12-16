@@ -57,7 +57,10 @@ let const s v =
     | x -> x
   in
   match pre with
-  | None -> let t = tmp s in op s ("li `d0, " ^ i64 v) [ t ] []; t
+  | None ->
+    let t = tmp s in
+    op s ("li `d0, " ^ i64 v) [ t ] [];
+    t
   | Some pre ->
     (match Hashtbl.find_opt s.consts (pre, v) with
      | Some t -> t
@@ -86,7 +89,9 @@ let compare_ s d op_ a b =
         let x = tmp s in
         (match b with
          | Imm v when fits12 v -> op s ("xori `d0, `s0, " ^ i64 v) [ x ] [ ra ]
-         | _ -> let rb = reg s b in op s "xor `d0, `s0, `s1" [ x ] [ ra; rb ]);
+         | _ ->
+           let rb = reg s b in
+           op s "xor `d0, `s0, `s1" [ x ] [ ra; rb ]);
         x
     in
     op s (if op_ = EQ then "seqz `d0, `s0" else "snez `d0, `s0") [ d ] [ x ]
@@ -98,7 +103,10 @@ let compare_ s d op_ a b =
      | Imm v when fits12 v ->
        let ra = reg s a in
        op s ((if unsigned then "sltiu" else "slti") ^ " `d0, `s0, " ^ i64 v) [ target ] [ ra ]
-     | _ -> let ra = reg s a in let rb = reg s b in op s (ins ^ " `d0, `s0, `s1") [ target ] [ ra; rb ]);
+     | _ ->
+       let ra = reg s a in
+       let rb = reg s b in
+       op s (ins ^ " `d0, `s0, `s1") [ target ] [ ra; rb ]);
     if target <> d then op s "xori `d0, `s0, 1" [ d ] [ target ]
 
 let binop s d op_ a b =

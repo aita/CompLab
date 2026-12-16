@@ -59,7 +59,7 @@ let remat_size i =
   | _ -> 1
 
 let target : Target.t =
-  { name = "riscv64";
+  { machine = Riscv64;
     regs = names;
     wide = [];
     zero = Some zero;

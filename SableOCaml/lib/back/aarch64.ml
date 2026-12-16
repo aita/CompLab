@@ -123,7 +123,9 @@ let cmp s r a b =
   match b with
   | Imm v when fits_arith v -> (Printf.sprintf "cmp `s0, #%Ld" v, [ ra ], r)
   | Imm v when fits_arith (Int64.neg v) -> (Printf.sprintf "cmn `s0, #%Ld" (Int64.neg v), [ ra ], r)
-  | _ -> let rb = C.reg s b in ("cmp `s0, `s1", [ ra; rb ], r)
+  | _ ->
+    let rb = C.reg s b in
+    ("cmp `s0, `s1", [ ra; rb ], r)
 
 let branch s r a b target jumps =
   let text, src, r = cmp s r a b in
@@ -133,7 +135,10 @@ let branch s r a b target jumps =
 let div s d a b =
   match b with
   | Imm 0L -> li s d (-1L)
-  | Imm _ -> let ra = C.reg s a in let rb = C.reg s b in C.op s "sdiv `d0, `s0, `s1" [ d ] [ ra; rb ]
+  | Imm _ ->
+    let ra = C.reg s a in
+    let rb = C.reg s b in
+    C.op s "sdiv `d0, `s0, `s1" [ d ] [ ra; rb ]
   | Temp bt ->
     (* cmp first: d0 may share a register with s1, which sdiv overwrites *)
     let ra = C.reg s a in
@@ -230,7 +235,7 @@ let frame_offset text off =
     else movx16 () ^ "\n    " ^ Target.replace_all text "{off}" "x16"
 
 let rec target : Target.t =
-  { name = "aarch64";
+  { machine = Aarch64;
     regs;
     wide = [ ('w', wregs) ];
     zero = Some 0;
