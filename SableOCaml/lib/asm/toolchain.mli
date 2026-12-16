@@ -25,6 +25,7 @@ val utf8_error : string -> string option
 
 (** {1 Files} (failures are [Os_error]) *)
 
+(** Sets a file's permission bits. *)
 val chmod : string -> int -> unit
 
 (** Path.write_bytes; [~exec] then makes it executable (0o755). *)
@@ -38,15 +39,15 @@ val read_file : string -> string
 
 (** {1 Our assembler and linkers} *)
 
-(** Assembly text of [target] (riscv64, aarch64, x86_64; default riscv64) to an object. *)
-val assemble : ?target:string -> string -> Assembler.obj
+(** Assembly text of [target] (default riscv64) to an object. *)
+val assemble : ?target:Sable_ir.Machine.t -> string -> Assembler.obj
 
 (** The program, crt0.s and rt.s of [target]: a static executable. *)
-val link_own : ?target:string -> string -> string
+val link_own : ?target:Sable_ir.Machine.t -> string -> string
 
 (** Each module (the program, then its units) on its own, then crt0.s and rt.s
     of [target]. *)
-val link_units : ?target:string -> string list -> string
+val link_units : ?target:Sable_ir.Machine.t -> string list -> string
 
 (** "libsablert.so" or "ld-sable.so", linked once per process. *)
 val shared_runtime : string -> string
@@ -73,12 +74,12 @@ val run_exe : ?stdin:string -> string -> string * int
 (** riscv64 with --toolchain gnu: $SABLE_CROSS as/ld on the files, into exe. *)
 val gnu_link_riscv : string list -> string -> unit
 
-(** The runtime of a target ("riscv64", "aarch64", "x86_64"): crt0.s and rt.s together. *)
-val target_runtime : string -> string
+(** The runtime of a target: crt0.s and rt.s together. *)
+val target_runtime : Sable_ir.Machine.t -> string
 
-(** GNU as on each file, ld on the objects, for "aarch64" or "x86_64". *)
-val link_target : string -> string list -> string -> unit
+(** GNU as on each file, ld on the objects, for aarch64 or x86_64. *)
+val link_target : Sable_ir.Machine.t -> string list -> string -> unit
 
 (** Runs an executable of the target with [stdin], under qemu unless the host
     is that machine. *)
-val run_target : ?stdin:string -> string -> string -> string * int
+val run_target : ?stdin:string -> Sable_ir.Machine.t -> string -> string * int
