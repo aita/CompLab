@@ -3,7 +3,9 @@
    format: [REX] opcode [ModRM [SIB] [disp]] [imm]. The encodings are a table
    (forms): for each mnemonic, its operand forms in the order GNU as prefers
    them; the first that matches is used (for the forms of the table, the
-   bytes GNU as writes). *)
+   bytes GNU as writes). A memory operand of no stated width that no register
+   operand gives a width is ambiguous, and an immediate out of its field's
+   range is an error, as in GNU as. *)
 
 open Insn
 
@@ -235,14 +237,18 @@ type how = MR | RM | M | RMI | O | I | Z | J | C
    Intel's manual does ("rm64", "i8"...); [kind_of_string] reads them. *)
 type kind =
   | Register of int        (* r64, r32, r8: a register of this width *)
-  | Reg_or_mem of int      (* rm64, rm32, rm8: a register or memory of this width *)
+  | Reg_or_mem of int      (* rm64, rm32, rm8: a register or memory of this width; memory of no
+                              stated width only when a Register operand of this width gives it ([sized]) *)
+  | Reg_or_mem_only of int (* rm64u, rm8u: the same, but memory of no stated width is of this width:
+                              the instruction has no other (jmp and call; setcc) *)
   | Memory                 (* m: memory of any width (lea) *)
   | Xmm                    (* x: an SSE2 register *)
   | Xmm_or_mem of int      (* xm64, xm128: an SSE2 register or memory of this width *)
   | Fixed of int * int     (* rax, eax, al, cl: this register (number, width) *)
   | Signed of int          (* i8, i32: a signed immediate of this many bits *)
   | Sext8                  (* d8: a 32-bit immediate whose sign extension fits 8 bits *)
-  | Unsigned of int        (* u8, u32: an immediate of this many bits, either sign *)
+  | Unsigned of int        (* u8, u16, u32: an immediate of this many bits, either sign *)
+  | Count8                 (* c8: a shift count of shl, shr, sar: 0 to 255 *)
   | Imm64                  (* i64: any 64-bit immediate *)
   | One                    (* one: the immediate 1 *)
   | Rel                    (* rel: a jump target *)
@@ -254,6 +260,8 @@ let kind_of_string = function
   | "rm64" -> Reg_or_mem 64
   | "rm32" -> Reg_or_mem 32
   | "rm8" -> Reg_or_mem 8
+  | "rm64u" -> Reg_or_mem_only 64
+  | "rm8u" -> Reg_or_mem_only 8
   | "m" -> Memory
   | "x" -> Xmm
   | "xm64" -> Xmm_or_mem 64
@@ -266,6 +274,8 @@ let kind_of_string = function
   | "i32" -> Signed 32
   | "d8" -> Sext8
   | "u8" -> Unsigned 8
+  | "u16" -> Unsigned 16
+  | "c8" -> Count8
   | "u32" -> Unsigned 32
   | "i64" -> Imm64
   | "one" -> One
@@ -331,19 +341,22 @@ let () =
     f "rm64" M "f7" ~w:true ~digit:5; f "r64,rm64" RM "0faf" ~w:true;
     f "r64,rm64,i8" RMI "6b" ~w:true ~imm:1; f "r64,rm64,i32" RMI "69" ~w:true ~imm:4 ];
   List.iter (fun (name, d) ->
+      (* GNU as refuses a negative count of shl, shr, sar; rol and ror take -128 to 255 *)
+      let c = if name = "rol" || name = "ror" then "u8" else "c8" in
       add name [
-        f "rm64,one" M "d1" ~w:true ~digit:d; f "rm64,u8" M "c1" ~w:true ~digit:d ~imm:1; f "rm64,cl" M "d3" ~w:true ~digit:d;
-        f "rm32,one" M "d1" ~digit:d; f "rm32,u8" M "c1" ~digit:d ~imm:1; f "rm32,cl" M "d3" ~digit:d ])
+        f "rm64,one" M "d1" ~w:true ~digit:d; f ("rm64," ^ c) M "c1" ~w:true ~digit:d ~imm:1; f "rm64,cl" M "d3" ~w:true ~digit:d;
+        f "rm32,one" M "d1" ~digit:d; f ("rm32," ^ c) M "c1" ~digit:d ~imm:1; f "rm32,cl" M "d3" ~digit:d ])
     [ "rol", 0; "ror", 1; "shl", 4; "sal", 4; "shr", 5; "sar", 7 ];
   add "push" [ f "r64" O "50" ];
   add "pop" [ f "r64" O "58" ];
   List.iter (fun (c, n) ->
-      add ("set" ^ c) [ f "rm8" M (Printf.sprintf "0f%02x" (0x90 + n)) ];
+      add ("set" ^ c) [ f "rm8u" M (Printf.sprintf "0f%02x" (0x90 + n)) ];
       add ("j" ^ c) [ f "rel" J (h2 (0x70 + n)) ~near:(Printf.sprintf "0f%02x" (0x80 + n)) ]) cc;
-  add "jmp" [ f "rel" J "eb" ~near:"e9"; f "rm64" M "ff" ~digit:4 ];
-  add "call" [ f "rel" C "e8"; f "rm64" M "ff" ~digit:2 ];
+  add "jmp" [ f "rel" J "eb" ~near:"e9"; f "rm64u" M "ff" ~digit:4 ];
+  add "call" [ f "rel" C "e8"; f "rm64u" M "ff" ~digit:2 ];
+  add "ret" [ f "" Z "c3"; f "u16" I "c2" ~imm:2 ];
   List.iter (fun (name, op) -> add name [ f "" Z op ])
-    [ "ret", "c3"; "cqo", "4899"; "cdq", "99"; "syscall", "0f05"; "nop", "90"; "leave", "c9"; "ud2", "0f0b"; "hlt", "f4" ];
+    [ "cqo", "4899"; "cdq", "99"; "syscall", "0f05"; "nop", "90"; "leave", "c9"; "ud2", "0f0b"; "hlt", "f4" ];
   (* SSE2 scalar doubles (doc/23-real.md): xmm, xmm/m64 (RM), with a mandatory prefix *)
   List.iter (fun (name, op) -> add name [ f "x,xm64" RM op ~prefix:"f2" ])
     [ "addsd", "0f58"; "subsd", "0f5c"; "mulsd", "0f59"; "divsd", "0f5e"; "sqrtsd", "0f51" ];
@@ -368,8 +381,8 @@ let fits64 v bits = Int64.compare v (Int64.neg (Int64.shift_left 1L (bits - 1)))
 let matches kind o =
   match kind, o with
   | Register w, Reg (_, w') -> w = w'
-  | Reg_or_mem w, Reg (_, w') -> w = w'
-  | Reg_or_mem w, Mem m -> (match m.width with None -> true | Some w' -> w = w')
+  | (Reg_or_mem w | Reg_or_mem_only w), Reg (_, w') -> w = w'
+  | (Reg_or_mem w | Reg_or_mem_only w), Mem m -> (match m.width with None -> true | Some w' -> w = w')
   | Memory, Mem _ -> true
   | Xmm, Reg (_, w) -> w = 128
   | Xmm_or_mem _, Reg (_, w) -> w = 128
@@ -378,10 +391,23 @@ let matches kind o =
   | Signed b, Imm i -> in64 i && fits64 (bits i) b
   | Sext8, Imm i -> between i 32 && fits64 (sext64 (bits i) 32) 8
   | Unsigned b, Imm i -> between i b
+  | Count8, Imm i -> (not i.huge) && ((not i.neg) || is_zero i) && Int64.unsigned_compare i.mag 256L < 0
   | Imm64, Imm i -> in64 i
   | One, Imm i -> (not i.huge) && (not i.neg) && i.mag = 1L
   | Rel, Sym _ -> true
   | _ -> false
+
+(* the kinds of immediates (One aside: 1 fits every one of them) *)
+let is_immediate = function Signed _ | Sext8 | Unsigned _ | Count8 | Imm64 -> true | _ -> false
+
+(* Whether every memory operand of no stated width that the form takes as
+   rm64 (rm32, rm8) gets its width from an r64 (r32, r8) operand, as in
+   mov [rax], rbx; in inc [rax], mov [rax], 1, movzx eax, [rax] or
+   shl [rax], cl nothing does, and GNU as calls the size ambiguous. *)
+let sized form ops =
+  List.for_all2 (fun k o -> match k, o with
+      | Reg_or_mem w, Mem { width = None; _ } -> List.mem (Register w) form.kinds
+      | _ -> true) form.kinds ops
 
 let encode form ops long =
   let ops = Array.of_list ops in
@@ -409,8 +435,17 @@ let parse op args =
   | Some fs ->
       let ops = List.map operand args in
       let n = List.length ops in
-      match List.find_opt (fun fm -> List.length fm.kinds = n && List.for_all2 matches fm.kinds ops) fs with
-      | None -> fail "no form of the instruction takes these operands"
+      let fs = List.filter (fun fm -> List.length fm.kinds = n) fs in
+      let takes ?(any_imm = false) fm =
+        List.for_all2 (fun k o -> matches k o || (any_imm && is_immediate k && (match o with Imm _ -> true | _ -> false)))
+          fm.kinds ops in
+      match List.find_opt (fun fm -> takes fm && sized fm ops) fs with
+      | None ->
+          if List.exists (fun fm -> takes fm) fs then
+            fail "ambiguous operand size for %s: give the memory operand a size (byte ptr, dword ptr, qword ptr)" op
+          else if List.exists (fun fm -> takes ~any_imm:true fm) fs then
+            fail "immediate %s out of range for %s" (show (List.find_map (function Imm i -> Some i | _ -> None) ops |> Option.get)) op
+          else fail "no form of the instruction takes these operands"
       | Some fm ->
           ignore (encode fm ops false);      (* a displacement out of range: an error of this line, now *)
           let target = match fm.how, ops with J, [ Sym s ] -> Some s | _ -> None in
