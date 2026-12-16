@@ -18,6 +18,7 @@ open Types
 open Semant
 module Q = Sable_ir.Quad
 module Ordered_table = Sable_ir.Ordered_table
+module Rt = Sable_ir.Runtime
 
 type loc = Reg of Q.temp | Frame of int * int (* slot, level *) | Global of string | Ref of loc
 
@@ -181,13 +182,13 @@ let call fl ?(result = true) ?link fn args =
   fl.f.has_calls <- true;
   d
 
-(* Calls of the runtime's routines (__rt_<fn>): a function and a procedure. *)
-let rt fl fn args =
-  match call fl ("__rt_" ^ fn) args with
+(* Calls of the runtime's routines: a function and a procedure. *)
+let rt fl (fn : Rt.t) args =
+  match call fl (Rt.label fn) args with
   | Some d -> d
   | None -> assert false
 
-let rt_proc fl fn args = ignore (call fl ~result:false ("__rt_" ^ fn) args)
+let rt_proc fl (fn : Rt.t) args = ignore (call fl ~result:false (Rt.label fn) args)
 
 let slot_addr ?base fl slot =
   let d = tmp fl in
@@ -407,7 +408,7 @@ and cond fl (e : expr) (t : int) (f : int) =
               (* strings (a Char on either side becomes a one-character string) *)
               let a = string_addr fl l in
               let b = string_addr fl r in
-              let c = rt fl "str_cmp" [ tw a; tw b ] in
+              let c = rt fl Rt.Str_cmp [ tw a; tw b ] in
               end_ fl (Q.Branch { rel = rel op; a = tw c; b = imm 0L; then_ = t; else_ = f }))
       | Binary (In, l, r) -> in_ fl l r t f
       | _ ->
@@ -429,7 +430,7 @@ and set_value fl e st =
       else begin
         (* a register to 32 bytes: the bits are bytes 0..7, little-endian; the rest are empty *)
         let m = temp_slot fl 32 8 "set" in
-        rt_proc fl "memzero" [ tw m; imm 32L ];
+        rt_proc fl Rt.Memzero [ tw m; imm 32L ];
         emit fl (Q.Store { base = m; off = 0L; src = v; width = 8 });
         tw m
       end
@@ -453,7 +454,7 @@ and set_compare fl op l r t f =
     end_ fl (Q.Branch { rel = (if op = Ne then Q.NE else Q.EQ); a; b; then_ = t; else_ = f })
   end
   else begin
-    let k = rt fl (if op = Le then "set_le" else "set_eq") [ a; b ] in
+    let k = rt fl (if op = Le then Rt.Set_le else Rt.Set_eq) [ a; b ] in
     end_ fl (Q.Branch { rel = (if op = Ne then Q.EQ else Q.NE); a = tw k; b = imm 0L; then_ = t; else_ = f })
   end
 
@@ -503,7 +504,7 @@ and in_ fl l r t f =
       else begin
         let s = value fl r in
         let x = value fl l in
-        let k = rt fl "set_in" [ x; s ] in
+        let k = rt fl Rt.Set_in [ x; s ] in
         end_ fl (Q.Branch { rel = Q.NE; a = tw k; b = imm 0L; then_ = t; else_ = f })
       end
 
@@ -593,7 +594,7 @@ and binary fl e op l r : Q.operand =
         let a = string_addr fl l in
         let b = string_addr fl r in
         let dst = temp_slot fl 256 1 "concat" in
-        rt_proc fl "str_concat" [ tw dst; tw a; tw b ];
+        rt_proc fl Rt.Str_concat [ tw dst; tw a; tw b ];
         Q.Temp dst
     | TSet _ ->
         let a = set_value fl l rest in
@@ -606,7 +607,7 @@ and binary fl e op l r : Q.operand =
         end
         else begin
           let dst = temp_slot fl 32 8 "set" in
-          let routine = match op with Add -> "set_union" | Mul -> "set_inter" | _ -> "set_diff" in
+          let routine = match op with Add -> Rt.Set_union | Mul -> Rt.Set_inter | _ -> Rt.Set_diff in
           rt_proc fl routine [ tw dst; a; b ];
           Q.Temp dst
         end
@@ -647,15 +648,15 @@ and set_cons fl (e : expr) : Q.operand =
   end
   else begin
     let dst = temp_slot fl 32 8 "set" in
-    rt_proc fl "memzero" [ tw dst; imm 32L ];
+    rt_proc fl Rt.Memzero [ tw dst; imm 32L ];
     List.iter
       (fun (lo, hi) ->
         let a = value fl lo in
         match hi with
-        | None -> rt_proc fl "set_range" [ tw dst; a; a ]
+        | None -> rt_proc fl Rt.Set_range [ tw dst; a; a ]
         | Some hi ->
             let b = value fl hi in
-            rt_proc fl "set_range" [ tw dst; a; b ])
+            rt_proc fl Rt.Set_range [ tw dst; a; b ])
       elems;
     Q.Temp dst
   end
@@ -767,14 +768,20 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
           let t = ty fl a.aexpr in
           let w = match a.width with Some w -> value fl w | None -> imm 0L in
           match t with
-          | TString _ -> let s = string_addr fl a.aexpr in rt_proc fl "write_str" [ tw s; w ]
-          | _ -> (
-              match base_of t with
-              | TChar -> let v = value fl a.aexpr in rt_proc fl "write_char" [ v; w ]
-              | TBool -> let v = value fl a.aexpr in rt_proc fl "write_bool" [ v; w ]
-              | _ -> let v = value fl a.aexpr in rt_proc fl "write_int" [ v; w ]))
+          | TString _ ->
+              let s = string_addr fl a.aexpr in
+              rt_proc fl Rt.Write_str [ tw s; w ]
+          | _ ->
+              let routine =
+                match base_of t with
+                | TChar -> Rt.Write_char
+                | TBool -> Rt.Write_bool
+                | _ -> Rt.Write_int
+              in
+              let v = value fl a.aexpr in
+              rt_proc fl routine [ v; w ])
         args;
-      if name = Writeln then rt_proc fl "writeln" [];
+      if name = Writeln then rt_proc fl Rt.Writeln [];
       imm 0L
   | Read | Readln ->
       List.iter
@@ -783,12 +790,13 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
           match t with
           | TString { maxlen } ->
               let ad = address fl a.aexpr in
-              rt_proc fl "read_str" [ tw ad; imm_i maxlen ]
+              rt_proc fl Rt.Read_str [ tw ad; imm_i maxlen ]
           | _ ->
-              let v = rt fl (match base_of t with TChar -> "read_char" | _ -> "read_int") [] in
+              let routine = match base_of t with TChar -> Rt.Read_char | _ -> Rt.Read_int in
+              let v = rt fl routine [] in
               store fl a.aexpr (tw v) t)
         args;
-      if name = Readln then rt_proc fl "readln" [];
+      if name = Readln then rt_proc fl Rt.Readln [];
       imm 0L
   | Inc | Dec ->
       let x = first () in
@@ -813,13 +821,13 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
       imm 0L
   | Halt ->
       let v = match first_arg with Some x -> value fl x | None -> imm 0L in
-      rt_proc fl "halt" [ v ];
+      rt_proc fl Rt.Halt [ v ];
       imm 0L
   | New -> (
       let x = first () in
       match ty fl x with
       | TPointer { target = Some tt; _ } as pt ->
-          let p = rt fl "new" [ imm_i (size_of tt) ] in
+          let p = rt fl Rt.New [ imm_i (size_of tt) ] in
           store fl x (tw p) pt;
           imm 0L
       | _ -> assert false)
@@ -830,7 +838,7 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
       | TString { maxlen } ->
           let v = value fl x in
           let ad = address fl (argn 1) in
-          rt_proc fl "int_str" [ v; tw ad; imm_i maxlen ];
+          rt_proc fl Rt.Int_str [ v; tw ad; imm_i maxlen ];
           imm 0L
       | _ -> assert false)
   | (Chr | Cast) when size_of (ty fl e) = 1 && size_of (ty fl (first ())) <> 1 -> (
@@ -853,7 +861,7 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
   | Odd -> tw (bin fl Q.AND (value fl (first ())) (imm 1L))
   | Upcase ->
       let v = value fl (first ()) in
-      tw (rt fl "upcase" [ v ])
+      tw (rt fl Rt.Upcase [ v ])
   | Length -> (
       let x = first () in
       match ty fl x with
@@ -869,12 +877,12 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
       let s = string_addr fl x in
       let p = value fl (argn 1) in
       let n = value fl (argn 2) in
-      rt_proc fl "str_copy" [ tw dst; tw s; p; n ];
+      rt_proc fl Rt.Str_copy [ tw dst; tw s; p; n ];
       tw dst
   | Pos ->
       let a = string_addr fl (first ()) in
       let b = string_addr fl (argn 1) in
-      tw (rt fl "str_pos" [ tw a; tw b ])
+      tw (rt fl Rt.Str_pos [ tw a; tw b ])
   | _ -> raise (Source.error e.epos (Printf.sprintf "builtin %s not lowered" (Builtin.to_string name)))
 
 (* Statements. *)
@@ -942,7 +950,7 @@ and assign fl tgt v rc =
   | TString { maxlen } ->
       let src = string_addr fl v in
       let a = address fl tgt in
-      rt_proc fl "str_assign" [ tw a; imm_i maxlen; tw src ]
+      rt_proc fl Rt.Str_assign [ tw a; imm_i maxlen; tw src ]
   | _ when is_scalar tt ->
       let x = (match tt with TSet _ -> set_value fl v tt | _ -> value fl v) in
       if rc then range_check fl x tt;
@@ -950,7 +958,7 @@ and assign fl tgt v rc =
   | _ ->
       let src = as_temp fl (match tt with TSet _ -> set_value fl v tt | _ -> value fl v) in
       let a = address fl tgt in
-      rt_proc fl "memcpy" [ tw a; tw src; imm_i (size_of tt) ]
+      rt_proc fl Rt.Memcpy [ tw a; tw src; imm_i (size_of tt) ]
 
 (* for v := lo to hi do body, as
      v := lo; if v > hi then goto done;
@@ -1067,8 +1075,8 @@ let bind_params fl =
             if is_scalar p.vty then emit fl (Q.Store { base = dst; off = 0L; src = tw pt; width = width p.vty })
             else (
               match p.vty with
-              | TString { maxlen } -> rt_proc fl "str_assign" [ tw dst; imm_i maxlen; tw pt ]
-              | _ -> rt_proc fl "memcpy" [ tw dst; tw pt; imm_i (size_of p.vty) ])
+              | TString { maxlen } -> rt_proc fl Rt.Str_assign [ tw dst; imm_i maxlen; tw pt ]
+              | _ -> rt_proc fl Rt.Memcpy [ tw dst; tw pt; imm_i (size_of p.vty) ])
         | None -> Hashtbl.replace fl.loc p.vid (Reg pt))
     r.params
 
@@ -1096,7 +1104,7 @@ let bind_locals fl =
             let a = slot_addr fl s in
             if size_of v.vty <= 8 && is_scalar v.vty then
               emit fl (Q.Store { base = a; off = 0L; src = imm 0L; width = width v.vty })
-            else rt_proc fl "memzero" [ tw a; imm_i (size_of v.vty) ]
+            else rt_proc fl Rt.Memzero [ tw a; imm_i (size_of v.vty) ]
         | None ->
             let t = tmp fl in
             Hashtbl.replace fl.loc v.vid (Reg t);

@@ -23,16 +23,19 @@ type op =
   | ADD | SUB | MUL | DIV | REM | AND | OR | XOR | SHL | SHR | SAR
   | EQ | NE | LT | LE | GT | GE | LTU | LEU | GTU | GEU
 
+(** Every op, in the order of the type. *)
 val all_ops : op list
 
 (** How the op is written in dumps and in the Quad JSON: [+], [div], [<=u]... *)
 val spelling : op -> string
 
+(** The op written this way, if any (the inverse of [spelling]). *)
 val op_of_spelling : string -> op option
 
 (** The comparisons, EQ to GEU. *)
 val rels : op list
 
+(** Whether the op is a comparison. *)
 val is_rel : op -> bool
 
 (** The opposite comparison ([a < b] becomes [a >= b]); [Invalid_argument]
@@ -42,6 +45,7 @@ val negate : op -> op
 (** The comparison with its operands exchanged ([a < b] becomes [b > a]). *)
 val swap : op -> op
 
+(** 1 for true, 0 for false. *)
 val of_bool : bool -> int64
 
 (** The meaning of every binary operator, as RV64 computes it: division by
@@ -115,15 +119,18 @@ type module_ = {
 
 (** {1 Constructors} *)
 
+(** A function with no blocks and no slots yet. *)
 val mk_function :
   ?link:temp option -> ?has_calls:bool -> name:string -> params:temp list -> entry:block_id ->
   next_temp:int -> next_block:int -> unit -> function_
 
+(** A temp not used in the function yet. *)
 val new_temp : function_ -> temp
 
 (** A new empty block (ending in [ret]), added last to [f.blocks]. *)
 val new_block : function_ -> block
 
+(** The block with this id; [Not_found] if there is none. *)
 val block : function_ -> block_id -> block
 
 (** The blocks, in the order of [f.blocks]. *)
@@ -137,16 +144,26 @@ val successors : term -> block_id list
 (** Predecessors of every block, in the order of [f.blocks]. *)
 val predecessors : function_ -> (block_id, block_id list) Hashtbl.t
 
+(** The operands an instruction reads, in order (a base address as a temp). *)
 val operands : quad -> operand list
+
+(** The operands a terminator reads. *)
 val term_operands : term -> operand list
+
+(** The temps an instruction reads. *)
 val uses : quad -> temp list
+
+(** The temps a terminator reads. *)
 val term_uses : term -> temp list
+
+(** The temps an instruction writes (none or one). *)
 val defs : quad -> temp list
 
 (** Replace every operand x by f x, in place.  A base address must stay a
     temp: where f gives an immediate for one, the base is left as it was. *)
 val map_operands : (operand -> operand) -> quad -> unit
 
+(** Replace every operand x of a terminator by f x, in place. *)
 val map_term_operands : (operand -> operand) -> term -> unit
 
 (** A fresh instruction with the same fields, to be changed apart from the
@@ -161,16 +178,25 @@ val is_pure : quad -> bool
 
 (** {1 φ arguments, ordered like a Python dict} *)
 
+(** The value a φ takes on the edge from this predecessor. *)
 val phi_get : phi -> block_id -> operand
 
 (** [p.args[k] = v]: a new predecessor goes last. *)
 val phi_set : phi -> block_id -> operand -> unit
 
+(** Forget the argument of this predecessor. *)
 val phi_remove : phi -> block_id -> unit
 
 (** {1 Printing, as Python's [str]} *)
 
+(** A temp as %n, an immediate as its value. *)
 val show_operand : operand -> string
+
+(** One instruction, as the dumps print it. *)
 val show_quad : quad -> string
+
+(** One terminator, as the dumps print it. *)
 val show_term : term -> string
+
+(** A whole function: its blocks, φs, instructions and terminators. *)
 val show_function : function_ -> string

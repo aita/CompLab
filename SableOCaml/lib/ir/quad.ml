@@ -27,11 +27,28 @@ let all_ops =
   [ ADD; SUB; MUL; DIV; REM; AND; OR; XOR; SHL; SHR; SAR;
     EQ; NE; LT; LE; GT; GE; LTU; LEU; GTU; GEU ]
 
+(* How an op is written in dumps and in the JSON. *)
 let spelling = function
-  | ADD -> "+" | SUB -> "-" | MUL -> "*" | DIV -> "div" | REM -> "rem"
-  | AND -> "and" | OR -> "or" | XOR -> "xor" | SHL -> "shl" | SHR -> "shr"
-  | SAR -> "sar" | EQ -> "==" | NE -> "!=" | LT -> "<" | LE -> "<="
-  | GT -> ">" | GE -> ">=" | LTU -> "<u" | LEU -> "<=u" | GTU -> ">u"
+  | ADD -> "+"
+  | SUB -> "-"
+  | MUL -> "*"
+  | DIV -> "div"
+  | REM -> "rem"
+  | AND -> "and"
+  | OR -> "or"
+  | XOR -> "xor"
+  | SHL -> "shl"
+  | SHR -> "shr"
+  | SAR -> "sar"
+  | EQ -> "=="
+  | NE -> "!="
+  | LT -> "<"
+  | LE -> "<="
+  | GT -> ">"
+  | GE -> ">="
+  | LTU -> "<u"
+  | LEU -> "<=u"
+  | GTU -> ">u"
   | GEU -> ">=u"
 
 let op_of_spelling s = List.find_opt (fun o -> spelling o = s) all_ops
@@ -39,14 +56,32 @@ let op_of_spelling s = List.find_opt (fun o -> spelling o = s) all_ops
 let rels = [ EQ; NE; LT; LE; GT; GE; LTU; LEU; GTU; GEU ]
 let is_rel o = List.mem o rels
 
+(* The comparison that is true exactly when [o] is false. *)
 let negate = function
-  | EQ -> NE | NE -> EQ | LT -> GE | GE -> LT | LE -> GT | GT -> LE
-  | LTU -> GEU | GEU -> LTU | LEU -> GTU | GTU -> LEU
+  | EQ -> NE
+  | NE -> EQ
+  | LT -> GE
+  | GE -> LT
+  | LE -> GT
+  | GT -> LE
+  | LTU -> GEU
+  | GEU -> LTU
+  | LEU -> GTU
+  | GTU -> LEU
   | o -> invalid_arg ("Quad.negate " ^ spelling o)
 
+(* The comparison with its operands exchanged. *)
 let swap = function
-  | EQ -> EQ | NE -> NE | LT -> GT | GT -> LT | LE -> GE | GE -> LE
-  | LTU -> GTU | GTU -> LTU | LEU -> GEU | GEU -> LEU
+  | EQ -> EQ
+  | NE -> NE
+  | LT -> GT
+  | GT -> LT
+  | LE -> GE
+  | GE -> LE
+  | LTU -> GTU
+  | GTU -> LTU
+  | LEU -> GEU
+  | GEU -> LEU
   | o -> invalid_arg ("Quad.swap " ^ spelling o)
 
 let of_bool b = if b then 1L else 0L
@@ -82,7 +117,7 @@ let evaluate op (a : int64) (b : int64) : int64 =
   | GTU -> of_bool (Int64.unsigned_compare a b > 0)
   | GEU -> of_bool (Int64.unsigned_compare a b >= 0)
 
-(* --------------------------------------------------------- instructions *)
+(* Instructions, blocks, functions and modules. *)
 
 (** A φ: its arguments are ordered like a Python dict (predecessor -> value). *)
 type phi = { mutable pdst : temp; mutable pargs : (block_id * operand) list }
@@ -146,7 +181,7 @@ type module_ = {
   exports : string list;  (** labels made .globl (a unit's interface and its init), in order *)
 }
 
-(* -------------------------------------------------------- constructors *)
+(* Building functions and blocks. *)
 
 let mk_block id = { id; phis = []; body = []; term = Ret { value = None } }
 
@@ -169,7 +204,7 @@ let new_block f =
 let block f id = Ordered_table.find f.blocks id
 let blocks f = Ordered_table.values f.blocks
 
-(* ------------------------------------------------------------ utilities *)
+(* Questions about instructions: successors, uses, definitions. *)
 
 let successors = function
   | Branch { then_; else_; _ } -> if then_ <> else_ then [ then_; else_ ] else [ then_ ]
@@ -215,12 +250,25 @@ let defs = function
     temp: where f gives an immediate for one, the base is left as it was. *)
 let map_operands f q =
   let base t = match f (Temp t) with Temp r -> r | Imm _ -> t in
+  (* f is applied to the operands in order, a before b *)
   match q with
-  | Bin r -> let a = f r.a in let b = f r.b in r.a <- a; r.b <- b
-  | Check r -> let a = f r.a in let b = f r.b in r.a <- a; r.b <- b
+  | Bin r ->
+      let a = f r.a in
+      let b = f r.b in
+      r.a <- a;
+      r.b <- b
+  | Check r ->
+      let a = f r.a in
+      let b = f r.b in
+      r.a <- a;
+      r.b <- b
   | Copy r -> r.src <- f r.src
   | Load r -> r.base <- base r.base
-  | Store r -> let b = base r.base in let s = f r.src in r.base <- b; r.src <- s
+  | Store r ->
+      let b = base r.base in
+      let s = f r.src in
+      r.base <- b;
+      r.src <- s
   | FrameAddr ({ base = Some b; _ } as r) -> r.base <- Some (base b)
   | FrameAddr _ | Addr _ -> ()
   | Call r ->
@@ -230,7 +278,11 @@ let map_operands f q =
 
 let map_term_operands f t =
   match t with
-  | Branch r -> let a = f r.a in let b = f r.b in r.a <- a; r.b <- b
+  | Branch r ->
+      let a = f r.a in
+      let b = f r.b in
+      r.a <- a;
+      r.b <- b
   | Jump _ -> ()
   | Ret ({ value = Some v } as r) -> r.value <- Some (f v)
   | Ret _ -> ()
@@ -261,12 +313,14 @@ let is_pure = function
 
 (* Small helpers on φ arguments (ordered like a Python dict). *)
 let phi_get p k = List.assoc k p.pargs
+
 let phi_set p k v =
   if List.mem_assoc k p.pargs then p.pargs <- List.map (fun (k', v') -> (k', if k' = k then v else v')) p.pargs
   else p.pargs <- p.pargs @ [ (k, v) ]
+
 let phi_remove p k = p.pargs <- List.remove_assoc k p.pargs
 
-(* ------------------------------------------------------------- printing *)
+(* Printing, as Python's str does. *)
 
 let show_operand = function Imm v -> Int64.to_string v | Temp t -> "%" ^ string_of_int t
 

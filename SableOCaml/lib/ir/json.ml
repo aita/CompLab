@@ -17,7 +17,7 @@ exception Error of string
 
 let error fmt = Printf.ksprintf (fun s -> raise (Error s)) fmt
 
-(* ----------------------------------------------------------- reading *)
+(* Reading: a recursive-descent parser of the JSON text. *)
 
 let parse (s : string) : t =
   let n = String.length s in
@@ -129,7 +129,7 @@ let parse (s : string) : t =
   if !i <> n then error "trailing text at %d" !i;
   v
 
-(* ----------------------------------------------------------- writing *)
+(* Writing, as Python's json.dumps writes. *)
 
 (* The code point of the UTF-8 sequence that starts at [i], and its length;
    a byte that starts no complete sequence stands for itself. *)
@@ -194,7 +194,7 @@ let rec write b = function
 
 let to_string v = let b = Buffer.create 4096 in write b v; Buffer.contents b
 
-(* ------------------------------------------------------------ access *)
+(* Reading values out of a parsed document; a wrong shape raises [Error]. *)
 
 let member k = function
   | Assoc l -> (match List.assoc_opt k l with Some v -> v | None -> error "missing key %s" k)
