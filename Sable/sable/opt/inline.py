@@ -54,6 +54,7 @@ ROUNDS = 4
 
 
 def size(f: Q.Function) -> int:
+    """The number of instructions in f, terminators included."""
     return sum(len(b.body) + 1 for b in f.blocks.values())
 
 
@@ -95,10 +96,13 @@ def tailrec(f: Q.Function) -> int:
     sites = [(b.id, k) for b in f.blocks.values() if (k := tail_target(f, b)) is not None]
     if not sites:
         return 0
+
+    # The entry's code moves to a new block, the target of the jumps.
     entry = f.blocks[f.entry]
     start = f.new_block()
     start.body, start.term = entry.body, entry.term
     entry.body, entry.term = [], Q.Jump(start.id)
+
     for b, k in sites:
         blk = f.blocks[start.id if b == f.entry else b]
         call = blk.body[k]
@@ -112,6 +116,7 @@ def tailrec(f: Q.Function) -> int:
 
 
 def call_sites(m: Q.Module) -> dict[str, int]:
+    """How many calls name each routine."""
     n: dict[str, int] = {}
     for f in m.functions:
         for b in f.blocks.values():
@@ -122,6 +127,7 @@ def call_sites(m: Q.Module) -> dict[str, int]:
 
 
 def inlinable(m: Q.Module) -> dict[str, Q.Function]:
+    """The routines that may be inlined (see the module's docstring), by name."""
     out: dict[str, Q.Function] = {}
     sites = call_sites(m)
     for g in m.functions:
@@ -151,6 +157,7 @@ def link_only_as_base(g: Q.Function) -> bool:
 
 
 def ndefs(g: Q.Function, t: int) -> int:
+    """How many instructions of g define t."""
     return sum(1 for b in g.blocks.values() for q in b.body if t in Q.defs(q))
 
 
@@ -212,7 +219,8 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
     assert isinstance(call, Q.Call)
     after = f.new_block()
     after.body, after.term = blk.body[k + 1:], blk.term
-    temps: dict[int, int] = {}
+
+    temps: dict[int, int] = {}        # g's temp -> its copy in f
     parent: set[int] = set()          # g's temps that hold the address of f's link slot
     if g.link is not None:
         for gb in g.blocks.values():
@@ -223,6 +231,7 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
         assert f.link is not None or not parent
 
     def temp(o: Q.Operand) -> Q.Operand:
+        """The copy in f of g's operand o."""
         if isinstance(o, Q.Imm):
             return o
         assert isinstance(o, int)
@@ -230,6 +239,7 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
             temps[o] = f.new_temp()
         return temps[o]
 
+    # A copy of each of g's blocks.
     blocks = {b: f.new_block().id for b in g.blocks}
     for b, gb in g.blocks.items():
         nb = f.blocks[blocks[b]]
@@ -257,6 +267,8 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
                 assert isinstance(d, int)
                 c.dst = d
             nb.body.append(c)
+
+        # A return becomes an assignment to the call's result and a jump to the block after the call.
         t = gb.term
         match t:
             case Q.Ret(value=v):
@@ -267,6 +279,8 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
                 nb.term = Q.Jump(blocks[x])
             case Q.Branch():
                 nb.term = Q.Branch(t.rel, temp(t.a), temp(t.b), blocks[t.then], blocks[t.else_])
+
+    # The block of the call assigns the arguments to the copies of the parameters.
     params = [temp(p) for p in g.params]
     blk.body = blk.body[:k] + [Q.Copy(p, a) for p, a in zip(params, call.args) if isinstance(p, int)]
     blk.term = Q.Jump(blocks[g.entry])
@@ -332,26 +346,35 @@ def inline_module(m: Q.Module) -> dict[str, tuple[int, int]]:
                     else:
                         k += 1
             if inlined[f.name]:
-                # the frame pointers passed as static links to the calls inlined
-                used = {t for b in f.blocks.values() for q in [*b.body, b.term] for t in Q.uses(q)}
-                for b in f.blocks.values():
-                    b.body = [q for q in b.body if not (isinstance(q, Q.FrameAddr) and q.slot is None
-                                                        and q.base is None and q.dst not in used)]
+                drop_unused_frame_pointers(f)
                 tidy(f)
         if not changed:
             break
-        # Nested routines no call names any more are gone, and with them the
-        # routines nested in them (P.A.B lives inside P.A: it can run only in a
-        # frame of P.A, and it addresses P.A's slots). Their parents may then
-        # have slots only stored to (the link slot).
-        sites = call_sites(m)
-        roots = [g.name + "." for g in m.functions
-                 if g.link is not None and g.name not in m.exports and not sites.get(g.name)]
-        dead = [g for g in m.functions
-                if any(g.name + "." == r or g.name.startswith(r) for r in roots)]
-        if dead:
-            m.functions[:] = [g for g in m.functions if all(g is not x for x in dead)]
-            for f in m.functions:
-                if drop_written_only(m, f):
-                    tidy(f)
+        drop_dead_nested(m)
     return {f.name: (tails[f.name], inlined[f.name]) for f in m.functions}
+
+
+def drop_unused_frame_pointers(f: Q.Function) -> None:
+    """Remove the frame pointers made for static links of calls that were inlined."""
+    used = {t for b in f.blocks.values() for q in [*b.body, b.term] for t in Q.uses(q)}
+    for b in f.blocks.values():
+        b.body = [q for q in b.body if not (isinstance(q, Q.FrameAddr) and q.slot is None
+                                            and q.base is None and q.dst not in used)]
+
+
+def drop_dead_nested(m: Q.Module) -> None:
+    """Remove the nested routines no call names any more, and with them the
+    routines nested in them (P.A.B lives inside P.A: it can run only in a
+    frame of P.A, and it addresses P.A's slots). Their parents may then
+    have slots only stored to (the link slot)."""
+    sites = call_sites(m)
+    roots = [g.name + "." for g in m.functions
+             if g.link is not None and g.name not in m.exports and not sites.get(g.name)]
+    dead = [g for g in m.functions
+            if any(g.name + "." == r or g.name.startswith(r) for r in roots)]
+    if not dead:
+        return
+    m.functions[:] = [g for g in m.functions if all(g is not x for x in dead)]
+    for f in m.functions:
+        if drop_written_only(m, f):
+            tidy(f)

@@ -17,18 +17,20 @@ from .runtime import DATA_BASE, STACK_TOP, Exit, Memory, Runtime
 
 @dataclass(slots=True)
 class Result:
+    """What a run printed, its exit code, and how many instructions it executed."""
     output: bytes
     code: int
     steps: int
     fault: str = ""         # a bad address: the machine code gets SIGSEGV (code -11)
 
 
+# The most instructions a run may execute before it is stopped.
 FUEL = 50_000_000
 SIGSEGV = -11
 
 
 class OutOfFuel(Exception):
-    pass
+    """The run executed more instructions than its fuel allows."""
 
 
 def outgoing_size(f: Q.Function) -> int:
@@ -57,10 +59,14 @@ def frame_layout(f: Q.Function) -> tuple[dict[int, int], int]:
 
 
 class Interp:
+    """Runs a module on a simulated memory, with a Python model of the runtime."""
+
     def __init__(self, m: Q.Module, stdin: bytes, fuel: int) -> None:
         self.m = m
         self.funcs = {f.name: f for f in m.functions}
         self.mem = Memory()
+
+        # The static data is laid out from DATA_BASE, as the linker does; the heap follows.
         self.labels: dict[str, int] = {}
         a = DATA_BASE
         for d in m.data:
@@ -70,6 +76,7 @@ class Interp:
                 self.mem.b[a:a + len(d.init)] = d.init
             a += d.size
         self.rt = Runtime(self.mem, (a + 4095) // 4096 * 4096, stdin)
+
         self.layouts = {f.name: frame_layout(f) for f in m.functions}
         self.slot_offset: dict[int, int] = {}
         for f in m.functions:
@@ -79,6 +86,7 @@ class Interp:
         self.steps = 0
 
     def run(self) -> Result:
+        """Run the main program to its end, a Halt, a run-time error or a bad address."""
         # A Pascal call is a Python call: room for as many as the 8 MiB stack holds.
         limit = sys.getrecursionlimit()
         sys.setrecursionlimit(max(limit, 1_000_000))
@@ -95,6 +103,8 @@ class Interp:
         return Result(bytes(self.rt.out), code, self.steps, fault)
 
     def call(self, f: Q.Function, args: list[int], link: int | None) -> int:
+        """Run function f with these arguments and static link; its result (0 for a procedure)."""
+        # A new frame below the caller's.
         size = self.layouts[f.name][1]
         fp = self.sp
         self.sp -= size
@@ -108,7 +118,7 @@ class Interp:
         def val(o: Operand) -> int:
             return o.value if isinstance(o, Imm) else env[o]
 
-        prev: int | None = None
+        prev: int | None = None         # the block control came from, for the φs
         b = f.blocks[f.entry]
         try:
             while True:
@@ -147,6 +157,7 @@ class Interp:
                                 self.rt.fail(c)
                         case Q.Phi():
                             raise AssertionError("φ inside a block body")
+
                 t = b.term
                 self.steps += 1
                 if self.steps > self.fuel:       # a loop of empty blocks must stop too
@@ -165,4 +176,5 @@ class Interp:
 
 
 def run(m: Q.Module, stdin: bytes = b"", fuel: int = FUEL) -> Result:
+    """Run a module with this input."""
     return Interp(m, stdin, fuel).run()

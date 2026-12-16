@@ -9,19 +9,22 @@ Operands are a temp (a JSON integer) or ``{"imm": v}``.
 
 from __future__ import annotations
 
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 from . import quad as Q
 from .quad import Imm, Op, Operand
 
+# Each operator by its printed name, which is also its name in JSON.
 OPS = {o.value: o for o in Op}
 
 
 def opnd(o: Operand) -> Any:
+    """An operand as JSON: a temp is a number, an immediate {"imm": v}."""
     return {"imm": o.value} if isinstance(o, Imm) else o
 
 
 def quad_json(q: Q.Quad | Q.Term) -> dict[str, Any]:
+    """An instruction as a JSON object; "k" says which kind it is."""
     match q:
         case Q.Bin(dst=d, op=op, a=a, b=b):
             return {"k": "bin", "dst": d, "op": op.value, "a": opnd(a), "b": opnd(b)}
@@ -52,9 +55,12 @@ def quad_json(q: Q.Quad | Q.Term) -> dict[str, Any]:
 
 
 def module_json(m: Q.Module) -> dict[str, Any]:
-    # reals (doc/23-real.md): the routines with real arguments or results, and the
-    # routines whose temps 32..63 are floating-point registers; absent when none
-    sig = {"fsig": {k: [list(a), r] for k, (a, r) in sorted(m.fsig.items())}} if m.fsig else {}
+    """A whole module as JSON (version 1 of the format).
+
+    With reals (doc/23-real.md), "fsig" lists the routines with real
+    arguments or results, and a function's "fregs" says that its temps
+    32..63 are floating-point registers; both are absent when unused."""
+    sig = {"fsig": fsig_json(m.fsig)} if m.fsig else {}
     return {
         "version": 1,
         "main": m.main,
@@ -62,7 +68,8 @@ def module_json(m: Q.Module) -> dict[str, Any]:
                   "init": None if d.init is None else list(d.init), "readonly": d.readonly} for d in m.data],
         "functions": [{
             "name": f.name, "params": f.params, "link": f.link, "entry": f.entry,
-            "next_temp": f.next_temp, "next_block": f.next_block, **({"fregs": True} if f.fregs else {}),
+            "next_temp": f.next_temp, "next_block": f.next_block,
+            **({"fregs": True} if f.fregs else {}),
             "slots": [[sid, s.size, s.align, s.name] for sid, s in f.slots.items()],
             "blocks": [{"id": b.id, "phis": [quad_json(p) for p in b.phis],
                         "body": [quad_json(q) for q in b.body], "term": quad_json(b.term)}
@@ -71,21 +78,30 @@ def module_json(m: Q.Module) -> dict[str, Any]:
     } | sig
 
 
-# ------------------------------------------------------------------- reading
+def fsig_json(fsig: dict[str, Q.FSig]) -> dict[str, list[Any]]:
+    """The floating-point signatures, by routine name in order: which
+    arguments are reals, and whether the result is one."""
+    return {k: [list(args), result] for k, (args, result) in sorted(fsig.items())}
+
+
+# Reading the format back. Malformed input raises KeyError, ValueError or TypeError.
 
 def read_opnd(j: Any) -> Operand:
+    """An operand from JSON."""
     if isinstance(j, int):
         return j
     return Imm(Q.signed(int(j["imm"])))     # 64 bits, as every immediate
 
 
-def width(j: Any) -> Literal[1, 8]:
+def width(j: Any) -> Q.Width:
+    """A memory width from JSON: 1 or 8."""
     if j not in (1, 8):
         raise ValueError(f"width {j}")
-    return cast(Literal[1, 8], j)
+    return cast(Q.Width, j)
 
 
 def read_quad(j: dict[str, Any]) -> Q.Quad | Q.Term:
+    """An instruction from JSON."""
     k = j["k"]
     o = read_opnd
     if k == "bin":
@@ -116,10 +132,13 @@ def read_quad(j: dict[str, Any]) -> Q.Quad | Q.Term:
 
 
 def read_module(j: dict[str, Any]) -> Q.Module:
+    """A module from JSON."""
     if j.get("version") != 1:
         raise ValueError("Quad JSON version must be 1")
+
     data = [Q.Data(d["label"], d["size"], d["align"], None if d["init"] is None else bytes(d["init"]),
                    d.get("readonly", False)) for d in j["data"]]
+
     fs: list[Q.Function] = []
     for fj in j["functions"]:
         blocks: dict[int, Q.Block] = {}
@@ -133,5 +152,7 @@ def read_module(j: dict[str, Any]) -> Q.Module:
         slots = {sid: Q.Slot(size, align, name) for sid, size, align, name in fj["slots"]}
         fs.append(Q.Function(fj["name"], fj["params"], fj["link"], fj["entry"], blocks, slots,
                              fj["next_temp"], fj["next_block"], fregs=bool(fj.get("fregs", False))))
-    fsig = {k: (tuple(bool(x) for x in a), bool(r)) for k, (a, r) in j.get("fsig", {}).items()}
+
+    fsig = {k: (tuple(bool(x) for x in args), bool(result))
+            for k, (args, result) in j.get("fsig", {}).items()}
     return Q.Module(fs, data, j["main"], fsig=fsig)

@@ -26,6 +26,7 @@ from ..cfg import reachable
 
 @dataclass(slots=True)
 class DomInfo:
+    """The dominator tree of a function and what is derived from it."""
     rpo: list[int]
     idom: dict[int, int]                 # entry maps to itself
     children: dict[int, list[int]]
@@ -36,12 +37,15 @@ class DomInfo:
     size: dict[int, int]                 # number of blocks in the subtree
 
     def dominates(self, a: int, b: int) -> bool:
+        """Does a dominate b? (b is in a's subtree: its preorder number is in a's range.)"""
         return self.pre[a] <= self.pre[b] < self.pre[a] + self.size[a]
 
     def strictly_dominates(self, a: int, b: int) -> bool:
+        """a dominates b and is not b."""
         return a != b and self.dominates(a, b)
 
     def preorder(self) -> list[int]:
+        """The blocks in a preorder of the dominator tree, children in order."""
         out: list[int] = []
         stack = [self.entry]
         while stack:
@@ -52,12 +56,14 @@ class DomInfo:
 
 
 def dominators(f: Q.Function) -> DomInfo:
+    """The dominator tree and dominance frontiers of f's reachable blocks."""
     rpo = reachable(f)
     num = {b: i for i, b in enumerate(rpo)}
     preds = {b: [p for p in ps if p in num] for b, ps in Q.predecessors(f).items() if b in num}
     idom: dict[int, int] = {f.entry: f.entry}
 
     def intersect(a: int, b: int) -> int:
+        """The nearest common dominator of a and b in the tree built so far."""
         while a != b:
             while num[a] > num[b]:
                 a = idom[a]
@@ -69,7 +75,7 @@ def dominators(f: Q.Function) -> DomInfo:
     while changed:
         changed = False
         for b in rpo[1:]:
-            done = [p for p in preds[b] if p in idom]
+            done = [p for p in preds[b] if p in idom]     # the predecessors processed already
             new = done[0]
             for p in done[1:]:
                 new = intersect(p, new)
@@ -81,9 +87,17 @@ def dominators(f: Q.Function) -> DomInfo:
     for b in rpo[1:]:
         children[idom[b]].append(b)
 
+    frontier = dominance_frontiers(rpo, preds, idom, f.entry)
+    pre, size = number_tree(f.entry, children)
+    return DomInfo(rpo, idom, children, frontier, preds, f.entry, pre, size)
+
+
+def dominance_frontiers(rpo: list[int], preds: dict[int, list[int]], idom: dict[int, int],
+                        entry: int) -> dict[int, set[int]]:
+    """The dominance frontier of each block."""
     frontier: dict[int, set[int]] = {b: set() for b in rpo}
     for b in rpo:
-        if b == f.entry:
+        if b == entry:
             # The entry is a join of the edges into it and the start of the
             # function: it is in the frontier of everything up to the root.
             for p in preds[b]:
@@ -99,26 +113,29 @@ def dominators(f: Q.Function) -> DomInfo:
                 while r != idom[b]:
                     frontier[r].add(b)
                     r = idom[r]
+    return frontier
 
+
+def number_tree(entry: int, children: dict[int, list[int]]) -> tuple[dict[int, int], dict[int, int]]:
+    """The preorder number of each block in the dominator tree, and the size of its subtree."""
     pre: dict[int, int] = {}
     size: dict[int, int] = {}
-
-    def walk(b: int) -> None:            # iterative, so that deep trees are fine
-        stack: list[tuple[int, bool]] = [(b, False)]
-        while stack:
-            n, done = stack.pop()
-            if done:
-                size[n] = len(pre) - pre[n]
-                continue
-            pre[n] = len(pre)
-            stack.append((n, True))
-            for c in reversed(children[n]):
-                stack.append((c, False))
-    walk(f.entry)
-    return DomInfo(rpo, idom, children, frontier, preds, f.entry, pre, size)
+    # Iterative, so that deep trees are fine: (block, leaving it?).
+    stack: list[tuple[int, bool]] = [(entry, False)]
+    while stack:
+        n, done = stack.pop()
+        if done:
+            size[n] = len(pre) - pre[n]
+            continue
+        pre[n] = len(pre)
+        stack.append((n, True))
+        for c in reversed(children[n]):
+            stack.append((c, False))
+    return pre, size
 
 
 def dom_cert(f: Q.Function, d: DomInfo) -> dict[str, Any]:
+    """The dominator tree as the Lean checker reads it: the edges and each immediate dominator."""
     return {
         "entry": f.entry,
         "succ": [[b, Q.successors(f.blocks[b].term)] for b in d.rpo],

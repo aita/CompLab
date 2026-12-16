@@ -59,14 +59,17 @@ from ..ssa.dom import DomInfo, dominators
 
 LO, HI = -(1 << 63), (1 << 63) - 1
 
+# A closed interval lo..hi of signed 64-bit values. None stands for "anything".
 type Interval = tuple[int, int]
 
 
 def _fits(lo: int, hi: int) -> Interval | None:
+    """lo..hi if it stays inside 64 bits, otherwise None."""
     return (lo, hi) if LO <= lo and hi <= HI else None
 
 
 def _trunc_div(a: int, c: int) -> int:
+    """a div c, rounding toward zero as Pascal does."""
     q = abs(a) // abs(c)
     return q if (a < 0) == (c < 0) else -q
 
@@ -110,16 +113,26 @@ def magic(d: int) -> tuple[int, int, int]:
     m = Q.signed(q2 + 1)
     if d < 0:
         m = Q.signed(-m)
-    corr = 1 if d > 0 and m < 0 else -1 if d < 0 and m > 0 else 0
+
+    if d > 0 and m < 0:
+        corr = 1
+    elif d < 0 and m > 0:
+        corr = -1
+    else:
+        corr = 0
     return m, p - 64, corr
 
 
 class Ranges:
+    """The interval of each temp, and the conditions known in each block."""
+
     def __init__(self, f: Q.Function, d: DomInfo | None = None) -> None:
         self.f = f
         self.d = d or dominators(f)
         self.iv: dict[int, Interval] = {}
         self.ors: set[int] = set()              # x or c, c ≠ 0: never 0
+
+        # One walk in reverse postorder: a φ is known only if all its arguments are already.
         for b in self.d.rpo:
             blk = f.blocks[b]
             for p in blk.phis:
@@ -135,11 +148,13 @@ class Ranges:
                     self.iv[Q.defs(q)[0]] = r
 
     def of(self, o: Operand) -> Interval | None:
+        """The interval of an operand, wherever it is used; None if unknown."""
         if isinstance(o, Imm):
             return (o.value, o.value)
         return self.iv.get(o)
 
     def transfer(self, q: Q.Quad) -> Interval | None:
+        """The interval of the value q defines, from those of its operands."""
         match q:
             case Q.Copy(src=s):
                 return self.of(s)
@@ -152,6 +167,7 @@ class Ranges:
         return None
 
     def binop(self, op: Op, x: Interval | None, y: Interval | None) -> Interval | None:
+        """The interval of x op y."""
         if op in (Op.ADD, Op.SUB, Op.MUL):
             if x is None or y is None:
                 return None
@@ -159,8 +175,8 @@ class Ranges:
                 return _fits(x[0] + y[0], x[1] + y[1])
             if op == Op.SUB:
                 return _fits(x[0] - y[1], x[1] - y[0])
-            cs = [x[0] * y[0], x[0] * y[1], x[1] * y[0], x[1] * y[1]]
-            return _fits(min(cs), max(cs))
+            corners = [x[0] * y[0], x[0] * y[1], x[1] * y[0], x[1] * y[1]]
+            return _fits(min(corners), max(corners))
         if op == Op.AND:
             his = [r[1] for r in (x, y) if r is not None and r[0] >= 0]
             return (0, min(his)) if his else None
@@ -168,6 +184,8 @@ class Ranges:
             if x is not None and y is not None and x[0] >= 0 and y[0] >= 0:
                 return (0, (1 << max(x[1], y[1]).bit_length()) - 1)
             return None
+
+        # The remaining operators are understood only with a constant on the right.
         if y is None or y[0] != y[1]:
             return None
         c = y[0]
@@ -192,7 +210,7 @@ class Ranges:
             return (-m, m)
         return None
 
-    # ---------------------------------------------------------------- edges
+    # What the branches that lead to a block say about the values there.
 
     def conditions(self, block: int) -> list[tuple[Op, Operand, Operand]]:
         """The conditions that hold in ``block``: one for each block on its way up
@@ -250,10 +268,12 @@ class Ranges:
         return (lo, hi)
 
     def nonneg(self, o: Operand, block: int) -> bool:
+        """Is o ≥ 0 in this block?"""
         r = self.at(o, block)
         return r is not None and r[0] >= 0
 
     def nonzero(self, o: Operand, block: int) -> bool:
+        """Is o ≠ 0 in this block?"""
         if isinstance(o, Imm):
             return o.value != 0
         if o in self.ors or (Op.NE, 0) in self.facts(o, block):
@@ -262,7 +282,7 @@ class Ranges:
         return r is not None and (r[0] > 0 or r[1] < 0)
 
 
-# ------------------------------------------------------------------ the passes
+# The two passes.
 
 def real_reciprocal(v: int) -> int | None:
     """The bits of 1/c when c (bits v) is ±2^k and 1/c is a double: else None."""
@@ -302,32 +322,42 @@ def divconst(f: Q.Function) -> bool:
             assert isinstance(q, Q.Bin)
             changed = True
             k, x = c
-            d = q.dst
             if q.op == Op.MUL:
-                body.append(Q.Bin(d, Op.SHL, x, Imm(k)))
+                body.append(Q.Bin(q.dst, Op.SHL, x, Imm(k)))
             elif q.op == Op.REM and q.dst in tested:     # x mod c = 0 just when the low k bits are
-                body.append(Q.Bin(d, Op.AND, x, Imm((1 << k) - 1)))
+                body.append(Q.Bin(q.dst, Op.AND, x, Imm((1 << k) - 1)))
             elif rg.nonneg(x, b):
-                body.append(Q.Bin(d, Op.SAR, x, Imm(k)) if q.op == Op.DIV
-                            else Q.Bin(d, Op.AND, x, Imm((1 << k) - 1)))
-            else:
-                bias = f.new_temp()
-                if k == 1:
-                    body.append(Q.Bin(bias, Op.SHR, x, Imm(63)))
-                else:
-                    sign = f.new_temp()
-                    body.append(Q.Bin(sign, Op.SAR, x, Imm(63)))
-                    body.append(Q.Bin(bias, Op.SHR, sign, Imm(64 - k)))
-                t = f.new_temp()
-                body.append(Q.Bin(t, Op.ADD, x, bias))
                 if q.op == Op.DIV:
-                    body.append(Q.Bin(d, Op.SAR, t, Imm(k)))
+                    body.append(Q.Bin(q.dst, Op.SAR, x, Imm(k)))
                 else:
-                    u = f.new_temp()
-                    body.append(Q.Bin(u, Op.AND, t, Imm(-(1 << k))))
-                    body.append(Q.Bin(d, Op.SUB, x, u))
+                    body.append(Q.Bin(q.dst, Op.AND, x, Imm((1 << k) - 1)))
+            else:
+                body += _signed_div_rem(f, q, k, x)
         blk.body = body
     return changed
+
+
+def _signed_div_rem(f: Q.Function, q: Q.Bin, k: int, x: int) -> list[Q.Quad]:
+    """x div 2^k or x mod 2^k for an x that may be negative: add the bias
+    2^k - 1 to a negative x, so that the shift rounds toward zero."""
+    out: list[Q.Quad] = []
+    bias = f.new_temp()
+    if k == 1:
+        out.append(Q.Bin(bias, Op.SHR, x, Imm(63)))
+    else:
+        sign = f.new_temp()
+        out.append(Q.Bin(sign, Op.SAR, x, Imm(63)))
+        out.append(Q.Bin(bias, Op.SHR, sign, Imm(64 - k)))
+    t = f.new_temp()
+    out.append(Q.Bin(t, Op.ADD, x, bias))
+
+    if q.op == Op.DIV:
+        out.append(Q.Bin(q.dst, Op.SAR, t, Imm(k)))
+    else:
+        u = f.new_temp()
+        out.append(Q.Bin(u, Op.AND, t, Imm(-(1 << k))))
+        out.append(Q.Bin(q.dst, Op.SUB, x, u))
+    return out
 
 
 def _tested_against_zero(f: Q.Function) -> set[int]:
@@ -387,4 +417,5 @@ def divchecks(f: Q.Function) -> bool:
 
 
 def _zero_check(q: Q.Quad) -> bool:
+    """Is q a division-by-zero check, check200 x ≠ 0?"""
     return isinstance(q, Q.Check) and q.code == 200 and q.rel == Op.NE and q.b == Imm(0)

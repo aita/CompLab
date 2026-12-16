@@ -32,17 +32,33 @@ import struct
 from dataclasses import dataclass, field
 from enum import Enum
 from collections.abc import Callable
-from typing import dataclass_transform, Literal
+from typing import Literal, TypeIs, dataclass_transform
 
 type Temp = int
 type BlockId = int
 type SlotId = int
+
+# A memory access is one byte or eight.
+type Width = Literal[1, 8]
+
+# The run-time error a Check raises: 200 division by zero, 201 range check,
+# 204 nil pointer, 207 invalid floating-point operation; RunError also raises
+# 106 (invalid numeric format) and 203 (heap overflow). They are Turbo
+# Pascal's codes, printed by the runtime.
+type CheckCode = Literal[106, 200, 201, 203, 204, 207]
+CHECK_CODES: tuple[CheckCode, ...] = (106, 200, 201, 203, 204, 207)
+
+
+def is_check_code(v: object) -> TypeIs[CheckCode]:
+    """Is v the code of a run-time error that a Check can raise?"""
+    return v in CHECK_CODES
 
 MASK = (1 << 64) - 1
 
 
 @dataclass(frozen=True, slots=True)
 class Imm:
+    """An immediate operand: a 64-bit signed constant."""
     value: int
 
     def __str__(self) -> str:
@@ -53,6 +69,7 @@ type Operand = Temp | Imm
 
 
 class Op(Enum):
+    """The binary operators and relations. Each value is how it is printed in dumps."""
     ADD = "+"
     SUB = "-"
     MUL = "*"
@@ -97,6 +114,8 @@ UNARY = frozenset({Op.FNEG, Op.FABS, Op.FSQRT, Op.I2F, Op.F2I, Op.F2B, Op.B2F})
 REAL_RESULT = frozenset({Op.FADD, Op.FSUB, Op.FMUL, Op.FDIV, Op.FNEG, Op.FABS, Op.FSQRT, Op.I2F, Op.B2F})
 REAL_OPERANDS = frozenset({Op.FADD, Op.FSUB, Op.FMUL, Op.FDIV, Op.FEQ, Op.FLT, Op.FLE, Op.FNEG, Op.FABS,
                            Op.FSQRT, Op.F2I, Op.F2B})
+
+# The one NaN that Sable makes (the quiet NaN with no payload).
 NAN_BITS = 0x7FF8000000000000
 
 
@@ -131,6 +150,7 @@ def real_to_int(x: float) -> int:
 
 
 def evaluate_real(op: Op, a: int, b: int) -> int:
+    """The meaning of an operator on reals, on the operands' bits."""
     x, y = to_real(a), to_real(b)
     match op:
         case Op.FADD:
@@ -168,6 +188,7 @@ def show_real(v: int) -> str:
     return "nan" if math.isnan(x) else repr(x)
 
 
+# The relations; NEGATE gives the opposite one, SWAP the one with operands exchanged.
 RELS = (Op.EQ, Op.NE, Op.LT, Op.LE, Op.GT, Op.GE, Op.LTU, Op.LEU, Op.GTU, Op.GEU)
 NEGATE = {Op.EQ: Op.NE, Op.NE: Op.EQ, Op.LT: Op.GE, Op.GE: Op.LT, Op.LE: Op.GT, Op.GT: Op.LE,
           Op.LTU: Op.GEU, Op.GEU: Op.LTU, Op.LEU: Op.GTU, Op.GTU: Op.LEU}
@@ -176,6 +197,7 @@ SWAP = {Op.EQ: Op.EQ, Op.NE: Op.NE, Op.LT: Op.GT, Op.GT: Op.LT, Op.LE: Op.GE, Op
 
 
 def signed(v: int) -> int:
+    """v as a 64-bit two's-complement integer."""
     v &= MASK
     return v - (1 << 64) if v >> 63 else v
 
@@ -184,6 +206,7 @@ def evaluate(op: Op, a: int, b: int) -> int:
     """The meaning of every binary operator, as RV64 computes it."""
     if op in REAL_RESULT or op in REAL_OPERANDS:
         return evaluate_real(op, a, b)
+
     ua, ub = a & MASK, b & MASK
     match op:
         case Op.ADD:
@@ -241,15 +264,18 @@ def evaluate(op: Op, a: int, b: int) -> int:
     raise AssertionError(op)
 
 
-# --------------------------------------------------------------- instructions
+# The instructions. They are mutable, compared by identity, and every
+# operand is a temp or an immediate.
 
 @dataclass_transform(eq_default=False)
 def ins[C](cls: type[C]) -> type[C]:
+    """Make an instruction class: a mutable dataclass compared by identity."""
     return dataclass(eq=False, slots=True)(cls)
 
 
 @ins
 class Bin:
+    """dst := a op b."""
     dst: Temp
     op: Op
     a: Operand
@@ -258,24 +284,27 @@ class Bin:
 
 @ins
 class Copy:
+    """dst := src."""
     dst: Temp
     src: Operand
 
 
 @ins
 class Load:
+    """dst := the width bytes at base + off (one byte is zero-extended)."""
     dst: Temp
     base: Temp
     off: int
-    width: Literal[1, 8]
+    width: Width
 
 
 @ins
 class Store:
+    """The width bytes at base + off := src (one byte: its low byte)."""
     base: Temp
     off: int
     src: Operand
-    width: Literal[1, 8]
+    width: Width
 
 
 @ins
@@ -290,12 +319,14 @@ class FrameAddr:
 
 @ins
 class Addr:
+    """dst := the address of a global symbol."""
     dst: Temp
     sym: str
 
 
 @ins
 class Call:
+    """dst := fn(args); dst is None for a procedure."""
     dst: Temp | None
     fn: str
     args: list[Operand]
@@ -305,7 +336,7 @@ class Call:
 @ins
 class Check:
     """Trap with run-time error ``code`` unless ``a rel b``."""
-    code: int                       # 200 division by zero, 201 range, 204 nil
+    code: CheckCode
     rel: Op
     a: Operand
     b: Operand
@@ -313,6 +344,7 @@ class Check:
 
 @ins
 class Phi:
+    """dst := the operand for the predecessor control came from (SSA only)."""
     dst: Temp
     args: dict[BlockId, Operand]
 
@@ -322,6 +354,7 @@ type Quad = Bin | Copy | Load | Store | FrameAddr | Addr | Call | Check | Phi
 
 @ins
 class Branch:
+    """if a rel b goto then else goto else_."""
     rel: Op
     a: Operand
     b: Operand
@@ -331,11 +364,13 @@ class Branch:
 
 @ins
 class Jump:
+    """goto target."""
     target: BlockId
 
 
 @ins
 class Ret:
+    """Return, with a value for a function."""
     value: Operand | None
 
 
@@ -344,6 +379,7 @@ type Term = Branch | Jump | Ret
 
 @dataclass(eq=False, slots=True)
 class Block:
+    """A basic block: φ-functions, then straight-line code, then one terminator."""
     id: BlockId
     phis: list[Phi] = field(default_factory=list)
     body: list[Quad] = field(default_factory=list)
@@ -352,6 +388,7 @@ class Block:
 
 @dataclass(slots=True)
 class Slot:
+    """A piece of memory in a routine's frame."""
     size: int
     align: int
     name: str = ""
@@ -359,6 +396,7 @@ class Slot:
 
 @dataclass(eq=False, slots=True)
 class Function:
+    """A routine in Quad IR: its parameters, frame slots and blocks."""
     name: str
     params: list[Temp]
     link: Temp | None
@@ -381,11 +419,13 @@ class Function:
         return 64 if self.fregs else 32
 
     def new_temp(self) -> Temp:
+        """A temp not used anywhere yet."""
         t = self.next_temp
         self.next_temp += 1
         return t
 
     def new_block(self) -> Block:
+        """A new, empty block, added to the function."""
         b = Block(self.next_block)
         self.next_block += 1
         self.blocks[b.id] = b
@@ -394,6 +434,7 @@ class Function:
 
 @dataclass(slots=True)
 class Data:
+    """A global variable, typed constant or string literal."""
     label: str
     size: int
     align: int
@@ -403,6 +444,7 @@ class Data:
 
 @dataclass(slots=True)
 class Module:
+    """A whole program or unit: its functions and its static data."""
     functions: list[Function]
     data: list[Data]
     main: str
@@ -414,12 +456,14 @@ class Module:
     fsig: dict[str, FSig] = field(default_factory=dict)
 
 
+# Which arguments of a routine are reals, and whether its result is one.
 type FSig = tuple[tuple[bool, ...], bool]
 
 
-# ---------------------------------------------------------------- utilities
+# What an instruction reads, writes and jumps to.
 
 def successors(t: Term) -> list[BlockId]:
+    """The blocks a terminator can go to, without repeats."""
     match t:
         case Branch(then=a, else_=b):
             return [a, b] if a != b else [a]
@@ -430,6 +474,7 @@ def successors(t: Term) -> list[BlockId]:
 
 
 def predecessors(f: Function) -> dict[BlockId, list[BlockId]]:
+    """For each block, the blocks that jump or branch to it."""
     preds: dict[BlockId, list[BlockId]] = {b: [] for b in f.blocks}
     for b in f.blocks.values():
         for s in successors(b.term):
@@ -438,6 +483,7 @@ def predecessors(f: Function) -> dict[BlockId, list[BlockId]]:
 
 
 def operands(q: Quad | Term) -> list[Operand]:
+    """The operands an instruction reads, in order."""
     match q:
         case Bin(a=a, b=b) | Check(a=a, b=b) | Branch(a=a, b=b):
             return [a, b]
@@ -462,10 +508,12 @@ def operands(q: Quad | Term) -> list[Operand]:
 
 
 def uses(q: Quad | Term) -> list[Temp]:
+    """The temps an instruction reads."""
     return [o for o in operands(q) if isinstance(o, int)]
 
 
 def defs(q: Quad | Term) -> list[Temp]:
+    """The temps an instruction writes (at most one)."""
     match q:
         case Bin(dst=d) | Copy(dst=d) | Load(dst=d) | FrameAddr(dst=d) | Addr(dst=d) | Phi(dst=d):
             return [d]
@@ -483,6 +531,7 @@ def map_operands(q: Quad | Term, f: Callable[[Operand], Operand]) -> None:
     def base(t: Temp) -> Temp:
         r = f(t)
         return r if isinstance(r, int) else t
+
     match q:
         case Bin() | Check() | Branch():
             q.a, q.b = f(q.a), f(q.b)
@@ -509,35 +558,42 @@ def is_pure(q: Quad) -> bool:
     return isinstance(q, (Bin, Copy, FrameAddr, Addr, Phi))
 
 
-# ------------------------------------------------------------------- printing
+# Printing, for --dump.
 
 def show_operand(o: Operand) -> str:
+    """%7 for a temp, the number for an immediate."""
     return str(o.value) if isinstance(o, Imm) else f"%{o}"
+
+
+def show_value(o: Operand) -> str:
+    """Like ``show_operand``, but an immediate is the bits of a real."""
+    return show_real(o.value) if isinstance(o, Imm) else f"%{o}"
 
 
 def show_real_quad(q: Quad | Term, reals: set[Temp], fsig: dict[str, FSig] | None,
                    real_ret: bool) -> str | None:
     """``q`` when one of its constants is a real (``show_quad``), else None."""
-    def r(o: Operand) -> str:
-        return show_real(o.value) if isinstance(o, Imm) else f"%{o}"
     match q:
         case Copy(dst=d, src=Imm() as x) if d in reals:
-            return f"%{d} = {r(x)}"
+            return f"%{d} = {show_value(x)}"
         case Call(dst=d, fn=fn, args=args, link=l) if fsig is not None and fn in fsig:
             lk = "" if l is None else f" link {show_operand(l)}"
-            shown = [r(a) if real else show_operand(a) for a, real in zip(args, fsig[fn][0])]
+            real_args = fsig[fn][0]
+            shown = [show_value(a) if real else show_operand(a) for a, real in zip(args, real_args)]
             call = f"call {fn}({', '.join(shown)}){lk}"
             return call if d is None else f"%{d} = {call}"
         case Ret(value=Imm() as v) if real_ret:
-            return f"ret {r(v)}"
+            return f"ret {show_value(v)}"
         case Phi(dst=d, args=args) if d in reals:
-            return f"%{d} = φ(" + ", ".join(f"B{k}: {r(v)}" for k, v in args.items()) + ")"
+            return f"%{d} = φ(" + ", ".join(f"B{k}: {show_value(v)}" for k, v in args.items()) + ")"
     return None
 
 
 def show_quad(q: Quad | Term, reals: set[Temp] | None = None, fsig: dict[str, FSig] | None = None,
               real_ret: bool = False) -> str:
-    """``reals`` (the temps that hold reals, ``fclass``) and ``fsig`` show the
+    """One instruction as a line of a dump.
+
+    ``reals`` (the temps that hold reals, ``fclass``) and ``fsig`` show the
     constants that are reals as reals: copied into a real temp, passed as a
     real argument, returned as a real result."""
     s = show_operand
@@ -545,13 +601,13 @@ def show_quad(q: Quad | Term, reals: set[Temp] | None = None, fsig: dict[str, FS
         shown = show_real_quad(q, reals, fsig, real_ret)
         if shown is not None:
             return shown
+
     match q:
-        case Bin(dst=d, op=op, a=a, b=b) if op in UNARY:
-            return f"%{d} = {op.value} {show_real(a.value) if isinstance(a, Imm) and op in REAL_OPERANDS else s(a)}"
+        case Bin(dst=d, op=op, a=a) if op in UNARY:
+            operand = show_value(a) if op in REAL_OPERANDS else s(a)
+            return f"%{d} = {op.value} {operand}"
         case Bin(dst=d, op=op, a=a, b=b) if op in REAL_OPERANDS:
-            def rv(o: Operand) -> str:
-                return show_real(o.value) if isinstance(o, Imm) else f"%{o}"
-            return f"%{d} = {rv(a)} {op.value} {rv(b)}"
+            return f"%{d} = {show_value(a)} {op.value} {show_value(b)}"
         case Bin(dst=d, op=op, a=a, b=b):
             return f"%{d} = {s(a)} {op.value} {s(b)}"
         case Copy(dst=d, src=x):
@@ -582,13 +638,16 @@ def show_quad(q: Quad | Term, reals: set[Temp] | None = None, fsig: dict[str, FS
 
 
 def show_function(f: Function, fsig: dict[str, FSig] | None = None) -> str:
-    """With the module's ``fsig``, a routine of a module with reals shows its
+    """A function as printed by --dump: a heading, then each block.
+
+    With the module's ``fsig``, a routine of a module with reals shows its
     real constants as reals (``show_quad``)."""
     reals: set[Temp] | None = None
     if fsig is not None and f.fregs:
         from .fclass import real_temps
         reals = real_temps(f, fsig)
     real_ret = fsig is not None and f.name in fsig and fsig[f.name][1]
+
     lines = [f"function {f.name}({', '.join(f'%{p}' for p in f.params)})"
              + ("" if f.link is None else f" link %{f.link}")]
     for b in f.blocks.values():

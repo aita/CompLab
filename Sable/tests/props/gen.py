@@ -1858,7 +1858,7 @@ class Gen:
         # Print every global at the end: the final state is part of the output.
         shown = [(n, t) for n, t in self.globals if t.kind != "ptr"] + \
             [(n, t) for n, t in self.globals if t.kind == "ptr"]  # last: p^ may fail with 204
-        finals: list[tuple[Expr, int | None]] = []
+        finals: list[tuple[Expr, int | str | None]] = []
         for n, t in shown:
             finals += self.shown(Var(n, t), 0)
         if finals:
