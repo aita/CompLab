@@ -30,31 +30,36 @@ FREG = {n: i for i, n in enumerate(FREGS)} | {f"f{i}": i for i in range(32)}
 
 
 class EncodeError(ValueError):
-    pass
+    """An operand that the instruction cannot hold."""
 
 
 def check(v: int, bits: int, signed: bool, what: str) -> None:
+    """Raise EncodeError unless ``v`` fits in a field of ``bits`` bits."""
     lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
     if not lo <= v <= hi:
         raise EncodeError(f"{what} {v} does not fit in {bits} bits")
 
 
 def r_type(op: int, f3: int, f7: int, rd: int, rs1: int, rs2: int) -> int:
+    """An R-type word: three registers."""
     return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
 
 
 def i_type(op: int, f3: int, rd: int, rs1: int, imm: int) -> int:
+    """An I-type word: two registers and a 12-bit signed immediate."""
     check(imm, 12, True, "immediate")
     return ((imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
 
 
 def s_type(op: int, f3: int, rs1: int, rs2: int, imm: int) -> int:
+    """An S-type word (a store): the 12-bit offset is split around rs2."""
     check(imm, 12, True, "offset")
     imm &= 0xFFF
     return ((imm >> 5) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((imm & 0x1F) << 7) | op
 
 
 def b_type(op: int, f3: int, rs1: int, rs2: int, off: int) -> int:
+    """A B-type word (a branch): the even 13-bit offset, its bits scattered."""
     check(off, 13, True, "branch offset")
     if off & 1:
         raise EncodeError("branch offset is odd")
@@ -64,11 +69,13 @@ def b_type(op: int, f3: int, rs1: int, rs2: int, off: int) -> int:
 
 
 def u_type(op: int, rd: int, imm20: int) -> int:
+    """A U-type word: the upper 20 bits of a 32-bit value."""
     check(imm20, 20, False, "upper immediate")
     return (imm20 << 12) | (rd << 7) | op
 
 
 def j_type(op: int, rd: int, off: int) -> int:
+    """A J-type word (jal): the even 21-bit offset, its bits scattered."""
     check(off, 21, True, "jump offset")
     if off & 1:
         raise EncodeError("jump offset is odd")
@@ -91,7 +98,7 @@ R_OPS = {
 # opcode, funct3 of the I-type arithmetic instructions
 I_OPS = {"addi": (0x13, 0), "slti": (0x13, 2), "sltiu": (0x13, 3), "xori": (0x13, 4), "ori": (0x13, 6),
          "andi": (0x13, 7), "addiw": (0x1B, 0)}
-# funct3, the high bits of the immediate, and the shift-amount width
+# opcode, funct3, the high bits of the immediate, and the shift-amount width
 SHIFTS = {"slli": (0x13, 1, 0x00, 6), "srli": (0x13, 5, 0x00, 6), "srai": (0x13, 5, 0x10, 6),
           "slliw": (0x1B, 1, 0x00, 5), "srliw": (0x1B, 5, 0x00, 5), "sraiw": (0x1B, 5, 0x20, 5)}
 # The D extension (OP-FP, 0x53): funct7 and funct3 of the instructions on two
@@ -107,12 +114,14 @@ BRANCHES = {"beq": 0, "bne": 1, "blt": 4, "bge": 5, "bltu": 6, "bgeu": 7}
 
 
 def shift(name: str, rd: int, rs1: int, sh: int) -> int:
+    """A shift by a constant amount, e.g. ``slli rd, rs1, sh``."""
     op, f3, hi, width = SHIFTS[name]
     check(sh, width, False, "shift amount")
     return ((hi << 26) if width == 6 else (hi << 25)) | (sh << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
 
 
 def sext(v: int, bits: int) -> int:
+    """The low ``bits`` bits of ``v``, read as a signed number."""
     v &= (1 << bits) - 1
     return v - (1 << bits) if v >> (bits - 1) else v
 

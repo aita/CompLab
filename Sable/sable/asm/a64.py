@@ -33,15 +33,16 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
+from .assembler import RelocKind
 from .twopass import Code, Fixup
 
 MACHINE = "aarch64"
 MASK = (1 << 64) - 1
 NOP = 0xD503201F
-JUMP26, CONDBR19, ADR_PAGE, ADD_LO12, ABS64 = "JUMP26", "CONDBR19", "ADR_PAGE", "ADD_LO12", "ABS64"
-LDST64_LO12 = "LDST64_LO12"     # ldr/str of 8 bytes at [base, :lo12:sym]: the low 12 bits, scaled by 8
 
+# The condition codes, by every name GNU as accepts.
 COND = {"eq": 0, "ne": 1, "cs": 2, "hs": 2, "cc": 3, "lo": 3, "mi": 4, "pl": 5, "vs": 6, "vc": 7,
         "hi": 8, "ls": 9, "ge": 10, "lt": 11, "gt": 12, "le": 13, "al": 14, "nv": 15}
 
@@ -50,8 +51,6 @@ def fill(n: int) -> bytes:
     """Padding in code, as GNU as pads: zeros up to the next word, then ``nop``s."""
     return bytes(n % 4) + NOP.to_bytes(4, "little") * (n // 4)
 
-
-# ------------------------------------------------------------------ operands
 
 ZR, SP = 31, 32         # xzr and sp are both register 31 in the encoding; the parser tells them apart
 
@@ -62,6 +61,7 @@ DREG: dict[str, int] = {f"d{i}": i for i in range(32)}     # the reals' register
 
 @dataclass(frozen=True, slots=True)
 class Reg:
+    """An x, w or d register."""
     num: int            # 0..30, ZR or SP; 0..31 for a d register
     w: bool = False     # a w register
     d: bool = False     # a d register (64-bit floating point)
@@ -69,11 +69,13 @@ class Reg:
 
 @dataclass(frozen=True, slots=True)
 class Imm:
+    """An immediate, ``#n``."""
     value: int
 
 
 @dataclass(frozen=True, slots=True)
 class Mem:
+    """A memory operand in brackets."""
     base: int           # 0..30 or SP
     offset: int | Reg | Lo12    # an immediate, an index register, or :lo12:sym
     pre: bool           # [base, #imm]!: write the address back first
@@ -82,22 +84,26 @@ class Mem:
 
 @dataclass(frozen=True, slots=True)
 class Shift:
-    kind: str           # lsl
+    """A shift of the last register operand: ``lsl #n``, the only one Sable writes."""
+    kind: Literal["lsl"]
     amount: int
 
 
 @dataclass(frozen=True, slots=True)
 class Lo12:
-    sym: str            # :lo12:sym
+    """``:lo12:sym``: the low 12 bits of a symbol's address."""
+    sym: str
 
 
 @dataclass(frozen=True, slots=True)
 class Sym:
+    """A symbol: a branch target or adrp's page."""
     name: str
 
 
 @dataclass(frozen=True, slots=True)
 class Cond:
+    """A condition, by its encoding."""
     code: int
 
 
@@ -123,6 +129,7 @@ def split(s: str) -> list[str]:
 
 
 def operand(s: str) -> Operand:
+    """One operand, parsed."""
     s = s.strip()
     if s in XREG:
         return Reg(XREG[s])
@@ -137,8 +144,8 @@ def operand(s: str) -> Operand:
         return Imm(v)
     if s.startswith("["):
         return memory(s)
-    if m := re.fullmatch(r"(lsl)\s+#?(0|[1-9]\d*)", s):
-        return Shift(m.group(1), int(m.group(2)))
+    if m := re.fullmatch(r"lsl\s+#?(0|[1-9]\d*)", s):
+        return Shift("lsl", int(m.group(1)))
     if s.startswith(":lo12:") and SYMBOL.fullmatch(s[6:]):
         return Lo12(s[6:])
     if s in COND:
@@ -149,6 +156,8 @@ def operand(s: str) -> Operand:
 
 
 def memory(s: str) -> Mem:
+    """``[base]``, ``[base, #imm]``, ``[base, #imm]!``, ``[base, index]``,
+    ``[base, index, lsl #n]`` or ``[base, :lo12:sym]``."""
     m = re.fullmatch(r"\[\s*(\w+)\s*(?:,\s*([^\]]+?))?\s*\](!?)", s)
     if not m or m.group(1) not in XREG or XREG[m.group(1)] == ZR:
         raise ValueError(f"bad memory operand: {s}")
@@ -172,13 +181,12 @@ def memory(s: str) -> Mem:
     raise ValueError(f"bad memory operand: {s}")
 
 
-# ------------------------------------------------------------------ encoding
-
 class EncodeError(ValueError):
-    pass
+    """An operand that the instruction cannot encode."""
 
 
 def field(v: int, bits: int, signed: bool, what: str) -> int:
+    """``v`` as a field of ``bits`` bits, if it fits."""
     lo, hi = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
     if not lo <= v <= hi:
         raise EncodeError(f"{what} {v} does not fit in {bits} bits")
@@ -227,9 +235,7 @@ def rd(r: Reg, sp: bool = False) -> int:
     return 31 if r.num in (SP, ZR) else r.num
 
 
-# ---------------------------------------------------------- the instruction table
-
-# bases of the 64-bit forms
+# The instruction table: the fixed bits of each 64-bit form, to which the encoders add the operands.
 ADDSUB = {"add": 0x00000000, "adds": 0x20000000, "sub": 0x40000000, "subs": 0x60000000}     # op S
 ADDSUB_IMM, ADDSUB_SHIFT, ADDSUB_EXT = 0x91000000, 0x8B000000, 0x8B206000   # ext: UXTX, amount 0
 LOGIC = {"and": 0x00000000, "orr": 0x20000000, "eor": 0x40000000, "ands": 0x60000000}            # opc
@@ -261,12 +267,14 @@ LDST_FP = 1 << 26       # V: a load or store of a SIMD&FP register
 
 
 def regs(ops: list[Operand], n: int) -> list[Reg]:
+    """The first ``n`` operands, which must be registers."""
     if len(ops) < n or not all(isinstance(o, Reg) for o in ops[:n]):
         raise EncodeError("register operands expected")
     return [o for o in ops[:n] if isinstance(o, Reg)]
 
 
 def x_only(*rs: Reg) -> None:
+    """Fail unless every one of ``rs`` is an x register (or xzr or sp)."""
     if any(r.w for r in rs):
         raise EncodeError("w registers are only for byte loads and stores")
     if any(r.d for r in rs):
@@ -298,7 +306,7 @@ def add_sub(name: str, d: Reg, n: Reg, o: Operand, rest: list[Operand]) -> Code:
         if name != "add" or rest:
             raise EncodeError(":lo12: is only for add, without a shift")
         word = ADDSUB_IMM | ADDSUB[name] | rd(n, True) << 5 | rd(d, not s_form)
-        return Code(word.to_bytes(4, "little"), [Fixup(0, ADD_LO12, o.sym, 0)])
+        return Code(word.to_bytes(4, "little"), [Fixup(0, RelocKind.ADD_LO12, o.sym, 0)])
     if isinstance(o, Imm):
         v, sh = o.value, shift_of(rest, 0) if rest else 0
         if sh not in (0, 12):
@@ -323,6 +331,7 @@ def add_sub(name: str, d: Reg, n: Reg, o: Operand, rest: list[Operand]) -> Code:
 
 
 def logical(name: str, d: Reg, n: Reg, o: Operand, rest: list[Operand]) -> int:
+    """and/orr/eor/ands and their negated forms: a bitmask immediate or a shifted register."""
     x_only(d, n)
     if name in NEGATED:
         if not isinstance(o, Reg):
@@ -343,6 +352,7 @@ def logical(name: str, d: Reg, n: Reg, o: Operand, rest: list[Operand]) -> int:
 
 
 def move_wide(name: str, d: Reg, v: int, rest: list[Operand]) -> int:
+    """movz/movn/movk: 16 bits at a shift of 0, 16, 32 or 48."""
     x_only(d)
     sh = shift_of(rest, 0) if rest else 0
     if sh % 16:
@@ -409,6 +419,7 @@ def load_store(name: str, t: Reg, ops: list[Operand]) -> int:
 
 
 def pair(name: str, t1: Reg, t2: Reg, ops: list[Operand]) -> int:
+    """stp/ldp: offset, pre-index or post-index, a multiple of 8."""
     x_only(t1, t2)
     m = ops[0]
     if not isinstance(m, Mem) or isinstance(m.offset, (Reg, Lo12)):
@@ -427,16 +438,19 @@ def pair(name: str, t1: Reg, t2: Reg, ops: list[Operand]) -> int:
 
 
 def word(w: int) -> Code:
+    """An instruction with no reference to a symbol."""
     return Code(w.to_bytes(4, "little"), [])
 
 
-def branch_to(w: int, kind: str, o: Operand) -> Code:
+def branch_to(w: int, kind: RelocKind, o: Operand) -> Code:
+    """A branch to label ``o``, whose offset the linker fills in."""
     if not isinstance(o, Sym):
         raise EncodeError("label expected")
     return Code(w.to_bytes(4, "little"), [Fixup(0, kind, o.name, 0)])
 
 
 def encode(op: str, ops: list[Operand]) -> Code:
+    """The bytes of instruction ``op`` with operands ``ops``."""
     n = len(ops)
     if op in ADDSUB and n >= 3:
         d, s = regs(ops, 2)
@@ -499,7 +513,7 @@ def encode(op: str, ops: list[Operand]) -> Code:
                 raise EncodeError(":lo12: in a load or store is for 8 bytes, as ldr and str")
             w = LDST_UIMM | (LDST_FP if t.d else 0) | 3 << 30 | LDST[op][1] << 22 | rd(Reg(m.base), True) << 5 \
                 | (t.num if t.d else rd(t))
-            return Code(w.to_bytes(4, "little"), [Fixup(0, LDST64_LO12, m.offset.sym, 0)])
+            return Code(w.to_bytes(4, "little"), [Fixup(0, RelocKind.LDST64_LO12, m.offset.sym, 0)])
         return word(load_store(op, t, ops[1:]))
     if op in FP2 and n == 3:
         d, s, m = regs(ops, 3)
@@ -533,15 +547,15 @@ def encode(op: str, ops: list[Operand]) -> Code:
     if op == "adrp" and n == 2 and isinstance(ops[1], Sym):
         (d,) = regs(ops, 1)
         x_only(d)
-        return Code((0x90000000 | rd(d)).to_bytes(4, "little"), [Fixup(0, ADR_PAGE, ops[1].name, 0)])
+        return Code((0x90000000 | rd(d)).to_bytes(4, "little"), [Fixup(0, RelocKind.ADR_PAGE, ops[1].name, 0)])
     if op in BRANCH and n == 1:
-        return branch_to(BRANCH[op], JUMP26, ops[0])
+        return branch_to(BRANCH[op], RelocKind.JUMP26, ops[0])
     if op.startswith("b.") and op[2:] in COND and n == 1:
-        return branch_to(BCOND | COND[op[2:]], CONDBR19, ops[0])
+        return branch_to(BCOND | COND[op[2:]], RelocKind.CONDBR19, ops[0])
     if op in CBZ and n == 2:
         (t,) = regs(ops, 1)
         x_only(t)
-        return branch_to(CBZ[op] | rd(t), CONDBR19, ops[1])
+        return branch_to(CBZ[op] | rd(t), RelocKind.CONDBR19, ops[1])
     if op in BR and (n == 1 or op == "ret" and n == 0):
         (r,) = regs(ops, 1) if n else [Reg(30)]
         return word(BR[op] | rd(r) << 5)
@@ -559,36 +573,42 @@ class Insn:
     target: str | None = None
 
     def size(self, long: bool) -> int:
+        """Four."""
         return 4
 
     def encode(self, long: bool) -> Code:
+        """The bytes, encoded when the instruction was parsed."""
         return self.code
 
 
 def parse(op: str, args: list[str]) -> Insn:
+    """An instruction, parsed and encoded."""
     return Insn(encode(op, [operand(a) for a in args]))
 
 
-# ------------------------------------------------------------- relocation
+# The relocations a64.py's instructions make, which ``patch`` fills in.
+RELOCATIONS = frozenset({RelocKind.JUMP26, RelocKind.CONDBR19, RelocKind.ADR_PAGE, RelocKind.ADD_LO12,
+                         RelocKind.LDST64_LO12})
 
-def patch(buf: bytearray, at: int, kind: str, place: int, target: int) -> None:
+
+def patch(buf: bytearray, at: int, kind: RelocKind, place: int, target: int) -> None:
     """Fill in the field of the instruction at ``buf[at]`` (address ``place``)."""
     w = int.from_bytes(buf[at:at + 4], "little")
     off = target - place
-    if kind == JUMP26:
+    if kind == RelocKind.JUMP26:
         if off & 3:
             raise EncodeError("branch target not word-aligned")
         w = (w & ~0x03FFFFFF) | field(off >> 2, 26, True, "branch offset")
-    elif kind == CONDBR19:
+    elif kind == RelocKind.CONDBR19:
         if off & 3:
             raise EncodeError("branch target not word-aligned")
         w = (w & ~(0x7FFFF << 5)) | field(off >> 2, 19, True, "branch offset") << 5
-    elif kind == ADR_PAGE:
+    elif kind == RelocKind.ADR_PAGE:
         pages = field((target >> 12) - (place >> 12), 21, True, "page offset")
         w = (w & ~(3 << 29 | 0x7FFFF << 5)) | (pages & 3) << 29 | (pages >> 2) << 5
-    elif kind == ADD_LO12:
+    elif kind == RelocKind.ADD_LO12:
         w = (w & ~(0xFFF << 10)) | (target & 0xFFF) << 10
-    elif kind == LDST64_LO12:
+    elif kind == RelocKind.LDST64_LO12:
         if target & 7:
             raise EncodeError("the target of an 8-byte :lo12: load or store is not 8-byte aligned")
         w = (w & ~(0xFFF << 10)) | ((target & 0xFFF) >> 3) << 10

@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
+from .assembler import RelocKind
 from .twopass import Code, Fixup
 
 MACHINE = "x86_64"
@@ -57,8 +59,6 @@ WIDTH = {"byte": 8, "word": 16, "dword": 32, "qword": 64, "xmmword": 128}
 CC = {"o": 0, "no": 1, "b": 2, "c": 2, "nae": 2, "ae": 3, "nb": 3, "nc": 3, "e": 4, "z": 4, "ne": 5, "nz": 5,
       "be": 6, "na": 6, "a": 7, "nbe": 7, "s": 8, "ns": 9, "p": 10, "pe": 10, "np": 11, "po": 11,
       "l": 12, "nge": 12, "ge": 13, "nl": 13, "le": 14, "ng": 14, "g": 15, "nle": 15}
-
-PC8, PC32, ABS64 = "PC8", "PC32", "ABS64"
 
 # GNU as's padding for code alignment: one instruction of each length up to 11
 NOPS = [bytes.fromhex(h) for h in (
@@ -90,19 +90,20 @@ def pad(n: int, after_data: bool) -> bytes:
 
 
 def link_fill(n: int) -> bytes:
+    """What GNU ld pads code with between two objects: no-ops of up to 10 bytes."""
     return fill(n, 10)
 
 
-# ------------------------------------------------------------------ operands
-
 @dataclass(frozen=True, slots=True)
 class Reg:
+    """A general register at a width, or an xmm register (width 128)."""
     num: int            # 0..15
-    width: int          # 8, 32, 64
+    width: int          # 8, 32, 64, 128
 
 
 @dataclass(frozen=True, slots=True)
 class Mem:
+    """A memory operand: [base + index*scale + disp] or [rip + sym + disp]."""
     base: int | None    # a 64-bit register, or None for [rip + sym]
     index: int | None
     scale: int
@@ -113,11 +114,13 @@ class Mem:
 
 @dataclass(frozen=True, slots=True)
 class Imm:
+    """An immediate."""
     value: int
 
 
 @dataclass(frozen=True, slots=True)
 class Sym:
+    """A symbol: a jump or call target."""
     name: str
 
 
@@ -128,6 +131,7 @@ SYMBOL = re.compile(r"[A-Za-z_.$][\w.$]*")
 
 
 def operand(s: str) -> Operand:
+    """One operand, parsed; ``qword ptr`` and the like give a memory operand its width."""
     s = s.strip()
     m = re.fullmatch(r"(byte|word|dword|qword|xmmword)\s+ptr\s*(\[.*\])", s)
     if m:
@@ -185,18 +189,19 @@ def memory(s: str, width: int | None) -> Mem:
     return Mem(base, index, scale, disp, None, width)
 
 
-# ------------------------------------------------------------------ encoding
-
 def fits(v: int, bits: int) -> bool:
+    """Whether ``v`` fits ``bits`` bits, signed."""
     return -(1 << (bits - 1)) <= v < 1 << (bits - 1)
 
 
 def sext(v: int, bits: int) -> int:
+    """The low ``bits`` bits of ``v``, sign-extended."""
     v &= (1 << bits) - 1
     return v - (1 << bits) if v >> (bits - 1) else v
 
 
 def le(v: int, n: int) -> bytes:
+    """``v`` as ``n`` little-endian bytes, wrapped."""
     return (v & ((1 << (8 * n)) - 1)).to_bytes(n, "little")
 
 
@@ -228,7 +233,7 @@ def modrm(reg: int, rm: Reg | Mem) -> tuple[int, bytes, str | None]:
     return r << 2 | x << 1 | b, bytes([mod << 6 | (reg & 7) << 3 | 4, sib]) + disp, None
 
 
-SCALE = {1: 0, 2: 1, 4: 2, 8: 3}
+SCALE = {1: 0, 2: 1, 4: 2, 8: 3}         # SIB.scale
 
 
 def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: bytes = b"",
@@ -248,13 +253,11 @@ def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: byt
     head = prefix + (bytes([0x40 | rex]) if rex or byte_reg else b"") + opcode
     # [rip + sym + disp]: the field holds sym + disp - (the end of the instruction)
     disp = rm.disp if isinstance(rm, Mem) else 0
-    fix = [Fixup(len(head) + 1, PC32, sym, disp - (4 + len(imm)))] if sym is not None else []
+    fix = [Fixup(len(head) + 1, RelocKind.PC32, sym, disp - (4 + len(imm)))] if sym is not None else []
     return Code(head + tail + imm, fix)
 
 
-# ------------------------------------------------------------- the form table
-
-# An operand kind is checked by ``matches``:
+# The form table. An operand kind is checked by ``matches``:
 #   r64 r32 r8        a register of that width
 #   rm64 rm32 rm8     a register of that width, or memory of that width (or of no stated width)
 #   m                 memory of any width (lea)
@@ -278,11 +281,14 @@ def instruction(opcode: bytes, w: bool, reg: int, rm: Reg | Mem | None, imm: byt
 #   Z    the opcode alone
 #   J    a relaxable jump: (short opcode, near opcode)
 #   C    call rel32
+type How = Literal["MR", "RM", "M", "RMI", "O", "I", "Z", "J", "C"]
+
 
 @dataclass(frozen=True, slots=True)
 class Form:
+    """One operand form of a mnemonic, and how it is encoded."""
     kinds: tuple[str, ...]
-    how: str
+    how: How
     opcode: bytes
     w: bool = False
     digit: int = 0
@@ -292,8 +298,9 @@ class Form:
     suffix: bytes = b""     # cmpeqsd and the like: the predicate, an immediate byte
 
 
-def F(kinds: str, how: str, opcode: str, w: bool = False, digit: int = 0, imm: int = 0, near: str = "",
+def F(kinds: str, how: How, opcode: str, w: bool = False, digit: int = 0, imm: int = 0, near: str = "",
       prefix: str = "", suffix: str = "") -> Form:
+    """A ``Form``, written compactly: the kinds comma-separated, the bytes in hex."""
     return Form(tuple(kinds.split(",")) if kinds else (), how, bytes.fromhex(opcode), w, digit, imm,
                 bytes.fromhex(near), bytes.fromhex(prefix), bytes.fromhex(suffix))
 
@@ -366,6 +373,7 @@ FORMS["cvttsd2si"] = [F("r64,xm64", "RM", "0f2c", True, prefix="f2")]
 
 
 def matches(kind: str, o: Operand) -> bool:
+    """Whether operand ``o`` is of operand kind ``kind`` (the list above ``Form``)."""
     match kind:
         case "r64" | "r32" | "r8":
             return isinstance(o, Reg) and o.width == int(kind[1:])
@@ -396,8 +404,6 @@ def matches(kind: str, o: Operand) -> bool:
     raise AssertionError(kind)
 
 
-# ---------------------------------------------------------------- instructions
-
 @dataclass(slots=True)
 class Insn:
     """One instruction, its operands parsed and its form chosen."""
@@ -411,12 +417,14 @@ class Insn:
         return self.ops[0].name if self.form.how == "J" and isinstance(self.ops[0], Sym) else None
 
     def size(self, long: bool) -> int:
+        """Its size in bytes (a relaxable jump: short or long)."""
         f = self.form
         if f.how == "J":
             return 1 + len(f.near) + 3 if long else 2
         return len(self.encode(long).data)
 
     def encode(self, long: bool) -> Code:
+        """Its bytes, by its form's ``how``."""
         f, o = self.form, self.ops
         imm = f.suffix
         if f.imm:
@@ -444,11 +452,11 @@ class Insn:
             case "J":
                 assert isinstance(o[0], Sym)
                 if long:
-                    return Code(f.near + bytes(4), [Fixup(len(f.near), PC32, o[0].name, -4)])
-                return Code(f.opcode + bytes(1), [Fixup(1, PC8, o[0].name, -1)])
+                    return Code(f.near + bytes(4), [Fixup(len(f.near), RelocKind.PC32, o[0].name, -4)])
+                return Code(f.opcode + bytes(1), [Fixup(1, RelocKind.PC8, o[0].name, -1)])
             case "C":
                 assert isinstance(o[0], Sym)
-                return Code(f.opcode + bytes(4), [Fixup(1, PC32, o[0].name, -4)])
+                return Code(f.opcode + bytes(4), [Fixup(1, RelocKind.PC32, o[0].name, -4)])
         raise AssertionError(f.how)
 
 
@@ -465,13 +473,17 @@ def parse(op: str, args: list[str]) -> Insn:
     raise ValueError("no form of the instruction takes these operands")
 
 
-def patch(buf: bytearray, at: int, kind: str, value: int) -> None:
-    """Fill in a PC8 or PC32 field (value = target + addend - place) or an ABS64 one."""
-    if kind == PC8:
+# The relocations x64.py's instructions make, which ``patch`` fills in.
+RELOCATIONS = frozenset({RelocKind.PC8, RelocKind.PC32})
+
+
+def patch(buf: bytearray, at: int, kind: RelocKind, value: int) -> None:
+    """Fill in a PC8 or PC32 field (value = target + addend - place)."""
+    if kind == RelocKind.PC8:
         if not fits(value, 8):
             raise ValueError(f"jump offset {value} does not fit in 8 bits")
         buf[at] = value & 0xFF
-    elif kind == PC32:
+    elif kind == RelocKind.PC32:
         if not fits(value, 32):
             raise ValueError(f"offset {value} does not fit in 32 bits")
         buf[at:at + 4] = le(value, 4)

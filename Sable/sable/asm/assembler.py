@@ -20,6 +20,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from enum import StrEnum
+from collections.abc import Sequence
+from typing import Protocol
 
 from . import isa
 from .isa import REG, EncodeError
@@ -34,16 +37,38 @@ MAX_ZERO = 1 << 28
 
 
 class AsmError(Exception):
+    """An error in the assembly text, at line ``line``."""
+
     def __init__(self, line: int, msg: str) -> None:
         super().__init__(f"line {line}: {msg}")
         self.line = line
 
 
+class RelocKind(StrEnum):
+    """What a relocation fills in, and how (linker.patch)."""
+    ABS64 = "ABS64"                 # 8 bytes of data: the symbol's address
+    # RISC-V
+    BRANCH = "BRANCH"               # a conditional branch's 13-bit offset
+    JAL = "JAL"                     # jal's 21-bit offset
+    CALL = "CALL"                   # auipc + jalr: a 32-bit offset in two halves
+    PCREL = "PCREL"                 # auipc + addi: the same, for an address
+    # AArch64 (a64.py)
+    JUMP26 = "JUMP26"               # b and bl: a 26-bit word offset
+    CONDBR19 = "CONDBR19"           # b.cond, cbz, cbnz: a 19-bit word offset
+    ADR_PAGE = "ADR_PAGE"           # adrp: the distance in 4 KiB pages
+    ADD_LO12 = "ADD_LO12"           # add ... :lo12:sym: the low 12 bits of the address
+    LDST64_LO12 = "LDST64_LO12"     # ldr/str of 8 bytes at [base, :lo12:sym]: the low 12 bits, scaled by 8
+    # x86-64 (x64.py)
+    PC8 = "PC8"                     # a short jump's 8-bit displacement
+    PC32 = "PC32"                   # a 32-bit displacement from the end of the instruction
+
+
 @dataclass(slots=True)
 class Reloc:
+    """A reference from an object's section to a symbol, for the linker to fill in."""
     section: str
     offset: int
-    kind: str          # BRANCH, JAL, CALL (auipc+jalr), PCREL (auipc+addi), ABS64; a64.py and x64.py add theirs
+    kind: RelocKind
     symbol: str
     addend: int = 0
     rd: int = 0        # for CALL and PCREL: the register of the pair
@@ -51,6 +76,7 @@ class Reloc:
 
 @dataclass(slots=True)
 class Symbol:
+    """A label: where in which section of its object it is."""
     name: str
     section: str
     offset: int
@@ -58,6 +84,7 @@ class Symbol:
 
 @dataclass(slots=True)
 class Object:
+    """A relocatable object: the sections' bytes, the labels, the exports and the relocations."""
     machine: str = "riscv64"            # riscv64 (here), aarch64 or x86_64 (twopass.py)
     sections: dict[str, bytearray] = field(default_factory=lambda: {s: bytearray() for s in SECTIONS})
     bss_size: int = 0
@@ -67,10 +94,9 @@ class Object:
     relocs: list[Reloc] = field(default_factory=list)
 
     def size(self, sec: str) -> int:
+        """The size of section ``sec`` (.bss has a size and no bytes)."""
         return self.bss_size if sec == ".bss" else len(self.sections[sec])
 
-
-# ---------------------------------------------------------------- lexing
 
 LABEL = re.compile(r"^\s*([A-Za-z_.$][\w.$]*|\d+):")
 NUM = re.compile(r"^[+-]?(0x[0-9a-fA-F]+|\d+)$")
@@ -78,6 +104,7 @@ MEM = re.compile(r"^(.*)\((\w+)\)$")
 
 
 def strip_comment(s: str) -> str:
+    """The line without its ``#`` comment (a ``#`` in a string does not start one)."""
     out, q = [], False
     for i, c in enumerate(s):
         if c == '"' and (i == 0 or s[i - 1] != "\\"):
@@ -89,6 +116,7 @@ def strip_comment(s: str) -> str:
 
 
 def split_operands(s: str) -> list[str]:
+    """Operands, split at commas outside strings."""
     parts, cur, q = [], "", False
     for i, c in enumerate(s):
         if c == '"' and (i == 0 or s[i - 1] != "\\"):
@@ -104,6 +132,7 @@ def split_operands(s: str) -> list[str]:
 
 
 def parse_string(s: str) -> bytes:
+    """The bytes of a quoted string, with its backslash escapes."""
     if not (len(s) >= 2 and s[0] == s[-1] == '"'):
         raise ValueError(f"string expected: {s}")
     body, out, i = s[1:-1], bytearray(), 0
@@ -120,6 +149,7 @@ def parse_string(s: str) -> bytes:
 
 
 def number(s: str) -> int:
+    """A decimal or hexadecimal integer, perhaps signed."""
     if not NUM.match(s.strip()):
         raise ValueError(f"number expected: {s}")
     return int(s.strip(), 0)
@@ -127,6 +157,7 @@ def number(s: str) -> int:
 
 @dataclass(slots=True)
 class Line:
+    """An instruction, read in the first pass: where it goes, and its text."""
     no: int
     section: str
     offset: int
@@ -134,9 +165,32 @@ class Line:
     args: list[str]
 
 
-# ------------------------------------------------------------------ the passes
+class Numbered(Protocol):
+    """A line with operands (this module's and twopass.py's ``Line``)."""
+    no: int
+    args: list[str]
+
+
+def resolve_numeric_labels(refs: list[tuple[int, int, str]], numeric: dict[str, list[tuple[int, str]]],
+                           lines: Sequence[Numbered]) -> None:
+    """Replace each ``1f`` and ``1b`` operand by the unique name of its label:
+    ``1f`` is the next definition after the reference, ``1b`` the last one before.
+    ``refs`` are (line index, operand index, reference); ``numeric`` maps a
+    label's number to the (line index, unique name) of each definition."""
+    for li, k, ref in refs:
+        name, direction = ref[:-1], ref[-1]
+        defs = numeric.get(name, [])
+        if direction == "f":
+            candidates = [u for at, u in defs if at > li]
+        else:
+            candidates = [u for at, u in defs if at <= li]
+        if not candidates:
+            raise AsmError(lines[li].no, f"no label {ref}")
+        lines[li].args[k] = candidates[0] if direction == "f" else candidates[-1]
+
 
 def assemble(text: str) -> Object:
+    """RISC-V assembly text to an object, in two passes (see the module docstring)."""
     obj = Object()
     sec = ".text"
     lines: list[Line] = []
@@ -147,7 +201,7 @@ def assemble(text: str) -> Object:
     def here() -> int:
         return obj.size(sec)
 
-    # ---- pass 1: labels, directives, sizes
+    # Pass 1: labels, directives, and the size of every instruction.
     for no, raw in enumerate(text.splitlines(), 1):
         s = strip_comment(raw).strip()
         while True:
@@ -170,53 +224,8 @@ def assemble(text: str) -> Object:
         op = op.strip()
         args = split_operands(rest.strip())
         try:
-            if op in (".text", ".data", ".bss"):
-                sec = op
-            elif op == ".section":
-                name = args[0].split(",")[0]
-                if name not in SECTIONS:
-                    raise AsmError(no, f"unknown section {name}")
-                sec = name
-            elif op in (".globl", ".global"):
-                obj.globals.update(args)
-            elif op in (".p2align", ".align", ".balign"):
-                a = number(args[0])
-                if not (a in ALIGNS if op == ".balign" else 0 <= a <= MAX_P2ALIGN):
-                    raise ValueError(f"bad alignment: {args[0]} (a power of two up to {1 << MAX_P2ALIGN})")
-                n = a if op == ".balign" else 1 << a
-                obj.align[sec] = max(obj.align[sec], n)
-                pad = -here() % n
-                if sec == ".bss":
-                    obj.bss_size += pad
-                else:
-                    fill = b"\x13\x00\x00\x00" if sec == ".text" and pad % 4 == 0 else b"\0"
-                    obj.sections[sec] += (fill * (pad // len(fill)))
-            elif op == ".zero" or op == ".space":
-                n = number(args[0])
-                if not 0 <= n <= (MAX_BSS if sec == ".bss" else MAX_ZERO):
-                    raise ValueError(f"bad size: {args[0]} (0 to {MAX_BSS} in .bss, "
-                                     f"to {MAX_ZERO} elsewhere)")
-                if sec == ".bss":
-                    obj.bss_size += n
-                else:
-                    obj.sections[sec] += bytes(n)
-            elif op in (".byte", ".half", ".word", ".dword", ".quad"):
-                if sec == ".bss":
-                    raise AsmError(no, "data in .bss")
-                width = {".byte": 1, ".half": 2, ".word": 4, ".dword": 8, ".quad": 8}[op]
-                for a in args:
-                    if NUM.match(a):
-                        obj.sections[sec] += (number(a) & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
-                    elif width == 8:
-                        obj.relocs.append(Reloc(sec, here(), "ABS64", a))
-                        obj.sections[sec] += bytes(8)
-                    else:
-                        raise AsmError(no, f"a symbol needs 8 bytes: {a}")
-            elif op in (".ascii", ".asciz", ".string"):
-                for a in args:
-                    obj.sections[sec] += parse_string(a) + (b"\0" if op != ".ascii" else b"")
-            elif op.startswith("."):
-                raise AsmError(no, f"unknown directive {op}")
+            if op.startswith("."):
+                sec = directive(obj, sec, no, op, args)
             else:
                 if sec != ".text":
                     raise AsmError(no, "instruction outside .text")
@@ -229,16 +238,9 @@ def assemble(text: str) -> Object:
         except (ValueError, IndexError, EncodeError) as e:
             raise AsmError(no, str(e)) from None
 
-    # numeric labels: 1f is the next definition after the reference, 1b the last one before
-    for li, k, ref in pending_refs:
-        name, d = ref[:-1], ref[-1]
-        defs = numeric.get(name, [])
-        cand = [u for at, u in defs if at > li] if d == "f" else [u for at, u in defs if at <= li]
-        if not cand:
-            raise AsmError(lines[li].no, f"no label {ref}")
-        lines[li].args[k] = cand[0] if d == "f" else cand[-1]
+    resolve_numeric_labels(pending_refs, numeric, lines)
 
-    # ---- pass 2: encode
+    # Pass 2: encode each instruction into the room pass 1 left for it.
     for ln in lines:
         try:
             words = encode(ln, obj)
@@ -250,7 +252,65 @@ def assemble(text: str) -> Object:
     return obj
 
 
+DATA_WIDTHS = {".byte": 1, ".half": 2, ".word": 4, ".dword": 8, ".quad": 8}
+
+
+def directive(obj: Object, sec: str, no: int, op: str, args: list[str]) -> str:
+    """Carry out directive ``op`` of line ``no`` in section ``sec`` of ``obj``;
+    return the section the next line is in."""
+    here = obj.size(sec)
+    if op in (".text", ".data", ".bss"):
+        return op
+    if op == ".section":
+        name = args[0].split(",")[0]
+        if name not in SECTIONS:
+            raise AsmError(no, f"unknown section {name}")
+        return name
+    if op in (".globl", ".global"):
+        obj.globals.update(args)
+    elif op in (".p2align", ".align", ".balign"):
+        a = number(args[0])
+        if not (a in ALIGNS if op == ".balign" else 0 <= a <= MAX_P2ALIGN):
+            raise ValueError(f"bad alignment: {args[0]} (a power of two up to {1 << MAX_P2ALIGN})")
+        n = a if op == ".balign" else 1 << a
+        obj.align[sec] = max(obj.align[sec], n)
+        pad = -here % n
+        if sec == ".bss":
+            obj.bss_size += pad
+        else:
+            fill = b"\x13\x00\x00\x00" if sec == ".text" and pad % 4 == 0 else b"\0"     # nop in code
+            obj.sections[sec] += (fill * (pad // len(fill)))
+    elif op == ".zero" or op == ".space":
+        n = number(args[0])
+        if not 0 <= n <= (MAX_BSS if sec == ".bss" else MAX_ZERO):
+            raise ValueError(f"bad size: {args[0]} (0 to {MAX_BSS} in .bss, "
+                             f"to {MAX_ZERO} elsewhere)")
+        if sec == ".bss":
+            obj.bss_size += n
+        else:
+            obj.sections[sec] += bytes(n)
+    elif op in DATA_WIDTHS:
+        if sec == ".bss":
+            raise AsmError(no, "data in .bss")
+        width = DATA_WIDTHS[op]
+        for a in args:
+            if NUM.match(a):
+                obj.sections[sec] += (number(a) & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
+            elif width == 8:
+                obj.relocs.append(Reloc(sec, obj.size(sec), RelocKind.ABS64, a))
+                obj.sections[sec] += bytes(8)
+            else:
+                raise AsmError(no, f"a symbol needs 8 bytes: {a}")
+    elif op in (".ascii", ".asciz", ".string"):
+        for a in args:
+            obj.sections[sec] += parse_string(a) + (b"\0" if op != ".ascii" else b"")
+    else:
+        raise AsmError(no, f"unknown directive {op}")
+    return sec
+
+
 def instr_words(op: str, args: list[str]) -> int:
+    """How many 4-byte words an instruction (or pseudo-instruction) takes."""
     if op == "li":
         return len(isa.li_sequence(0, number(args[1])))
     if op in ("la", "call", "tail", "lla"):
@@ -259,18 +319,21 @@ def instr_words(op: str, args: list[str]) -> int:
 
 
 def reg(s: str) -> int:
+    """An integer register's number, by its ABI name or as xN."""
     if s not in REG:
         raise ValueError(f"not a register: {s}")
     return REG[s]
 
 
 def freg(s: str) -> int:
+    """A floating-point register's number, by its ABI name or as fN."""
     if s not in isa.FREG:
         raise ValueError(f"not a floating-point register: {s}")
     return isa.FREG[s]
 
 
 def mem(s: str) -> tuple[int, int]:
+    """A memory operand ``off(base)``: the offset and the base register."""
     m = MEM.match(s.replace(" ", ""))
     if not m:
         raise ValueError(f"memory operand expected: {s}")
@@ -287,15 +350,19 @@ def rounding(a: list[str], k: int) -> int:
     return isa.ROUNDING[a[k]]
 
 
+# Branches written with their operands swapped, and branches against zero
+# (the real branch, and whether zero is its first operand).
 SWAPPED = {"bgt": "blt", "ble": "bge", "bgtu": "bltu", "bleu": "bgeu"}
 ZERO_BRANCH = {"beqz": ("beq", False), "bnez": ("bne", False), "bltz": ("blt", False), "bgez": ("bge", False),
                "blez": ("bge", True), "bgtz": ("blt", True)}
 
 
 def encode(ln: Line, obj: Object) -> list[int]:
+    """The words of one instruction; a reference to a symbol is left as zero
+    bits and recorded in ``obj`` as a relocation."""
     op, a = ln.op, ln.args
 
-    def reloc(kind: str, sym: str, rd: int = 0) -> None:
+    def reloc(kind: RelocKind, sym: str, rd: int = 0) -> None:
         obj.relocs.append(Reloc(ln.section, ln.offset, kind, sym, 0, rd))
 
     if op in isa.R_OPS:
@@ -346,7 +413,7 @@ def encode(ln: Line, obj: Object) -> list[int]:
             target = a[1]
         else:
             r1, r2, target = reg(a[0]), reg(a[1]), a[2]
-        reloc("BRANCH", target)
+        reloc(RelocKind.BRANCH, target)
         return [isa.b_type(0x63, isa.BRANCHES[op], r1, r2, 0)]
     match op:
         case "lui":
@@ -355,7 +422,7 @@ def encode(ln: Line, obj: Object) -> list[int]:
             return [isa.u_type(0x17, reg(a[0]), number(a[1]))]
         case "jal":
             rd, target = (1, a[0]) if len(a) == 1 else (reg(a[0]), a[1])
-            reloc("JAL", target)
+            reloc(RelocKind.JAL, target)
             return [isa.j_type(0x6F, rd, 0)]
         case "jalr":
             if len(a) == 1:
@@ -385,18 +452,18 @@ def encode(ln: Line, obj: Object) -> list[int]:
         case "sgtz":
             return [isa.r_type(0x33, 2, 0, reg(a[0]), 0, reg(a[1]))]
         case "j":
-            reloc("JAL", a[0])
+            reloc(RelocKind.JAL, a[0])
             return [isa.j_type(0x6F, 0, 0)]
         case "ret":
             return [isa.i_type(0x67, 0, 0, 1, 0)]
         case "la" | "lla":
             rd = reg(a[0])
-            reloc("PCREL", a[1], rd)
+            reloc(RelocKind.PCREL, a[1], rd)
             return [isa.u_type(0x17, rd, 0), isa.i_type(0x13, 0, rd, rd, 0)]
         case "call":
-            reloc("CALL", a[0], 1)
+            reloc(RelocKind.CALL, a[0], 1)
             return [isa.u_type(0x17, 1, 0), isa.i_type(0x67, 0, 1, 1, 0)]
         case "tail":
-            reloc("CALL", a[0], 6)
+            reloc(RelocKind.CALL, a[0], 6)
             return [isa.u_type(0x17, 6, 0), isa.i_type(0x67, 0, 0, 6, 0)]
     raise ValueError(f"unknown instruction {op}")
