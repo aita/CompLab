@@ -4,17 +4,23 @@
 open Sable_ir
 open Quad
 
-(* ------------------------------------------------------ copy propagation *)
+(* Copy propagation: a temp defined by a copy is replaced by its source. *)
 
+(* The temps a quad uses as a base address (which must stay temps). *)
 let bases_of_quad = function
   | Load { base; _ } | Store { base; _ } -> [ base ]
   | FrameAddr { base = Some b; _ } -> [ b ]
   | _ -> []
 
+(* Repeated until no copy is left: a copy x := y, and a φ whose arguments
+   are all y (or x itself), make x an alias of y. A copy whose destination is
+   used as a base address is kept ([kept]), since the base cannot become an
+   immediate. True if anything changed. *)
 let copyprop (f : function_) : bool =
   let changed = ref false in
   let kept = Hashtbl.create 16 in
   let rec loop () =
+    (* the aliases this round *)
     let alias : (temp, operand) Hashtbl.t = Hashtbl.create 64 in
     List.iter
       (fun b ->
@@ -33,6 +39,8 @@ let copyprop (f : function_) : bool =
     else begin
       changed := true;
       let n_alias = Hashtbl.length alias in
+
+      (* what an operand stands for, following the chain of aliases *)
       let find o =
         let rec go o n =
           match o with
@@ -44,8 +52,12 @@ let copyprop (f : function_) : bool =
         go o 0
       in
       let rec find_base t =
-        match Hashtbl.find_opt alias t with Some (Temp n) -> find_base n | _ -> t
+        match Hashtbl.find_opt alias t with
+        | Some (Temp n) -> find_base n
+        | _ -> t
       in
+
+      (* base addresses first: they follow temps only, and pin their copies *)
       List.iter
         (fun b ->
           List.iter
@@ -58,6 +70,9 @@ let copyprop (f : function_) : bool =
               List.iter (fun base -> if Hashtbl.mem alias base then Hashtbl.replace kept base ()) (bases_of_quad q))
             b.body)
         (blocks f);
+
+      (* then drop the aliased φs and copies (a pinned φ becomes a copy) and
+         rewrite every operand *)
       List.iter
         (fun b ->
           let pinned =
@@ -82,7 +97,7 @@ let copyprop (f : function_) : bool =
   in
   loop ()
 
-(* ------------------------------------------------------- value numbering *)
+(* Value numbering over the dominator tree: a pure quad computed before is replaced by a copy. *)
 
 let commutative = [ ADD; MUL; AND; OR; XOR; EQ; NE ]
 
@@ -99,6 +114,10 @@ let kv = function Imm v -> KI v | Temp t -> KT t
 (* Python compares repr(x) > repr(y): an int prints as digits, an immediate as ('imm', v). *)
 let repr = function KT t -> string_of_int t | KI v -> "('imm', " ^ Int64.to_string v ^ ")"
 
+(* Dominator-based value numbering: walking the dominator tree, a pure quad
+   whose key (op and operands) was computed in a dominating block becomes a
+   copy of that result, and a check made before is dropped. The tables hold
+   what the blocks on the path from the entry added. *)
 let dvnt (f : function_) : bool =
   let d = Dom.dominators f in
   let changed = ref false in
@@ -139,7 +158,10 @@ let dvnt (f : function_) : bool =
               match q with
               | Check { code; rel; a; b } ->
                 let ck = KCheck (code, rel, kv a, kv b) in
-                if Hashtbl.mem checks ck then (changed := true; ((added, added_checks), None))
+                if Hashtbl.mem checks ck then begin
+                  changed := true;
+                  ((added, added_checks), None)
+                end
                 else begin
                   Hashtbl.replace checks ck ();
                   ((added, ck :: added_checks), Some q)
@@ -153,11 +175,14 @@ let dvnt (f : function_) : bool =
   walk [ `Enter f.entry ];
   !changed
 
-(* ------------------------------------------------------------------- DCE *)
+(* Dead-code elimination: quads without effect whose result is never used. *)
 
 (** Pure, or a load: neither has an effect if its result is unused. *)
 let removable q = is_pure q || (match q with Load _ -> true | _ -> false)
 
+(* Mark the temps that quads with an effect and terminators use, then
+   those their definitions use; remove the removable quads and φs that
+   define nothing live. *)
 let dce (f : function_) : bool =
   let defq : (temp, quad) Hashtbl.t = Hashtbl.create 64 in
   List.iter
@@ -168,7 +193,14 @@ let dce (f : function_) : bool =
   let live = Hashtbl.create 64 in
   (* mark the temps not yet live; the new ones, to propagate from *)
   let mark work us =
-    List.fold_left (fun work t -> if Hashtbl.mem live t then work else (Hashtbl.replace live t (); t :: work)) work us
+    List.fold_left
+      (fun work t ->
+        if Hashtbl.mem live t then work
+        else begin
+          Hashtbl.replace live t ();
+          t :: work
+        end)
+      work us
   in
   let roots =
     List.fold_left
@@ -202,9 +234,10 @@ let dce (f : function_) : bool =
     (blocks f);
   !changed
 
-(* ------------------------------------------------------- address folding *)
+(* Address folding: base + constant folded into the offset of a load or store. *)
 
 let addrfold (f : function_) : bool =
+  (* the temps defined as another temp plus or minus a constant *)
   let sums = Hashtbl.create 16 in
   List.iter
     (fun b ->
@@ -229,15 +262,25 @@ let addrfold (f : function_) : bool =
         else not (Int64.compare off 0L >= 0 = (Int64.compare c 0L >= 0)
                   && Int64.compare o 0L >= 0 <> (Int64.compare off 0L >= 0))
       in
-      if exact && Int64.compare (-2048L) o <= 0 && Int64.compare o 2048L < 0 then (set nb o; changed := true)
+      (* the offset must fit a 12-bit immediate *)
+      if exact && Int64.compare (-2048L) o <= 0 && Int64.compare o 2048L < 0 then begin
+        set nb o;
+        changed := true
+      end
     | _ -> ()
   in
   List.iter
     (fun b ->
       List.iter
         (function
-          | Load r -> fold r.base r.off (fun nb o -> r.base <- nb; r.off <- o)
-          | Store r -> fold r.base r.off (fun nb o -> r.base <- nb; r.off <- o)
+          | Load r ->
+            fold r.base r.off (fun nb o ->
+                r.base <- nb;
+                r.off <- o)
+          | Store r ->
+            fold r.base r.off (fun nb o ->
+                r.base <- nb;
+                r.off <- o)
           | _ -> ())
         b.body)
     (blocks f);

@@ -230,7 +230,7 @@ let nonzero r o block =
     Hashtbl.mem r.ors x || List.mem (NE, 0L) (facts r x block)
     || (match at r o block with Some (l, h) -> Int64.compare l 0L > 0 || Int64.compare h 0L < 0 | None -> false)
 
-(* ------------------------------------------------------------ the passes *)
+(* The passes: strength reduction of division by constants, and dropping division-by-zero checks that cannot fail. *)
 
 (* (k, x) for x * 2^k, 2^k * x, x div 2^k and x mod 2^k *)
 let candidate = function

@@ -16,12 +16,18 @@ type t = {
   size : (Quad.block_id, int) Hashtbl.t;  (** number of blocks in the subtree *)
 }
 
+(** Dominators, dominator tree and frontiers of a function's reachable blocks. *)
 val dominators : Quad.function_ -> t
 
 (** [dominates d a b]: every path from the entry to [b] passes through [a]
     (in constant time, by preorder numbers). *)
 val dominates : t -> Quad.block_id -> Quad.block_id -> bool
 
+(** [a] dominates [b] and is not [b]. *)
 val strictly_dominates : t -> Quad.block_id -> Quad.block_id -> bool
+
+(** The blocks [b] immediately dominates, in reverse postorder. *)
 val children : t -> Quad.block_id -> Quad.block_id list
+
+(** The reachable predecessors of a block. *)
 val preds : t -> Quad.block_id -> Quad.block_id list
