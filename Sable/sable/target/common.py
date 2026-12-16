@@ -30,9 +30,9 @@ code.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
+import re
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
@@ -44,10 +44,16 @@ if TYPE_CHECKING:
 
 
 def block_label(f: Q.Function, b: int) -> str:
+    """The assembly label of block ``b`` of ``f``."""
     return f".L{f.name}.B{b}"
 
 
 class BaseSelector:
+    """The machine-independent half of a selector: the routine's shape, calls,
+    branches, constants and the classes of registers. A target's subclass
+    selects the quads (``quad``) and supplies the instructions this class asks
+    for (``li``, ``cross``, ``call_asm``, ...)."""
+
     def __init__(self, t: Target, f: Q.Function, callee_saved: list[int], tune: Tuning | None = None,
                  fsig: dict[str, Q.FSig] | None = None) -> None:
         from ..fclass import real_temps
@@ -72,9 +78,11 @@ class BaseSelector:
         self.saves: list[tuple[int, int]] = []
 
     def tmp(self) -> int:
+        """A fresh integer temp."""
         return self.f.new_temp()
 
     def ftmp(self) -> int:
+        """A fresh temp for a real."""
         t = self.f.new_temp()
         self.f.freal.add(t)
         return t
@@ -82,8 +90,6 @@ class BaseSelector:
     def isf(self, t: int) -> bool:
         """Whether temp t is in a floating-point register."""
         return self.f.fregs and (t in self.f.freal or 32 <= t < 64)
-
-    # ------------------------------------------------------------------ reals
 
     def fconst_asm(self, v: int) -> tuple[str, list[int]]:
         """The instruction that puts the real whose bits are v in `d0, and its sources."""
@@ -94,12 +100,15 @@ class BaseSelector:
         raise NotImplementedError
 
     def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """d := a op b for an operator on reals, or between reals and integers."""
         raise NotImplementedError
 
     def fload(self, d: int, b: int, o: int) -> None:
+        """Real d := the 8 bytes at b + o."""
         raise NotImplementedError
 
     def fstore(self, s: int, b: int, o: int) -> None:
+        """The 8 bytes at b + o := real s."""
         raise NotImplementedError
 
     def freg(self, o: Operand) -> int:
@@ -115,11 +124,7 @@ class BaseSelector:
     def fconst(self, v: int) -> int:
         """A floating-point register that holds the real whose bits are v: like
         ``const``, built before the loop at -O."""
-        pre = self.homes.get(self.cur)
-        if pre is not None and (pre, v) not in self.fconsts:
-            room = self.room[pre]
-            if room is not None and len(self.pending.get(pre, [])) >= room:
-                pre = None
+        pre = self.hoist_to(v, self.fconsts)
         if pre is None:
             t = self.ftmp()
             asm, src = self.fconst_asm(v)
@@ -185,13 +190,16 @@ class BaseSelector:
 
     def op(self, asm: str, dst: list[int], src: list[int], jumps: list[str] | None = None,
            slot: int | None = None) -> None:
+        """Append an instruction."""
         self.out.append(Oper(asm, dst, src, jumps, slot))
 
     def mv(self, d: int, s: int) -> None:
+        """Append a move d := s of their class, unless d is s."""
         if d != s:
             self.out.append(MoveI(self.t.fmove_asm if self.isf(d) else self.t.move_asm, d, s))
 
     def li(self, d: int, v: int) -> None:
+        """Integer d := the constant v."""
         raise NotImplementedError
 
     def reg(self, o: Operand) -> int:
@@ -210,11 +218,7 @@ class BaseSelector:
     def const(self, v: int) -> int:
         """A register that holds ``v``: in a loop at -O, one built in the preheader
         (inserted there by ``run`` at the end); otherwise a fresh temp."""
-        pre = self.homes.get(self.cur)
-        if pre is not None and (pre, v) not in self.consts:
-            room = self.room[pre]
-            if room is not None and len(self.pending.get(pre, [])) >= room:
-                pre = None
+        pre = self.hoist_to(v, self.consts)
         if pre is None:
             r = self.tmp()
             self.li(r, v)
@@ -224,15 +228,26 @@ class BaseSelector:
             self.pending.setdefault(pre, []).append((v, self.consts[pre, v]))
         return self.consts[pre, v]
 
+    def hoist_to(self, v: int, built: dict[tuple[int, int], int]) -> int | None:
+        """The preheader in which to build constant ``v`` for the current block,
+        or None to build it in place: outside a loop, or when the preheader has
+        no room left for another (``built`` has the constants it already has)."""
+        pre = self.homes.get(self.cur)
+        if pre is not None and (pre, v) not in built:
+            room = self.room[pre]
+            if room is not None and len(self.pending.get(pre, [])) >= room:
+                pre = None
+        return pre
+
     def to(self, d: int, o: Operand) -> None:
+        """d := o, for an integer d."""
         if isinstance(o, Imm):
             self.li(d, o.value)
         else:
             self.mv(d, o)
 
-    # ---------------------------------------------------------------- routine
-
     def run(self) -> list[Instr]:
+        """The routine's instructions: its entry, then its blocks in layout order."""
         from ..cfg import layout, rotated_layout
         f, t = self.f, self.t
         if self.tune is None:
@@ -242,6 +257,8 @@ class BaseSelector:
             if self.tune.hoist:
                 from ..cfg import hoist_homes
                 self.homes, self.room = hoist_homes(f, self.tune.saved)
+
+        # The entry: callee-saved registers into temps, then the parameters and the static link.
         self.out.append(LabelI(f"{f.name}:", f.name))
         wrap = None if self.tune is None else self.tune.wrap
         for s in self.callee_saved:
@@ -259,11 +276,14 @@ class BaseSelector:
                 self.quad(Q.Load(p, t.fp, 8 * k, 8))
         if f.link is not None:
             self.mv(f.link, t.link)
+
         if wrap is not None:                        # shrink-wrapped: the entry, the frameless return, the rest
-            t0 = f.blocks[f.entry].term
-            assert isinstance(t0, Q.Branch)
-            x = t0.then if t0.else_ == wrap else t0.else_
+            entry_branch = f.blocks[f.entry].term
+            assert isinstance(entry_branch, Q.Branch)
+            x = entry_branch.then if entry_branch.else_ == wrap else entry_branch.else_
             order = [f.entry, x] + [b for b in order if b not in (f.entry, x)]
+
+        # The blocks; ``at`` remembers where each preheader's jump goes, for the hoisted constants.
         pres = set(self.homes.values())
         at: dict[int, int] = {}
         for k, b in enumerate(order):
@@ -283,7 +303,11 @@ class BaseSelector:
             if b in pres:
                 at[b] = len(self.out)
             self.term(blk.term, nxt, b)
-        for p in sorted(at, key=lambda p: -at[p]):          # the constants, before each preheader's jump
+
+        # The hoisted constants, before each preheader's jump (from the last, so that
+        # the positions of the earlier ones stay right). They are selected into an
+        # empty ``out`` and spliced in.
+        for p in sorted(at, key=lambda p: -at[p]):
             out, self.out = self.out, []
             for v, x in self.pending.get(p, []):
                 if x in f.freal:
@@ -296,6 +320,7 @@ class BaseSelector:
         return self.out
 
     def call(self, d: int | None, fn: str, args: list[Operand], lk: Operand | None) -> None:
+        """d := fn(args), with the static link ``lk`` for a nested routine."""
         t = self.t
         used = []
         sig = self.fsig.get(fn)
@@ -321,9 +346,11 @@ class BaseSelector:
         raise NotImplementedError
 
     def call_asm(self, fn: str) -> str:
+        """The call instruction."""
         raise NotImplementedError
 
     def quad(self, q: Q.Quad) -> None:
+        """Select one quad."""
         raise NotImplementedError
 
     def branch(self, r: Op, a: Operand, b: Operand, target: str, jumps: list[str]) -> None:
@@ -331,9 +358,11 @@ class BaseSelector:
         raise NotImplementedError
 
     def jump_asm(self, label: str) -> str:
+        """The unconditional jump."""
         raise NotImplementedError
 
     def term(self, term: Q.Term, nxt: int | None, here: int = -1) -> None:
+        """Select the terminator of block ``here``; ``nxt`` is the block laid out after it."""
         f, t = self.f, self.t
         match term:
             case Q.Jump(target=tg):
@@ -378,7 +407,7 @@ def globl_line(f: Q.Function, globl: bool) -> str:
     return f"    .globl {f.name}" if globl or f.name == "sable_main" else ""
 
 
-POOL = "__sable_real_"
+POOL = "__sable_real_"          # the prefix of the literal pool's labels
 
 
 def literal(v: int) -> str:
@@ -389,7 +418,6 @@ def literal(v: int) -> str:
 def pool(lines: list[str]) -> list[str]:
     """The literal pool of the real constants that ``lines`` read, in .rodata. Its
     labels are local to the module, as the module's own data is not."""
-    import re
     seen = sorted(set(re.findall(POOL + r"([0-9a-f]{16})", "\n".join(lines))))
     if not seen:
         return []

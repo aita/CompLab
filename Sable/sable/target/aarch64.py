@@ -53,7 +53,7 @@ from ..quad import Imm, Op, Operand
 from . import Target, Tuning, host_runs
 from .common import BaseSelector, globl_line, literal, needs_frame
 
-MASK = (1 << 64) - 1
+MASK = (1 << 64) - 1            # the low 64 bits
 
 
 def X(n: int) -> int:
@@ -65,6 +65,7 @@ REGS = ["xzr"] + [f"x{n}" for n in range(31)]
 WREGS = ["wzr"] + [f"w{n}" for n in range(31)]
 FP, LR = X(29), X(30)
 
+# The condition codes of the comparisons, and the mnemonics of the operators.
 COND = {Op.EQ: "eq", Op.NE: "ne", Op.LT: "lt", Op.GE: "ge", Op.LE: "le", Op.GT: "gt",
         Op.LTU: "lo", Op.GEU: "hs", Op.LEU: "ls", Op.GTU: "hi"}
 ALU = {Op.ADD: "add", Op.SUB: "sub", Op.MUL: "mul", Op.AND: "and", Op.OR: "orr", Op.XOR: "eor",
@@ -131,11 +132,15 @@ def mov_imm(v: int, d: str = "`d0") -> list[str]:
 
 
 class Selector(BaseSelector):
+    """AArch64's instruction selection (see the module docstring)."""
+
     def li(self, d: int, v: int) -> None:
+        """d := v with mov, or movz/movn and movk."""
         self.op("\n    ".join(mov_imm(v)), [d], [])
 
     def store_arg(self, off: int, a: Operand) -> None:
-        # sp is not a temp: it is written into the template
+        """An argument into the outgoing area; sp is not a temp, so it is written
+        into the template, and a large offset is built in x16."""
         if off < 32768:
             self.op(f"str `s0, [sp, #{off}]", [], [self.reg(a)])
         else:
@@ -143,21 +148,26 @@ class Selector(BaseSelector):
                     [], [self.reg(a)])
 
     def call_asm(self, fn: str) -> str:
+        """``bl``."""
         return f"bl {fn}"
 
     def jump_asm(self, label: str) -> str:
+        """``b``."""
         return f"b {label}"
 
     def fconst_asm(self, v: int) -> tuple[str, list[int]]:
+        """0.0 from xzr; any other real from the literal pool, through x16."""
         if v == 0:
             return "fmov `d0, xzr", []
         n = literal(v)
         return f"adrp x16, {n}\n    ldr `d0, [x16, :lo12:{n}]", []
 
     def cross(self, to_real: bool) -> str:
+        """``fmov``, in either direction."""
         return "fmov `d0, `s0"
 
     def fbinop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """The scalar double instructions; a compare is fcmp and cset."""
         match op:
             case Op.FADD | Op.FSUB | Op.FMUL | Op.FDIV:
                 self.into(d, True, lambda r: self.op(f"{FALU[op]} `d0, `s0, `s1", [r], [self.freg(a), self.freg(b)]))
@@ -172,6 +182,7 @@ class Selector(BaseSelector):
                 self.into(d, False, lambda r: self.op("fcvtzs `d0, `s0", [r], [self.freg(a)]))
 
     def fload(self, d: int, b: int, o: int) -> None:
+        """ldr (or ldur) of a d register, or [base, index] for an offset that fits neither."""
         mem = self.address(o, 8)
         if mem is not None:
             self.op(f"{mem[0]} `d0, [`s0, #{o}]", [d], [b])
@@ -179,6 +190,7 @@ class Selector(BaseSelector):
             self.op("ldr `d0, [`s0, `s1]", [d], [b, self.reg(Imm(o))])
 
     def fstore(self, s: int, b: int, o: int) -> None:
+        """str (or stur) of a d register, or [base, index] for an offset that fits neither."""
         mem = self.address(o, 8)
         if mem is not None:
             self.op(f"{mem[1]} `s0, [`s1, #{o}]", [], [s, b])
@@ -186,6 +198,7 @@ class Selector(BaseSelector):
             self.op("str `s0, [`s1, `s2]", [], [s, b, self.reg(Imm(o))])
 
     def quad(self, q: Q.Quad) -> None:
+        """Select one quad."""
         if self.real_quad(q):
             return
         match q:
@@ -259,10 +272,12 @@ class Selector(BaseSelector):
         return "cmp `s0, `s1", [ra, self.reg(b)], r
 
     def branch(self, r: Op, a: Operand, b: Operand, target: str, jumps: list[str]) -> None:
+        """cmp and b.cond."""
         text, src, r = self.cmp(r, a, b)
         self.op(f"{text}\n    b.{COND[r]} {target}", [], src, jumps)
 
     def binop(self, d: int, op: Op, a: Operand, b: Operand) -> None:
+        """d := a op b on integers, with an immediate form where one fits."""
         if isinstance(a, Imm) and isinstance(b, int) and op in (Op.ADD, Op.AND, Op.OR, Op.XOR, Op.MUL, Op.EQ, Op.NE):
             a, b = b, a
         if op in Q.RELS:
@@ -318,6 +333,8 @@ class Selector(BaseSelector):
 
 
 class AArch64(Target):
+    """ARMv8-A, Linux (see the module docstring)."""
+
     name = "aarch64"
     regs = REGS
     wide = {"w": WREGS}
@@ -346,34 +363,31 @@ class AArch64(Target):
         return Selector(self, f, callee_saved, tune, fsig).run()
 
     def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
+        """One ldr for both register files (``frame_offset`` fills in the offset)."""
         return Oper("ldr `d0, [`s0, {off}]", [r], [FP], slot=slot)
 
     def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
+        """One str for both register files."""
         return Oper("str `s0, [`s1, {off}]", [], [r, FP], slot=slot)
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
                       offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:
         """Frame as on RISC-V: x29 is the stack pointer at entry, the return
         address at fp-8, the caller's fp at fp-16, the slots below."""
+        from ..cfg import frame_label
         from ..quadinterp import frame_layout
         _, size = frame_layout(f)
         framed = needs_frame(f, code, FP, "bl ")
-        from ..cfg import frame_label
         wrap = frame_label(f)
         start = wrap if any(isinstance(i, LabelI) and i.label == wrap for i in code) else f.name
-        inside = False
+        inside = False                  # past the label where the frame is set up
         out = [globl_line(f, globl), "    .p2align 2"]
         for i in code:
             if isinstance(i, LabelI):
                 out.append(f"{i.label}:")
                 inside = inside or i.label == start
                 if i.label == start and framed:
-                    out += ["    stp x29, x30, [sp, #-16]!", "    add x29, sp, #16"]
-                    if size > 16:
-                        if fits_arith(size - 16):
-                            out.append(f"    sub sp, sp, #{size - 16}")
-                        else:
-                            out += [f"    {x}" for x in mov_imm(size - 16, "x16")] + ["    sub sp, sp, x16"]
+                    out += self.prologue(size)
                 continue
             if isinstance(i, MoveI):
                 if colour.get(i.dst, i.dst) == colour.get(i.src, i.src):
@@ -389,6 +403,17 @@ class AArch64(Target):
             if i.slot is not None:
                 text = self.frame_offset(text, offsets[i.slot])
             out.append(self.format_instr(Oper(text, i.dst, i.src), colour, f.phys))
+        return out
+
+    @staticmethod
+    def prologue(size: int) -> list[str]:
+        """Push fp and lr, point fp at the frame, and make room for the slots."""
+        out = ["    stp x29, x30, [sp, #-16]!", "    add x29, sp, #16"]
+        if size > 16:
+            if fits_arith(size - 16):
+                out.append(f"    sub sp, sp, #{size - 16}")
+            else:
+                out += [f"    {x}" for x in mov_imm(size - 16, "x16")] + ["    sub sp, sp, x16"]
         return out
 
     @staticmethod
@@ -411,4 +436,5 @@ class AArch64(Target):
     prelude = ["    .text"]
 
     def tools(self) -> tuple[str, str, list[str]]:
+        """GNU's cross tools; qemu-aarch64 unless this is an AArch64 host."""
         return "aarch64-linux-gnu-as", "aarch64-linux-gnu-ld", host_runs("aarch64", "qemu-aarch64")

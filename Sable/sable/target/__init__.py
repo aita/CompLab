@@ -37,7 +37,7 @@ import tempfile
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from ..assem import Instr, LabelI, Oper, defs, uses
 
@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     from .. import quad as Q
 
 NAMES = ("riscv64", "aarch64", "x86_64")
+
+# The assembler and linker that make executables: Sable's own (sable/asm), or GNU as and ld.
+type Toolchain = Literal["sable", "gnu"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,8 +95,6 @@ class Target:
     fmove_asm: str = ""
     fnaive_scratch: list[int] = []
 
-    # ------------------------------------------------------------- registers
-
     @property
     def caller(self) -> list[int]:
         """The registers a call clobbers: what a call instruction defines."""
@@ -107,10 +108,12 @@ class Target:
 
     @property
     def kmax(self) -> int:
+        """The most colours --k may ask for."""
         return len(self.allocatable)
 
     @property
     def fret(self) -> int:
+        """The register of a real result."""
         return self.fargs[0]
 
     @property
@@ -120,6 +123,7 @@ class Target:
 
     @property
     def fallocatable(self) -> list[int]:
+        """``allocatable`` for the floating-point registers."""
         return self.ftemps + list(reversed(self.fargs)) + self.fcallee
 
     def colours(self, k: int) -> list[int]:
@@ -148,6 +152,8 @@ class Target:
 
     def reg_name(self, t: int, colour: dict[int, int] | None = None, width: str = "",
                  phys: int = 32) -> str:
+        """The name of temp ``t`` (through ``colour`` if it is virtual), at
+        ``width`` if that is not the full register; ``%t`` if it has no colour."""
         if t >= phys:
             if colour is None or t not in colour:
                 return f"%{t}" + (f".{width}" if width else "")
@@ -156,6 +162,7 @@ class Target:
             return self.fnames[t - 32]
         return self.wide[width][t] if width else self.regs[t]
 
+    # a `d0 or `s1 in a template, perhaps with a width suffix such as .w
     _SUB = re.compile(r"`([sd])(\d+)(?:\.([a-z]))?")
 
     def format_instr(self, i: Instr, colour: dict[int, int] | None = None, phys: int = 32) -> str:
@@ -163,15 +170,13 @@ class Target:
         suffix ``.b``, ``.w`` names the register at another width."""
         if isinstance(i, LabelI):
             return f"{i.label}:"
-        d, s = defs(i), uses(i)
+        dsts, srcs = defs(i), uses(i)
 
         def sub(m: re.Match[str]) -> str:
-            lst = d if m.group(1) == "d" else s
-            return self.reg_name(lst[int(m.group(2))], colour, m.group(3) or "", phys)
+            temps = dsts if m.group(1) == "d" else srcs
+            return self.reg_name(temps[int(m.group(2))], colour, m.group(3) or "", phys)
 
         return "    " + self._SUB.sub(sub, i.asm)
-
-    # ----------------------------------------------------------- back end
 
     def select(self, f: Q.Function, callee_saved: list[int], long_branches: bool = False,
                tune: Tuning | None = None, fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
@@ -208,14 +213,16 @@ class Target:
         raise NotImplementedError
 
     def spill_store(self, r: int, slot: int, real: bool = False) -> Oper:
+        """``r`` into a spill slot; ``real``: ``r`` is a floating-point register."""
         raise NotImplementedError
 
     def emit_function(self, f: Q.Function, code: list[Instr], colour: dict[int, int],
                       offsets: dict[int, int], globl: bool = False, light: bool = False) -> list[str]:
-        """``light``: -O's lighter frame, where the machine has one."""
+        """The assembly lines of one allocated routine, with its prologue and
+        epilogues; ``light``: -O's lighter frame, where the machine has one."""
         raise NotImplementedError
 
-    prelude: list[str] = ["    .text"]
+    prelude: list[str] = ["    .text"]     # the first lines of every assembly file
 
     def runtime_source(self, name: str | None = None) -> str:
         """``runtime/<name>/crt0.s`` and ``rt.s`` together, or one of them."""
@@ -223,21 +230,19 @@ class Target:
             return self.runtime_source("crt0.s") + self.runtime_source("rt.s")
         return resources.files("sable").joinpath("runtime", self.name, name).read_text()
 
-    # ----------------------------------------------- assembling and running
-
     def tools(self) -> tuple[str, str, list[str]]:
         """The assembler, the linker, and the command that runs an executable
         (empty: run it directly)."""
         raise NotImplementedError
 
-    def available(self, toolchain: str = "sable") -> bool:
+    def available(self, toolchain: Toolchain = "sable") -> bool:
         """Whether executables can be made and run here: with Sable's own assembler
         and linker, only the command that runs them is needed; with GNU's, as and ld too."""
         as_, ld, run = self.tools()
         need = run[:1] if toolchain == "sable" else [as_, ld, *run[:1]]
         return all(shutil.which(c) is not None for c in need)
 
-    def link_exe(self, asms: list[str], exe: Path, toolchain: str = "sable") -> None:
+    def link_exe(self, asms: list[str], exe: Path, toolchain: Toolchain = "sable") -> None:
         """Assemble each file and link the objects into ``exe``; the first file holds
         the runtime. ``toolchain`` "sable": Sable's assembler and linker (sable/asm);
         "gnu": GNU as on each file, ld on the objects."""
@@ -256,9 +261,10 @@ class Target:
                 objs.append(str(o))
             subprocess.run([ld, *self.ld_flags, "-o", str(exe), *objs], check=True)
 
-    ld_flags: list[str] = []
+    ld_flags: list[str] = []            # extra options for GNU ld
 
     def run(self, exe: Path, stdin: bytes) -> tuple[bytes, int]:
+        """Run ``exe`` with ``stdin``: its output and exit code."""
         _, _, run = self.tools()
         p = subprocess.run([*run, str(exe.resolve())], input=stdin, capture_output=True, timeout=60)
         return p.stdout, p.returncode
@@ -273,6 +279,7 @@ _targets: dict[str, Target] = {}
 
 
 def get(name: str = "riscv64") -> Target:
+    """The one instance of the target called ``name``."""
     if name not in _targets:
         if name == "riscv64":
             from .riscv64 import RiscV64
@@ -289,4 +296,5 @@ def get(name: str = "riscv64") -> Target:
 
 
 def default() -> Target:
+    """RISC-V, the target when none is named."""
     return get("riscv64")

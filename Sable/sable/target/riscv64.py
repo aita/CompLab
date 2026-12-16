@@ -21,6 +21,14 @@ if TYPE_CHECKING:
     from .. import quad as Q
 
 
+def li_size(v: int) -> int:
+    """At most how many instructions ``li`` of ``v`` is."""
+    from ..emit import fits12
+    if fits12(v):
+        return 1
+    return 2 if -(1 << 31) <= v < 1 << 31 else 8
+
+
 def max_size(f: Q.Function, code: list[Instr], colour: dict[int, int]) -> int:
     """At most how many instructions ``emit_function`` writes for ``code``
     (4 bytes each: RV64IM, no compressed instructions)."""
@@ -33,16 +41,15 @@ def max_size(f: Q.Function, code: list[Instr], colour: dict[int, int]) -> int:
             n += colour.get(i.dst, i.dst) != colour.get(i.src, i.src)
         elif isinstance(i, Oper):
             if i.asm == "ret":
-                n += 5
+                n += 5                              # the longest epilogue and the ret
                 continue
             for line in i.asm.split("\n"):
-                w = line.split()
-                if not w or w[0].endswith(":"):
+                words = line.split()
+                if not words or words[0].endswith(":"):
                     continue
-                if w[0] == "li":
-                    v = int(w[-1])
-                    n += 1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8
-                elif w[0] in ("call", "la"):
+                if words[0] == "li":
+                    n += li_size(int(words[-1]))
+                elif words[0] in ("call", "la"):
                     n += 2                          # auipc and jalr, auipc and addi
                 else:
                     n += 1
@@ -52,6 +59,8 @@ def max_size(f: Q.Function, code: list[Instr], colour: dict[int, int]) -> int:
 
 
 class RiscV64(Target):
+    """RV64IMD, through assem.py, select.py and emit.py."""
+
     name = "riscv64"
     regs = list(R.NAMES)
     zero = R.ZERO
@@ -98,14 +107,12 @@ class RiscV64(Target):
     def remat_size(self, i: Oper) -> int:
         """``la`` is auipc and addi; ``li`` one instruction to 8, as max_size counts them;
         a real constant is ``li t6`` and ``fmv.d.x``."""
-        from ..emit import fits12
         lines = i.asm.split("\n")
-        w = lines[0].split()
-        if w[0] == "la":
+        words = lines[0].split()
+        if words[0] == "la":
             return 2
-        if w[0] == "li":
-            v = int(w[-1])
-            return (1 if fits12(v) else 2 if -(1 << 31) <= v < 1 << 31 else 8) + len(lines) - 1
+        if words[0] == "li":
+            return li_size(int(words[-1])) + len(lines) - 1
         return 1
 
     def spill_load(self, r: int, slot: int, real: bool = False) -> Oper:
@@ -124,6 +131,7 @@ class RiscV64(Target):
         return runtime_source(name)
 
     def tools(self) -> tuple[str, str, list[str]]:
+        """GNU's cross tools (``SABLE_CROSS``) and qemu (``SABLE_QEMU``) unless this is a RISC-V host."""
         prefix = os.environ.get("SABLE_CROSS", "riscv64-linux-gnu-")
         qemu = os.environ.get("SABLE_QEMU", "qemu-riscv64")
         run = [] if shutil.which(qemu) is None and os.uname().machine == "riscv64" else [qemu]
