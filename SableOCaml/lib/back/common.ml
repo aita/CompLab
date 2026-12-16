@@ -70,13 +70,21 @@ let emit s i =
   s.out <- i :: s.out;
   s.count <- s.count + 1
 let tmp s = new_temp s.f
-let ftmp s = let t = new_temp s.f in Hashtbl.replace s.f.freal t (); t
+(* A fresh temp for a real: it goes in a floating-point register. *)
+let ftmp s =
+  let t = new_temp s.f in
+  Hashtbl.replace s.f.freal t ();
+  t
 
 (** Whether temp t is in a floating-point register. *)
 let isf s t = s.f.fregs && (Hashtbl.mem s.f.freal t || (32 <= t && t < 64))
 
 let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
-let mv s d src = if d <> src then emit s (Move { asm = (if isf s d then s.t.fmove_asm else s.t.move_asm); dst = d; src })
+let mv s d src =
+  if d <> src then begin
+    let asm = if isf s d then s.t.fmove_asm else s.t.move_asm in
+    emit s (Move { asm; dst = d; src })
+  end
 
 (** An operand in a register: the zero register for 0 if there is one,
     otherwise a fresh temp. *)
@@ -115,7 +123,11 @@ let fconst s v =
     | x -> x
   in
   match pre with
-  | None -> let t = ftmp s in let asm, src = s.fconst_asm v in op s asm [ t ] src; t
+  | None ->
+    let t = ftmp s in
+    let asm, src = s.fconst_asm v in
+    op s asm [ t ] src;
+    t
   | Some pre ->
     (match Hashtbl.find_opt s.fconsts (pre, v) with
      | Some t -> t
@@ -126,7 +138,11 @@ let fconst s v =
        t)
 
 let reg s = function
-  | Temp t when isf s t -> let x = tmp s in op s (s.cross false) [ x ] [ t ]; x
+  | Temp t when isf s t ->
+    (* a real's bits, moved across *)
+    let x = tmp s in
+    op s (s.cross false) [ x ] [ t ];
+    x
   | Temp t -> t
   | Imm 0L when s.t.zero <> None -> Option.get s.t.zero
   | Imm v -> const s v
@@ -137,7 +153,10 @@ let to_ s d = function Imm v -> s.li s d v | Temp t -> mv s d t
 let freg s = function
   | Imm v -> fconst s v
   | Temp t when isf s t -> t
-  | Temp t -> let x = ftmp s in op s (s.cross true) [ x ] [ t ]; x
+  | Temp t ->
+    let x = ftmp s in
+    op s (s.cross true) [ x ] [ t ];
+    x
 
 (** [make r] writes a register of the class [real]; d gets its value, moved
     across if d is of the other class. *)
@@ -154,7 +173,9 @@ let move_to s d o =
   if not s.f.fregs then to_ s d o
   else if isf s d then (
     match o with
-    | Imm v -> let asm, src = s.fconst_asm v in op s asm [ d ] src
+    | Imm v ->
+      let asm, src = s.fconst_asm v in
+      op s asm [ d ] src
     | Temp t when isf s t -> mv s d t
     | Temp t -> op s (s.cross true) [ d ] [ t ])
   else
@@ -173,13 +194,20 @@ and real_quad s q =
       if op_ = F2B || op_ = B2F then move_to s dst a  (* the same bits, moved across if need be *)
       else s.fbinop s dst op_ a b;
       true
-    | Bin { dst; op = op_; a; b } when isf s dst -> into s dst false (fun r -> quad s (Bin { dst = r; op = op_; a; b })); true
-    | Copy { dst; src } -> move_to s dst src; true
+    | Bin { dst; op = op_; a; b } when isf s dst ->
+      (* an integer operator into a real temp: computed in an integer register *)
+      into s dst false (fun r -> quad s (Bin { dst = r; op = op_; a; b }));
+      true
+    | Copy { dst; src } ->
+      move_to s dst src;
+      true
     | Load { dst; base; off; width } when isf s dst ->
       if width = 8 then s.fload s dst base off
       else into s dst false (fun r -> quad s (Load { dst = r; base; off; width }));
       true
-    | Store { base; off; src = Temp t; width = 8 } when isf s t -> s.fstore s t base off; true
+    | Store { base; off; src = Temp t; width = 8 } when isf s t ->
+      s.fstore s t base off;
+      true
     | _ -> false
 
 let call s d fn (args : operand list) lk =
@@ -201,7 +229,8 @@ let call s d fn (args : operand list) lk =
   in
   let used = regs @ (match lk with Some l -> to_ s t.link l; [ t.link ] | None -> []) in
   op s (s.call_asm fn) (Target.caller t @ if s.fpu then Target.fcaller t else []) used;
-  Option.iter (fun d -> move_to s d (Temp (if List.mem_assoc fn s.fsig && real_res then Target.fret t else t.ret))) d
+  let ret = if List.mem_assoc fn s.fsig && real_res then Target.fret t else t.ret in
+  Option.iter (fun d -> move_to s d (Temp ret)) d
 
 let term s tm nxt here =
   let f = s.f and t = s.t in
@@ -308,7 +337,12 @@ let run s =
       let saved = s.out and count = s.count in
       s.out <- [];
       List.iter
-        (fun (v, x) -> if Hashtbl.mem f.freal x then (let asm, src = s.fconst_asm v in op s asm [ x ] src) else s.li s x v)
+        (fun (v, x) ->
+          if Hashtbl.mem f.freal x then begin
+            let asm, src = s.fconst_asm v in
+            op s asm [ x ] src
+          end
+          else s.li s x v)
         (List.rev (Tbl.list s.pending p));
       let l = List.rev s.out in
       s.out <- saved;
@@ -351,6 +385,7 @@ let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offse
     ~header:[ Target.globl_line f globl; "    .p2align " ^ string_of_int p2align ]
     ~calls:[ call ] ~prologue ~epilogue:(fun _ -> epilogue) ~frame_offset f code colour offsets
 
+(* The literal pool of real constants: one label per bit pattern. *)
 let pool_prefix = "__sable_real_"
 
 (** The label of real constant v (its bits) in the module's literal pool. *)

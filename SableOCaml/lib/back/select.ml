@@ -19,33 +19,64 @@ let alu_imm = function
   | ADD -> Some "addi" | AND -> Some "andi" | OR -> Some "ori" | XOR -> Some "xori" | SHL -> Some "slli"
   | SHR -> Some "srli" | SAR -> Some "srai" | _ -> None
 
-let falu = function FADD -> "fadd.d" | FSUB -> "fsub.d" | FMUL -> "fmul.d" | _ -> "fdiv.d"
-let fcmp = function FEQ -> "feq.d" | FLT -> "flt.d" | _ -> "fle.d"
-let fun_ = function FNEG -> "fneg.d" | FABS -> "fabs.d" | _ -> "fsqrt.d"
+(* The D extension's mnemonics: arithmetic, comparisons, one-operand operators. *)
+let falu = function
+  | FADD -> "fadd.d"
+  | FSUB -> "fsub.d"
+  | FMUL -> "fmul.d"
+  | _ -> "fdiv.d"
+
+let fcmp = function
+  | FEQ -> "feq.d"
+  | FLT -> "flt.d"
+  | _ -> "fle.d"
+
+let fun_ = function
+  | FNEG -> "fneg.d"
+  | FABS -> "fabs.d"
+  | _ -> "fsqrt.d"
 
 (** Where each argument goes, on every target: (false, k) the k-th argument
     register of its class, (true, k) the stack at sp + 8k (doc/23-real.md §4). *)
 let arg_places (reals : bool list) : (bool * int) list =
-  let n = [| 0; 0 |] and stack = ref 0 in
+  let used = [| 0; 0 |] (* registers taken: integer, real *) in
+  let stack = ref 0 in
   List.map
-    (fun r ->
-      let c = if r then 1 else 0 in
-      if n.(c) < 8 then (let k = n.(c) in n.(c) <- k + 1; (false, k))
-      else (let k = !stack in incr stack; (true, k)))
+    (fun real ->
+      let c = if real then 1 else 0 in
+      if used.(c) < 8 then begin
+        let k = used.(c) in
+        used.(c) <- k + 1;
+        (false, k)
+      end
+      else begin
+        let k = !stack in
+        incr stack;
+        (true, k)
+      end)
     reals
 
 (** Whether a routine touches the floating-point registers: a real temp, a
     real parameter or result, or a call of a routine that has one. *)
 let uses_reals (f : function_) fsig =
+  let calls_real = function
+    | Call { fn; _ } -> List.mem_assoc fn fsig
+    | _ -> false in
   f.fregs
-  && (Hashtbl.length f.freal > 0 || List.mem_assoc f.name fsig
-     || List.exists (fun b -> List.exists (function Call { fn; _ } -> List.mem_assoc fn fsig | _ -> false) b.body) (blocks f))
+  && (Hashtbl.length f.freal > 0
+      || List.mem_assoc f.name fsig
+      || List.exists (fun b -> List.exists calls_real b.body) (blocks f))
 
 (** The argument classes of a call of [fn] with [n] arguments, and whether the result is a real. *)
 let sig_of fsig fn n =
-  match List.assoc_opt fn fsig with Some (a, r) -> (a, r) | None -> (List.init n (fun _ -> false), false)
+  match List.assoc_opt fn fsig with
+  | Some (a, r) -> (a, r)
+  | None -> (List.init n (fun _ -> false), false)
 
-let rec zip3 a b c = match a, b, c with x :: a, y :: b, z :: c -> (x, y, z) :: zip3 a b c | _ -> []
+let rec zip3 a b c =
+  match a, b, c with
+  | x :: a, y :: b, z :: c -> (x, y, z) :: zip3 a b c
+  | _ -> []
 
 let fits12 v = Int64.compare v (-2048L) >= 0 && Int64.compare v 2048L < 0
 let fits12l v = Int64.compare (-2048L) v <= 0 && Int64.compare v 2048L < 0
@@ -75,15 +106,25 @@ type selector = {
 let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
 let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
 let tmp s = new_temp s.f
-let ftmp s = let t = new_temp s.f in Hashtbl.replace s.f.freal t (); t
+(* A fresh temp for a real: it goes in a floating-point register. *)
+let ftmp s =
+  let t = new_temp s.f in
+  Hashtbl.replace s.f.freal t ();
+  t
 
 (** Whether temp t is in a floating-point register. *)
 let isf s t = Hashtbl.mem s.f.freal t || (s.f.fregs && 32 <= t && t < 64)
 
 let mv s d src =
-  if d <> src then emit s (Move { asm = (if s.f.fregs && isf s d then "fmv.d `d0, `s0" else "mv `d0, `s0"); dst = d; src })
+  if d <> src then begin
+    let asm = if s.f.fregs && isf s d then "fmv.d `d0, `s0" else "mv `d0, `s0" in
+    emit s (Move { asm; dst = d; src })
+  end
 
-let fconst_asm v = if v = 0L then ("fmv.d.x `d0, `s0", [ zero ]) else (Printf.sprintf "li t6, %Ld\n    fmv.d.x `d0, t6" v, [])
+(* A real constant into `d0: zero from x0, the others through t6. *)
+let fconst_asm v =
+  if v = 0L then ("fmv.d.x `d0, `s0", [ zero ])
+  else (Printf.sprintf "li t6, %Ld\n    fmv.d.x `d0, t6" v, [])
 
 (** An operand in a register: zero for 0, otherwise li into a fresh temp. *)
 let const s v =
@@ -121,7 +162,11 @@ let fconst s v =
     | x -> x
   in
   match pre with
-  | None -> let t = ftmp s in let asm, src = fconst_asm v in op s asm [ t ] src; t
+  | None ->
+    let t = ftmp s in
+    let asm, src = fconst_asm v in
+    op s asm [ t ] src;
+    t
   | Some pre ->
     (match Hashtbl.find_opt s.fconsts (pre, v) with
      | Some t -> t
@@ -132,7 +177,11 @@ let fconst s v =
        t)
 
 let reg s = function
-  | Temp t when s.f.fregs && isf s t -> let x = tmp s in op s "fmv.x.d `d0, `s0" [ x ] [ t ]; x
+  | Temp t when s.f.fregs && isf s t ->
+    (* a real's bits, moved across *)
+    let x = tmp s in
+    op s "fmv.x.d `d0, `s0" [ x ] [ t ];
+    x
   | Temp t -> t
   | Imm 0L -> zero
   | Imm v -> const s v
@@ -143,7 +192,10 @@ let to_ s d = function Imm v -> op s ("li `d0, " ^ i64 v) [ d ] [] | Temp t -> m
 let freg s = function
   | Imm v -> fconst s v
   | Temp t when isf s t -> t
-  | Temp t -> let x = ftmp s in op s "fmv.d.x `d0, `s0" [ x ] [ t ]; x
+  | Temp t ->
+    let x = ftmp s in
+    op s "fmv.d.x `d0, `s0" [ x ] [ t ];
+    x
 
 (** [make r] writes a register of the class [real]; d gets its value, moved
     across if d is of the other class. *)
@@ -160,7 +212,9 @@ let move_to s d o =
   if not s.f.fregs then to_ s d o
   else if isf s d then (
     match o with
-    | Imm v -> let asm, src = fconst_asm v in op s asm [ d ] src
+    | Imm v ->
+      let asm, src = fconst_asm v in
+      op s asm [ d ] src
     | Temp t when isf s t -> if d <> t then emit s (Move { asm = "fmv.d `d0, `s0"; dst = d; src = t })
     | Temp t -> op s "fmv.d.x `d0, `s0" [ d ] [ t ])
   else
@@ -172,12 +226,28 @@ let move_to s d o =
 let fbinop s d op_ a b =
   match op_ with
   | FADD | FSUB | FMUL | FDIV ->
-    into s d true (fun r -> let ra = freg s a in let rb = freg s b in op s (falu op_ ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
+    into s d true (fun r ->
+        let ra = freg s a in
+        let rb = freg s b in
+        op s (falu op_ ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
   | FEQ | FLT | FLE ->
-    into s d false (fun r -> let ra = freg s a in let rb = freg s b in op s (fcmp op_ ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
-  | FNEG | FABS | FSQRT -> into s d true (fun r -> let ra = freg s a in op s (fun_ op_ ^ " `d0, `s0") [ r ] [ ra ])
-  | I2F -> into s d true (fun r -> let ra = reg s a in op s "fcvt.d.l `d0, `s0" [ r ] [ ra ])
-  | F2I -> into s d false (fun r -> let ra = freg s a in op s "fcvt.l.d `d0, `s0, rtz" [ r ] [ ra ])
+    into s d false (fun r ->
+        let ra = freg s a in
+        let rb = freg s b in
+        op s (fcmp op_ ^ " `d0, `s0, `s1") [ r ] [ ra; rb ])
+  | FNEG | FABS | FSQRT ->
+    into s d true (fun r ->
+        let ra = freg s a in
+        op s (fun_ op_ ^ " `d0, `s0") [ r ] [ ra ])
+  | I2F ->
+    into s d true (fun r ->
+        let ra = reg s a in
+        op s "fcvt.d.l `d0, `s0" [ r ] [ ra ])
+  | F2I ->
+    (* rtz: truncated, as Pascal's Trunc *)
+    into s d false (fun r ->
+        let ra = freg s a in
+        op s "fcvt.l.d `d0, `s0, rtz" [ r ] [ ra ])
   | F2B | B2F -> move_to s d a
   | _ -> invalid_arg "fbinop"
 
@@ -244,36 +314,38 @@ let binop s d op_ a b =
       op s (alu op_ ^ " `d0, `s0, `s1") [ d ] [ ra; rb ]
     end
 
+(* Loads with [ins] at base + off: off in the instruction if it fits 12 bits. *)
 let load s ins dst base off =
-    if fits12l off then op s (Printf.sprintf "%s `d0, %Ld(`s0)" ins off) [ dst ] [ base ]
-    else if s.tune <> None then begin
-      (* the offset may be a hoisted constant *)
-      let c = const s off in
-      let t = tmp s in
-      op s "add `d0, `s0, `s1" [ t ] [ base; c ];
-      op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
-    end
-    else begin
-      let t = tmp s in
-      op s (Printf.sprintf "li `d0, %Ld" off) [ t ] [];
-      op s "add `d0, `s0, `s1" [ t ] [ base; t ];
-      op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
-    end
+  if fits12l off then op s (Printf.sprintf "%s `d0, %Ld(`s0)" ins off) [ dst ] [ base ]
+  else if s.tune <> None then begin
+    (* the offset may be a hoisted constant *)
+    let c = const s off in
+    let t = tmp s in
+    op s "add `d0, `s0, `s1" [ t ] [ base; c ];
+    op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
+  end
+  else begin
+    let t = tmp s in
+    op s (Printf.sprintf "li `d0, %Ld" off) [ t ] [];
+    op s "add `d0, `s0, `s1" [ t ] [ base; t ];
+    op s (ins ^ " `d0, 0(`s0)") [ dst ] [ t ]
+  end
 
+(* Stores with [ins] at base + off: off in the instruction if it fits 12 bits. *)
 let store s ins sr base off =
-    if fits12l off then op s (Printf.sprintf "%s `s0, %Ld(`s1)" ins off) [] [ sr; base ]
-    else if s.tune <> None then begin
-      let c = const s off in
-      let t = tmp s in
-      op s "add `d0, `s0, `s1" [ t ] [ base; c ];
-      op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
-    end
-    else begin
-      let t = tmp s in
-      op s (Printf.sprintf "li `d0, %Ld" off) [ t ] [];
-      op s "add `d0, `s0, `s1" [ t ] [ base; t ];
-      op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
-    end
+  if fits12l off then op s (Printf.sprintf "%s `s0, %Ld(`s1)" ins off) [] [ sr; base ]
+  else if s.tune <> None then begin
+    let c = const s off in
+    let t = tmp s in
+    op s "add `d0, `s0, `s1" [ t ] [ base; c ];
+    op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
+  end
+  else begin
+    let t = tmp s in
+    op s (Printf.sprintf "li `d0, %Ld" off) [ t ] [];
+    op s "add `d0, `s0, `s1" [ t ] [ base; t ];
+    op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
+  end
 
 let rec quad s q =
   match q with
@@ -328,7 +400,10 @@ let rec quad s q =
     let reals, real_res = sig_of s.fsig fn (List.length xs) in
     let places = arg_places reals in
     (* past the eighth of a class: at sp, sp+8, ..., before the registers are filled *)
-    List.iter2 (fun a (stack, k) -> if stack then quad s (Store { base = sp; off = Int64.of_int (8 * k); src = a; width = 8 })) xs places;
+    List.iter2
+      (fun a (stack, k) ->
+        if stack then quad s (Store { base = sp; off = Int64.of_int (8 * k); src = a; width = 8 }))
+      xs places;
     let regs =
       List.filter_map
         (fun (a, r, (stack, k)) ->
@@ -344,8 +419,8 @@ let rec quad s q =
     (* -O: jal (±1 MiB) to a routine of this module that is not exported *)
     let near = match s.tune with Some t -> List.mem fn t.near | None -> false in
     op s ((if near then "jal " else "call ") ^ fn) (caller @ (if s.fpu then ftemps @ fargs else [])) used;
-    Option.iter (fun d -> move_to s d (Temp (if List.mem_assoc fn s.fsig && real_res then List.hd fargs else List.hd args)))
-      dst
+    let ret = if List.mem_assoc fn s.fsig && real_res then List.hd fargs else List.hd args in
+    Option.iter (fun d -> move_to s d (Temp ret)) dst
   | Check { code; rel; a; b } ->
     let ra = reg s a in
     let rb = reg s b in
@@ -418,9 +493,16 @@ let run s =
     s.callee_saved;
   let reals, _ = sig_of s.fsig f.name (List.length f.params) in
   let places = zip3 f.params reals (arg_places reals) in
-  List.iter (fun (p, r, (stack, k)) -> if not stack then move_to s p (Temp (List.nth (if r then fargs else args) k))) places;
+  (* the first eight of each class arrive in registers *)
+  List.iter
+    (fun (p, real, (stack, k)) ->
+      if not stack then move_to s p (Temp (List.nth (if real then fargs else args) k)))
+    places;
   (* the caller stored the ones past the eighth of a class at its sp: our fp *)
-  List.iter (fun (p, _, (stack, k)) -> if stack then quad s (Load { dst = p; base = fp; off = Int64.of_int (8 * k); width = 8 })) places;
+  List.iter
+    (fun (p, _, (stack, k)) ->
+      if stack then quad s (Load { dst = p; base = fp; off = Int64.of_int (8 * k); width = 8 }))
+    places;
   Option.iter (fun l -> mv s l t2) f.link;
   let pres = Hashtbl.fold (fun _ p acc -> Layout.IS.add p acc) s.homes Layout.IS.empty in
   let at = Hashtbl.create 8 in
@@ -452,7 +534,10 @@ let run s =
     | Some p ->
       List.rev_map
         (fun (v, t) ->
-          if Hashtbl.mem f.freal t then let asm, src = fconst_asm v in oper asm [ t ] src
+          if Hashtbl.mem f.freal t then begin
+            let asm, src = fconst_asm v in
+            oper asm [ t ] src
+          end
           else oper ("li `d0, " ^ i64 v) [ t ] [])
         (Tbl.list s.pending p)
     | None -> []

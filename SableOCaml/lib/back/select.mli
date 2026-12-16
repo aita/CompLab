@@ -16,6 +16,7 @@ val uses_reals : Quad.function_ -> (string * Quad.fsig) list -> bool
 (** The argument classes of a call of [fn] with [n] arguments, and whether the result is a real. *)
 val sig_of : (string * Quad.fsig) list -> string -> int -> bool list * bool
 
+(** Three lists of the same length, element by element. *)
 val zip3 : 'a list -> 'b list -> 'c list -> ('a * 'b * 'c) list
 
 (** [select f callee_saved tuning]: Appel's shape (see [Common]); short
