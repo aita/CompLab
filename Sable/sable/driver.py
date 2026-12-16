@@ -23,12 +23,13 @@ from .source import CompileError, read_source
 
 
 def front(text: str) -> tuple[Info, Q.Module]:
+    """Parse, check and lower a program given as text (without units)."""
     prog = parse(text)
     info = check(prog)
     return info, lower(info)
 
 
-# ------------------------------------------------------------------- units
+# Compilations with units.
 
 @dataclass(slots=True)
 class Part:
@@ -43,6 +44,8 @@ class Part:
 
 @dataclass(slots=True)
 class _Unit:
+    """A unit whose interface has been read: its AST, file, and the checker
+    that goes on to its implementation."""
     ast: A.Unit
     path: Path
     checker: Checker
@@ -81,9 +84,11 @@ class Units:
         self.stack: list[A.Name] = []             # the units whose interfaces are being read
 
     def loader(self, where: Path) -> UnitLoader:
+        """The loader for a uses clause in a file in directory ``where``."""
         return lambda n: self.load(n, where)
 
     def load(self, n: A.Name, where: Path) -> UnitSym:
+        """The interface of the unit named n, read from its file the first time."""
         ids = [u.id for u in self.stack]
         if n.id in ids:
             cycle = self.stack[ids.index(n.id):]
@@ -91,6 +96,8 @@ class Units:
             raise CompileError([(n.pos, f"circular unit reference: {names}")])
         if n.id in self.loaded:
             return self.loaded[n.id].sym
+
+        # The first file named <unit>.pas: next to the source, then in each -I directory.
         fname = n.id + ".pas"
         for d in [where, *self.include]:
             path = d / fname
@@ -98,6 +105,7 @@ class Units:
                 break
         else:
             raise CompileError([(n.pos, f"unit '{n.text}' not found")])
+
         try:
             text = read_source(path)
         except (OSError, UnicodeDecodeError):
@@ -113,6 +121,7 @@ class Units:
         return self.interface(ast, path).sym
 
     def interface(self, ast: A.Unit, path: Path) -> _Unit:
+        """Check a unit's interface (reading the units it uses first) and record the unit."""
         self.stack.append(ast.name)
         ch = Checker(self.tables.share(), self.loader(path.parent))
         try:
@@ -127,9 +136,11 @@ class Units:
         return u
 
     def uses(self, names: tuple[A.Name, ...]) -> list[str]:
+        """The declared names of the units in a uses clause."""
         return [self.loaded[n.id].sym.name for n in names if n.id in self.loaded]
 
     def implementation(self, u: _Unit) -> Part:
+        """Check a unit's implementation; the unit as a Part, not lowered yet."""
         try:
             info = u.checker.unit_implementation(u.ast)
         except CompileError as e:
@@ -147,6 +158,7 @@ def front_file(path: Path, include: Sequence[Path] = (), full: bool = True) -> l
         ast = parse_comp_unit(read_source(path))
     except CompileError as e:
         raise _at(e, path)
+
     if isinstance(ast, A.Unit):
         root = units.implementation(units.interface(ast, path))
         parts = [root]
@@ -159,6 +171,7 @@ def front_file(path: Path, include: Sequence[Path] = (), full: bool = True) -> l
             raise _at(e, path)
         parts = [Part(ast.name, path, False, units.uses(ast.uses), info)]
         rest = units.order if full else []
+
     parts += [units.implementation(u) for u in rest]
     for p in parts:
         p.module = lower(p.info)
