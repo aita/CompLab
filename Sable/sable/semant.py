@@ -1569,16 +1569,25 @@ def align_up(n: int, a: int) -> int:
     return (n + a - 1) // a * a
 
 
-def has_real(t: PType) -> bool:
-    """Whether a value of type t is or holds a real (the module then uses SysReal)."""
+def has_real(t: PType, seen: dict[int, bool] | None = None) -> bool:
+    """Whether a value of type t is or holds a real (the module then uses SysReal).
+
+    A record type is a DAG: ``W1 = record a, b: W0 end`` names W0 twice, so 40
+    such levels have 2**40 paths. ``seen`` visits each type once."""
+    seen = {} if seen is None else seen
+    if id(t) in seen:
+        return seen[id(t)]
     match t:
         case T.RealT():
-            return True
+            found = True
         case T.ArrayT(elem=el):
-            return has_real(el)
+            found = has_real(el, seen)
         case T.RecordT(fields=fs):
-            return any(has_real(ft) for _, ft in fs.values())
-    return False
+            found = any(has_real(ft, seen) for _, ft in fs.values())
+        case _:
+            found = False
+    seen[id(t)] = found
+    return found
 
 
 def trunc_hint(dst: PType, src: PType) -> str:
