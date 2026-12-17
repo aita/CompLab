@@ -1,5 +1,7 @@
-(* Positions in the source text, and the one exception every stage raises
-   (Sable/sable/source.py). *)
+(* Positions in the source text, and the one exception every stage raises.
+
+   Python counterpart: Sable/sable/source.py.
+   Book: Sable/doc/01-syntax.md. *)
 
 type pos = { line : int; col : int }
 

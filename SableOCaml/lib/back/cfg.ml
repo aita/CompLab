@@ -1,5 +1,7 @@
-(* Shaping the control-flow graph: unreachable blocks, critical edges, order
-   (port of Sable/sable/cfg.py). *)
+(* Shaping the control-flow graph: unreachable blocks, critical edges, order.
+
+   Python counterpart: Sable/sable/cfg.py.
+   Book: Sable/doc/03-quad.md, Sable/doc/07-select.md. *)
 
 open Sable_ir
 open Quad

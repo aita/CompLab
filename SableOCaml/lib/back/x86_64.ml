@@ -1,5 +1,7 @@
-(* x86-64 (Linux), Intel syntax: registers, instruction selection, frames
-   (port of Sable/sable/target/x86_64.py).
+(* x86-64 (Linux), Intel syntax: registers, instruction selection, frames.
+
+   Python counterpart: Sable/sable/target/x86_64.py.
+   Book: Sable/doc/18-targets.md (reals: Sable/doc/23-real.md).
 
    Temp n is the hardware's register n-1 (rax=1 .. r15=16); temp 0 is not a
    register. Arguments rdi, rsi, rdx, rcx, r8, r9, r10, r11; the result and

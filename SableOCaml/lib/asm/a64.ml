@@ -1,6 +1,9 @@
 (* AArch64 instruction encodings: the subset Sable's emitter and runtime
    write. A port of Sable/sable/asm/a64.py, which explains the immediates
-   (bitmask, move-wide, scaled and unscaled offsets) and GNU as's aliases. *)
+   (bitmask, move-wide, scaled and unscaled offsets) and GNU as's aliases.
+
+   Python counterpart: Sable/sable/asm/a64.py.
+   Book: Sable/doc/13-asm.md, Sable/doc/18-targets.md. *)
 
 open Insn
 

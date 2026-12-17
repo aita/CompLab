@@ -1,5 +1,8 @@
-(* Leaving SSA: φs become parallel copies on edges, then ordinary moves
-   (port of Sable/sable/ssa/destruct.py). *)
+(* Leaving SSA: φs become parallel copies on edges, then ordinary moves.
+
+   Python counterpart: Sable/sable/ssa/destruct.py.
+   Book: Sable/doc/04-ssa.md §7, §8; Sable/doc/21-backopt.md §7.
+   Algorithm: Briggs et al. (1998) and Boissinot et al. (2009): φs as parallel copies on split edges. *)
 
 open Sable_ir
 open Quad

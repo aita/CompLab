@@ -1,5 +1,9 @@
-(* Division by constants and division-by-zero checks (port of
-   Sable/sable/opt/arith.py, doc/21-backopt.md §11, §12; I and J).
+(* Division by constants and division-by-zero checks (-O;
+   doc/21-backopt.md §11, §12; I and J).
+
+   Python counterpart: Sable/sable/opt/arith.py.
+   Book: Sable/doc/21-backopt.md §11, §12.
+   Algorithm: Granlund and Montgomery, "Division by invariant integers using multiplication" (1994); interval analysis.
 
    [ranges] is the same one-pass interval analysis as Python's [Ranges]:
    Python's intervals are unbounded integers that [_fits] keeps inside 64

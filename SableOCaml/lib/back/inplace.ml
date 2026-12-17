@@ -1,9 +1,11 @@
-(* Strings and sets in memory updated in place at -O (port of
-   Sable/sable/opt/inplace.py; doc/21-backopt.md §6, F): a character appended
+(* Strings and sets in memory updated in place at -O (doc/21-backopt.md §6, F): a character appended
    to a string, a set operation written to its destination, a set constructor
    built in its destination, elements added to or removed from a set in
    memory, and single-element set_range, set_in and small aligned memzero
    calls as quads.
+
+   Python counterpart: Sable/sable/opt/inplace.py.
+   Book: Sable/doc/21-backopt.md §6.
 
    Each block is read once, from the front: after a rewrite the scan goes on
    at the first quad the rewrite changed, after an append in the block made

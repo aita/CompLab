@@ -1,7 +1,10 @@
-(* The allocator that does not allocate: every temp lives in the frame
-   (port of Sable/sable/naive.py): before each instruction its virtual sources
-   are loaded into the target's three scratch registers, after it its virtual
-   destination is stored back from the first. *)
+(* The allocator that does not allocate: every temp lives in the frame: before
+   each instruction its virtual sources are loaded into the target's three
+   scratch registers, after it its virtual destination is stored back from the
+   first.
+
+   Python counterpart: Sable/sable/naive.py.
+   Book: Sable/doc/08-regalloc.md. *)
 
 open Sable_ir
 open Assem

@@ -1,6 +1,9 @@
 (* Quad IR: three-address code in a control-flow graph of basic blocks.
    A port of Sable/sable/quad.py.
 
+   Python counterpart: Sable/sable/quad.py.
+   Book: Sable/doc/03-quad.md.
+
    Every operand is an atom, a temp or an immediate.  Every block ends in
    exactly one terminator, and a Branch names both of its targets.
 

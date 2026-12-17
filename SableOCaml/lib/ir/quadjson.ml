@@ -1,5 +1,8 @@
 (* Quad IR as JSON, in the format of Sable/lean/QUAD.md (port of quadjson.py).
-   Operands are a temp (a JSON integer) or {"imm": v}. *)
+   Operands are a temp (a JSON integer) or {"imm": v}.
+
+   Python counterpart: Sable/sable/quadjson.py.
+   Book: Sable/doc/03-quad.md; Sable/lean/QUAD.md. *)
 
 open Quad
 

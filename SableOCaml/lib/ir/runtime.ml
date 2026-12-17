@@ -1,7 +1,10 @@
 (* The routines of the run-time library (runtime/rt.s) that compiled code
    calls. The lowering emits calls of them, the interpreter carries them
    out, and the back end's in-place pass recognises some of them. In the
-   Quad IR a call names its routine by its label, "__rt_<name>". *)
+   Quad IR a call names its routine by its label, "__rt_<name>".
+
+   Python counterpart: Sable/sable/runtime.py.
+   Book: Sable/doc/09-emit.md. *)
 
 type t =
   | Write_int | Write_char | Write_bool | Write_str | Writeln

@@ -3,7 +3,11 @@
    lines into items (labels, data, alignments, instructions; macros expanded),
    lay them out, growing the x86-64 jumps that do not reach until none grows
    (gas's passes, so that the jumps are the size GNU as makes them),
-   then encode, every reference to a symbol a relocation. *)
+   then encode, every reference to a symbol a relocation.
+
+   Python counterpart: Sable/sable/asm/twopass.py.
+   Book: Sable/doc/13-asm.md, Sable/doc/18-targets.md.
+   Algorithm: two passes, with jump relaxation as GNU as does it. *)
 
 open Assembler
 module Machine = Sable_ir.Machine

@@ -1,4 +1,7 @@
-(* Pascal types, their sizes, and assignment compatibility (Sable/sable/types.py).
+(* Pascal types, their sizes, and assignment compatibility.
+
+   Python counterpart: Sable/sable/types.py.
+   Book: Sable/doc/02-semant.md.
 
    Python compares types by identity, which is Turbo Pascal's name
    equivalence: two array types declared separately are different types even
