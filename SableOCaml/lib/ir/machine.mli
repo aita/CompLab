@@ -1,5 +1,6 @@
 (** The machines Sable compiles for: RISC-V RV64IM, AArch64 and x86-64. *)
 
+(** A target machine. *)
 type t = Riscv64 | Aarch64 | X86_64
 
 (** Every machine, in the order --target lists them. *)

@@ -5,6 +5,7 @@
 
 open Sable_ir
 
+(** The dominator information of a function's reachable blocks. *)
 type t = {
   rpo : Quad.block_id list;  (** the reachable blocks, in reverse postorder *)
   idom : (Quad.block_id, Quad.block_id) Hashtbl.t;  (** the entry maps to itself *)

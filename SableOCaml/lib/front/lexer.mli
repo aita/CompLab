@@ -4,6 +4,7 @@
 
 (** The reserved words, in the order of Python's KEYWORDS. *)
 module Kw : sig
+  (** One reserved word. *)
   type t =
     | And | Array | Begin | Case | Const | Div | Do | Downto | Else | End
     | For | Forward | Function | If | Implementation | In | Interface | Mod
@@ -23,6 +24,7 @@ end
 
 (** The symbols. *)
 module Sym : sig
+  (** One symbol. *)
   type t =
     | Becomes | Le | Ge | Ne | Dotdot | Plus | Minus | Star | Slash | Eq | Lt | Gt
     | Lparen | Rparen | Lbrack | Rbrack | Comma | Semi | Colon | Dot | Caret | At
@@ -34,6 +36,7 @@ module Sym : sig
   val to_string : t -> string
 end
 
+(** A token. *)
 type tok =
   | IDENT of string        (** lower case *)
   | INT of int64 option    (** [None]: above Integer's maximum *)

@@ -6,6 +6,7 @@
     smallest node, Coalesce the smallest move, Freeze the smallest node, and
     SelectSpill the least (priority, node). *)
 
+(** The allocated code and the colouring. *)
 type result = {
   code : Assem.instr list;  (** with the spill code of every round *)
   colour : (int, int) Hashtbl.t;  (** virtual temp -> machine register *)

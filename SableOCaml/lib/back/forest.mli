@@ -5,6 +5,7 @@
 
 open Sable_ir
 
+(** A natural loop: its header, its blocks, and its place in the forest. *)
 type loop = {
   header : Quad.block_id;
   blocks : Probe_set.t;

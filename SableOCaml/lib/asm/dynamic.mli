@@ -5,11 +5,14 @@
 (** PT_INTERP's default *)
 val default_interp : string
 
+(** Sets of symbol names. *)
 module Sset : Set.S with type elt = string
 
 (** What linking against a shared library needs from it: its name and what it defines. *)
 type shared_lib = { soname : string; defines : Sset.t }
 
+(** How to link dynamically: an executable or a shared library, and its
+    dynamic section's entries. *)
 type dynamic = {
   shared : bool;                  (** a shared library (ET_DYN), else an executable *)
   needed : shared_lib list;       (** DT_NEEDED, in this order *)
