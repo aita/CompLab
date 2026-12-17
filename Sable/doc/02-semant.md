@@ -467,7 +467,7 @@ P.Demo.Inner  level=2 has_link=True
 - **添字の検査**。定数の添字が範囲外なら、`{$R+}` がなくてもコンパイル時の誤りです。
 - **下降**。`lower.py` の `value` は、値の分かっている式を命令にせず、即値にします。
 
-整数の演算は、実行時と同じ **64 ビットの 2 の補数**で行います（`semant.py` の `fold` と `wrap`）。
+整数の演算は、実行時と同じ **64 ビットの 2 の補数**で行います（`constfold.py` の `fold` と `wrap`）。
 `div` は 0 に向かって切り捨て、`mod` の符号は被除数に従います。0 による割り算は、定数式なら
 コンパイル時の誤りです。
 
@@ -595,7 +595,7 @@ e1.pas:10:11: 'q' is not declared
 | `Checker.stmt`、`lvalue`、`condition` | 文。代入の左辺、for の制御変数、case のラベルの重複 |
 | `Checker.expr`、`binary`、`call`、`check_args`、`builtin` | 式の型と定数の値、呼び出し、組み込み |
 | `Checker.touch`、`address_taken` | 脱出解析 |
-| `fold`、`wrap` | 64 ビットの定数演算 |
+| `constfold.py` の `fold`、`wrap` | 64 ビットの定数演算 |
 | `types.py` | 型のクラス、`bounds`、`size_of`、`align_of`、`is_small_set`、`assignable` |
 
 ---
