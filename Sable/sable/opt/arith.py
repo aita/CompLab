@@ -1,5 +1,10 @@
 """Division by constants and division-by-zero checks (doc/21-backopt.md §11, §12; I and J).
 
+Entry points: ``divconst`` and ``divchecks``; ``magic`` is the reciprocal
+the x86-64 selector uses. Advanced: -O only. Textbook: Granlund and
+Montgomery, "Division by Invariant Integers using Multiplication" (1994);
+Hacker's Delight, ch. 10; interval (range) analysis on SSA.
+
 Both passes ask the same small question — what can this temp hold here? —
 of ``Ranges``, a one-pass interval analysis over SSA:
 

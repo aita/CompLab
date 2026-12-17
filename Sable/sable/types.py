@@ -186,11 +186,6 @@ def is_scalar(t: PType) -> bool:
     return is_ordinal(t) or isinstance(t, (RealT, PointerT, NilT, ErrorT))
 
 
-def is_real(t: PType) -> bool:
-    """Is this the type Real?"""
-    return isinstance(t, RealT)
-
-
 def is_numeric(t: PType) -> bool:
     """An integer (or a subrange of one) or a real: an operand of + - * /."""
     return isinstance(base_of(t), (IntT, RealT))

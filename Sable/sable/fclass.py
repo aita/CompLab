@@ -1,5 +1,8 @@
 """Which temps hold reals: the register class of every temp (doc/23-real.md §4).
 
+Entry point: ``real_temps(f, fsig)``. Textbook: register classes found by
+union-find over copies (Tarjan's disjoint sets), as type inference does.
+
 Quad IR has no types: a temp holds 64 bits, and a real is a temp that holds
 the bits of a double. Instruction selection needs to know which temps to put
 in the floating-point registers. The evidence is where a temp is made or

@@ -1,4 +1,8 @@
-"""Dominators, the dominator tree and dominance frontiers.
+"""Dominators, the dominator tree and dominance frontiers (doc/04-ssa.md).
+
+Entry points: ``dominators(f)``, which gives a ``DomInfo`` (idom, tree
+children, reverse postorder, frontiers), and ``dom_cert`` for the Lean
+checker.
 
 Dominators by the iterative algorithm of Cooper, Harvey and Kennedy
 ("A Simple, Fast Dominance Algorithm", 2001): number the blocks in
