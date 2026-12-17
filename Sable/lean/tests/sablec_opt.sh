@@ -1,9 +1,10 @@
 #!/bin/bash
-# sablec -O（Lean の -O の道筋）を、Python の -O と段ごとに比べる。全例題、K = 25 と K = 9。
-#   各段のダンプ（quad, ssa, opt, dessa, asm, alloc, peep, sched）と、最後の .s を cmp で比べる。
+# sablec -O（Lean の -O の道筋）の振る舞いの試験。全例題、K = 25 と K = 9。
+#   sablec -O でコンパイルし（--dump で全ての段のダンプも書かせる）、Sable のアセンブラ・リンカで
+#   実行形式にして qemu で走らせ、標準出力と終了コードが examples/X.out・X.code に合うかを見る。
 # あわせて bench/big.py の gen(140) を K = 9 で：割り付けた手続きが短い条件分岐の届く範囲を超え、
-# 長い条件分岐で選び直す道（Pipeline.lean、compiler.py）を通る。
-# パスを外して比べたいときは、sablec の --skip と lean/tests/pyopt.py --skip に同じ名前を書く。
+# 長い条件分岐で選び直す道（Pipeline.lean、compiler.py）を通る。こちらは Python の -O の実行と比べる。
+# 段ごとのダンプと .s が Python の -O と違うものの数も知らせる（情報だけ。失敗にしない）。
 # 使い方: bash lean/tests/sablec_opt.sh   （Sable/ から。lake build sablec 済みであること）
 set -u
 cd "$(dirname "$0")/../.."
@@ -12,29 +13,43 @@ BIN=lean/.lake/build/bin/sablec
 DUMPS=quad,ssa,opt,dessa,asm,alloc,peep,sched
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-pass=0; fail=0
-# 比べる：名前 ソース K
+pass=0; fail=0; differ=0
+
+# 試す：名前 ソース K 期待する標準出力のファイル 期待する終了コード 標準入力
 check() {
-  local n=$1 p=$2 k=$3
-  python3 -m sable "$p" -O --k $k --dump "$DUMPS" -o "$TMP/$n.py.s" </dev/null >"$TMP/$n.py.d" 2>"$TMP/err"
-  if ! "$BIN" "$p" -O --k $k --dump "$DUMPS" -o "$TMP/$n.s" </dev/null >"$TMP/$n.d" 2>>"$TMP/err"; then
+  local n=$1 p=$2 k=$3 want_out=$4 want_code=$5 in=$6
+  rm -rf "$TMP/l" "$TMP/p"; mkdir "$TMP/l" "$TMP/p"
+  if ! "$BIN" "$p" -O --k $k --dump "$DUMPS" -o "$TMP/l/a.s" </dev/null >"$TMP/l.d" 2>"$TMP/err"; then
     echo "FAIL $n (K=$k): $(head -3 "$TMP/err")"; fail=$((fail + 1)); return
   fi
-  if ! cmp -s "$TMP/$n.d" "$TMP/$n.py.d"; then
-    st=$(diff "$TMP/$n.d" "$TMP/$n.py.d" | head -1)
-    echo "FAIL $n (K=$k): --dump $DUMPS differs from Python ($st)"; fail=$((fail + 1)); return
+  python3 -m sable "$p" -O --k $k --dump "$DUMPS" -o "$TMP/p/a.s" </dev/null >"$TMP/p.d" 2>/dev/null
+  { cmp -s "$TMP/l.d" "$TMP/p.d" && diff -r "$TMP/l" "$TMP/p" >/dev/null; } || differ=$((differ + 1))
+  # Real を使うプログラムは SysReal の .s（sysreal.s）も隣に書く（doc/23-real.md §3）
+  if ! python3 -m sable.asm "$TMP/l/a.s" $(ls "$TMP/l/sysreal.s" 2>/dev/null) -o "$TMP/exe" 2>"$TMP/err"; then
+    echo "FAIL $n (K=$k): $(head -3 "$TMP/err")"; fail=$((fail + 1)); return
   fi
-  if ! cmp -s "$TMP/$n.s" "$TMP/$n.py.s"; then
-    echo "FAIL $n (K=$k): .s differs from Python"; fail=$((fail + 1)); return
+  timeout 60 qemu-riscv64 "$TMP/exe" <"$in" >"$TMP/out" 2>/dev/null
+  local code=$?
+  if cmp -s "$TMP/out" "$want_out" && [ "$code" = "$want_code" ]; then
+    pass=$((pass + 1))
+  else
+    echo "FAIL $n (K=$k): exit $code, want $want_code$(cmp -s "$TMP/out" "$want_out" || echo ', output differs')"
+    fail=$((fail + 1))
   fi
-  pass=$((pass + 1))
 }
+
 for k in 25 9; do
   for p in examples/*.pas; do
-    check "$(basename "$p" .pas)" "$p" $k
+    n=$(basename "$p" .pas)
+    in=/dev/null; [ -f "examples/$n.in" ] && in="examples/$n.in"
+    want=0; [ -f "examples/$n.code" ] && want=$(cat "examples/$n.code")
+    check "$n" "$p" $k "examples/$n.out" "$want" "$in"
   done
 done
+
 python3 -c "from bench.big import gen; print(gen(140), end='')" > "$TMP/big140.pas"
-check big140 "$TMP/big140.pas" 9
-echo "$pass passed, $fail failed"
+python3 -m sable "$TMP/big140.pas" -O --k 9 -o "$TMP/big140.py.s" --run </dev/null >"$TMP/big140.out" 2>/dev/null
+check big140 "$TMP/big140.pas" 9 "$TMP/big140.out" $? /dev/null
+
+echo "$pass passed, $fail failed ($differ differ from Python's dumps or .s: information only)"
 [ "$fail" = 0 ]

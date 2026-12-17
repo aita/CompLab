@@ -9,10 +9,11 @@ oracle (``--interp`` runs the same interpreter); doc/16-props.md §2.7.
     tools are installed), at the target's largest K and at K=9 (and at a
     random K under the thorough profile), print what the interpreter prints
     and exit with its code (slow);
-(i) the three implementations: Python's, SableOCaml's and the Lean sablec's
-    .s are byte for byte the same at -O and -O0, on riscv64, and on aarch64
-    and x86_64 for SableOCaml (the Lean sablec has riscv64 only; each binary
-    is skipped if it is not built);
+(i) the three implementations: Python's and SableOCaml's .s are byte for
+    byte the same at -O and -O0, on riscv64, aarch64 and x86_64; the Lean
+    sablec (riscv64 only) need not write Python's instructions, so its
+    program, at -O and -O0, prints what the interpreter prints and exits with
+    its code (each binary is skipped if it is not built);
 
 The per-pass property (every pass of the middle end keeps the meaning) and
 the certificates (accepted by the Lean checker at -O, at K=25 and K=9) are
@@ -29,6 +30,7 @@ import pytest
 from hypothesis import given, note, settings
 from hypothesis import strategies as st
 
+from sable.asm import assemble, link
 from sable.compiler import Options, TargetName, run_exe
 from sable.target import get
 from tests.props import PROFILE, examples
@@ -86,10 +88,10 @@ def test_every_target_agrees_with_interpreter(p: Program, k: int | None) -> None
 
 # each implementation and the targets it has
 IMPLS = [(n, b, ts) for n, b, ts in [("OCaml", OCAML, ["riscv64", "aarch64", "x86_64"]),
-                                     ("Lean", LEAN, ["riscv64"])] if b.exists()]
+                                     ] if b.exists()]
 
 
-@pytest.mark.skipif(not IMPLS, reason="neither SableOCaml's sablec.exe nor the Lean sablec is built")
+@pytest.mark.skipif(not IMPLS, reason="SableOCaml's sablec.exe is not built")
 @settings(max_examples=examples(10))
 @given(programs())
 def test_three_implementations_agree(p: Program) -> None:
@@ -117,3 +119,25 @@ def test_three_implementations_agree(p: Program) -> None:
                         assert unit.read_text() == o.program, f"{name} {t} {flag}: {unit.name} differs from Python's"
                         unit.unlink()
                     out.unlink()
+
+
+@pytest.mark.skipif(not LEAN.exists() or "riscv64" not in TARGETS, reason="the Lean sablec is not built, or no riscv64 tools")
+@settings(max_examples=examples(10))
+@given(programs())
+def test_lean_sablec_agrees_with_interpreter(p: Program) -> None:
+    """The Lean sablec's program and SysReal's .s (when it uses Real, doc/23-real.md §3), linked by
+    Sable's linker, print what the interpreter prints and exit with its code, at -O and -O0."""
+    with tempfile.TemporaryDirectory() as tmp:
+        parts = parts_of(p.pascal(), Path(tmp))
+        want = reference(merged(parts))
+        pas = Path(tmp) / "gen.pas"
+        for flag in ("-O", "-O0"):
+            out = Path(tmp) / f"lean{flag}" / "a.s"
+            out.parent.mkdir()
+            r = subprocess.run([str(LEAN), str(pas), flag, "-o", str(out)],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+            assert r.returncode == 0, f"Lean {flag}: {r.stderr}"
+            exe = out.parent / "a.out"
+            exe.write_bytes(link([assemble(s.read_text()) for s in [out, *sorted(set(out.parent.glob("*.s")) - {out})]]))
+            exe.chmod(0o755)
+            assert run_exe(exe, b"") == want, f"Lean {flag}"

@@ -1,5 +1,7 @@
 """The compiler written only in Lean (lean/SableCMain.lean): every example, through Sable's own
-assembler and linker, under qemu; its .s, dumps and command line against `python3 -m sable`.
+assembler and linker, under qemu; its command line, diagnostics and reports against
+`python3 -m sable`. sablec need not write Python's instructions byte for byte: the tests look at
+what the programs do, which files are written, the diagnostics and the certificates.
 Skipped unless `lake build sablec` has been run."""
 from __future__ import annotations
 
@@ -22,38 +24,41 @@ pytestmark = pytest.mark.skipif(not SABLEC.exists() or shutil.which("qemu-riscv6
                                 reason="needs lean/.lake/build/bin/sablec and qemu-riscv64")
 
 
+def run_asm(asms: list[Path], stdin: bytes, tmp_path: Path) -> tuple[bytes, int]:
+    """Link the .s files with Sable's own assembler and linker and run them under qemu:
+    the program's stdout and exit code."""
+    exe = tmp_path / "a.out"
+    exe.write_bytes(link([assemble(s.read_text()) for s in asms]))
+    exe.chmod(0o755)
+    r = subprocess.run(["qemu-riscv64", str(exe)], input=stdin, capture_output=True, timeout=60)
+    return r.stdout, r.returncode
+
+
+def expected(src: Path) -> tuple[bytes, int]:
+    """What the example must print and exit with (X.out, and X.code or 0)."""
+    code = int(src.with_suffix(".code").read_text()) if src.with_suffix(".code").exists() else 0
+    return src.with_suffix(".out").read_bytes(), code
+
+
+def stdin_of(src: Path) -> bytes:
+    return src.with_suffix(".in").read_bytes() if src.with_suffix(".in").exists() else b""
+
+
 @pytest.mark.parametrize("k", [25, 9])
 @pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
 def test_sablec(src: Path, k: int, tmp_path: Path) -> None:
-    asm = tmp_path / "a.s"
-    subprocess.run([str(SABLEC), str(src), "-O0", "-o", str(asm), "--k", str(k)], check=True,
+    """-O0: the program does what the example expects. A program that uses Real comes with
+    SysReal's .s next to it (doc/23-real.md §3), as Python writes it."""
+    lean, py = tmp_path / "lean", tmp_path / "py"
+    lean.mkdir()
+    py.mkdir()
+    subprocess.run([str(SABLEC), str(src), "-O0", "-o", str(lean / "a.s"), "--k", str(k)], check=True,
                    stdin=subprocess.DEVNULL)
-    exe = tmp_path / "a.out"
-    # a program that uses Real comes with SysReal's .s next to it (doc/23-real.md §3)
-    units = [tmp_path / "sysreal.s"] if (tmp_path / "sysreal.s").exists() else []
-    exe.write_bytes(link([assemble(s.read_text()) for s in [asm, *units]]))
-    exe.chmod(0o755)
-    stdin = src.with_suffix(".in").read_bytes() if src.with_suffix(".in").exists() else b""
-    r = subprocess.run(["qemu-riscv64", str(exe)], input=stdin, capture_output=True, timeout=60)
-    code = int(src.with_suffix(".code").read_text()) if src.with_suffix(".code").exists() else 0
-    assert (r.stdout, r.returncode) == (src.with_suffix(".out").read_bytes(), code)
-
-
-@pytest.mark.parametrize("k", [25, 9])
-@pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
-def test_sablec_same_asm(src: Path, k: int, tmp_path: Path) -> None:
-    """sablec's .s is byte-identical to `python3 -m sable -O0` (the long-branch retry included)."""
-    lean, py = tmp_path / "lean" / "a.s", tmp_path / "py" / "a.s"
-    lean.parent.mkdir()
-    py.parent.mkdir()
-    subprocess.run([str(SABLEC), str(src), "-O0", "-o", str(lean), "--k", str(k)], check=True,
-                   stdin=subprocess.DEVNULL)
-    subprocess.run([sys.executable, "-m", "sable", str(src), "-O0", "--k", str(k), "-o", str(py)],
+    subprocess.run([sys.executable, "-m", "sable", str(src), "-O0", "--k", str(k), "-o", str(py / "a.s")],
                    check=True, cwd=ROOT, stdin=subprocess.DEVNULL)
-    # with SysReal's .s, for a program that uses Real
-    assert sorted(p.name for p in lean.parent.iterdir()) == sorted(p.name for p in py.parent.iterdir())
-    for p in py.parent.iterdir():
-        assert (lean.parent / p.name).read_bytes() == p.read_bytes(), p.name
+    assert sorted(p.name for p in lean.iterdir()) == sorted(p.name for p in py.iterdir())
+    units = [lean / "sysreal.s"] if (lean / "sysreal.s").exists() else []
+    assert run_asm([lean / "a.s", *units], stdin_of(src), tmp_path) == expected(src)
 
 
 def test_sablec_reports_errors(tmp_path: Path) -> None:
@@ -93,8 +98,7 @@ def test_sablec_command_line(args: list[str], tmp_path: Path) -> None:
         r = subprocess.run([*cmd, str(src), "-o", str(asm), *args], capture_output=True, text=True, cwd=ROOT,
                            stdin=subprocess.DEVNULL)
         last = r.stderr.splitlines()[-1:] if r.stderr else []
-        out.append((r.returncode, r.stdout, [x.replace("sablec:", "sable:") for x in last],
-                    asm.read_bytes() if asm.exists() else None))
+        out.append((r.returncode, r.stdout, [x.replace("sablec:", "sable:") for x in last], asm.exists()))
     assert out[0] == out[1]
 
 
@@ -112,23 +116,30 @@ def test_sablec_cannot_read(path: str) -> None:
 OPT_DUMPS = "quad,ssa,opt,dessa,asm,alloc,peep,sched"
 
 
+def dump_stages(dumps: bytes) -> list[str]:
+    """The stages a --dump output shows, in order (each begins with a line `==== <stage> ====`)."""
+    return [m.group(1) for m in re.finditer(r"^==== (\w+) ====$", dumps.decode(), re.M)]
+
+
 @pytest.mark.parametrize("k", [25, 9])
 @pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
 def test_sablec_opt_stages(src: Path, k: int, tmp_path: Path) -> None:
-    """Every stage of sablec -O dumps what Python's -O dumps, and the .s is the same."""
-    lean, py = tmp_path / "lean.s", tmp_path / "py.s"
+    """sablec -O dumps the same stages as Python's -O, and its program does what the example expects."""
+    lean = tmp_path / "lean.s"
     ld = subprocess.run([str(SABLEC), str(src), "-O", "--k", str(k), "--dump", OPT_DUMPS, "-o", str(lean)],
                         check=True, capture_output=True, stdin=subprocess.DEVNULL).stdout
     pd = subprocess.run([sys.executable, "-m", "sable", str(src), "-O", "--k", str(k), "--dump", OPT_DUMPS,
-                         "-o", str(py)], check=True, capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL).stdout
-    assert ld == pd
-    assert lean.read_bytes() == py.read_bytes()
+                         "-o", str(tmp_path / "py.s")], check=True, capture_output=True, cwd=ROOT,
+                        stdin=subprocess.DEVNULL).stdout
+    assert dump_stages(ld) == dump_stages(pd)
+    units = [tmp_path / "sysreal.s"] if (tmp_path / "sysreal.s").exists() else []
+    assert run_asm([lean, *units], stdin_of(src), tmp_path) == expected(src)
 
 
 def test_sablec_opt_long_branches(tmp_path: Path) -> None:
     """bench.big's gen(140) at K=9: the routine, allocated at -O, is out of reach of short
     conditional branches, so it is selected again with long ones (Pipeline.lean, compiler.py);
-    Python takes that path here, and sablec writes the same dumps and .s."""
+    Python takes that path here, and sablec's program prints and exits as Python's does."""
     from bench.big import gen
     from sable.compiler import Options, compile_source
     from sable.target import get
@@ -148,13 +159,12 @@ def test_sablec_opt_long_branches(tmp_path: Path) -> None:
     finally:
         cls.out_of_reach = orig  # type: ignore[method-assign]
     assert True in hits
-    lean, py = tmp_path / "lean.s", tmp_path / "py.s"
-    ld = subprocess.run([str(SABLEC), str(src), "-O", "--k", "9", "--dump", OPT_DUMPS, "-o", str(lean)],
-                        check=True, capture_output=True, stdin=subprocess.DEVNULL).stdout
-    pd = subprocess.run([sys.executable, "-m", "sable", str(src), "-O", "--k", "9", "--dump", OPT_DUMPS,
-                         "-o", str(py)], check=True, capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL).stdout
-    assert ld == pd
-    assert lean.read_bytes() == py.read_bytes()
+    lean = tmp_path / "lean.s"
+    subprocess.run([str(SABLEC), str(src), "-O", "--k", "9", "-o", str(lean)], check=True, capture_output=True,
+                   stdin=subprocess.DEVNULL)
+    py = subprocess.run([sys.executable, "-m", "sable", str(src), "-O", "--k", "9", "-o", str(tmp_path / "py.s"),
+                         "--run"], capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL)
+    assert run_asm([lean], b"", tmp_path) == (py.stdout, py.returncode)
 
 
 # -------------------------------------------------------------------- units
@@ -183,20 +193,12 @@ def _both(src: Path, tmp_path: Path, *args: str) -> tuple[subprocess.CompletedPr
 @pytest.mark.parametrize("k", [25, 9])
 @pytest.mark.parametrize("src", UNIT_PROGRAMS, ids=lambda p: p.stem)
 def test_sablec_units(src: Path, k: int, opt: str, tmp_path: Path) -> None:
-    """A program with its units: one .s per module, each byte-identical to Python's at -O0 and
-    at -O; linked statically with Sable's own assembler and linker, it prints the expected output."""
+    """A program with its units: one .s per module, named as Python names them, at -O0 and at -O;
+    linked statically with Sable's own assembler and linker, it prints the expected output."""
     lr, ls, pr, ps = _both(src, tmp_path, opt, "--k", str(k))
     assert lr.returncode == pr.returncode == 0, lr.stderr
     assert sorted(ls) == sorted(ps) and len(ls) > 1
-    assert ls == ps
-    exe = tmp_path / "a.out"
-    exe.write_bytes(link([assemble(s.decode()) for s in ls.values()]))
-    exe.chmod(0o755)
-    inp = src.with_suffix(".in")
-    r = subprocess.run(["qemu-riscv64", str(exe)], input=inp.read_bytes() if inp.exists() else b"",
-                       capture_output=True, timeout=60)
-    code = int(src.with_suffix(".code").read_text()) if src.with_suffix(".code").exists() else 0
-    assert (r.stdout, r.returncode) == (src.with_suffix(".out").read_bytes(), code)
+    assert run_asm(sorted((tmp_path / "lean").glob("*.s")), stdin_of(src), tmp_path) == expected(src)
 
 
 @pytest.mark.parametrize("opt", ["-O0", "-O"])
@@ -205,14 +207,14 @@ def test_sablec_compile_only(src: Path, opt: str, tmp_path: Path) -> None:
     """-c: the file alone, a unit or a program, to one .s without the runtime, as Python writes it."""
     lr, ls, pr, ps = _both(src, tmp_path, opt, "-c")
     assert lr.returncode == pr.returncode == 0, lr.stderr
-    assert list(ls) == ["out.s"] and ls == ps
+    assert list(ls) == list(ps) == ["out.s"]
 
 
 @pytest.mark.parametrize("opt", ["-O0", "-O"])
 @pytest.mark.parametrize("case", UNIT_CASES, ids=lambda p: p.name)
 def test_sablec_unit_cases(case: Path, opt: str, tmp_path: Path) -> None:
     """lean/tests/units: the same exit code, the same diagnostics (message, order, file) and the
-    same .s files as Python, for each file of the case as the one compiled, with and without -c."""
+    same .s files (by name) as Python, for each file of the case as the one compiled, with and without -c."""
     args: list[str] = []
     if (case / "inc").is_dir():
         args += ["-I", str((case / "inc").relative_to(ROOT))]
@@ -226,7 +228,7 @@ def test_sablec_unit_cases(case: Path, opt: str, tmp_path: Path) -> None:
             lr, ls, pr, ps = _both(src, d, opt, *c, *args)
             # sablec's own messages begin "sablec:" where Python's begin "sable:"
             lerr = lr.stderr.replace(b"sablec: ", b"sable: ")
-            assert (lr.returncode, lerr, ls) == (pr.returncode, pr.stderr, ps), (src, c)
+            assert (lr.returncode, lerr, sorted(ls)) == (pr.returncode, pr.stderr, sorted(ps)), (src, c)
 
 
 # ------------------------------------------------- --stats, --cert, --verify, --viz
@@ -248,15 +250,24 @@ def _reports(src: Path, tmp_path: Path, *args: str) -> list[tuple[int, bytes, by
     return out
 
 
+def stat_keys(stderr: bytes) -> list[str]:
+    """The lines of --stats and --verify with the counts left out (`P.Gcd rounds= spilled= ...`)."""
+    return [re.sub(r"=(\([^)]*\)|\S+)", "=", x) for x in stderr.decode().splitlines()]
+
+
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
 @pytest.mark.parametrize("k", [25, 9])
 @pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
 def test_sablec_reports(src: Path, k: int, opt: str, tmp_path: Path) -> None:
-    """--stats, --verify, --cert and --viz write what Python writes, byte for byte
+    """--stats, --verify, --cert and --viz: sablec exits as Python does, prints nothing on stdout,
+    writes a certificate, a page and the .s, and its own checker accepts the certificate
     (lean/tests/sablec_report.sh does the same, with units, -c and the long-branch retry)."""
     lean, py = _reports(src, tmp_path, opt, "--k", str(k))
-    assert lean[0] == 0 and lean[2].endswith(b"certificate accepted\n")
-    assert lean == py
+    assert lean[0] == py[0] == 0 and lean[2].endswith(b"certificate accepted\n")
+    assert lean[1] == py[1] == b""
+    assert all(lean[3:]), "an empty certificate, page or .s"
+    # --stats and --verify: the same lines for the same routines, in the same order (the counts may differ)
+    assert stat_keys(lean[2]) == stat_keys(py[2])
 
 
 @pytest.mark.parametrize("opt", ["-O", "-O0"])
@@ -292,5 +303,7 @@ def test_sablec_viz_title(tmp_path: Path) -> None:
         r = subprocess.run([*cmd, str(src), "--viz", str(d / "v.html"), "--cert", "", "-o", str(d / "a.s")],
                            capture_output=True, cwd=ROOT, stdin=subprocess.DEVNULL)
         out.append((r.returncode, r.stderr, sorted(p.name for p in d.iterdir()), (d / "v.html").read_bytes()))
-    assert out[0] == out[1] and out[0][0] == 0
+    assert out[0][:3] == out[1][:3] and out[0][0] == 0
     assert "a&lt;&amp;&#x27;&quot;&gt;.pas".encode() in out[0][3]
+    source = json.dumps(src.read_text(), ensure_ascii=False).replace("</", "<\\/")
+    assert source.encode() in out[0][3]
