@@ -9,10 +9,13 @@ oracle (``--interp`` runs the same interpreter); doc/16-props.md §2.7.
     tools are installed), at the target's largest K and at K=9 (and at a
     random K under the thorough profile), print what the interpreter prints
     and exit with its code (slow);
-(i) the three implementations: Python's, SableOCaml's and the Lean sablec's
-    .s are byte for byte the same at -O and -O0, on riscv64, and on aarch64
-    and x86_64 for SableOCaml (the Lean sablec has riscv64 only; each binary
-    is skipped if it is not built);
+(i) the implementations: Python's and the Lean sablec's .s are byte for byte
+    the same at -O and -O0, on riscv64 (skipped if the Lean sablec is not
+    built);
+(j) SableOCaml: its executables, at -O and -O0 on every target whose tools
+    are installed, print what the interpreter prints and exit with its code
+    (the port is free to write other assembly than Python; skipped if
+    SableOCaml's sablec.exe is not built);
 
 The per-pass property (every pass of the middle end keeps the meaning) and
 the certificates (accepted by the Lean checker at -O, at K=25 and K=9) are
@@ -85,11 +88,33 @@ def test_every_target_agrees_with_interpreter(p: Program, k: int | None) -> None
 
 
 # each implementation and the targets it has
-IMPLS = [(n, b, ts) for n, b, ts in [("OCaml", OCAML, ["riscv64", "aarch64", "x86_64"]),
-                                     ("Lean", LEAN, ["riscv64"])] if b.exists()]
+IMPLS = [(n, b, ts) for n, b, ts in [("Lean", LEAN, ["riscv64"])] if b.exists()]
 
 
-@pytest.mark.skipif(not IMPLS, reason="neither SableOCaml's sablec.exe nor the Lean sablec is built")
+@pytest.mark.skipif(not OCAML.exists(), reason="SableOCaml's sablec.exe is not built")
+@pytest.mark.skipif(not TARGETS, reason="no toolchain")
+@settings(max_examples=examples(10))
+@given(programs())
+def test_ocaml_agrees_with_interpreter(p: Program) -> None:
+    """SableOCaml's sablec compiles and links the program (and SysReal, when it
+    uses Real) itself; the executable behaves as the interpreter says."""
+    with tempfile.TemporaryDirectory() as tmp:
+        parts = parts_of(p.pascal(), Path(tmp))
+        want = reference(merged(parts))
+        note(f"interpreter: exit {want[1]}, output {want[0]!r}")
+        pas = Path(tmp) / "gen.pas"
+        for t in TARGETS:
+            for flag in ("-O", "-O0"):
+                exe = Path(tmp) / f"{t}{flag}"
+                r = subprocess.run([str(OCAML), str(pas), flag, "--target", t, "-o", str(exe) + ".s",
+                                    "--exe", str(exe)],
+                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+                assert r.returncode == 0, f"OCaml {t} {flag}: {r.stderr}"
+                got = run_exe(exe, b"") if t == "riscv64" else get(t).run(exe, b"")
+                assert got == want, f"OCaml {t} {flag}"
+
+
+@pytest.mark.skipif(not IMPLS, reason="the Lean sablec is not built")
 @settings(max_examples=examples(10))
 @given(programs())
 def test_three_implementations_agree(p: Program) -> None:

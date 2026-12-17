@@ -21,8 +21,9 @@
 | 覗き穴の最適化・命令のスケジューリング（`-O`） | [21-backopt §17, §18](../../Sable/doc/21-backopt.md) | `peephole.ml`, `sched.ml` |
 | アセンブリ出力 | [09-emit](../../Sable/doc/09-emit.md) | `emit.ml`, `back.ml` |
 
-目標は「Python 版と**バイト単位で同じ**アセンブリを出す」ことです。
-そのため、構造は Python のモジュールと一対一に対応させ、反復の順序まで Python に合わせています。
+求められるのは「Python 版と**同じように動く**コードを、同じだけ速く出す」ことです。
+構造は Python のモジュールと一対一に対応させ（関数の名前も Python と同じです）、反復の順序まで Python に
+合わせているので、今はアセンブリもバイト単位で同じになっています。
 
 ## 2.1 データの表し方
 
@@ -243,7 +244,10 @@ Back.show_stats : Back.output -> string                  (* --stats *)
 ## 2.4 Python と同じであることの確かめ方
 
 `test/back/oracle.py` が Python 版を呼び、Quad JSON と、各構成のアセンブリ・全ダンプ・統計を書き出します。
-`test/back/compare.sh` が同じ JSON を OCaml の後半（`test/back/backc.exe`）にかけ、`cmp` で比べます。
+`test/back/compare.sh` が同じ JSON を `sablec --run` で各構成にコンパイルして動かし、標準出力と終了コードを
+期待値（例題の `.out` と `.code`、それ以外は Python の Quad インタプリタの結果）と比べます。
+アセンブリとダンプも OCaml の後半（`test/back/backc.exe`）にかけて `cmp` で比べますが、
+こちらは数えて報告するだけで、違っても失敗にはしません。
 構成は `-O`/`-O0` × `irc`/`naive` × K=25/9 の 8 通りです（AArch64 と x86-64 でも K 最大/9 の
 8 通りずつ比べます。[4 章](04-targets.md)）。Python は試験の時だけ使い、
 OCaml のビルドは Python に依存しません。
@@ -256,7 +260,7 @@ OCaml のビルドは Python に依存しません。
 * `test/back/genquad.exe` が作る乱数の Quad モジュール（前半が書かない形の IR）。4 番目の引数に
   `nested` を付けると、入れ子の手続きがスロットを共有するモジュール（レジスタ昇格の試験用）。
 
-どの入力・どの構成でも、アセンブリ・ダンプ・統計がバイト単位で一致しています。
+どの入力・どの構成でも振る舞いが一致し、今はアセンブリ・ダンプ・統計もバイト単位で一致しています。
 
 ## 2.5 性質テスト（QCheck）
 
