@@ -67,6 +67,26 @@ let prepare (f : function_) callee_saved fsig =
   let fpu = Select.uses_reals f fsig in
   (fpu, if fpu then callee_saved else List.filter (fun r -> r < 32) callee_saved)
 
+(** A selector for [f] with the machine's parts given; its own state fresh. *)
+let make (t : Target.t) (f : function_) ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm ~jump_asm ~quad
+    ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block =
+  { t; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
+    homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1;
+    framed = (match tune with Some tn -> tn.Target.wrap = None | None -> true);
+    consts = Hashtbl.create 8; pending = Hashtbl.create 8; li; store_arg; call_asm; jump_asm; quad; branch;
+    fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore; start_block }
+
+(** How often each temp of [f] is read, into [counts] (common.py use_counts). *)
+let use_counts (f : function_) (counts : (int, int) Hashtbl.t) =
+  Hashtbl.reset counts;
+  let count t = Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0) in
+  List.iter
+    (fun (blk : block) ->
+      List.iter (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs) blk.phis;
+      List.iter (fun q -> List.iter count (Quad.uses q)) blk.body;
+      List.iter count (Quad.term_uses blk.term))
+    (blocks f)
+
 let emit s i =
   s.out <- i :: s.out;
   s.count <- s.count + 1
@@ -87,18 +107,22 @@ let mv s d src =
     emit s (Move { asm; dst = d; src })
   end
 
+(** (advanced: -O only; doc/21-backopt.md §2) The preheader in which to
+    build constant [v] for the current block, or None to build it in place:
+    outside a loop, or when the preheader has no room left for another
+    ([built] has the constants it already has). *)
+let hoist_to s built v =
+  match Hashtbl.find_opt s.homes s.cur with
+  | Some pre when not (Hashtbl.mem built (pre, v)) -> (
+    match Hashtbl.find s.room pre with
+    | Some room when List.length (Tbl.list s.pending pre) >= room -> None
+    | _ -> Some pre)
+  | x -> x
+
 (** An operand in a register: the zero register for 0 if there is one,
-    otherwise a fresh temp. *)
+    otherwise a fresh temp (at -O, in the loop's preheader). *)
 let const s v =
-  let pre =
-    match Hashtbl.find_opt s.homes s.cur with
-    | Some pre when not (Hashtbl.mem s.consts (pre, v)) -> (
-      match Hashtbl.find s.room pre with
-      | Some room when List.length (Tbl.list s.pending pre) >= room -> None
-      | _ -> Some pre)
-    | x -> x
-  in
-  match pre with
+  match hoist_to s s.consts v with
   | None ->
     let r = tmp s in
     s.li s r v;
@@ -112,20 +136,10 @@ let const s v =
        Tbl.push s.pending pre (v, t);
        t)
 
-(** The preheader in which to build real constant v for the current block,
-    or None to build it in place (Python's [hoist_to] with [fconsts]). *)
-let fhoist_to s v =
-  match Hashtbl.find_opt s.homes s.cur with
-  | Some pre when not (Hashtbl.mem s.fconsts (pre, v)) -> (
-    match Hashtbl.find s.room pre with
-    | Some room when List.length (Tbl.list s.pending pre) >= room -> None
-    | _ -> Some pre)
-  | x -> x
-
 (** A floating-point register that holds the real whose bits are v: like
     [const], built before the loop at -O. *)
 let fconst s v =
-  match fhoist_to s v with
+  match hoist_to s s.fconsts v with
   | None ->
     let t = ftmp s in
     let asm, src = s.fconst_asm v in
@@ -262,8 +276,13 @@ let term s tm nxt here =
     let src = (if value <> None then [ ret ] else []) @ List.map fst s.saves in
     op s ~jumps:[] "ret" [] src
 
-let run s =
-  let f = s.f and t = s.t in
+let shrink_wrap s = match s.tune with Some t -> t.wrap | None -> None
+
+(* The order of the blocks: Cfg.layout, or at -O the rotated layout with the
+   branches it flips; shrink-wrapped (doc/21-backopt.md §3), the entry, the
+   frameless return, then the rest. *)
+let block_order s =
+  let f = s.f in
   let order =
     match s.tune with
     | None -> Cfg.layout f
@@ -277,23 +296,22 @@ let run s =
       end;
       order
   in
-  let wrap = match s.tune with Some t -> t.wrap | None -> None in
-  let order =
-    match wrap with
-    | None -> order
-    | Some w ->
-      (* shrink-wrapped: the entry, the frameless return, the rest *)
-      let x = match (block f f.entry).term with Branch r -> if r.else_ = w then r.then_ else r.else_ | _ -> assert false in
-      f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
-  in
+  match shrink_wrap s with
+  | None -> order
+  | Some w ->
+    let x = match (block f f.entry).term with Branch r -> if r.else_ = w then r.then_ else r.else_ | _ -> assert false in
+    f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
+
+(* The entry: each callee-saved register into a temp of its class (not
+   before a shrink-wrapped frame), then the parameters and the static link. *)
+let entry s =
+  let f = s.f and t = s.t in
   emit s (Label { asm = f.name ^ ":"; label = f.name });
-  (* each callee-saved register into a temp of its class (not before a
-     shrink-wrapped frame) *)
   List.iter
     (fun r ->
       let x = if r >= 32 then ftmp s else tmp s in
       s.saves <- s.saves @ [ (r, x) ];
-      if wrap = None then mv s x r)
+      if shrink_wrap s = None then mv s x r)
     s.callee_saved;
 
   (* the parameters: the first eight of each class arrive in registers *)
@@ -308,7 +326,12 @@ let run s =
     (fun (p, _, (stack, k)) ->
       if stack then quad s (Load { dst = p; base = t.fp; off = Int64.of_int (8 * k); width = 8 }))
     places;
-  Option.iter (fun l -> mv s l t.link) f.link;
+  Option.iter (fun l -> mv s l t.link) f.link
+
+(* The blocks in [order].  The result maps the position of each preheader's
+   jump to the preheader, for the hoisted constants. *)
+let select_blocks s order =
+  let f = s.f in
   let pres = Hashtbl.fold (fun _ p acc -> IS.add p acc) s.homes IS.empty in
   let at = Hashtbl.create 8 in
   let rec go = function
@@ -318,7 +341,7 @@ let run s =
       let blk = block f b in
       let lab = block_label f b in
       emit s (Label { asm = lab ^ ":"; label = lab });
-      if Some b = wrap then begin
+      if Some b = shrink_wrap s then begin
         (* the frame is set up here (emit) *)
         let fl = Layout.frame_label f in
         emit s (Label { asm = fl ^ ":"; label = fl });
@@ -333,28 +356,34 @@ let run s =
       go rest
   in
   go order;
-  (* the constants, before each preheader's jump *)
+  at
+
+(* The constants hoisted into preheader [p], selected on their own. *)
+let hoisted_constants s p =
+  let saved = s.out and count = s.count in
+  s.out <- [];
+  List.iter
+    (fun (v, x) ->
+      if Hashtbl.mem s.f.freal x then begin
+        let asm, src = s.fconst_asm v in
+        op s asm [ x ] src
+      end
+      else s.li s x v)
+    (List.rev (Tbl.list s.pending p));
+  let l = List.rev s.out in
+  s.out <- saved;
+  s.count <- count;
+  l
+
+(** The routine's instructions: its entry, then its blocks in layout order,
+    with the hoisted constants before each preheader's jump. *)
+let run s =
+  let order = block_order s in
+  entry s;
+  let at = select_blocks s order in
   let out = List.rev s.out in
-  let ins k =
-    match Hashtbl.find_opt at k with
-    | Some p ->
-      let saved = s.out and count = s.count in
-      s.out <- [];
-      List.iter
-        (fun (v, x) ->
-          if Hashtbl.mem f.freal x then begin
-            let asm, src = s.fconst_asm v in
-            op s asm [ x ] src
-          end
-          else s.li s x v)
-        (List.rev (Tbl.list s.pending p));
-      let l = List.rev s.out in
-      s.out <- saved;
-      s.count <- count;
-      l
-    | None -> []
-  in
-  List.concat (List.mapi (fun k i -> ins k @ [ i ]) out) @ ins (List.length out)
+  let hoisted k = match Hashtbl.find_opt at k with Some p -> hoisted_constants s p | None -> [] in
+  List.concat (List.mapi (fun k i -> hoisted k @ [ i ]) out) @ hoisted (List.length out)
 
 (** The loop of every target's [emit_function]: [header] first, [prologue
     size] after the routine's label (or its frame label, when shrink-wrapped)
