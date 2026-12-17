@@ -218,24 +218,26 @@ def hoistHomes (f : Fn) (saved : Nat) : HashMap BlockId BlockId × HashMap Block
       if across < 0 || !homes.contains b then homes := homes.insert b pre
   return (homes, room)
 
-/-- 回転したブロックの順と、then へ飛ぶ分岐（Python の `rotated_layout`）。 -/
-def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
-  let loops := findLoops f (dominators f)
-  let mut inner : HashMap BlockId BlockId := {}
-  for lp in loops do
-    for b in lp.blocks.toArray do
-      if !inner.contains b then inner := inner.insert b lp.header
-  -- 各ブロックを含むループ（添字の昇順）。weight は 2 つのブロックを共に含むループの数で決まる
-  let within : HashMap BlockId (Array Nat) := Id.run do
-    let mut m : HashMap BlockId (Array Nat) := {}
-    for i in [0:loops.size] do
-      for b in loops[i]!.blocks.toArray do m := m.insert b ((m.getD b #[]).push i)
-    return m
-  let weight (a b : BlockId) : Nat :=
-    let la := within.getD a #[]
-    let lb := within.getD b #[]
-    10 ^ min 9 (la.foldl (fun n i => if lb.contains i then n + 1 else n) 0)
-  let term (b : BlockId) := (f.blk b).term
+/-- 辺の重みの、ループの深さの上限：重みは 10^（辺の両端を共に含むループの数）で、深いところの
+    違いは効かないので 9 で止める（Python の `rotated_layout` と同じ）。 -/
+private def maxWeightDepth : Nat := 9
+
+/-- 各ブロックを含むループ（添字の昇順）。 -/
+private def loopsWithin (loops : Array Loop) : HashMap BlockId (Array Nat) := Id.run do
+  let mut m : HashMap BlockId (Array Nat) := {}
+  for i in [0:loops.size] do
+    for b in loops[i]!.blocks.toArray do m := m.insert b ((m.getD b #[]).push i)
+  return m
+
+/-- 辺 a → b の重み（実行される回数の見積もり）：10^（a と b を共に含むループの数）。 -/
+private def edgeWeight (within : HashMap BlockId (Array Nat)) (a b : BlockId) : Nat :=
+  let la := within.getD a #[]
+  let lb := within.getD b #[]
+  10 ^ min maxWeightDepth (la.foldl (fun n i => if lb.contains i then n + 1 else n) 0)
+
+/-- 重みでたどる配置（Python の `weighted_trace`）：まだ置いていないブロックから、分岐では重い方
+    （同じなら else）へ、置いたブロックに着くまで一続きに置く。 -/
+private def weightedTrace (f : Fn) (weight : BlockId → BlockId → Nat) : Array BlockId := Id.run do
   let mut order : Array BlockId := #[]
   let mut placed : HashSet BlockId := {}
   for start in f.reachable do
@@ -246,25 +248,39 @@ def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
       if placed.contains b then break
       order := order.push b
       placed := placed.insert b
-      match term b with
+      match (f.blk b).term with
       | .branch _ _ _ th el =>
         let (first, second) := if weight b el ≥ weight b th then (el, th) else (th, el)
         b := if !placed.contains first then first else second
       | .jump t => b := t
       | .ret _ => break
-  if loops.isEmpty then return (order, {})
-  let cost (order : Array BlockId) : Nat := Id.run do
-    let mut total := 0
-    for k in [0:order.size] do
-      let b := order[k]!
-      let nxt := order[k + 1]?
-      match term b with
-      | .jump t => if some t != nxt then total := total + weight b t
-      | .branch _ _ _ th el =>
-        if nxt != some th && nxt != some el then total := total + min (weight b th) (weight b el)
-      | .ret _ => pure ()
-    return total
+  return order
+
+/-- 配置の費用：落下しない辺（ジャンプが要る辺）の重みの和。 -/
+private def layoutCost (f : Fn) (weight : BlockId → BlockId → Nat) (order : Array BlockId) : Nat := Id.run do
+  let mut total := 0
+  for k in [0:order.size] do
+    let b := order[k]!
+    let nxt := order[k + 1]?
+    match (f.blk b).term with
+    | .jump t => if some t != nxt then total := total + weight b t
+    | .branch _ _ _ th el =>
+      if nxt != some th && nxt != some el then total := total + min (weight b th) (weight b el)
+    | .ret _ => pure ()
+  return total
+
+/-- ループの回転（Python の `rotate_loops`、doc/21-backopt.md §1）：ヘッダから始まって並ぶループの
+    ブロックの列を、出口の分岐の後ろで切って回し、ラッチがヘッダへ落下するようにする。費用が
+    下がるときだけ。 -/
+private def rotateLoops (f : Fn) (loops : Array Loop) (weight : BlockId → BlockId → Nat)
+    (order0 : Array BlockId) : Array BlockId := Id.run do
+  let mut inner : HashMap BlockId BlockId := {}
+  for lp in loops do
+    for b in lp.blocks.toArray do
+      if !inner.contains b then inner := inner.insert b lp.header
+  let term (b : BlockId) := (f.blk b).term
   let jumpsTo (b h : BlockId) : Bool := match term b with | .jump t => t == h | _ => false
+  let mut order := order0
   for lp in loops do
     let h := lp.header
     let some pos := order.indexOf? h | continue
@@ -288,13 +304,24 @@ def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
       if lp.blocks.contains other then continue
       let cand := order.extract 0 pos ++ rest ++ top.extract (e + 1) top.size ++ top.extract 0 (e + 1)
         ++ order.extract stop order.size
-      if cost cand < cost order then order := cand
+      if layoutCost f weight cand < layoutCost f weight order then order := cand
       break
+  return order
+
+/-- 回転したブロックの順と、then へ飛ぶ分岐（Python の `rotated_layout`。advanced：-O だけ、
+    doc/21-backopt.md §1）：`weightedTrace` で並べ、`rotateLoops` で回し、どちらの後継も次に来ない
+    分岐は軽い方へ飛ぶ。 -/
+def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
+  let loops := findLoops f (dominators f)
+  let weight := edgeWeight (loopsWithin loops)
+  let order := weightedTrace f weight
+  if loops.isEmpty then return (order, {})
+  let order := rotateLoops f loops weight order
   let mut flip : HashSet BlockId := {}
   for k in [0:order.size] do
     let b := order[k]!
     let nxt := order[k + 1]?
-    if let .branch _ _ _ th el := term b then
+    if let .branch _ _ _ th el := (f.blk b).term then
       if nxt != some th && nxt != some el && weight b el > weight b th then flip := flip.insert b
   return (order, flip)
 
