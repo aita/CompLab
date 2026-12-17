@@ -1,6 +1,6 @@
 /-
   Regalloc：反復レジスタ合併（IRC。George と Appel, 1996; Appel, Modern Compiler Implementation 11 章。
-  doc/08-regalloc.md）。Python の `sable/regalloc.py`（trace・snapshot は除く）。入口は `allocate`。
+  doc/08-regalloc.md）。Python の `sable/regalloc/`（irc.py。trace・snapshot は除く）。入口は `allocate`。
 
     Build ─► MakeWorklist ─► repeat { Simplify | Coalesce | Freeze | SelectSpill }
           ─► AssignColors ─►（実際の spill があれば）RewriteProgram してやり直す

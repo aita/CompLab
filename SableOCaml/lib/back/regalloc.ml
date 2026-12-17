@@ -1,6 +1,6 @@
 (* Iterated register coalescing: the graph-colouring register allocator.
 
-   Python counterpart: Sable/sable/regalloc.py.  Book: Sable/doc/08-regalloc.md.
+   Python counterpart: Sable/sable/regalloc/ (irc.py).  Book: Sable/doc/08-regalloc.md.
    Algorithm: George and Appel, "Iterated Register Coalescing" (TOPLAS 1996);
    Appel, Modern Compiler Implementation, ch. 11.
 

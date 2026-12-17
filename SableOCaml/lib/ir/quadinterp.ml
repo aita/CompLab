@@ -363,7 +363,12 @@ let push mc f (args : int64 list) (link : int64 option) ret_dst =
   mc.sp <- mc.sp - Hashtbl.find mc.frame_size f.name;
   if mc.sp < stack_top - (1 lsl 23) then raise (Memory_error "stack overflow");
   let env : (temp, int64) Hashtbl.t = Hashtbl.create 64 in
-  List.iter2 (Hashtbl.replace env) f.params args;
+  (* Python's dict(zip(params, args)): the shorter list decides (a call with
+     more or fewer arguments than parameters, in hand-written Quad JSON) *)
+  let rec bind ps xs = match ps, xs with
+    | p :: ps, x :: xs -> Hashtbl.replace env p x; bind ps xs
+    | _ -> () in
+  bind f.params args;
   (match f.link, link with
    | Some l, Some v -> Hashtbl.replace env l v
    | Some _, None -> failwith "missing static link"
