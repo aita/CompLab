@@ -1,5 +1,10 @@
 """Redundant loads: value numbering of memory (doc/21-backopt.md §10, H).
 
+Entry points: ``loadvn`` and ``deadslots``. Advanced: -O only. Textbook:
+redundant-load elimination by value numbering over the dominator tree
+(Briggs, Cooper and Simpson, "Value Numbering", 1997), with a simple
+type-free alias analysis (Appel, Modern Compiler Implementation, ch. 17.5).
+
 A load ``%d = load8 [%b + o]`` reads what an earlier load of the same
 location read, or what an earlier store wrote there, if nothing between
 them may have changed it. ``loadvn`` replaces such a load by a copy of the
@@ -47,13 +52,14 @@ frames with another base). A block of n stores costs O(n), not O(n^2).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Literal
 
 from .. import quad as Q
 from ..quad import Imm, Op, Operand
 from ..ssa.dom import dominators
 
-REGION_MAX = 256
+REGION_MAX = 256            # bounds the cost of the region walk on large routines
 OFFSET_MAX = 1 << 31        # an anchor's offset stays well inside 64 bits
 
 # What a location is relative to: ("addr", symbol) a global, ("frame", slot,
@@ -67,6 +73,23 @@ type Loc = tuple[Obj, int, int]       # (object or anchor, offset, width)
 def loadvn(f: Q.Function) -> bool:
     """Replace loads of values already known by copies; returns whether any changed."""
     d = dominators(f)
+    loc = _locator(f)
+    effects = _store_effects(f, d.rpo, loc)
+    exit_tables: dict[int, _Table] = {}
+    changed = False
+    for y in d.preorder():
+        table = _Table() if y == d.entry else _entry_table(d.preds, d.idom[y], y, exit_tables, effects)
+        changed |= _number_block(f.blocks[y], table, loc)
+        exit_tables[y] = table
+    return changed
+
+
+type _Locator = Callable[[int, int, int], Loc]
+
+
+def _locator(f: Q.Function) -> _Locator:
+    """The function that gives the location [base + off] of a width,
+    relative to base's anchor (see "Locations" above)."""
     defs: dict[int, Q.Quad] = {}
     for b in f.blocks.values():
         for q in b.body:
@@ -74,7 +97,6 @@ def loadvn(f: Q.Function) -> bool:
                 defs[t] = q
 
     def loc(base: int, off: int, width: int) -> Loc:
-        """The location [base + off] of this width, relative to base's anchor."""
         while True:
             q = defs.get(base)
             if isinstance(q, Q.Copy) and isinstance(q.src, int):
@@ -97,9 +119,13 @@ def loadvn(f: Q.Function) -> bool:
             obj = ("temp", base)
         return (obj, off, width)
 
-    # effects[b]: the locations b's stores write; None if b calls
+    return loc
+
+
+def _store_effects(f: Q.Function, blocks: list[int], loc: _Locator) -> dict[int, list[Loc] | None]:
+    """The locations each block's stores write; None if the block calls."""
     effects: dict[int, list[Loc] | None] = {}
-    for b in d.rpo:
+    for b in blocks:
         eff: list[Loc] | None = []
         for q in f.blocks[b].body:
             if isinstance(q, Q.Call):
@@ -109,50 +135,53 @@ def loadvn(f: Q.Function) -> bool:
                 assert eff is not None
                 eff.append(loc(q.base, q.off, q.width))
         effects[b] = eff
+    return effects
 
-    exit_tables: dict[int, _Table] = {}
+
+def _entry_table(preds: dict[int, list[int]], x: int, y: int, exit_tables: dict[int, _Table],
+                 effects: dict[int, list[Loc] | None]) -> _Table:
+    """The table block y starts with: its immediate dominator x's at its end,
+    less what the region between them may overwrite (see "Across blocks")."""
+    region = _region(preds, x, y)
+    if region is None:
+        return _Table()
+    table = exit_tables[x].copy()
+    for r in sorted(region):
+        eff = effects[r]
+        if eff is None:
+            return _Table()
+        for w in eff:
+            table.forget(w)
+        if not table.vals:
+            break
+    return table
+
+
+def _number_block(blk: Q.Block, table: _Table, loc: _Locator) -> bool:
+    """Value-number the loads of one block from ``table``, which it updates;
+    returns whether a load became a copy."""
     changed = False
-    for y in d.preorder():
-        # The table y starts with (see "Across blocks" above).
-        table = _Table()
-        if y != d.entry:
-            x = d.idom[y]
-            region = _region(d.preds, x, y)
-            if region is not None:
-                table = exit_tables[x].copy()
-                for r in sorted(region):
-                    eff = effects[r]
-                    if eff is None:
-                        table = _Table()
-                        break
-                    for w in eff:
-                        table.forget(w)
-                    if not table.vals:
-                        break
-
-        blk = f.blocks[y]
-        body: list[Q.Quad] = []
-        for q in blk.body:
-            if isinstance(q, Q.Load):
-                k = loc(q.base, q.off, q.width)
-                v = table.vals.get(k)
-                if v is not None:
-                    body.append(Q.Copy(q.dst, v))
-                    changed = True
-                    continue
-                table.put(k, q.dst)
-            elif isinstance(q, Q.Store):
-                k = loc(q.base, q.off, q.width)
-                table.forget(k)
-                if q.width == 8:
-                    table.put(k, q.src)
-                elif isinstance(q.src, Imm):
-                    table.put(k, Imm(q.src.value & 255))
-            elif isinstance(q, Q.Call):
-                table = _Table()
-            body.append(q)
-        blk.body = body
-        exit_tables[y] = table
+    body: list[Q.Quad] = []
+    for q in blk.body:
+        if isinstance(q, Q.Load):
+            k = loc(q.base, q.off, q.width)
+            v = table.vals.get(k)
+            if v is not None:
+                body.append(Q.Copy(q.dst, v))
+                changed = True
+                continue
+            table.put(k, q.dst)
+        elif isinstance(q, Q.Store):
+            k = loc(q.base, q.off, q.width)
+            table.forget(k)
+            if q.width == 8:
+                table.put(k, q.src)
+            elif isinstance(q.src, Imm):
+                table.put(k, Imm(q.src.value & 255))
+        elif isinstance(q, Q.Call):
+            table.clear()
+        body.append(q)
+    blk.body = body
     return changed
 
 
@@ -251,6 +280,13 @@ class _Table:
         t.groups = {g: set(os) for g, os in self.groups.items()}
         t.wild = set(self.wild)
         return t
+
+    def clear(self) -> None:
+        """Forget everything (after a call)."""
+        self.vals.clear()
+        self.objs.clear()
+        self.groups.clear()
+        self.wild.clear()
 
     def put(self, k: Loc, v: Operand) -> None:
         """Location k holds v."""
