@@ -264,11 +264,17 @@ def compile (m : Module) (c : Config) : Except String Output := do
     let mut places : HashMap String Nat := {}
     if !c.skip.contains "inplace" then (fns, places) := inplaceModule fns m.data
     fns := fns.map Fn.tidy
-    -- Sin と Cos の対は展開の前に作る（展開した本体は 2 つの間でブロックを切る。23 章 §6）
+    -- 末尾再帰が先（枠の場所がある手続きは飛ばし、対を作るとその場所ができる）。Sin と Cos の対は
+    -- 展開の前に作る（展開した本体は 2 つの間でブロックを切る。23 章 §6）
+    let mut tails : Option (HashMap String Nat) := none
+    if !c.skip.contains "inline" then
+      let (tf, t) := tailrecModule fns
+      fns := tf
+      tails := some t
     let mut fsig := m.fsig
     if !c.skip.contains "sincos" then (fns, fsig) := sincosModule fns fsig
     let mut calls : HashMap String (Nat × Nat) := {}
-    if !c.skip.contains "inline" then (fns, calls) := inlineModule fns m.exports m.main
+    if !c.skip.contains "inline" then (fns, calls) := inlineModule fns m.exports m.main tails
     let near := if c.skip.contains "near" then [] else nearRoutines fns m.exports.toList
     -- モジュール全体の事実（どの関数も変える前に。19 章）
     let promo := Promotion.make fns

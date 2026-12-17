@@ -359,10 +359,17 @@ def drop_written_only(m: Q.Module, f: Q.Function) -> int:
     return gone
 
 
-def inline_module(m: Q.Module) -> dict[str, tuple[int, int]]:
-    """Tail recursion, then inlining, in every routine of ``m`` (at -O, before
-    promotion); returns (tail calls, calls inlined) for each routine."""
-    tails = {f.name: tailrec(f) for f in m.functions}
+def tailrec_module(m: Q.Module) -> dict[str, int]:
+    """Tail recursion in every routine of ``m``; returns how many tail calls each had."""
+    return {f.name: tailrec(f) for f in m.functions}
+
+
+def inline_module(m: Q.Module, tails: dict[str, int] | None = None) -> dict[str, tuple[int, int]]:
+    """Tail recursion (unless ``tails`` says it was done), then inlining, in every
+    routine of ``m`` (at -O, before promotion); returns (tail calls, calls
+    inlined) for each routine."""
+    if tails is None:
+        tails = tailrec_module(m)
     inlined = {f.name: 0 for f in m.functions}
     for _ in range(ROUNDS):
         small = inlinable(m)

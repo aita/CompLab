@@ -162,6 +162,40 @@ def test_sincos_only_at_O() -> None:
     assert "SysReal$SinCos" not in compile_source(src, Options(optimize=False)).asm.split("SysReal$Sin:")[0]
 
 
+TAILSINCOS = """program P;
+var acc: Real;
+procedure Walk(n: Integer; x: Real);
+begin
+  if n = 0 then Exit;
+  acc := acc + Sin(x) * Cos(x);
+  Walk(n - 1, x + 0.001)
+end;
+begin
+  Walk(3, 0.0); WriteLn(acc:0:6)
+end."""
+
+
+def test_tail_recursion_before_sincos_pairing() -> None:
+    """Tail recursion runs before pairing: the pair's frame slot would stop it,
+    and a deep recursion would then overflow the stack (review 10)."""
+    from sable.opt.inline import inline_module, tailrec_module
+    _, m = front(TAILSINCOS)
+    want = run(m, b"")
+    inplace_module(m)
+    for f in m.functions:
+        tidy(f)
+    tails = tailrec_module(m)
+    assert sincos_module(m)["P.Walk"] == 1
+    calls = inline_module(m, tails)
+    assert calls["P.Walk"][0] == 1
+    r = run(m, b"")
+    assert (r.output, r.code) == (want.output, want.code)
+    for target in ("riscv64", "aarch64", "x86_64"):    # the compiler's own order
+        asm = compile_source(TAILSINCOS, Options(target=target)).asm
+        walk = asm[asm.index("P.Walk:"):]
+        assert "P.Walk\n" not in walk.split("\n", 1)[1] and "SysReal$SinCos" in walk
+
+
 DEAD = """program P;
 type V = record x, y, z: Real end;
 function F(a: V): Real;
