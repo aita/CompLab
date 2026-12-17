@@ -1,5 +1,6 @@
 /-
   Cert：証明書の JSON を検査器の型に読み込む。この構文解析は証明しない（信頼の基盤に入る）。
+  本：doc/11-lean.md §1、§8（信頼の基盤）。
 -/
 import Lean.Data.Json
 import SableProof.Coloring

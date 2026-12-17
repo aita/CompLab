@@ -1,5 +1,6 @@
 /-
   Check：証明書（JSON の文字列）の全ての関数に全ての検査器を走らせる。sable-check（`Main.lean`）と、
+  本：doc/11-lean.md §1、doc/17-sablec.md §10（`--verify`）。
   `sablec --verify`（同じ証明書をその場で検査する）が使う。
   ここで呼ぶ checkRegalloc / checkDom / checkPCopy は、定理の対象そのものである
   （checkRegalloc と checkDom は、仕様と等しいことを証明した速い版に `@[csimp]` で置き換えて

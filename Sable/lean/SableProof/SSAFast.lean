@@ -1,5 +1,6 @@
 /-
   SSAFast：厳格 SSA の検査の速い版 `checkSSAF` と、それが受理すれば仕様 `checkSSA` も受理すること。
+  本：doc/11-lean.md §5、§8.1。主な定理は `checkSSAF_sound`。
 
   仕様の `ssaChecks` は、使用ごとに `defsBefore`（ブロックの先頭からその位置までの定義を作り直す）と
   `strictAncs`（idom を連想リストで引きながら木を登る）を計算し、重複の検査は `List.Nodup` を
