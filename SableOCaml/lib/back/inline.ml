@@ -351,8 +351,11 @@ let drop_written_only (m : module_) (f : function_) : int =
 
 (** Tail recursion, then inlining, in every routine of [m] (at -O, before
     promotion); (tail calls, calls inlined) for each routine. *)
-let inline_module (m : module_) : (string * (int * int)) list =
-  let tails = List.map (fun f -> (f.name, tailrec f)) m.functions in
+let tailrec_module (m : module_) : (string * int) list =
+  List.map (fun f -> (f.name, tailrec f)) m.functions
+
+let inline_module ?tails (m : module_) : (string * (int * int)) list =
+  let tails = match tails with Some t -> t | None -> tailrec_module m in
   let inlined = Hashtbl.create 8 in
   List.iter (fun f -> Hashtbl.replace inlined f.name 0) m.functions;
   (* one round: inline into every routine; whether anything was inlined *)

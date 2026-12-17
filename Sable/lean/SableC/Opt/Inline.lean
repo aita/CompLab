@@ -314,13 +314,22 @@ def dropWrittenOnly (fns : Array Fn) (fi : Nat) : Fn × Nat := Id.run do
 end Inline
 
 open Inline in
-/-- 末尾再帰、そして展開（-O で、昇格の前）。Python の `inline_module`。残った手続きの名前ごとに
-    （ジャンプにした末尾呼出し, 展開した呼出し）も返す（`--stats` の tail と inlined）。 -/
-def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) :
-    Array Fn × HashMap String (Nat × Nat) := Id.run do
+/-- 全ての手続きの末尾再帰。Python の `tailrec_module`。名前ごとの末尾呼出しの数も返す。 -/
+def tailrecModule (fns0 : Array Fn) : Array Fn × HashMap String Nat :=
   let tails := fns0.map tailrec
-  let mut fns := tails.map (·.1)
-  let tailCount : HashMap String Nat := tails.foldl (fun m (f, n) => m.insert f.name n) {}
+  (tails.map (·.1), tails.foldl (fun m (f, n) => m.insert f.name n) {})
+
+open Inline in
+/-- 末尾再帰（`tails` があればもう済んでいる）、そして展開（-O で、昇格の前）。Python の
+    `inline_module`。残った手続きの名前ごとに（ジャンプにした末尾呼出し, 展開した呼出し）も返す
+    （`--stats` の tail と inlined）。 -/
+def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String)
+    (tails : Option (HashMap String Nat) := none) :
+    Array Fn × HashMap String (Nat × Nat) := Id.run do
+  let (fns1, tailCount) := match tails with
+    | some t => (fns0, t)
+    | none => tailrecModule fns0
+  let mut fns := fns1
   let mut inlined : HashMap String Nat := {}
   for _ in [0:ROUNDS] do
     let small := inlinable fns exports main

@@ -128,16 +128,18 @@ class ModuleCompiler:
         self.tune: Tuning | None
         self.promotion: Promotion
         if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
-            from .opt.inline import inline_module
+            from .opt.inline import inline_module, tailrec_module
             from .opt.inplace import inplace_module
             from .opt.sincos import sincos_module
             self.places = inplace_module(m)
             for f in m.functions:
                 tidy(f)
-            # Sin and Cos are paired before inlining: a copied body splits the block
-            # between them (doc/23-real.md §6)
+            # Tail recursion first: it skips routines with a frame slot, and pairing
+            # gives one. Sin and Cos are paired before inlining: a copied body splits
+            # the block between them (doc/23-real.md §6)
+            tails = tailrec_module(m)
             sincos_module(m)
-            self.calls = inline_module(m)
+            self.calls = inline_module(m, tails)
         self.tune = Tuning(near=near_routines(m), saved=len(self.callee)) if opt.optimize else None
         if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
             from .opt.promote import Promotion
