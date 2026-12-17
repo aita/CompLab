@@ -3,7 +3,7 @@
   Python の `loop/forest.py` と `loop/opts.py`：
     不変式の移動（LICM）、基本帰納変数と範囲検査の除去、強さの低減、帰納変数としての番地（ポインタ）と
     出口の検査の付け替え（LFTR）。
-  ループの本体のブロックの集合は、CPython の `set` と同じ順に反復する（`ProbeSet`）。
+  ループの本体のブロックの集合は、要素を足した順に反復する（`OrderedSet`）。
   Python が命令の同一性（`is`）で指すところは、命令の位置（`Loc`）で指す。
 -/
 import SableC.Opt.Scalar
@@ -15,7 +15,7 @@ open Std
 /-- 自然ループ（Python の `Loop`）。`parent` は `loops` の中の添字。 -/
 structure Loop where
   header : BlockId
-  blocks : ProbeSet
+  blocks : OrderedSet
   latches : Array BlockId
   parent : Option Nat := none
   preheader : Option BlockId := none
@@ -32,7 +32,7 @@ def findLoops (f : Fn) (d : DomInfo) : Array Loop := Id.run do
           | some i => pure i
           | none => do
             idx := idx.insert s byHeader.size
-            byHeader := byHeader.push { header := s, blocks := ProbeSet.ofList [s], latches := #[] }
+            byHeader := byHeader.push { header := s, blocks := OrderedSet.ofList [s], latches := #[] }
             pure (byHeader.size - 1)
         let mut lp := byHeader[i]!
         lp := { lp with latches := lp.latches.push b }
@@ -87,9 +87,9 @@ def insertPreheader (f0 : Fn) (loops : Array Loop) (li : Nat) (d : DomInfo) : Fn
   f := f.modify l.header fun x => { x with phis }
   let mut loops := loops
   let mut p := l.parent
-  let fuelBound := loops.size
-  for fuelStep in [0:fuelBound + 1] do
-    if fuelStep == fuelBound then return fuelOut "Loops.insertPreheader"
+  let bound := loops.size
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Loops.insertPreheader"
     let some pi := p | break
     loops := loops.set! pi { loops[pi]! with blocks := loops[pi]!.blocks.insert pre }
     p := loops[pi]!.parent
@@ -346,9 +346,9 @@ def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat :
   let cp := copies
   let root (t : Temp) : Temp := Id.run do
     let mut t := t
-    let fuelBound := cp.size + 1
-    for fuelStep in [0:fuelBound + 1] do
-      if fuelStep == fuelBound then return fuelOut "Loops.root"
+    let bound := cp.size + 1
+    for step in [0:bound + 1] do
+      if step == bound then return fuelOut "Loops.root"
       match cp[t]? with
       | some s => t := s
       | none => return t

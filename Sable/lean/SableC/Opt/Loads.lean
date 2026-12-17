@@ -150,9 +150,9 @@ def loadvn (f0 : Fn) : Fn × Bool := Id.run do
   let loc (base0 : Temp) (off0 : Int) (width : Nat) : MemLoc := Id.run do
     let mut base := base0
     let mut off := off0
-    let fuelBound := fuel
-    for fuelStep in [0:fuelBound + 1] do
-      if fuelStep == fuelBound then return fuelOut "Loads.loc"
+    let bound := fuel
+    for step in [0:bound + 1] do
+      if step == bound then return fuelOut "Loads.loc"
       match defsOf[base]? with
       | some (.copy _ (.temp s)) => base := s
       | some (.bin _ op (.temp a) (.imm v)) =>

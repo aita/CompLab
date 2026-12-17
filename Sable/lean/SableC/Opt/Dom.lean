@@ -5,10 +5,10 @@
   Appel, Modern Compiler Implementation 19.2 の Lengauer–Tarjan の代わり）：
     `immediateDominators`（逆後順の不動点）→ `treeChildren` → `dominanceFrontiers` → `numberTree`
   入口は `dominators`。支配の問い合わせ（`DomInfo.dominates`）は前順の番号と部分木の大きさで O(1)。
-  支配辺境の集合は CPython の `set` と同じ順に反復する（`ProbeSet`）：φ を置く順がそれで決まる。
+  支配辺境の集合は要素を足した順に反復する（`OrderedSet`）：φ を置く順がそれで決まる。
 -/
 import SableC.Opt.Fn
-import SableC.Opt.ProbeSet
+import SableC.Opt.OrderedSet
 import SableProof.Dom
 
 namespace SableC.Opt
@@ -20,7 +20,7 @@ structure DomInfo where
   rpo : Array BlockId
   idom : HashMap BlockId BlockId              -- 入口は自分自身
   children : HashMap BlockId (Array BlockId)
-  frontier : HashMap BlockId ProbeSet
+  frontier : HashMap BlockId OrderedSet
   preds : HashMap BlockId (Array BlockId)
   entry : BlockId
   pre : HashMap BlockId Nat                   -- 支配木の前順の番号
@@ -115,9 +115,9 @@ private def treeChildren (rpo : Array BlockId) (idom : HashMap BlockId BlockId) 
     まで木を上り、通ったブロックの辺境に `b` を入れる。入口は、前任があれば（ループの頭）
     入口自身まで上る（Python の `dominators` と同じ）。 -/
 private def dominanceFrontiers (entry : BlockId) (rpo : Array BlockId) (idom : HashMap BlockId BlockId)
-    (preds : HashMap BlockId (Array BlockId)) : HashMap BlockId ProbeSet := Id.run do
-  let mut frontier : HashMap BlockId ProbeSet := rpo.foldl (fun m b => m.insert b {}) {}
-  let add (fr : HashMap BlockId ProbeSet) (r b : BlockId) := fr.insert r ((fr.getD r {}).insert b)
+    (preds : HashMap BlockId (Array BlockId)) : HashMap BlockId OrderedSet := Id.run do
+  let mut frontier : HashMap BlockId OrderedSet := rpo.foldl (fun m b => m.insert b {}) {}
+  let add (fr : HashMap BlockId OrderedSet) (r b : BlockId) := fr.insert r ((fr.getD r {}).insert b)
   -- 木を上る：高さ（ブロック数）の分で足りる
   let height := rpo.size + 1
   for b in rpo do
