@@ -1,6 +1,12 @@
-(* Dominators (Cooper, Harvey and Kennedy), the dominator tree and dominance
-   frontiers (port of Sable/sable/ssa/dom.py).  Frontiers are [Probe_set]s,
-   built in Python's order, because SSA construction iterates over them. *)
+(* Dominators, the dominator tree and dominance frontiers.
+
+   Python counterpart: Sable/sable/ssa/dom.py.  Book: Sable/doc/04-ssa.md §2, §3.
+   Algorithms: Cooper, Harvey and Kennedy, "A Simple, Fast Dominance
+   Algorithm" (2001) for the immediate dominators; Cytron et al. (1991) for
+   the frontiers.  Entry point: [dominators].
+
+   Frontiers are [Probe_set]s, built in Python's order, because SSA
+   construction iterates over them. *)
 
 open Sable_ir
 open Quad
@@ -24,6 +30,53 @@ let strictly_dominates d a b = a <> b && dominates d a b
 let children d b = Tbl.list d.children b
 let preds d b = Tbl.list d.preds b
 
+(* Dominance frontiers (Cytron et al.): for each join point b, every block
+   from a predecessor up to (not including) b's immediate dominator has b in
+   its frontier.  The entry, when it has predecessors (before
+   [Ssa_build.ensure_entry_has_no_preds]), is walked up to itself. *)
+let dominance_frontiers (f : function_) rpo preds idom =
+  let frontier = Hashtbl.create 16 in
+  List.iter (fun b -> Hashtbl.replace frontier b (Probe_set.create ())) rpo;
+  let fr r = Hashtbl.find frontier r in
+  List.iter
+    (fun b ->
+      let ps = Hashtbl.find preds b in
+      if b = f.entry then
+        List.iter
+          (fun p ->
+            let rec up r =
+              Probe_set.add (fr r) b;
+              if r <> b then up (Hashtbl.find idom r)
+            in
+            up p)
+          ps
+      else if List.length ps >= 2 then
+        List.iter
+          (fun p ->
+            let stop = Hashtbl.find idom b in
+            let rec up r = if r <> stop then (Probe_set.add (fr r) b; up (Hashtbl.find idom r)) in
+            up p)
+          ps)
+    rpo;
+  frontier
+
+(* Preorder numbers and subtree sizes of the dominator tree, with an
+   explicit stack: [a] dominates [b] iff b's number lies in a's range. *)
+let number_tree entry children =
+  let pre = Hashtbl.create 16 and size = Hashtbl.create 16 in
+  let rec walk counter = function
+    | [] -> ()
+    | `Enter n :: rest ->
+      Hashtbl.replace pre n counter;
+      walk (counter + 1) (List.map (fun c -> `Enter c) (Hashtbl.find children n) @ (`Leave n :: rest))
+    | `Leave n :: rest ->
+      Hashtbl.replace size n (counter - Hashtbl.find pre n);
+      walk counter rest
+  in
+  walk 0 [ `Enter entry ];
+  (pre, size)
+
+(** The dominator information of [f]'s reachable blocks. *)
 let dominators (f : function_) : t =
   let rpo = Cfg.reachable f in
   let num = Hashtbl.create 16 in
@@ -35,6 +88,9 @@ let dominators (f : function_) : t =
       if Hashtbl.mem num b then
         Hashtbl.replace preds b (List.filter (Hashtbl.mem num) (Hashtbl.find all_preds b)))
     (Ordered_table.keys f.blocks);
+
+  (* Cooper, Harvey and Kennedy: iterate over the blocks in reverse postorder,
+     each block's idom the intersection of its processed predecessors' *)
   let idom = Hashtbl.create 16 in
   Hashtbl.replace idom f.entry f.entry;
   let n x = Hashtbl.find num x in
@@ -59,42 +115,10 @@ let dominators (f : function_) : t =
     if changed then fixpoint ()
   in
   fixpoint ();
+
   let children = Hashtbl.create 16 in
   List.iter (fun b -> Hashtbl.replace children b []) rpo;
   List.iter (fun b -> Tbl.push children (Hashtbl.find idom b) b) (List.rev rest);
-  let frontier = Hashtbl.create 16 in
-  List.iter (fun b -> Hashtbl.replace frontier b (Probe_set.create ())) rpo;
-  let fr r = Hashtbl.find frontier r in
-  List.iter
-    (fun b ->
-      let ps = Hashtbl.find preds b in
-      if b = f.entry then
-        List.iter
-          (fun p ->
-            let rec up r =
-              Probe_set.add (fr r) b;
-              if r <> b then up (Hashtbl.find idom r)
-            in
-            up p)
-          ps
-      else if List.length ps >= 2 then
-        List.iter
-          (fun p ->
-            let stop = Hashtbl.find idom b in
-            let rec up r = if r <> stop then (Probe_set.add (fr r) b; up (Hashtbl.find idom r)) in
-            up p)
-          ps)
-    rpo;
-  (* preorder numbers and subtree sizes, with an explicit stack *)
-  let pre = Hashtbl.create 16 and size = Hashtbl.create 16 in
-  let rec walk counter = function
-    | [] -> ()
-    | `Enter n :: rest ->
-      Hashtbl.replace pre n counter;
-      walk (counter + 1) (List.map (fun c -> `Enter c) (Hashtbl.find children n) @ (`Leave n :: rest))
-    | `Leave n :: rest ->
-      Hashtbl.replace size n (counter - Hashtbl.find pre n);
-      walk counter rest
-  in
-  walk 0 [ `Enter f.entry ];
+  let frontier = dominance_frontiers f rpo preds idom in
+  let pre, size = number_tree f.entry children in
   { rpo; idom; children; frontier; preds; entry = f.entry; pre; size }
