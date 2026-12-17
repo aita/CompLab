@@ -1104,35 +1104,15 @@ private def initUnits : LowerM Unit := do
   for label in I.inits do
     discard <| call label [] (result := false)
 
-/-- 一つの手続きを Function に下ろす。 -/
-private def run (r : RId) : LowerM Function := do
+/-- 変数の置き場所を記録する。 -/
+private def setLoc (v : VId) (l : Loc) : LowerM Unit := modify fun st => { st with loc := st.loc.insert v l }
+
+/-- 引数を受け取る（Python の `bind_params`）：引数ごとに temp を 1 つ。メモリに住む引数は
+    入口でスロットに写す（var 引数は番地を、集成体は中身を）。 -/
+private def bindParams (r : RId) : LowerM Unit := do
   let I ← info
   let R := I.rt r
   let ts := I.tys
-  -- 関数ごとの状態を初期化（入口 0、出口 1）
-  -- 実数を使うモジュールでは temp 32..63 は浮動小数点のレジスタ（doc/23-real.md）
-  modify fun st => { st with r, params := #[], link := none, blocks := #[], fslots := #[],
-                             nextTemp := if I.reals then 64 else 32,
-                             cur := 0, loc := {}, loops := [], withs := {}, resultPtr := none }
-  let entry ← newBlock
-  start entry
-  let ex ← newBlock
-  modify fun st => { st with exit := ex }
-  let st ← get
-  for (s, owner) in st.slotOwner do
-    if owner == r then
-      if let some sl := st.slots[s]? then
-        modify fun st => { st with fslots := st.fslots.push sl }
-  if I.hasLink r then
-    let l ← tmp
-    modify fun st => { st with link := some l }
-    if let some ls := (← get).linkSlot[r]? then
-      let a ← slotAddr ls
-      emit (.store a 0 (.temp l) 8)
-  if I.returnsString r then
-    let rp ← tmp
-    modify fun st => { st with resultPtr := some rp, params := st.params.push rp }
-  let setLoc (v : VId) (l : Loc) : LowerM Unit := modify fun st => { st with loc := st.loc.insert v l }
   for p in R.params do
     let pt ← tmp
     modify fun st => { st with params := st.params.push pt }
@@ -1156,6 +1136,12 @@ private def run (r : RId) : LowerM Function := do
         copyBlock dst pt P.type
     else
       setLoc p (.reg pt)
+
+/-- 局所変数（と関数の結果）を置き、0 から始める（Python の `init_locals`。Sable の規則）。 -/
+private def initLocals (r : RId) : LowerM Unit := do
+  let I ← info
+  let R := I.rt r
+  let ts := I.tys
   let locals := R.locals ++ (match R.resultVar with | some v => #[v] | none => #[])
   for v in locals do
     let V := I.var v
@@ -1183,11 +1169,50 @@ private def run (r : RId) : LowerM Function := do
     else
       let t ← tmp
       setLoc v (.reg t)
-      emit (.copy t (imm 0))           -- 局所変数は 0 から始まる（Sable の規則）
+      emit (.copy t (imm 0))
+
+/-- 手続きの状態を初めにし（入口 0、出口 1）、フレームのスロット、静的リンク、文字列の結果の
+    置き場所の番地を受け取る。実数を使うモジュールでは temp 32..63 は浮動小数点のレジスタ
+    （doc/23-real.md §4）。 -/
+private def beginRoutine (r : RId) : LowerM BlockId := do
+  let I ← info
+  modify fun st => { st with r, params := #[], link := none, blocks := #[], fslots := #[],
+                             nextTemp := if I.reals then 64 else 32,
+                             cur := 0, loc := {}, loops := [], withs := {}, resultPtr := none }
+  let entry ← newBlock
+  start entry
+  let ex ← newBlock
+  modify fun st => { st with exit := ex }
+  let st ← get
+  for (s, owner) in st.slotOwner do
+    if owner == r then
+      if let some sl := st.slots[s]? then
+        modify fun st => { st with fslots := st.fslots.push sl }
+  if I.hasLink r then
+    let l ← tmp
+    modify fun st => { st with link := some l }
+    if let some ls := (← get).linkSlot[r]? then
+      let a ← slotAddr ls
+      emit (.store a 0 (.temp l) 8)
+  if I.returnsString r then
+    let rp ← tmp
+    modify fun st => { st with resultPtr := some rp, params := st.params.push rp }
+  return entry
+
+/-- 一つの手続きを Function に下ろす（Python の `FnLower.run`）：入口で引数と局所変数を置き、
+    本体の文を下ろし、出口で結果を返す。 -/
+private def run (r : RId) : LowerM Function := do
+  let I ← info
+  let R := I.rt r
+  let entry ← beginRoutine r
+  bindParams r
+  initLocals r
   for g in I.globals do
     setLoc g (.global (globalLabel I (I.var g)))
   if r == I.main then initUnits
+
   for s in R.body.getD [] do stmt s
+  let ex := (← get).exit
   jumpTo ex
   match R.resultVar with
   | some rv =>
@@ -1196,6 +1221,7 @@ private def run (r : RId) : LowerM Function := do
       setTerm ex (.ret (some v))
     else setTerm ex (.ret none)
   | none => setTerm ex (.ret none)
+
   let st ← get
   let blocks := (List.range st.blocks.size).toArray.map fun k =>
     let (body, term) := st.blocks[k]!
