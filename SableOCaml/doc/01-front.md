@@ -168,7 +168,7 @@ Python との比較は開発用のスクリプトで行います（Python は試
 - `test/front/front_vs_python.sh`：例、`lean` の例、ユニットの例、`bad/`、`units/` の全てについて、
   Quad（`quadnorm.py` で並びをそろえる）と診断を Python と比べます。
 - `test/front/random_vs_python.py`：Sable の `tests/props/gen.py` の乱数プログラムで比べます。
-- `test/identity/compare.sh`：アセンブリと実行形式のバイト単位の比較（[3章](03-asm-link.md)）。
+- `test/identity/compare.sh`：両方の作った実行形式の振る舞いの比較（バイト列の違いは数えるだけ。[3章](03-asm-link.md)）。
 
 ---
 

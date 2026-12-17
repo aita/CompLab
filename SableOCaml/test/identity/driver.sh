@@ -6,15 +6,21 @@
 #
 # Each case runs `python3 -m sable ARGS` and `sablec ARGS` (or sable.asm and
 # sableas) in a copy of the same directory (at the same path, one after the
-# other), with the same stdin, and
-# compares standard output, standard error, the exit code and every file
-# written. Standard error is compared whole, except where Python prints a
-# traceback or argparse its usage (the usage lists options sablec does not
-# have): there only its last line. "sablec:" and "sableas:" are read as
-# "sable:" and "sable.asm:".
+# other), with the same stdin, and compares the behaviour: the exit code,
+# standard output (a program's output, the interpreter's, a diagnostic) and
+# standard error. Standard error is compared whole, except where Python
+# prints a traceback or argparse its usage (the usage lists options sablec
+# does not have): there only its last line. "sablec:" and "sableas:" are
+# read as "sable:" and "sable.asm:".
+#
+# The ports need not write the same assembly as Python, so what depends on
+# it is compared for information only, counted but never failing: the files
+# written (assembly, executables, Quad JSON), and with --dump or --stats the
+# dumps on standard output and, when the compiler succeeds, the stats on
+# standard error.
 #
 # Covered: the fuzzer's regression cases, a unit as the source (without
-# -c), -c, --emit-quad bytes, --interp (output, exit code, faults, deep
+# -c), -c, --emit-quad, --interp (output, exit code, faults, deep
 # recursion), --toolchain gnu executables,
 # RISC-V --dump with --stats, running the programs (--run) on the three
 # targets (exit codes, a signal, input), bad command lines and files, Quad
@@ -30,7 +36,7 @@ cases=$here/test/identity/cases
 ex=$here/examples
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-ok=0; bad=0; n=0
+ok=0; bad=0; n=0; info=0
 all=quad,ssa,opt,dessa,asm,alloc,peep,sched
 
 # check MODE DIR STDIN WHO ARGS...: WHO is sable or asm; MODE full, last or
@@ -57,24 +63,33 @@ check() {
     sed -i 's/^sableas: /sable.asm: /; s/^usage: sableas /usage: sable.asm /' "$w/ml.err" "$w/ml.out"
   fi
   mv "$w/run" "$w/ml"
-  local why=""
-  cmp -s "$w/py.out" "$w/ml.out" || why="$why stdout"
+  # with --dump or --stats, stdout and (on success) stderr show the code
+  local listing=0
+  case " $* " in *" --dump "*|*" --stats "*) listing=1 ;; esac
+  local why="" differs=""
   cmp -s "$w/py.rc" "$w/ml.rc" || why="$why exit($(cat "$w/py.rc")/$(cat "$w/ml.rc"))"
+  if cmp -s "$w/py.out" "$w/ml.out"; then :
+  elif [ $listing = 1 ]; then differs="$differs stdout"
+  else why="$why stdout"
+  fi
+  local errs=same
   if [ "$mode" = full ]; then
-    cmp -s "$w/py.err" "$w/ml.err" || why="$why stderr"
-  elif [ "$mode" = code ]; then
-    :
-  else
-    [ "$(tail -n 1 "$w/py.err")" = "$(tail -n 1 "$w/ml.err")" ] || why="$why stderr"
+    cmp -s "$w/py.err" "$w/ml.err" || errs=differ
+  elif [ "$mode" = last ]; then
+    [ "$(tail -n 1 "$w/py.err")" = "$(tail -n 1 "$w/ml.err")" ] || errs=differ
+  fi
+  if [ $errs = differ ]; then
+    if [ $listing = 1 ] && [ "$(cat "$w/py.rc")" = 0 ]; then differs="$differs stats"; else why="$why stderr"; fi
   fi
   rm -rf "$w/py/__pycache__"
-  diff -rq "$w/py" "$w/ml" >/dev/null 2>&1 || why="$why files"
-  if [ -z "$why" ]; then ok=$((ok+1)); rm -rf "$w"
+  diff -rq "$w/py" "$w/ml" >/dev/null 2>&1 || differs="$differs files"
+  [ -n "$differs" ] && info=$((info+1))
+  if [ -z "$why" ]; then ok=$((ok+1))
   else
     bad=$((bad+1)); echo "DIFFER ($who${why}): $* [in $(basename "$dir")]"
-    [ -n "${IDENTITY_VERBOSE:-}" ] && { diff "$w/py.err" "$w/ml.err" | head -5; diff -rq "$w/py" "$w/ml" | head -5; }
-    rm -rf "$w"
+    [ -n "${IDENTITY_VERBOSE:-}" ] && { diff "$w/py.out" "$w/ml.out" | head -5; diff "$w/py.err" "$w/ml.err" | head -5; }
   fi
+  rm -rf "$w"
 }
 
 # a directory with only the given files
@@ -460,5 +475,6 @@ ok.s -o nodir/x
 --target aarch64 ab11.s -o out
 EOF
 
-echo "driver identity: $ok identical, $bad different"
+echo "driver: $ok cases behave alike, $bad not"
+echo "information: $info cases wrote other files, dumps or stats than Python"
 [ $bad -eq 0 ]

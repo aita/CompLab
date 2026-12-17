@@ -23,7 +23,8 @@
 元にしたのは Python の Sable の `sable/asm/`（`isa.py`, `assembler.py`, `linker.py`, `dynamic.py`）と
 `sable/__main__.py`, `sable/compiler.py` です。設計は Sable の
 [13章](../../Sable/doc/13-asm.md)と[付録 B](../../Sable/doc/B-units-dynlink.md)のとおりなので、ここでは
-**OCaml に移すときに決めたこと**と、**Python とバイト単位で同じにするために気をつけたこと**を中心に書きます。
+**OCaml に移すときに決めたこと**と、**Python と同じ結果にするために気をつけたこと**を中心に書きます
+（今はバイト単位で同じです。試験が求めるのは振る舞いの一致です）。
 
 ---
 
@@ -261,8 +262,8 @@ Python も OCaml も `sable: unit Sablert would be libsablert.so, the run-time l
 | `test/asm/test_asm_targets.ml` | AArch64 と x86-64：ランタイムと乱数の命令列（ラベル・`.zero`・`.p2align` を挟む）を GNU as/ld と比べる、ジャンプの緩和の境目、レビューで見つかった入力（境界揃えを挟む緩和、詰め物、奇数の大きさのオブジェクト、1 TiB の `.bss`、拒むべき AArch64 の命令）、リンカが断るもの |
 | `test/e2e/test_e2e.ml` | 全ての例題を `sablec` で全ての構成でコンパイルし、qemu で動かす |
 | `test/e2e/test_interop.ml` | Python の作った `.so` と OCaml の作った実行形式を混ぜて動かす |
-| `test/identity/compare.sh` | Python とのバイト単位の比較（開発用。dune のテストではない） |
-| `test/identity/driver.sh` | ドライバ、`--interp`、`--run`、誤りの文と終了コード、`sableas` の比較（`compare.sh` の最後に動く） |
+| `test/identity/compare.sh` | Python と振る舞いを比べる。バイト列の違いは数えるだけ（開発用。dune のテストではない） |
+| `test/identity/driver.sh` | ドライバ、`--interp`、`--run`、誤りの文と終了コード、`sableas` の振る舞いの比較（`compare.sh` の最後に動く） |
 
 ### 性質テスト（QCheck）
 
@@ -316,16 +317,20 @@ AArch64 と x86-64 の 5 つの構成（`--target` 付きの `-O`、`-O0`、`--k
 ### Python との比較
 
 `test/identity/compare.sh` は、全ての例題と 4 つの構成（`-O`, `-O0`, `--k 9`, naive）について、
-Python と SableOCaml で `.s`、静的な実行形式、動的な実行形式と隣に書かれる全ての `.so` を作り、
-`cmp` で比べます。アセンブラだけ（`sableas` と `python3 -m sable.asm`）、`--shared` の `rt.s` と
-`ldsable.s` も比べます。ユニットを使う例題も含めて、3 つの機械を合わせて比べた 4071 個のファイルが全てバイト単位で一致しました。
-最後に `test/identity/driver.sh` が、ドライバーの振る舞い（エラーメッセージ・終了コード・`--interp`・`--run`・
-書き出す全てのファイル）を 366 通りの呼び出しで比べ、これも全て一致しています。
+Python と SableOCaml で静的な実行形式と動的な実行形式（隣に全ての `.so` を書く）を作って qemu で動かし、
+4 つとも期待どおりの標準出力と終了コード（`.out` と `.code`）になることを見ます。アセンブラだけ
+（`sableas` と `python3 -m sable.asm`）で Python の `.s` から作った実行形式も動かします。
+移植は Python と別の命令を選んでもよいので、`.s`・実行形式・`.so`（`--shared` の `rt.s` と `ldsable.s` も）の
+バイト列は情報として比べるだけで、違うファイルの数を最後に表示し、失敗にはしません
+（今は 3 つの機械を合わせた 4071 個のファイルが全てバイト単位で同じです）。
+最後に `test/identity/driver.sh` が、ドライバーの振る舞い（エラーメッセージ・終了コード・`--interp`・`--run`）を
+366 通りの呼び出しで比べ、これも全て一致しています。書き出したファイルと、`--dump` の出力、成功したときの
+`--stats` は、同じ理由で数えるだけです。
 AArch64 と x86-64 の比較は [4 章](04-targets.md) にあります。
 
 `test/identity/driver.sh`（`compare.sh` が最後に呼びます。`IDENTITY_NO_DRIVER=1` で飛ばせます）は、
-同じディレクトリの写しで両方を（同じパスで順に）動かし、標準出力、標準エラー、終了コード、書かれた
-全てのファイルを比べます（トレースバックと argparse の usage は最後の行だけ）。比べるのは、
+同じディレクトリの写しで両方を（同じパスで順に）動かし、標準出力、標準エラー、終了コードを比べます
+（トレースバックと argparse の usage は最後の行だけ。書かれたファイルとダンプ・統計は数えるだけ）。比べるのは、
 ユニットをソースにしたとき（`--dump`、`--stats`、`--emit-quad` 付き）、`-c`、全ての例題の
 `--emit-quad` のバイト列と `--interp`（出力と終了コード。`test/identity/cases/` の深い再帰、
 スタックあふれ、燃料切れ、入力の尽きた `Read`）、Quad JSON を読み直しての `--interp` と `--dump`、

@@ -2,9 +2,11 @@
 
 SableOCaml は、Turbo Pascal に似た言語 Sable を RISC-V（RV64IM、Linux のユーザーモード）に
 コンパイルする、OCaml による独立した実装です（AArch64 と x86-64 にも出力できます。[4 章](04-targets.md)）。Python の [Sable](../../Sable/doc/index.md) が
-参照実装で、同じソースから**バイト単位で同じ**アセンブリ、実行形式、共有ライブラリを書くことを
-目標にしています。アルゴリズムの説明は Sable の本にあるので、この本は OCaml に移すときに決めたことと、
-同じバイト列にするための工夫を書きます。
+参照実装で、同じソースから**同じように動く**プログラム（同じ出力、同じ終了コード、同じ実行時エラー）と
+同じ診断を出すことを求めています。今の SableOCaml はアセンブリ、実行形式、共有ライブラリまで Python と
+バイト単位で同じですが、それは試験の条件ではありません（移植ごとに OCaml らしい書き方を選んでよく、
+試験はバイト列の違いを数えて報告するだけです）。アルゴリズムの説明は Sable の本にあるので、
+この本は OCaml に移すときに決めたことと、同じ結果にするための工夫を書きます。
 
 | 章 | 内容 | コード |
 |---|---|---|
@@ -24,7 +26,7 @@ $ dune test                       # 全てのテスト（qemu-riscv64 がなけ�
 $ ./_build/default/bin/sablec.exe examples/gcd.pas -o /tmp/gcd.s --run   # 既定では examples/gcd.s を書く
 $ ./_build/default/bin/sablec.exe examples/units/diamond.pas --run --dynamic
 $ ./_build/default/bin/sablec.exe examples/gcd.pas --target aarch64 --run   # qemu-aarch64
-$ test/identity/compare.sh        # Python の Sable とのバイト単位の比較（Python が要る）
+$ test/identity/compare.sh        # Python の Sable と振る舞いを比べる（Python が要る）
 ```
 
 ## コードの形
