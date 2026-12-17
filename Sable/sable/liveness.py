@@ -1,4 +1,10 @@
-"""Liveness over machine instructions, and the interference graph built from it.
+"""Liveness over machine instructions (Appel, Modern Compiler Implementation,
+ch. 10; doc/08-regalloc.md §1).
+
+Entry points: ``successors`` (the flow graph) and ``liveness`` (the temps
+live out of each instruction). The register allocator builds its
+interference graph from them (regalloc/irc.py, ``IRC.build``); the Lean
+checker rebuilds both from the certificate.
 
 The flow graph has one node per instruction. Its successors are the next
 instruction when ``jumps`` is None, and otherwise the labels it lists — a
@@ -10,15 +16,13 @@ The equations, solved backwards to a fixed point::
     in[n]  = use[n] ∪ (out[n] − def[n])
     out[n] = ∪ { in[s] | s ∈ succ[n] }
 
-Interference follows Appel's rule: at a non-move instruction every
+Interference follows Appel's rule (ch. 10): at a non-move instruction every
 definition interferes with everything live out; at a move ``d ← s`` the
 definition does not interfere with ``s``, which is what makes coalescing
 possible.
 """
 
 from __future__ import annotations
-
-from dataclasses import dataclass
 
 from . import assem as R
 from .assem import Instr, LabelI, MoveI
@@ -58,30 +62,3 @@ def liveness(code: list[Instr]) -> list[set[int]]:
                 live_out[n], live_in[n] = new_out, new_in
                 changed = True
     return live_out
-
-
-@dataclass(slots=True)
-class Graph:
-    """An interference graph: its temps, its edges, and the moves between temps."""
-    nodes: set[int]
-    adj: set[tuple[int, int]]            # both directions
-    moves: list[MoveI]
-
-
-def interference(code: list[Instr], live_out: list[set[int]]) -> Graph:
-    """The interference graph of ``code``, by Appel's rule (see the module docstring)."""
-    nodes: set[int] = set()
-    adj: set[tuple[int, int]] = set()
-    moves: list[MoveI] = []
-    for i, out in zip(code, live_out):
-        nodes |= set(R.defs(i)) | set(R.uses(i))
-        live = out
-        if isinstance(i, MoveI):
-            live = out - {i.src}         # a move's ends may share a register
-            moves.append(i)
-        for d in R.defs(i):
-            for x in live:
-                if x != d:
-                    adj.add((d, x))
-                    adj.add((x, d))
-    return Graph(nodes, adj, moves)

@@ -38,7 +38,7 @@ from typing import TYPE_CHECKING
 from .. import quad as Q
 from ..assem import Instr, LabelI, MoveI, Oper
 from ..quad import Imm, Op, Operand
-from ..select import arg_places, uses_reals
+from ..select import arg_places, uses_reals, wrapped_order
 
 if TYPE_CHECKING:
     from . import Target, Tuning
@@ -249,19 +249,34 @@ class BaseSelector:
 
     def run(self) -> list[Instr]:
         """The routine's instructions: its entry, then its blocks in layout order."""
-        from ..cfg import layout, rotated_layout
-        f, t = self.f, self.t
-        if self.tune is None:
-            order = layout(f)
-        else:
-            order, self.flip = rotated_layout(f)
-            if self.tune.hoist:
-                from ..cfg import hoist_homes
-                self.homes, self.room = hoist_homes(f, self.tune.saved)
-
-        # The entry: callee-saved registers into temps, then the parameters and the static link.
-        self.out.append(LabelI(f"{f.name}:", f.name))
+        order = self.block_order()
         wrap = None if self.tune is None else self.tune.wrap
+        self.entry(wrap)
+        if wrap is not None:
+            order = wrapped_order(self.f, order, wrap)
+        at = self.select_blocks(order, wrap)
+        self.place_hoisted(at)
+        return self.out
+
+    def block_order(self) -> list[int]:
+        """The order of the blocks; at -O the loops rotated (doc/21-backopt.md §1),
+        and the preheaders found that the constants of each loop are built in (§2)."""
+        from ..cfg import layout, rotated_layout
+        f = self.f
+        if self.tune is None:
+            return layout(f)
+        order, self.flip = rotated_layout(f)
+        if self.tune.hoist:
+            from ..cfg import hoist_homes
+            self.homes, self.room = hoist_homes(f, self.tune.saved)
+        return order
+
+    def entry(self, wrap: int | None) -> None:
+        """The entry: callee-saved registers into temps (at the frame's label
+        instead, when the frame is shrink-wrapped), then the parameters and the
+        static link."""
+        f, t = self.f, self.t
+        self.out.append(LabelI(f"{f.name}:", f.name))
         for s in self.callee_saved:
             x = self.ftmp() if s >= 32 else self.tmp()
             self.saves.append((s, x))
@@ -278,13 +293,10 @@ class BaseSelector:
         if f.link is not None:
             self.mv(f.link, t.link)
 
-        if wrap is not None:                        # shrink-wrapped: the entry, the frameless return, the rest
-            entry_branch = f.blocks[f.entry].term
-            assert isinstance(entry_branch, Q.Branch)
-            x = entry_branch.then if entry_branch.else_ == wrap else entry_branch.else_
-            order = [f.entry, x] + [b for b in order if b not in (f.entry, x)]
-
-        # The blocks; ``at`` remembers where each preheader's jump goes, for the hoisted constants.
+    def select_blocks(self, order: list[int], wrap: int | None) -> dict[int, int]:
+        """Select the blocks in ``order``. Returns, for each preheader, where its
+        jump goes in ``out``: the hoisted constants go before it."""
+        f = self.f
         pres = set(self.homes.values())
         at: dict[int, int] = {}
         for k, b in enumerate(order):
@@ -305,21 +317,22 @@ class BaseSelector:
             if b in pres:
                 at[b] = len(self.out)
             self.term(blk.term, nxt, b)
+        return at
 
-        # The hoisted constants, before each preheader's jump (from the last, so that
-        # the positions of the earlier ones stay right). They are selected into an
-        # empty ``out`` and spliced in.
+    def place_hoisted(self, at: dict[int, int]) -> None:
+        """(-O) The hoisted constants, before each preheader's jump (from the last,
+        so that the positions of the earlier ones stay right). They are selected
+        into an empty ``out`` and spliced in."""
         for p in sorted(at, key=lambda p: -at[p]):
             out, self.out = self.out, []
             for v, x in self.pending.get(p, []):
-                if x in f.freal:
+                if x in self.f.freal:
                     asm, src = self.fconst_asm(v)
                     self.op(asm, [x], src)
                 else:
                     self.li(x, v)
             out[at[p]:at[p]] = self.out
             self.out = out
-        return self.out
 
     def start_block(self, blk: Q.Block) -> None:
         """Called before the quads of each block are selected."""
