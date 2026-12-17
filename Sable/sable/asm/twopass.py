@@ -27,6 +27,10 @@ otherwise. So the passes are:
 
 The machine-specific parts (operands, the encoding tables, code padding, data
 directive widths) are an ``ISA``: a64.py and x64.py.
+
+The book's chapter is doc/13-asm.md §8.1. Entry point: ``assemble``; pass 1
+is ``Reader``, passes 2 and 3 are ``encode_section`` (with ``relax`` and
+``layout``).
 """
 
 from __future__ import annotations
@@ -178,6 +182,7 @@ class Macro:
     body: list[str]
 
 
+# A recursive macro would expand for ever: give up after this many expansions.
 MAX_EXPANSIONS = 10000
 
 
@@ -185,174 +190,221 @@ def assemble(text: str, machine: str) -> Object:
     """AArch64 or x86-64 assembly text to an object, in the passes of the module docstring."""
     m = isa(machine)
     obj = Object(machine=machine)
-    items: dict[str, list[Item]] = {s: [] for s in SECTIONS}
-    where: dict[str, str] = {}                              # label -> its section
-    sec = ".text"
-    numeric: dict[str, list[tuple[int, str]]] = {}          # "1" -> [(instruction index, unique name)]
-    counter = 0
-    lines: list[Line] = []
-    refs: list[tuple[int, int, str]] = []                   # (lines index, operand index, "1f")
-    macros: dict[str, Macro] = {}
-    recording: tuple[str, Macro] | None = None
-    work = [(no, raw) for no, raw in enumerate(text.splitlines(), 1)]
-    work.reverse()
-    expansions = 0
+    reader = Reader(m, obj)
+    reader.read(text)
+    for s in SECTIONS:
+        encode_section(obj, m, reader.items[s], reader.where, s)
+    return obj
 
-    # Pass 1: labels, directives, macros; instructions are parsed later, once 1f and 1b are known.
-    while work:
-        no, raw = work.pop()
-        s = strip_comment(raw, m.comment).strip()
-        if m.line_comment and s.startswith(m.line_comment):
-            continue
-        if recording is not None:
+
+class Reader:
+    """Pass 1: labels, directives and macros make the items of each section;
+    instructions are parsed at the end, once ``1f`` and ``1b`` are known."""
+
+    def __init__(self, m: ISA, obj: Object) -> None:
+        self.m = m
+        self.obj = obj
+        self.items: dict[str, list[Item]] = {s: [] for s in SECTIONS}
+        self.where: dict[str, str] = {}                         # label -> its section
+        self.sec = ".text"
+        self.numeric: dict[str, list[tuple[int, str]]] = {}     # "1" -> [(instruction index, unique name)]
+        self.counter = 0
+        self.lines: list[Line] = []
+        self.refs: list[tuple[int, int, str]] = []              # (lines index, operand index, "1f")
+        self.macros: dict[str, Macro] = {}
+        self.recording: tuple[str, Macro] | None = None
+        self.work: list[tuple[int, str]] = []                   # lines still to read, the next last
+        self.expansions = 0
+
+    def read(self, text: str) -> None:
+        """Read every line of ``text``, then parse the instructions."""
+        self.work = [(no, raw) for no, raw in enumerate(text.splitlines(), 1)]
+        self.work.reverse()
+        while self.work:
+            no, raw = self.work.pop()
+            self.line(no, raw)
+        if self.recording is not None:
+            raise AsmError(len(text.splitlines()), f".macro {self.recording[0]} without .endm")
+
+        resolve_numeric_labels(self.refs, self.numeric, self.lines)
+        for ln in self.lines:
+            try:
+                ln.insn = self.m.parse(ln.op, ln.args)
+            except (ValueError, IndexError, KeyError) as e:
+                raise AsmError(ln.no, f"{ln.op} {', '.join(ln.args)}: {e}") from None
+
+    def line(self, no: int, raw: str) -> None:
+        """One line: its labels, then its directive or instruction."""
+        s = strip_comment(raw, self.m.comment).strip()
+        if self.m.line_comment and s.startswith(self.m.line_comment):
+            return
+        if self.recording is not None:
             if s.split(None, 1)[:1] == [".endm"]:
-                macros[recording[0]] = recording[1]
-                recording = None
+                self.macros[self.recording[0]] = self.recording[1]
+                self.recording = None
             else:
-                recording[1].body.append(s)
-            continue
-        while (lm := LABEL.match(s)) is not None:
-            name = lm.group(1)
-            if name.isdigit():
-                counter += 1
-                uniq = f".L{name}.{counter}"
-                numeric.setdefault(name, []).append((len(lines), uniq))
-                name = uniq
-            if name in where:
-                raise AsmError(no, f"label {name} defined twice")
-            where[name] = sec
-            items[sec].append(Label(name))
-            s = s[lm.end():].strip()
+                self.recording[1].body.append(s)
+            return
+        s = self.labels(no, s)
         if not s:
-            continue
+            return
+
         op, _, rest = s.partition(" ")
         op = op.strip()
-        args = m.split(rest.strip()) if not op.startswith(".") else split_plain(rest.strip())
+        args = self.m.split(rest.strip()) if not op.startswith(".") else split_plain(rest.strip())
         if "" in args:                           # "a,,b" or "a," (GNU as: missing operand)
             raise AsmError(no, f"missing operand: {s}")
         try:
-            if op in macros:
-                expansions += 1
-                if expansions > MAX_EXPANSIONS:
-                    raise ValueError("too many macro expansions")
-                mac = macros[op]
-                vals = dict(zip(mac.params, args))
-                if len(args) != len(mac.params):
-                    raise ValueError(f"macro {op} takes {len(mac.params)} arguments")
-                body = [re.sub(r"\\(\w+)", lambda g: vals.get(g.group(1), g.group(0)), b) for b in mac.body]
-                work.extend((no, b) for b in reversed(body))
-            elif op == ".macro":
-                name, *params = re.split(r"[\s,]+", rest.strip())
-                if not re.fullmatch(r"[A-Za-z_.][\w.]*", name):
-                    raise ValueError(f"bad macro name {name}")
-                recording = (name, Macro([p for p in params if p], []))
-            elif op in (".text", ".data", ".bss"):
-                sec = op
-            elif op == ".section":
-                name = args[0].split(",")[0].strip()
-                if name not in SECTIONS:
-                    raise AsmError(no, f"unknown section {name}")
-                sec = name
-            elif op in (".globl", ".global"):
-                obj.globals.update(args)
-            elif op in (".p2align", ".align", ".balign"):
-                a = number(args[0])
-                p2 = op == ".p2align" or op == ".align" and m.align_is_p2
-                if not (0 <= a <= MAX_P2ALIGN if p2 else a in ALIGNS):
-                    raise ValueError(f"bad alignment: {args[0]} (a power of two up to {1 << MAX_P2ALIGN})")
-                n = 1 << a if p2 else a
-                obj.align[sec] = max(obj.align[sec], n)
-                items[sec].append(Align(n))
-            elif op in (".zero", ".space"):
-                n = number(args[0])
-                if not 0 <= n <= (MAX_BSS if sec == ".bss" else MAX_ZERO):
-                    raise ValueError(f"bad size: {args[0]} (0 to {MAX_BSS} in .bss, to {MAX_ZERO} elsewhere)")
-                items[sec].append(Space(n))
-            elif op in m.widths:
-                if sec == ".bss":
-                    raise AsmError(no, "data in .bss")
-                width = m.widths[op]
-                d = Data(b"")
-                buf = bytearray()
-                for a in args:
-                    if NUM.match(a):
-                        buf += (number(a) & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
-                    elif width == 8:
-                        d.refs.append((len(buf), 8, a))
-                        buf += bytes(8)
-                    else:
-                        raise AsmError(no, f"a symbol needs 8 bytes: {a}")
-                d.data = bytes(buf)
-                if args:                    # .byte alone is nothing, not even data before an alignment
-                    items[sec].append(d)
-            elif op in (".ascii", ".asciz", ".string"):
-                if sec == ".bss":
-                    raise AsmError(no, "data in .bss")
-                for a in args:
-                    items[sec].append(Data(parse_string(a) + (b"\0" if op != ".ascii" else b"")))
-            elif op in m.ignored:
-                pass
-            elif op.startswith("."):
-                raise AsmError(no, f"unknown directive {op}")
-            else:
-                if sec != ".text":
-                    raise AsmError(no, "instruction outside .text")
-                for k, a in enumerate(args):
-                    if re.fullmatch(r"\d+[fb]", a):
-                        refs.append((len(lines), k, a))
-                ln = Line(no, op, args)
-                lines.append(ln)
-                items[sec].append(ln)
+            self.statement(no, op, rest, args)
         except (ValueError, IndexError) as e:
             raise AsmError(no, str(e)) from None
-    if recording is not None:
-        raise AsmError(len(text.splitlines()), f".macro {recording[0]} without .endm")
 
-    resolve_numeric_labels(refs, numeric, lines)
-    for ln in lines:
-        try:
-            ln.insn = m.parse(ln.op, ln.args)
-        except (ValueError, IndexError, KeyError) as e:
-            raise AsmError(ln.no, f"{ln.op} {', '.join(ln.args)}: {e}") from None
+    def labels(self, no: int, s: str) -> str:
+        """Define the labels at the start of ``s``; the rest of the line."""
+        while (lm := LABEL.match(s)) is not None:
+            name = lm.group(1)
+            if name.isdigit():
+                self.counter += 1
+                uniq = f".L{name}.{self.counter}"
+                self.numeric.setdefault(name, []).append((len(self.lines), uniq))
+                name = uniq
+            if name in self.where:
+                raise AsmError(no, f"label {name} defined twice")
+            self.where[name] = self.sec
+            self.items[self.sec].append(Label(name))
+            s = s[lm.end():].strip()
+        return s
 
-    # Pass 2: lay out each section (relaxing jumps), then encode it.
-    for s in SECTIONS:
-        its = items[s]
-        long = relax(its, where, s, m.short)
-        pos, size, _ = layout(its, long)
-        out = bytearray()
-        after_data = False          # the last item that took room was data, not an instruction
-        for k, it in enumerate(its):
-            assert s == ".bss" or len(out) == pos[k]
-            match it:
-                case Label(name):
-                    obj.symbols[name] = Symbol(name, s, pos[k])
-                case Data(data, drefs):
-                    if s != ".bss":
-                        out += data
-                    after_data = True          # even .ascii "", as GNU as
-                    for off, _, sym in drefs:
-                        obj.relocs.append(Reloc(s, pos[k] + off, RelocKind.ABS64, sym))
-                case Space(n):
-                    if s != ".bss":
-                        out += bytes(n)
-                    after_data = True          # even .zero 0
-                case Align(n):
-                    pad = -pos[k] % n
-                    if s != ".bss":
-                        out += m.fill(pad, after_data) if s == ".text" else bytes(pad)
-                case Line():
-                    assert it.insn is not None
-                    after_data = False
-                    code = it.insn.encode(long[k])
-                    out += code.data
-                    for f in code.fixups:
-                        obj.relocs.append(Reloc(s, pos[k] + f.offset, f.kind, f.symbol, f.addend))
-        if s == ".bss":
-            obj.bss_size = size
+    def statement(self, no: int, op: str, rest: str, args: list[str]) -> None:
+        """A macro call, a directive or an instruction."""
+        obj, sec, items = self.obj, self.sec, self.items
+        if op in self.macros:
+            self.expand(op, args, no)
+        elif op == ".macro":
+            name, *params = re.split(r"[\s,]+", rest.strip())
+            if not re.fullmatch(r"[A-Za-z_.][\w.]*", name):
+                raise ValueError(f"bad macro name {name}")
+            self.recording = (name, Macro([p for p in params if p], []))
+        elif op in (".text", ".data", ".bss"):
+            self.sec = op
+        elif op == ".section":
+            name = args[0].split(",")[0].strip()
+            if name not in SECTIONS:
+                raise AsmError(no, f"unknown section {name}")
+            self.sec = name
+        elif op in (".globl", ".global"):
+            obj.globals.update(args)
+        elif op in (".p2align", ".align", ".balign"):
+            self.align(op, args)
+        elif op in (".zero", ".space"):
+            n = number(args[0])
+            if not 0 <= n <= (MAX_BSS if sec == ".bss" else MAX_ZERO):
+                raise ValueError(f"bad size: {args[0]} (0 to {MAX_BSS} in .bss, to {MAX_ZERO} elsewhere)")
+            items[sec].append(Space(n))
+        elif op in self.m.widths:
+            self.data(no, op, args)
+        elif op in (".ascii", ".asciz", ".string"):
+            if sec == ".bss":
+                raise AsmError(no, "data in .bss")
+            for a in args:
+                items[sec].append(Data(parse_string(a) + (b"\0" if op != ".ascii" else b"")))
+        elif op in self.m.ignored:
+            pass
+        elif op.startswith("."):
+            raise AsmError(no, f"unknown directive {op}")
         else:
-            obj.sections[s] = out
-    return obj
+            self.instruction(no, op, args)
+
+    def expand(self, op: str, args: list[str], no: int) -> None:
+        """A macro's body, its parameters replaced, goes before the next line."""
+        self.expansions += 1
+        if self.expansions > MAX_EXPANSIONS:
+            raise ValueError("too many macro expansions")
+        mac = self.macros[op]
+        vals = dict(zip(mac.params, args))
+        if len(args) != len(mac.params):
+            raise ValueError(f"macro {op} takes {len(mac.params)} arguments")
+        body = [re.sub(r"\\(\w+)", lambda g: vals.get(g.group(1), g.group(0)), b) for b in mac.body]
+        self.work.extend((no, b) for b in reversed(body))
+
+    def align(self, op: str, args: list[str]) -> None:
+        """``.p2align``, ``.align`` or ``.balign``."""
+        a = number(args[0])
+        p2 = op == ".p2align" or op == ".align" and self.m.align_is_p2
+        if not (0 <= a <= MAX_P2ALIGN if p2 else a in ALIGNS):
+            raise ValueError(f"bad alignment: {args[0]} (a power of two up to {1 << MAX_P2ALIGN})")
+        n = 1 << a if p2 else a
+        self.obj.align[self.sec] = max(self.obj.align[self.sec], n)
+        self.items[self.sec].append(Align(n))
+
+    def data(self, no: int, op: str, args: list[str]) -> None:
+        """A data directive of the machine's widths: numbers, or symbols' addresses in 8 bytes."""
+        if self.sec == ".bss":
+            raise AsmError(no, "data in .bss")
+        width = self.m.widths[op]
+        d = Data(b"")
+        buf = bytearray()
+        for a in args:
+            if NUM.match(a):
+                buf += (number(a) & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
+            elif width == 8:
+                d.refs.append((len(buf), 8, a))
+                buf += bytes(8)
+            else:
+                raise AsmError(no, f"a symbol needs 8 bytes: {a}")
+        d.data = bytes(buf)
+        if args:                    # .byte alone is nothing, not even data before an alignment
+            self.items[self.sec].append(d)
+
+    def instruction(self, no: int, op: str, args: list[str]) -> None:
+        """An instruction, parsed later; its ``1f`` and ``1b`` operands are noted."""
+        if self.sec != ".text":
+            raise AsmError(no, "instruction outside .text")
+        for k, a in enumerate(args):
+            if re.fullmatch(r"\d+[fb]", a):
+                self.refs.append((len(self.lines), k, a))
+        ln = Line(no, op, args)
+        self.lines.append(ln)
+        self.items[self.sec].append(ln)
+
+
+def encode_section(obj: Object, m: ISA, its: list[Item], where: dict[str, str], s: str) -> None:
+    """Passes 2 and 3 for section ``s``: lay it out (relaxing jumps), then
+    encode it into ``obj``."""
+    long = relax(its, where, s, m.short)
+    pos, size, _ = layout(its, long)
+    out = bytearray()
+    after_data = False          # the last item that took room was data, not an instruction
+    for k, it in enumerate(its):
+        assert s == ".bss" or len(out) == pos[k]
+        match it:
+            case Label(name):
+                obj.symbols[name] = Symbol(name, s, pos[k])
+            case Data(data, drefs):
+                if s != ".bss":
+                    out += data
+                after_data = True          # even .ascii "", as GNU as
+                for off, _, sym in drefs:
+                    obj.relocs.append(Reloc(s, pos[k] + off, RelocKind.ABS64, sym))
+            case Space(n):
+                if s != ".bss":
+                    out += bytes(n)
+                after_data = True          # even .zero 0
+            case Align(n):
+                pad = -pos[k] % n
+                if s != ".bss":
+                    out += m.fill(pad, after_data) if s == ".text" else bytes(pad)
+            case Line():
+                assert it.insn is not None
+                after_data = False
+                code = it.insn.encode(long[k])
+                out += code.data
+                for f in code.fixups:
+                    obj.relocs.append(Reloc(s, pos[k] + f.offset, f.kind, f.symbol, f.addend))
+    if s == ".bss":
+        obj.bss_size = size
+    else:
+        obj.sections[s] = out
 
 
 def layout(items: list[Item], long: list[bool]) -> tuple[list[int], int, dict[str, int]]:

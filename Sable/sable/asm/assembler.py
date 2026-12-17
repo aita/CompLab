@@ -14,6 +14,10 @@ lets the linker check every branch's range in one place.
 The pseudo-instructions are the ones the RISC-V assembly manual defines and
 this compiler emits: ``li la mv not neg seqz snez j call ret nop`` and the
 branches against zero or with swapped operands.
+
+The book's chapter is doc/13-asm.md §3 and §4. Entry point: ``assemble``.
+The object format (``Object``, ``Reloc``, ``Symbol``) and the helpers that
+twopass.py shares are here too.
 """
 
 from __future__ import annotations
@@ -21,7 +25,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Protocol
 
 from . import isa
@@ -242,8 +246,12 @@ def assemble(text: str) -> Object:
             raise AsmError(no, str(e)) from None
 
     resolve_numeric_labels(pending_refs, numeric, lines)
+    encode_lines(obj, lines)
+    return obj
 
-    # Pass 2: encode each instruction into the room pass 1 left for it.
+
+def encode_lines(obj: Object, lines: list[Line]) -> None:
+    """Pass 2: encode each instruction into the room pass 1 left for it."""
     for ln in lines:
         try:
             words = encode(ln, obj)
@@ -252,7 +260,6 @@ def assemble(text: str) -> Object:
         code = b"".join(w.to_bytes(4, "little") for w in words)
         assert len(code) == 4 * instr_words(ln.op, ln.args), ln
         obj.sections[ln.section][ln.offset:ln.offset + len(code)] = code
-    return obj
 
 
 DATA_WIDTHS = {".byte": 1, ".half": 2, ".word": 4, ".dword": 8, ".quad": 8}
@@ -367,6 +374,9 @@ ZERO_BRANCH = {"beqz": ("beq", False), "bnez": ("bne", False), "bltz": ("blt", F
                "blez": ("bge", True), "bgtz": ("blt", True)}
 
 
+type Relocate = Callable[[RelocKind, str, int], None]
+
+
 def encode(ln: Line, obj: Object) -> list[int]:
     """The words of one instruction; a reference to a symbol is left as zero
     bits and recorded in ``obj`` as a relocation."""
@@ -375,6 +385,18 @@ def encode(ln: Line, obj: Object) -> list[int]:
     def reloc(kind: RelocKind, sym: str, rd: int = 0) -> None:
         obj.relocs.append(Reloc(ln.section, ln.offset, kind, sym, 0, rd))
 
+    words = encode_format(op, a)
+    if words is None:
+        words = encode_float(op, a)
+    if words is None:
+        words = encode_branch(op, a, reloc)
+    if words is None:
+        words = encode_other(op, a, reloc)
+    return words
+
+
+def encode_format(op: str, a: list[str]) -> list[int] | None:
+    """An integer instruction of one of the tables of isa.py, by its format; None for any other."""
     if op in isa.R_OPS:
         o, f3, f7 = isa.R_OPS[op]
         return [isa.r_type(o, f3, f7, reg(a[0]), reg(a[1]), reg(a[2]))]
@@ -389,6 +411,11 @@ def encode(ln: Line, obj: Object) -> list[int]:
     if op in isa.STORES:
         off, base = mem(a[1])
         return [isa.s_type(0x23, isa.STORES[op], base, reg(a[0]), off)]
+    return None
+
+
+def encode_float(op: str, a: list[str]) -> list[int] | None:
+    """A D-extension instruction; None for any other."""
     if op in isa.FP_OPS:
         f7, f3 = isa.FP_OPS[op]
         rounds = f3 == 7                  # fadd.d and the like; not the sign injections
@@ -421,18 +448,29 @@ def encode(ln: Line, obj: Object) -> list[int]:
             return [isa.r_type(0x53, 0, 0x71, reg(a[0]), freg(a[1]), 0)]
         case "fmv.d.x":
             return [isa.r_type(0x53, 0, 0x79, freg(a[0]), reg(a[1]), 0)]
-    if op in isa.BRANCHES or op in SWAPPED or op in ZERO_BRANCH:
-        if op in SWAPPED:
-            op, r1, r2 = SWAPPED[op], reg(a[1]), reg(a[0])
-            target = a[2]
-        elif op in ZERO_BRANCH:
-            op, swap = ZERO_BRANCH[op]
-            r1, r2 = (0, reg(a[0])) if swap else (reg(a[0]), 0)
-            target = a[1]
-        else:
-            r1, r2, target = reg(a[0]), reg(a[1]), a[2]
-        reloc(RelocKind.BRANCH, target)
-        return [isa.b_type(0x63, isa.BRANCHES[op], r1, r2, 0)]
+    return None
+
+
+def encode_branch(op: str, a: list[str], reloc: Relocate) -> list[int] | None:
+    """A conditional branch, also one with its operands swapped or against
+    zero; None for any other instruction."""
+    if not (op in isa.BRANCHES or op in SWAPPED or op in ZERO_BRANCH):
+        return None
+    if op in SWAPPED:
+        op, r1, r2 = SWAPPED[op], reg(a[1]), reg(a[0])
+        target = a[2]
+    elif op in ZERO_BRANCH:
+        op, swap = ZERO_BRANCH[op]
+        r1, r2 = (0, reg(a[0])) if swap else (reg(a[0]), 0)
+        target = a[1]
+    else:
+        r1, r2, target = reg(a[0]), reg(a[1]), a[2]
+    reloc(RelocKind.BRANCH, target, 0)
+    return [isa.b_type(0x63, isa.BRANCHES[op], r1, r2, 0)]
+
+
+def encode_other(op: str, a: list[str], reloc: Relocate) -> list[int]:
+    """The other base instructions, and the pseudo-instructions."""
     match op:
         case "lui":
             return [isa.u_type(0x37, reg(a[0]), number(a[1]))]
@@ -440,7 +478,7 @@ def encode(ln: Line, obj: Object) -> list[int]:
             return [isa.u_type(0x17, reg(a[0]), number(a[1]))]
         case "jal":
             rd, target = (1, a[0]) if len(a) == 1 else (reg(a[0]), a[1])
-            reloc(RelocKind.JAL, target)
+            reloc(RelocKind.JAL, target, 0)
             return [isa.j_type(0x6F, rd, 0)]
         case "jalr":
             if len(a) == 1:
@@ -470,7 +508,7 @@ def encode(ln: Line, obj: Object) -> list[int]:
         case "sgtz":
             return [isa.r_type(0x33, 2, 0, reg(a[0]), 0, reg(a[1]))]
         case "j":
-            reloc(RelocKind.JAL, a[0])
+            reloc(RelocKind.JAL, a[0], 0)
             return [isa.j_type(0x6F, 0, 0)]
         case "ret":
             return [isa.i_type(0x67, 0, 0, 1, 0)]

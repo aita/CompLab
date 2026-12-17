@@ -1,7 +1,9 @@
 """python -m sable.asm a.s [b.s ...] [lib.so ...] -o a.out — assemble each file, link them.
 
-``--target`` is riscv64 (the default), aarch64 or x86_64. ``--dynamic`` links an executable that ld-sable.so loads, ``--shared`` a shared library;
-the ``.so`` files named are the libraries it needs (DT_NEEDED, in that order).
+``--target`` is riscv64 (the default), aarch64 or x86_64. ``--dynamic`` links an
+executable that ld-sable.so loads, ``--shared`` a shared library; the ``.so``
+files named are the libraries it needs (DT_NEEDED, in that order). The book's
+chapters are doc/13-asm.md §1 and doc/15-dynlink.md §1.
 """
 
 from __future__ import annotations

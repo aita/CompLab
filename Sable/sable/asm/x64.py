@@ -35,6 +35,9 @@ Jumps to a label in the same section are *relaxed* by the assembler
 otherwise. Every symbol is left to the linker, as on RISC-V: a ``PC8`` or a
 ``PC32`` relocation at the displacement, whose addend makes it relative to the
 end of the instruction.
+
+The book's chapter is doc/13-asm.md §8.2. Entry points: ``parse`` (for
+twopass.py) and ``patch`` (for the linker).
 """
 
 from __future__ import annotations

@@ -13,6 +13,9 @@ in where the immediate's bits go::
 
 The B and J immediates are scrambled so that the sign bit is always bit 31
 and as many bits as possible stay where the I and S formats have them.
+
+The book's chapter is doc/13-asm.md §2. Entry points: the format encoders
+(``r_type`` ... ``j_type``), the instruction tables, and ``li_sequence``.
 """
 
 from __future__ import annotations
