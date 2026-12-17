@@ -264,19 +264,34 @@ class Selector:
 
     def run(self) -> list[Instr]:
         """The routine's instructions: its entry, then its blocks in layout order."""
+        order = self.block_order()
+        wrap = None if self.tune is None else self.tune.wrap
+        self.entry(wrap)
+        if wrap is not None:
+            order = wrapped_order(self.f, order, wrap)
+        at = self.select_blocks(order, wrap)
+        self.place_hoisted(at)
+        return self.out
+
+    def block_order(self) -> list[int]:
+        """The order of the blocks; at -O the loops rotated (doc/21-backopt.md §1),
+        and the preheaders found that the constants of each loop are built in (§2)."""
         f = self.f
         if self.tune is None:
-            order = layout_order(f)
-        else:
-            from .cfg import rotated_layout
-            order, self.flip = rotated_layout(f)
-            if self.tune.hoist:
-                from .cfg import hoist_homes
-                self.homes, self.room = hoist_homes(f, self.tune.saved)
+            return layout_order(f)
+        from .cfg import rotated_layout
+        order, self.flip = rotated_layout(f)
+        if self.tune.hoist:
+            from .cfg import hoist_homes
+            self.homes, self.room = hoist_homes(f, self.tune.saved)
+        return order
 
-        # The entry: callee-saved registers into temps, then the parameters and the static link.
+    def entry(self, wrap: int | None) -> None:
+        """The entry: callee-saved registers into temps (at the frame's label
+        instead, when the frame is shrink-wrapped), then the parameters and the
+        static link."""
+        f = self.f
         self.out.append(LabelI(f"{f.name}:", f.name))
-        wrap = None if self.tune is None else self.tune.wrap
         for s in self.callee_saved:
             t = self.ftmp() if s >= 32 else self.tmp()
             self.saves.append((s, t))
@@ -293,13 +308,10 @@ class Selector:
         if f.link is not None:
             self.mv(f.link, R.T2)
 
-        if wrap is not None:                        # shrink-wrapped: the entry, the frameless return, the rest
-            entry_branch = f.blocks[f.entry].term
-            assert isinstance(entry_branch, Q.Branch)
-            x = entry_branch.then if entry_branch.else_ == wrap else entry_branch.else_
-            order = [f.entry, x] + [b for b in order if b not in (f.entry, x)]
-
-        # The blocks; ``at`` remembers where each preheader's jump goes, for the hoisted constants.
+    def select_blocks(self, order: list[int], wrap: int | None) -> dict[int, int]:
+        """Select the blocks in ``order``. Returns, for each preheader, where its
+        jump goes in ``out``: the hoisted constants go before it."""
+        f = self.f
         pres = set(self.homes.values())
         at: dict[int, int] = {}
         for k, b in enumerate(order):
@@ -319,12 +331,13 @@ class Selector:
             if b in pres:
                 at[b] = len(self.out)
             self.term(blk.term, nxt, b)
+        return at
 
-        # The hoisted constants, before each preheader's jump (from the last, so that
-        # the positions of the earlier ones stay right).
+    def place_hoisted(self, at: dict[int, int]) -> None:
+        """(-O) The hoisted constants, before each preheader's jump (from the last,
+        so that the positions of the earlier ones stay right)."""
         for p in sorted(at, key=lambda p: -at[p]):
             self.out[at[p]:at[p]] = [self.built(v, t) for v, t in self.pending.get(p, [])]
-        return self.out
 
     def load(self, ins: str, d: int, b: int, o: int) -> None:
         """d := memory at b + o, with load instruction ``ins``."""
@@ -527,16 +540,31 @@ class Selector:
                 self.op("ret", [], src, [])
 
 
+def wrapped_order(f: Q.Function, order: list[int], wrap: int) -> list[int]:
+    """The block order of a shrink-wrapped routine (doc/21-backopt.md §3): the
+    entry, the frameless return, then the rest."""
+    entry_branch = f.blocks[f.entry].term
+    assert isinstance(entry_branch, Q.Branch)
+    x = entry_branch.then if entry_branch.else_ == wrap else entry_branch.else_
+    return [f.entry, x] + [b for b in order if b not in (f.entry, x)]
+
+
 def layout_order(f: Q.Function) -> list[int]:
     """The order of the blocks in the output, at -O0."""
     from .cfg import layout
     return layout(f)
 
 
+# A conditional branch reaches only ±4 KiB (1024 instructions); past this many
+# instructions over temps, which spill code and long templates make longer, a
+# routine is selected again with long branches.
+LONG_ROUTINE = 900
+
+
 def select(f: Q.Function, callee_saved: list[int], tune: Tuning | None = None,
            fsig: dict[str, Q.FSig] | None = None) -> list[Instr]:
     """Select ``f``, with long branches if it may be too long for short ones."""
     out = Selector(f, callee_saved, False, tune, fsig).run()
-    if len(out) > 900:        # a conditional branch reaches only ±4 KiB
+    if len(out) > LONG_ROUTINE:
         out = Selector(f, callee_saved, True, tune, fsig).run()
     return out
