@@ -338,6 +338,23 @@ case Q.Ret(value=v):                 # 出口
 
 入口ではさらに、引数を `a0`.. から temp へ、静的リンクを `t2` から temp へ写します。
 
+手続き 1 つの選択（`Selector.run`）は、この順の 4 つの手順に分けてあります。
+
+```python
+def run(self) -> list[Instr]:
+    order = self.block_order()          # ブロックの並び（§7。-O ではループを回転）
+    ...
+    self.entry(wrap)                    # 入口：callee-saved・引数・静的リンクを temp へ
+    ...
+    at = self.select_blocks(order, wrap)  # ブロックごとに quad と終端を選ぶ
+    self.place_hoisted(at)              # -O：ループの前に出した定数を置く
+    return self.out
+```
+
+`-O0` で読むのは `block_order` の `layout_order`（§7）と `entry`・`select_blocks` だけです。`wrap` と
+`place_hoisted` は `-O` の工夫（shrink-wrapping と定数の前出し。[21 章 §2・§3](21-backopt.md)）で、
+`-O0` では何もしません。
+
 ### 実例
 
 `examples/queens.pas` の入れ子の関数 `Safe` を `--dump=asm` で見ます（`-O`）。まず解体後の Quad IR
@@ -570,14 +587,16 @@ fall = le if el == nxt else lt + ".f" + str(len(self.out))
 分岐の行き先が届かないことがあります。`select` は命令数で判断します。
 
 ```python
-def select(f: Q.Function, callee_saved: list[int]) -> list[Instr]:
-    out = Selector(f, callee_saved, False).run()
-    if len(out) > 900:        # a conditional branch reaches only ±4 KiB
-        out = Selector(f, callee_saved, True).run()
+LONG_ROUTINE = 900          # a conditional branch reaches only ±4 KiB
+
+def select(f: Q.Function, callee_saved: list[int], ...) -> list[Instr]:
+    out = Selector(f, callee_saved, False, ...).run()
+    if len(out) > LONG_ROUTINE:
+        out = Selector(f, callee_saved, True, ...).run()
     return out
 ```
 
-900 を超えたら、その関数の全ての条件分岐を「**反転した条件で `j` を飛び越える**」形にして選び直します。
+（`...` は `-O` の工夫に渡す引数です。）900（`LONG_ROUTINE`）を超えたら、その関数の全ての条件分岐を「**反転した条件で `j` を飛び越える**」形にして選び直します。
 
 ```python
 self.op(f"{BRANCH[Q.NEGATE[r]]} `s0, `s1, 1f\n    j {lt}\n1:", [], [ra, rb], [lt, fall])

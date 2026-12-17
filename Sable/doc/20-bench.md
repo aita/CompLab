@@ -401,7 +401,7 @@ P.Run.Accumulate.Weight:
 | D | 帰納変数をポインタにする（基底と補正の結合、LFTR） | 約 150 万 | `matmul`・`sort`・`sieve` | `loop/opts.py` `strength_reduce`、`opt/simple.py` `addrfold` |
 | E | フレームを軽くする（フレームポインタなし、shrink-wrapping） | 約 150 万 | `fib`・`calls`・`queens` | `emit.py` `emit_function`、`target/*` |
 | F | 文字列と大きい集合の「その場で更新」 | 約 500 万 | `words` 9 割、`sets` 6 割 | `lower.py`、`runtime/` |
-| G | ループのヘッダの φ の写しの融合 | 約 100 万 | `matmul`・`nested`・`sort` | `ssa/destruct.py`、`regalloc.py` |
+| G | ループのヘッダの φ の写しの融合 | 約 100 万 | `matmul`・`nested`・`sort` | `ssa/destruct.py`、`regalloc/irc.py` |
 | H | 読み出しの値番号付け（同じ番地の読み直し） | 約 30 万 | `sort`・`nested` | `opt/simple.py` `dvnt` |
 | I | 定数の乗除算、`FrameAddr` の畳み込み | 約 50 万（実機では除算がもっと効く） | `sort`・`nested`・`calls` | `select.py`（と `target/*` の選択器） |
 | J | 支配する分岐で分かる 0 除算検査の除去 | 約 18 万 | `calls` | `loop/opts.py` `checkelim` の一般化 |
@@ -451,7 +451,7 @@ P.Run.Accumulate.Weight:
    増分のブロックで作り、そのあと並列の写しで φ の temp に移す形です。新しい値が古い値とは別の
    レジスタに割り付けられています（`matmul` では `8*k` の新しい値が `2400*k` の古いレジスタに入り、
    写しの輪ができています）。`ssa/destruct.py` が、増分の結果が φ の写しにしか使われないときはその場で
-   φ の temp に書く（写しを作らない）か、`regalloc.py` の融合で φ の写しを優先するのが入れ所です。
+   φ の temp に書く（写しを作らない）か、`regalloc/irc.py` の融合で φ の写しを優先するのが入れ所です。
 8. **H・I・J**（合わせて約 100 万）。読み出しの値番号付けは、[19 章](19-promote.md)の呼び出しの要約が
    あるので、「間に格納も呼び出しもない同じ番地の読み出し」から始められます。定数の乗算はシフトと
    足し算に、2 の冪の `div`・`mod` はシフトとマスクに、それ以外の定数の除算は上位の掛け算（magic

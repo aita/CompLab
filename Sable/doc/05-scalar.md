@@ -350,19 +350,23 @@ Briggs, Cooper, Simpson の *Value Numbering*（SPE 1997）の、支配木を使
 `Copy(dst, 先の temp)` に置き換えてよく、後のコピー伝播が使用を付け替えます。
 
 ```python
-    def key(q: Q.Quad) -> tuple[object, ...] | None:
-        match q:
-            case Q.Bin(op=op, a=a, b=b):
-                x, y = _k(a), _k(b)
-                if op in COMMUTATIVE and repr(x) > repr(y):
-                    x, y = y, x
-                return ("bin", op, x, y)
-            case Q.Addr(sym=s):
-                return ("addr", s)
-            case Q.FrameAddr(slot=s, base=b):
-                return ("frame", s, b)
-        return None
+def _vn_key(q: Q.Quad) -> _Key | None:
+    """What q computes, as a hashable key; None if it is not numbered."""
+    match q:
+        case Q.Bin(op=op, a=a, b=b):
+            x, y = _k(a), _k(b)
+            if op in COMMUTATIVE and repr(x) > repr(y):
+                x, y = y, x
+            return ("bin", op, x, y)
+        case Q.Addr(sym=s):
+            return ("addr", s)
+        case Q.FrameAddr(slot=s, base=b):
+            return ("frame", s, b)
+    return None
 ```
+
+`dvnt` は支配木を前順に辿り、ブロックごとに `_number_block` を呼びます。これがキーを表で引き、
+あれば `Copy` に置き換えます。
 
 - 表は**有効範囲付き**です。ブロックを出るときに、そのブロックで足したキーを消します
   （[4 章](04-ssa.md)の改名と同じ、出る印を積む走査です）。兄弟のブロックで計算した値は使えません。

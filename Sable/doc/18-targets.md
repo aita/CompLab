@@ -35,7 +35,7 @@ RISC-V 専用のままです（ローダ `ld-sable.so` が RISC-V のコード�
 - レジスタの名前と番号（`assem.NAMES`、temp 0..31 が物理レジスタ）
 - 引数と戻り値のレジスタ、静的リンクの `t2`、呼び出しが壊すレジスタと保つレジスタ
 - 色を試す順番と、それを K 本に切る `colours(k)`
-- 命令選択（`select.py`）、スピルの `ld`/`sd`（`regalloc.rewrite` と `naive.py`）
+- 命令選択（`select.py`）、スピルの `ld`/`sd`（`regalloc/spill.py` の `rewrite` と `naive.py`）
 - フレームの作り方（`emit.py`）、ランタイム（`runtime/rt.s`）
 - アセンブラ・リンカ・qemu のコマンド（`compiler.py`）
 
@@ -86,7 +86,7 @@ def colours(self, k: int) -> list[int]:
 
 ### 割り付けは番号しか見ない
 
-`regalloc.py`・`naive.py` は `target` を引数に取るようになりましたが、見るのは `colours(k)` と
+`regalloc/`・`naive.py` は `target` を引数に取るようになりましたが、見るのは `colours(k)` と
 スピルの 2 命令（`naive.py` はさらに作業用レジスタ 3 本）だけです。`liveness.py` は何も変わって
 いません。もともと `defs`・`uses`・`jumps` しか読まず、レジスタは「32 未満の数」でしかなかったから
 です（[7 章 §1](07-select.md) の、`asm` を文字列のまま運ぶ設計の効き目がここで出ます）。
@@ -588,15 +588,19 @@ x86-64 は浮動小数点の callee-saved のレジスタがないので、呼�
 ±4 KiB に届かず、Sable 自身のリンカが `branch offset 8472 does not fit in 13 bits` で止まっていました
 （GNU ld は緩和で隠してしまいます）。
 
-直し方は「割り付けた後の長さで決め、足りなければ選び直す」です（`compile_module`）。
+直し方は「割り付けた後の長さで決め、足りなければ選び直す」です（`ModuleCompiler.select_and_allocate`）。
 
 ```python
-slots = dict(f.slots)
-for long_branches in (False, True):
-    instrs = tg.select(f, callee, long_branches)
-    ... 割り付け（naive または IRC） ...
-    if long_branches or not tg.out_of_reach(f, code[f.name], colours[f.name]):
-        break
+long_branches = False
+while True:
+    instrs = tg.select(f, callee, long_branches, ...)
+    ... 割り付け（allocate_naive または allocate_irc） ...
+    if ...:                    # -O の shrink-wrapping を戻すときもやり直す（21 章 §3）
+        ...
+    elif long_branches or not tg.out_of_reach(f, self.code[f.name], self.colours[f.name]):
+        return instrs, res
+    else:
+        long_branches = True
     f.slots.clear()
     f.slots.update(slots)          # 1 回目のスピルの枠を捨てる
 ```

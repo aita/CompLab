@@ -1,7 +1,7 @@
 # 0. プログラムが機械語になるまで
 
 1 本の小さなプログラムが、Sable の全ての段を通り抜けて RISC-V の機械語になるまでを、1 段ずつ追います。
-ここで全体の形をつかんでから、1 章以降で段ごとの中身に入ります（[目次](index.md)）。
+ここで全体の形をつかんでから、1 章以降で段ごとの中身に入ります（[目次](index.md)。どの順で読むかは[学習の手引き](00-guide.md)）。
 
 段の並びは次のとおりです。`-O0` を付けると、中ほどの SSA の部分（5〜8）を丸ごと飛ばします。
 
@@ -16,13 +16,14 @@
 | 7 | ループ最適化 | `loop/forest.py`・`loop/opts.py` | [6 章](06-loops.md) |
 | 8 | SSA から出る | `ssa/destruct.py` | [4 章](04-ssa.md) |
 | 9 | 命令選択 | `select.py` | [7 章](07-select.md) |
-| 10 | レジスタ割り付け | `liveness.py`・`regalloc.py` | [8 章](08-regalloc.md) |
+| 10 | レジスタ割り付け | `liveness.py`・`regalloc/` | [8 章](08-regalloc.md) |
 | 11 | 出力 | `emit.py`・`runtime/rt.s` | [9 章](09-emit.md) |
 
 `-O` では、5 の SSA 構築の直前に、文字列と集合をその場で更新するパス（`opt/inplace.py`、[21 章 §6](21-backopt.md)）、末尾再帰をループにして小さな手続き（入れ子の手続きも）を呼び出し元に展開するパス（`opt/inline.py`、[21 章 §5・§8](21-backopt.md)）、入れ子の手続きと共有する変数を temp に昇格するパス（`opt/promote.py`、[19 章](19-promote.md)）が、この順に入ります。8 の後には、ループのラッチの写しを融合するパス（`ssa/destruct.py` の `merge_latch_copies`、[21 章 §7](21-backopt.md)）が入ります。6 のスカラー最適化には、メモリの読み出しの値番号付け（`opt/loads.py`）、2 の冪の乗除算のシフトへの書き換えと、0 でないと分かる除数の 0 除算検査の除去（`opt/arith.py`）も入っています（[21 章 §10〜§12](21-backopt.md)。`-O0` は最適化をしないので、どれも `-O` だけです）。9〜11 にも `-O` だけの工夫（ループの回転、定数の前出し、軽いフレームと shrink-wrapping、x86-64 の定数での除算の逆数の乗算、callee-saved の保存の費用を見る割り付け）があり、[21 章](21-backopt.md)にまとめてあります。
 
-段の順序そのものは `compiler.py` の `compile_module` に、SSA の上で走るパスの順序は `pipeline.py` の
-`optimize` に書いてあります。
+段の順序そのものは `compiler.py` の `compile_module`（中身は `ModuleCompiler` で、手続きごとの `routine` が
+`optimise`（`-O` だけ）→ `select_and_allocate` → `peephole_and_schedule`（`-O` だけ）の順に呼びます）に、
+SSA の上で走るパスの順序は `pipeline.py` の `optimize` に書いてあります。
 
 ---
 
@@ -492,7 +493,7 @@ sable_main:
 
 ## 10. レジスタ割り付け
 
-`regalloc.py` は反復レジスタ融合（George と Appel）です。`--dump=alloc` は、各 temp に色（物理
+`regalloc/`（入口は `regalloc.allocate`、1 回分の本体は `regalloc/irc.py` の `IRC`）は反復レジスタ融合（George と Appel）です。`--dump=alloc` は、各 temp に色（物理
 レジスタ）を塗った命令列です。
 
 ```
@@ -656,4 +657,4 @@ simplify・coalesce・freeze・spill・select を 1 手ずつ再生できる 1 �
 
 ---
 
-[目次](index.md) ／ [1. 字句解析と構文解析 →](01-syntax.md)
+[← 学習の手引き](00-guide.md) ／ [目次](index.md) ／ [1. 字句解析と構文解析 →](01-syntax.md)

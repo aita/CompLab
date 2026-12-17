@@ -1,4 +1,4 @@
-# 8. レジスタ割り付け — `liveness.py`, `regalloc.py`, `naive.py`
+# 8. レジスタ割り付け — `liveness.py`, `regalloc/`, `naive.py`
 
 [命令選択](07-select.md)が出すのは、無制限の temp の上の命令列です。これを 25 本のレジスタに
 収めるのがこの章です。理論は Chaitin（1982）のグラフ彩色と Briggs ら（1994）の楽観的彩色、
@@ -7,9 +7,19 @@ Appel の *Modern Compiler Implementation* 11 章の擬似コードにほぼ行�
 
 | ファイル | 中身 |
 |---|---|
-| `sable/liveness.py` | 命令単位の生存解析と、干渉グラフ |
-| `sable/regalloc.py` | IRC（`IRC` クラス）、スピルの書き換え（`rewrite`）、`-O` の再実体化と偏りのある彩色（§12）、証明書（`certificate`） |
+| `sable/liveness.py` | 命令単位の生存解析（`successors`・`liveness`） |
+| `sable/regalloc/__init__.py` | 入口 `allocate`。回の繰り返し（最大 `MAX_ROUNDS` 回）と、整数と実数のクラス分け（`register_classes`・`colour_round`） |
+| `sable/regalloc/irc.py` | IRC の 1 回（`IRC` クラス）。Build・MakeWorklist・Simplify・Coalesce・Freeze・SelectSpill・AssignColors の順にメソッドが並び、最後に `-O` だけの偏りのある彩色と `weigh_callee_saved`（§6、§12） |
+| `sable/regalloc/spill.py` | スピルの書き換え RewriteProgram（`rewrite`。§5） |
+| `sable/regalloc/loopdepth.py` | ループの深さとスピルの費用の重み（`loop_depth`・`spill_weight`・`calls_itself`。§5） |
+| `sable/regalloc/remat.py` | `-O` の再実体化（`remat_values`・`remat_spill_costs`・`dead_defs`。§12） |
+| `sable/regalloc/callsplit.py` | `-O` の x86-64 で、呼び出しをまたぐ実数を分ける（`split_around_calls`。§13） |
+| `sable/regalloc/certificate.py` | 色を塗った命令列（`apply_colour`）と証明書（`certificate`。§10） |
 | `sable/naive.py` | 割り付けをしない割り付け器（全ての temp をフレームに置く） |
+
+`regalloc/` は、Appel の本の手順の名前でファイルを分けてあります。`-O0` の道筋で読むのは
+`__init__.py`・`irc.py` の前半・`spill.py`・`loopdepth.py`・`certificate.py` で、`remat.py`・`callsplit.py`
+と `irc.py` の後半（`# Advanced` の見出しから）は `-O` だけのものです。
 
 割り付けの結果は、Lean で書いた検査器が証明書から確かめます（[11章 §3](11-lean.md)）。
 この章の最後（§10）で、何を証明書に書くかを説明します。
@@ -53,7 +63,7 @@ out[n] = ∪ { in[s] | s ∈ succ[n] }
 ## 2. 干渉
 
 **同時に生きている 2 つの値は、同じレジスタに置けません。** これを Appel の規則で辺にします
-（`IRC.build`）。
+（Build の後半、`IRC.add_interference`。前半の `add_nodes_and_costs` が節点とスピルの費用を作ります）。
 
 - move でない命令では、定義された各 temp と、その命令の `live_out` の全ての temp の間に辺を張る。
 - move `d ← s` では、`d` と `s` の間には辺を張らない。同じ値なのだから同じレジスタでよく、この
@@ -142,7 +152,7 @@ K = 9 なら `a0`..`a7` と `t0` の 9 色です。コマンドラインは 9..2
 
 K を減らすと `s1`.. の一部（K ≤ 14 なら全部）が色から外れます。色でないレジスタは割り付けが
 決して使わないので、保存する必要もありません。そこで命令選択に渡す callee-saved の列は、色に
-入っているものだけです（`compile_module` の `[r for r in tg.callee if r in tg.colours(opt.k)]`）。
+入っているものだけです（`compiler.py` の `ModuleCompiler` の `[r for r in self.tg.callee if r in self.tg.colours(opt.k)]`）。
 
 ---
 
@@ -163,11 +173,14 @@ K を減らすと `s1`.. の一部（K ≤ 14 なら全部）が色から外れ�
   こちらを使います。
 
 ```python
-elif (u in self.precolored and all(self.ok(t, u) for t in self.adjacent(v))) or \
-     (u not in self.precolored and self.conservative(self.adjacent(u) | self.adjacent(v))):
-    self.coalesced_moves.add(m)
-    self.combine(u, v)
+def can_merge(self, u: int, v: int) -> bool:
+    """George's test when u is a register, Briggs's when both are virtual."""
+    if u in self.precolored:
+        return all(self.ok(t, u) for t in self.adjacent(v))
+    return self.conservative(self.adjacent(u) | self.adjacent(v))
 ```
+
+`coalesce` は、`can_merge` が真なら `combine(u, v)` で 2 つをまとめます。
 
 判定に落ちた move は `active_moves` に移り、隣の次数が下がって状況が変わったときに
 `enable_moves` で再び候補に戻ります。これが「反復」の意味です。
@@ -220,9 +233,9 @@ def priority(self, n: int) -> tuple[bool, float]:
 大きな費用（無限大）を与えていましたが、深いループの中の普通の temp の費用（10 の深さ乗）がそれを
 超えることがあり、書き換えた temp をまたスピルして終わらなくなることがありました。
 
-`cost[n]` は `n` の定義と使用の回数を、**10 のループの深さ乗**で重み付けした和です（`build`。`-O` で作り直せる
-temp は別の費用になります。§12）。
-ループの深さは `loop_depth` が命令列の**自然ループ**から数えます（Appel §18.1）。前のラベル `h` への
+`cost[n]` は `n` の定義と使用の回数を、**10 のループの深さ乗**（`spill_weight`）で重み付けした和です
+（`add_nodes_and_costs`。`-O` で作り直せる temp は別の費用になります。§12）。
+ループの深さは `regalloc/loopdepth.py` の `loop_depth` が命令列の**自然ループ**から数えます（Appel §18.1）。前のラベル `h` への
 ジャンプ `k` は、`h` が `k` を支配する（入口から `k` へのどの道も `h` を通る）ときだけループの
 後退辺です。そのループの本体は、`h` を通らずに `k` へ届く命令と `h` 自身で、本体の命令ごとに深さを
 1 足します。支配は「`h` を除くと入口から `k` へ届かない」ことで確かめます。
@@ -232,7 +245,7 @@ temp は別の費用になります。§12）。
 ループの後退辺が後退ジャンプになるので近似にはなりますが、ループでない後退ジャンプ（then 部を
 合流点の後ろに置いたときの `j` など）も深さ 1 と数えてしまいます。`if` が長く連なるプログラムでは
 深さが数百になり、`10 ** 深さ` が浮動小数点の範囲を超えて落ちることがありました。今は深さを
-数えるのは本物のループだけで、念のため指数も 300 で頭打ちにしています。
+数えるのは本物のループだけで、念のため指数も 300 で頭打ちにしています（`MAX_WEIGHT_EXPONENT`）。
 
 `-O` では、**どの周回も自分自身を呼ぶ**ループは深くしません（`loop_depth(code, recursion=True)`、
 `calls_itself`）。ヘッダからラッチまでのどの道も通る、その手続き自身への `jal`/`call`/`bl` が 1 つあるループです
@@ -243,7 +256,7 @@ temp は別の費用になります。§12）。
 
 ### 書き換え
 
-実スピルがあれば、`rewrite` がプログラムを書き換えて、割り付けを最初からやり直します。
+実スピルがあれば、`rewrite`（`regalloc/spill.py`）がプログラムを書き換えて、割り付けを最初からやり直します。
 
 - スピルした temp ごとに、フレームに 8 バイトの枠を 1 つ作る（`naive.new_spill_slot`）。`-O` では、定数や
   番地のように作り直せる temp は枠を作らず、使う所で作り直します（再実体化、§12）。
@@ -253,7 +266,7 @@ temp は別の費用になります。§12）。
   無限に繰り返すだけだからです。
 
 回数は普通 2 回で収まります。`examples/` の全ての関数で、K = 25 では `manyargs` の 3 回、K = 9 では
-`manyargs` の 4 回が最大でした（§9。§12 の再実体化を入れる前は `divconst`・`quicksort`・`manyargs` の 3 回）。20 回を超えたら `RuntimeError` で止めます。
+`manyargs` の 4 回が最大でした（§9。§12 の再実体化を入れる前は `divconst`・`quicksort`・`manyargs` の 3 回）。20 回（`MAX_ROUNDS`）を超えたら `RuntimeError` で止めます。
 
 ---
 
@@ -280,8 +293,8 @@ temp は別の費用になります。§12）。
 上の 2. では、保存用の temp が実スピルになれば `s1` は保存されます。ところが `s1` をもらった値が、
 呼び出しをまたいで 1 度読まれるだけのものなら、その値をスピルする（フレームへの書き込み 1 つ、読み出し
 1 つ）方が、保存と復元よりも安いか同じです。`-O` では（`allocate(..., tuned=True)`）、`IRC` が次の 3 つを
-します（[21 章 §13](21-backopt.md)）。`-O0` は最適化しない道筋なので、何も変えません（Lean の `sablec` は
-`-O0` でも `-O` でも Python とバイト単位で同じで、`-O` にはこの 3 つも写してあります。[17 章 §9](17-sablec.md)）。
+します（[21 章 §13](21-backopt.md)）。`-O0` は最適化しない道筋なので、何も変えません（Lean の `sablec` の `-O` にもこの 3 つを
+写してあります。[17 章 §9](17-sablec.md)）。
 
 - **`weigh_callee_saved`。** 塗った後、保存用の temp がスピルになった `s` レジスタ r ごとに、r の色を
   もらった temp（融合したものを除く）の費用の和を、保存用の temp の費用と比べます。和の方が小さいか
@@ -310,7 +323,7 @@ RISC-V では `spill_load` と `spill_store` が `ld r, {off}(s0)` と `sd r, {o
 
 命令をまたいでレジスタに値を残さないので、割り付けの誤りというものが起こりえません。最初に動いた
 バックエンドで、IRC の正しさを測る物差しです。`s1`..`s11` は一切使わないので、命令選択には
-callee-saved の列を渡しません（`compile_module` で `[]`）。
+callee-saved の列を渡しません（`ModuleCompiler` で `[]`。割り付けは `allocate_naive`）。
 
 ---
 
@@ -875,18 +888,20 @@ K = 25 は、naive に比べて、静的な命令数で `matrix` 118 対 257、`
 割り付けが終わると、`certificate` が Lean の検査器（[11章 §3](11-lean.md)）に渡す JSON を作ります。
 
 ```python
-return {
-    "allocatable": colours,
-    "instrs": [instr_json(i) for i in code],
+cert: dict[str, Any] = {
+    "allocatable": [c for cs in classes for c in cs] if classes is not None else colours,
+    "instrs": [instr_json(i, slots) for i in code],
     "live_out": [sorted(s) for s in live],
     "color": sorted([t, r] for t, r in colour.items()),
-    "result": [instr_json(i) for i in apply_colour(code, colour)],
+    "result": [instr_json(i, slots) for i in apply_colour(code, colour)],
+    ...
     "target": target,
-} | ({"remat": remat} if remat else {}) | ({"removed": sorted(removed)} if removed else {}) \
-  | ({"input": [instr_json(i, slots) for i in given]} if given is not None else {})
+}
 ```
 
-（`remat`・`removed`・`input` と、スロットの番号 `slots` は §12 の「証明書」で説明します。）
+（このあと、あれば `remat`・`removed`・`input`・`physical`・`classes` を足します。`remat`・`removed`・`input` と、
+スロットの番号 `slots` は §12 の「証明書」で、`physical` と `classes` は下で説明します。どちらも
+`regalloc/certificate.py` にあります。）
 
 `instrs` は**最後の回の**命令列（スピルの書き換えを含む）、`live_out` はその生存集合、`color` は
 仮想 temp から物理レジスタへの写像、`result` は色を代入して両端が同じ色の move を消した列です。
@@ -944,7 +959,7 @@ certificate accepted
 `ld` する代わりに、**使う前に同じ命令をもう一度やり**、定義は消します（Chaitin 1982、Briggs ら 1992 の
 rematerialization）。フレームの枠も要りません。
 
-- **どれが作り直せるか（`remat_values`）。** 定義が 1 つだけで、その命令が `target.remat` を満たす
+- **どれが作り直せるか（`regalloc/remat.py` の `remat_values`）。** 定義が 1 つだけで、その命令が `target.remat` を満たす
   temp。機械ごとに、何も読まない命令の名前（`remat_ops`：RISC-V は `li`・`la`、AArch64 は `mov`・`movz`・
   `movn`・`adrp`、x86-64 は `mov`・`xor`・`movabs`・`lea`。x86-64 の `mov` はメモリを読む ` ptr [` を除く）と、
   fp だけを読むフレームの番地の命令（`frame_ops`：`addi`・`add`・`lea`）を持ちます。さらに、そうした
@@ -956,11 +971,11 @@ rematerialization）。フレームの枠も要りません。
   他で使われていなければ元の定義もです（`mv %75, %56` と `la %56` の両方）。費用は §5 と同じ 10 の深さ乗の重みで
   「使う所の重み × 大きさ − 消える定義の重み（× 大きさ）」（負なら 0）です。それが普通の費用（定義と
   使用の重みの和、つまり store と load）以下なら、それをその temp の費用にし、スピルするときは作り直します
-  （`IRC.cheap`）。超えるなら今までどおり枠に置きます。
+  （`remat_spill_costs` が求め、`IRC.cheap` に入れます）。超えるなら今までどおり枠に置きます。
   `sieve` の `la G.composite` は前ヘッダで 1 回作られ、2 重ループの中で使われます。作り直すと内側の
   ループで毎回 `auipc`+`addi` の 2 命令になり、`ld` 1 つより多いので、枠に置く方を選びます
   （大きさを数えない最初の版では `sieve` が K = 9 で 4.1% 増えました）。
-- **書き換え（`rewrite`、`dead_defs`）。** 作り直す temp には枠を作らず、定義の命令（と、使われなく
+- **書き換え（`spill.py` の `rewrite`、`remat.py` の `dead_defs`）。** 作り直す temp には枠を作らず、定義の命令（と、使われなく
   なった元の temp の定義）を消し、使う命令の前に同じ命令を新しい temp に向けて置きます。その temp は
   §5 の短い temp と同じく `fresh` で、二度とスピルしません。
 
@@ -1004,7 +1019,7 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
 `P.Work` は RISC-V K = 9 でスピルが 8 から 9 に、回数が 2 から 3 に増え、ループの中に `li t0, 1000` が
 2 つ入って、実行命令が 1,244,301 から 1,246,319 に（2,018）増えていました。そこで `-O` の AssignColors は、偏りのある彩色で
 実スピルが出たら、同じスタックを最初の色の規則でもう一度塗り、そのスピルの費用（§5 の費用の和）が
-真に小さいときはそちらを使います（`IRC.assign_colors` と `IRC.paint`）。実スピルのない回（全体の 3 分の 2 ほど）は
+真に小さいときはそちらを使います（`IRC.assign_colors` が呼ぶ `IRC.paint_biased_if_no_worse` と `IRC.paint`）。実スピルのない回（全体の 3 分の 2 ほど）は
 1 度しか塗りません。`examples/` の全ての例を 3 つの機械と K = 25・9 で割り付けると、1499 回のうち 493 回で
 塗り直しましたが（呼び出しのある関数の 1 回目は、保存用の temp が実スピルになるのでほとんど全てです）、
 塗り直した結果を採ったことは一度もなく（下の表は変わりません）、`calls` は 1,244,289 になります。
@@ -1044,7 +1059,7 @@ AssignColors は、色の候補の最初のもの（§3 の順番）を取って
 
 #### 割り付けがする作り直しの全て
 
-割り付け（Python の `regalloc.py`、OCaml 版の `regalloc.ml`、Lean の `sablec` の `Regalloc.lean` は同じ
+割り付け（Python の `regalloc/`、OCaml 版の `regalloc.ml`、Lean の `sablec` の `Regalloc.lean` は同じ
 手順です）が作り直すのは、次の 4 通りです。形は機械ごとに `Target.remat` が受け付けるもので、
 `examples/` の全ての例を 3 つの機械と K = 25・9 で割り付けて数えると、RISC-V は `li`・`la`・
 `addi`（fp から。`{off}` と数）、AArch64 は `mov #`・`movz`/`movn`（と `movk` の行）・`adrp`+`add`・
@@ -1206,7 +1221,8 @@ x86-64 の `xor` がフラグを書くことも、値の検査とは別の話で
 
 Lean の `sablec -O`（[17 章 §9](17-sablec.md)）は `Regalloc.lean` の `isRemat`・`rematValues`・
 `rematCosts`・`deadDefs`・`biased` に、OCaml 版は `lib/back/regalloc.ml` と `Target.remat`・`remat_size`
-に同じものを持ち、Python とバイト単位で同じ出力を出します。
+に同じ手順を持ちます。基準は Python で、移植の試験が求めるのは同じ振る舞い（同じ出力と終了コード）と、
+Lean では証明書が検査器に通ることです（命令の列までバイト単位で同じである必要はありません）。
 
 ## 13. 呼び出しをまたぐ実数を呼び出しの所で分ける（x86-64、`-O`）
 
@@ -1242,12 +1258,12 @@ callee-saved の浮動小数点のレジスタを持ち、呼び出しをまた�
 
 ### `split_around_calls`
 
-`regalloc.split_around_calls` は、`-O` で、callee-saved の浮動小数点のレジスタを持たない機械
+`split_around_calls`（`regalloc/callsplit.py`）は、`-O` で、callee-saved の浮動小数点のレジスタを持たない機械
 （`Target.fcallee` が空、つまり x86-64）の、実数を使う関数で、割り付けの前に 1 回だけ働きます。
 
 1. 呼び出し（浮動小数点の caller-saved を全て `defs` に持つ `Oper`）ごとに、その後で生きていて呼び出しが
    定義しない実数の仮想 temp を集める。作り直せる temp（§12 の `remat_values`。定数など）は除く。
-2. temp ごとに、またぐ呼び出しを、間に temp の使用も定義もラベルも分岐もない並び（`straight`）でまとめる。
+2. temp ごとに、またぐ呼び出しを、間に temp の使用も定義もラベルも分岐もない並び（`_straight`）でまとめる。
    `Touch; Touch; Touch` のような続けての呼び出しは 1 組になる。
 3. 分けたときの費用は「組ごとに store と load の 2 つ」を、スピルの費用（§5）と同じ 10 の深さ乗で重みを付けて
    足したもの。スピルしたときの費用は temp の定義と使用の重みの和（§5 の `cost` そのもの）。分けた方が
@@ -1275,7 +1291,7 @@ callee-saved の浮動小数点のレジスタを持ち、呼び出しをまた�
 
 RISC-V と AArch64 では何もしないので、出力は 1 バイトも変わりません（Lean の `sablec` は RISC-V だけ
 なので、変える所はありません）。OCaml 版は `lib/back/regalloc.ml` の `split_around_calls` に同じものを
-持ち、x86-64 の出力は Python とバイト単位で同じです。
+持ちます。
 
 ### 測った数
 

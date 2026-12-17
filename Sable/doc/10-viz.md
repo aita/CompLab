@@ -8,13 +8,13 @@ HTML のページを 1 枚書き出します。
 $ python3 -m sable examples/gcd.pas --viz gcd.html
 ```
 
-Lean だけのコンパイラ `sablec`（[17 章](17-sablec.md)）の `--viz` も、同じ `viewer.html` に同じ記録を
-埋めた、バイト単位で同じページを書きます（17 章 §10）。`--serve` は Python 版だけです。
+Lean だけのコンパイラ `sablec`（[17 章](17-sablec.md)）の `--viz` も、同じ `viewer.html` に同じ形の記録を
+埋めたページを書きます（17 章 §10）。`--serve` は Python 版だけです。
 
 | ファイル | 中身 |
 |---|---|
 | `sable/trace.py` | 何を記録するか（支配木、割り付けの各回のグラフと出来事） |
-| `sable/regalloc.py` の `Event`, `IRC.snapshot` | 割り付けが自分で記録する出来事とグラフ |
+| `sable/regalloc/irc.py` の `Event`, `IRC.snapshot` | 割り付けが自分で記録する出来事とグラフ |
 | `sable/viz/page.py` | 記録を JSON にしてページに埋め込む |
 | `sable/viz/viewer.html` | ページ本体（素の JavaScript と SVG） |
 | `sable/viz/server.py` | `--serve`：同じページを編集つきのローカルなアプリとして出す（§5） |
@@ -58,14 +58,15 @@ class Event:
 回の始まりに `round` が入ります。[8章 §8](08-regalloc.md)の出来事の表は、この列をそのまま印字したものです。
 
 出来事だけでは再生できません。どの節点がどこにあり、どれとどれが干渉しているかが要ります。
-そこで各回の Build の直後に `IRC.snapshot` がグラフを写し取ります。
+そこで各回の Build の直後に `IRC.snapshot` がグラフを写し取ります（`self.phys` は物理レジスタの数で、
+実数を使わないモジュールでは 32、使うモジュールでは 64 です。[23 章 §4](23-real.md)）。
 
 ```python
 def snapshot(self) -> dict[str, Any]:
-    """The graph as Build made it, for the visualiser."""
-    virt = sorted(n for n in self.degree if n >= 32)
-    edges = sorted((u, v) for u, v in self.adj_set if 32 <= u < v)
-    pre = {n: sorted(v for v in self.adj_list[n] if v < 32) for n in virt}
+    """The graph as Build made it, for --viz."""
+    virt = sorted(n for n in self.degree if n >= self.phys)
+    edges = sorted((u, v) for u, v in self.adj_set if self.phys <= u < v)
+    pre = {n: sorted(v for v in self.adj_list[n] if v < self.phys) for n in virt}
     moves = sorted({(m.dst, m.src) for k, m in enumerate(self.moves) if k in self.worklist_moves})
     return {"nodes": virt, "edges": edges, "precolored": pre, "moves": moves,
             "cost": {n: self.cost[n] for n in virt}, "K": self.K, "colours": self.colours}
@@ -182,7 +183,7 @@ SSA の φ が最適化でどう消えるかを、左右に見比べられます
 ### 結果
 
 割り付けの結果（`final`）です。最後の回の命令列に色を代入し、両端が同じ色になった move を消した
-もので、`regalloc.apply_colour` で作ります。証明書の `result`（[8章 §10](08-regalloc.md)）と同じ関数で
+もので、`regalloc.apply_colour`（`regalloc/certificate.py`）で作ります。証明書の `result`（[8章 §10](08-regalloc.md)）と同じ関数で
 作るので、`-O0` では同じ命令列です。`.s` との違いは、`{off}` の穴とプロローグ・エピローグがまだないこと
 だけです（[9章](09-emit.md)）。`-O` では、その後の覗き穴の最適化と命令のスケジューリングを通した命令列
 （`sched`）を右に並べます。`.s` はこちらと同じです（`-O` の証明書の `result` は左の、割り付けの直後の列です）。
