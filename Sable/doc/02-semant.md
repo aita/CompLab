@@ -453,7 +453,8 @@ P.Demo.Inner  level=2 has_link=True
 ## 9. 定数の畳み込み
 
 コンパイル時に値の分かる式には、その値を `Info.consts` に記録します。リテラル、定数の名前、そして
-全ての被演算子が定数である演算です。`Checker.binary` と `builtin` が、演算や組み込み関数
+全ての被演算子が定数である演算です。`Checker.binary` と `builtin`（組み込みの種類ごとに `ordinal_function`・
+`integer_function`・`string_function` などへ分かれます）が、演算や組み込み関数
 （`Ord`、`Chr`、`Succ`、`Pred`、`Abs`、`Sqr`、`Odd`、`UpCase`、`Length`、`SizeOf`、`Low`、`High`）ごとに
 値を計算します。値が要る場所は 3 つあります。
 

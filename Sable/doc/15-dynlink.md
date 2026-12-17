@@ -18,6 +18,7 @@
 |---|---|
 | `sable/asm/dynamic.py` | 共有ライブラリ（`ET_DYN`）と動的な実行ファイルを書くリンカ |
 | `sable/asm/linker.py` | 静的リンカ。配置（`place`）、記号（`symbols`、`lookup`）、命令の書き換え（`patch`）を共有する |
+| `sable/asm/elf.py` | ELF の定数と、静的・動的の両方が書くヘッダと表 |
 | `sable/runtime/crt0.s` | 入口 `_start` だけ。実行ファイルの側に残る |
 | `sable/runtime/rt.s` | ランタイム。動的リンクでは `libsablert.so` になる |
 | `sable/runtime/ldsable.s` | ローダ `ld-sable.so` |
@@ -112,13 +113,14 @@ GOT は書き込める RW セグメントにあり、命令（RX セグメント
 
 `link_dynamic` は 4 つの段で進みます。
 
-1. **分類**。全ての再配置を見て、相手が別のファイルにあるもの（`lookup` が見つけられないもの）を集めます。
+1. **分類**（`external_references`）。全ての再配置を見て、相手が別のファイルにあるもの（`lookup` が見つけられないもの）を集めます。
    `CALL`/`JAL` の相手は PLT に、`PCREL` の相手は GOT の番地の欄に、全ては `.dynsym` に入ります。
 2. **大きさ**。この時点で `.dynsym`、`.dynstr`、`.hash`、`.rela.dyn`、`.rela.plt`、`.plt`、`.got`、
    `.dynamic` の大きさが全て決まります。リンカが自分で作る節（`synth`）として、オブジェクトの節と一緒に
    `place` で配置します。
-3. **再配置**。同じファイルの中なら静的リンクと同じ `patch`、別のファイルならスタブや GOT の欄へ。
-4. **書き出し**。リンカの節の中身を作り、ELF を書きます。
+3. **再配置**（`relocate`）。同じファイルの中なら静的リンクと同じ `patch`、別のファイルならスタブや GOT の欄へ。
+4. **書き出し**。リンカの節の中身を作り（`dynsym_section`・`hash_section`・`plt_section`・`dynamic_section` など）、
+   ELF を書きます（`write_dynamic_elf`）。
 
 ---
 
@@ -262,10 +264,10 @@ funct3 3）に替えたものです（`(w & ~0x707F) | 0x3003`）。`la` の結�
 GOT の欄から番地を読めば同じ意味になります。その後の `ld t0, 0(s1)` は元のままです。
 
 ```python
-elif r.kind == "PCREL":                             # addi -> ld: load the address
+elif r.kind == RelocKind.PCREL:                     # addi -> ld: load the address
     w2 = int.from_bytes(buf[at + 4:at + 8], "little")
     buf[at + 4:at + 8] = ((w2 & ~0x707F) | 0x3003).to_bytes(4, "little")
-    patch(buf, at, r.kind, p, gslot[r.symbol], r.symbol)
+    patch(buf, at, r.kind, p, ind.gslot[r.symbol], r.symbol)
 ```
 
 こうすると、実行ファイルと共有ライブラリが**同じ 1 つの変数**を見ます。共有ライブラリの中の
