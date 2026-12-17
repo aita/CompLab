@@ -1,5 +1,8 @@
 (* What the AArch64 and x86-64 encoders give the assembler (Twopass): an
-   instruction's bytes and the references to symbols in it. *)
+   instruction's bytes and the references to symbols in it.
+
+   Python counterpart: Sable/sable/asm/twopass.py (its Insn).
+   Book: Sable/doc/18-targets.md. *)
 
 (* A reference to a symbol from inside an instruction: the linker fills it in. *)
 type fixup = { foff : int; fkind : Assembler.kind; fsym : string; faddend : int }

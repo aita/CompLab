@@ -3,13 +3,16 @@
    lines into items (labels, data, alignments, instructions; macros expanded),
    lay them out, growing the x86-64 jumps that do not reach until none grows
    (gas's passes, so that the jumps are the size GNU as makes them),
-   then encode, every reference to a symbol a relocation. *)
+   then encode, every reference to a symbol a relocation.
+
+   Python counterpart: Sable/sable/asm/twopass.py.
+   Book: Sable/doc/13-asm.md, Sable/doc/18-targets.md.
+   Algorithm: two passes, with jump relaxation as GNU as does it. *)
 
 open Assembler
 module Machine = Sable_ir.Machine
 
 type isa = {
-  machine : Machine.t;
   comment : string;                       (* what starts a comment *)
   line_comment : string;                  (* starts a comment at the start of a line only *)
   split : string -> string list;          (* operands *)
@@ -43,8 +46,7 @@ let split_plain s =
 
 let isa : Machine.t -> isa = function
   | Aarch64 ->
-      { machine = Aarch64;
-        comment = "//";
+      { comment = "//";
         line_comment = "#";
         split = A64.split;
         parse = A64.parse;
@@ -55,8 +57,7 @@ let isa : Machine.t -> isa = function
         ignored = [];
         short = 127 }
   | X86_64 ->
-      { machine = X86_64;
-        comment = "#";
+      { comment = "#";
         line_comment = "";
         split = split_plain;
         parse = X64.parse;
@@ -82,7 +83,7 @@ let starts_with s p = String.length s >= String.length p && String.sub s 0 (Stri
 
 (* The lines of a program: what each holds and where it goes. *)
 
-type line = { no : int; op : string; mutable args : string array; mutable insn : Insn.t option }
+type line = { no : int; op : string; args : string array; mutable insn : Insn.t option }
 
 type item =
   | Lbl of string

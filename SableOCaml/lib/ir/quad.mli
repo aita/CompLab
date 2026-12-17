@@ -11,10 +11,16 @@
     the passes rewrite instructions in place, as Python's do, and compare
     them by physical identity ([==]; Python's are [eq=False] dataclasses). *)
 
+(** A temp: below [phys] a machine register, above it a virtual register. *)
 type temp = int
+
+(** A block's number in its function. *)
 type block_id = int
+
+(** A frame slot's number in its module. *)
 type slot_id = int
 
+(** An operand: a temp or a 64-bit immediate. *)
 type operand = Temp of temp | Imm of int64
 
 (** The constructors are in the order of Python's [Op] enum: polymorphic
@@ -103,12 +109,14 @@ type quad =
   | Check of { mutable code : int; mutable rel : op; mutable a : operand; mutable b : operand }
   | Phi of phi
 
+(** How a block ends: a conditional branch, a jump or a return. *)
 type term =
   | Branch of { mutable rel : op; mutable a : operand; mutable b : operand;
                 mutable then_ : block_id; mutable else_ : block_id }
   | Jump of { mutable target : block_id }
   | Ret of { mutable value : operand option }
 
+(** A basic block: its φs, its straight-line body and its terminator. *)
 type block = {
   id : block_id;
   mutable phis : phi list;
@@ -116,8 +124,10 @@ type block = {
   mutable term : term;
 }
 
+(** A frame slot: a variable that lives in memory. *)
 type slot = { size : int; align : int; name : string }
 
+(** A routine: its parameters, static link, blocks and frame slots. *)
 type function_ = {
   name : string;
   mutable params : temp list;
@@ -139,6 +149,7 @@ val phys : function_ -> int
 (** Which arguments are reals, and whether the result is one. *)
 type fsig = bool list * bool
 
+(** Static data: a variable of the program or a unit, or a constant. *)
 type data = {
   label : string;
   dsize : int;
@@ -147,6 +158,7 @@ type data = {
   readonly : bool;
 }
 
+(** A program or a unit: its routines and data. *)
 type module_ = {
   mutable functions : function_ list;
   data : data list;

@@ -1,5 +1,8 @@
 (* Reading ELF64 files: enough for the tests and for linking against a
-   shared library (its dynamic symbols). *)
+   shared library (its dynamic symbols).
+
+   Python counterpart: (the ELF reading of sable/asm/dynamic.py and the tests).
+   Book: Sable/doc/13-asm.md, Sable/doc/15-dynlink.md. *)
 
 type phdr = { p_type : int; p_flags : int; p_offset : int; p_vaddr : int; p_filesz : int;
               p_memsz : int; p_align : int }

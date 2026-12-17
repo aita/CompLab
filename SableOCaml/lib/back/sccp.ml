@@ -1,5 +1,17 @@
-(* Sparse conditional constant propagation (Wegman and Zadeck), a port of
-   Sable/sable/opt/sccp.py. *)
+(* Sparse conditional constant propagation.
+
+   Python counterpart: Sable/sable/opt/sccp.py.  Book: Sable/doc/05-scalar.md §1.
+   Algorithm: Wegman and Zadeck, "Constant propagation with conditional
+   branches" (TOPLAS 1991); Appel, Modern Compiler Implementation, §19.3.
+
+   Each temp has a lattice value: Top (no definition seen yet), a constant,
+   or Bot (varies).  Each CFG edge is executable or not.  Two worklists drive
+   it: a newly executable edge makes its target's φs and (the first time the
+   block is reached) its whole body be evaluated; a temp whose value went
+   down the lattice makes its uses be evaluated again.  Afterwards temps with
+   constant values become immediates, branches with a constant condition
+   become jumps, blocks never reached are deleted, and checks that always
+   pass are removed.  Entry point: [sccp]. *)
 
 open Sable_ir
 open Quad
@@ -15,11 +27,18 @@ let meet a b =
 (* A use of a temp: a φ, a body instruction, or the terminator of a block. *)
 type item = IPhi of phi | IQuad of quad | ITerm
 
-let sccp (f : function_) : bool =
-  let value : (temp, lat) Hashtbl.t = Hashtbl.create 64 in
-  let exec_edges = Hashtbl.create 64 in
-  let reached = Hashtbl.create 16 in
-  let users : (temp, (block_id * item) list) Hashtbl.t = Hashtbl.create 64 in
+type t = {
+  f : function_;
+  value : (temp, lat) Hashtbl.t;
+  exec_edges : (block_id * block_id, unit) Hashtbl.t;
+  reached : (block_id, unit) Hashtbl.t;
+  users : (temp, (block_id * item) list) Hashtbl.t;  (* temp -> its uses, in code order *)
+  mutable edge_work : (block_id * block_id) list;
+  mutable ssa_work : temp list;
+}
+
+let create (f : function_) =
+  let users = Hashtbl.create 64 in
   let add_user t x = Tbl.push users t x in
   List.iter
     (fun b ->
@@ -28,124 +47,139 @@ let sccp (f : function_) : bool =
       List.iter (fun t -> add_user t (b.id, ITerm)) (term_uses b.term))
     (blocks f);
   Hashtbl.filter_map_inplace (fun _ l -> Some (List.rev l)) users;
+  let value = Hashtbl.create 64 in
+  (* the parameters and the static link vary *)
   List.iter (fun t -> Hashtbl.replace value t Bot) f.params;
   Option.iter (fun t -> Hashtbl.replace value t Bot) f.link;
-  let edge_work = ref [ (-1, f.entry) ] in
-  let ssa_work = ref [] in
-  let get = function Imm v -> Const v | Temp t -> Tbl.find_or value t ~default:Top in
-  let set t v =
-    let old = get (Temp t) in
-    let nw = if old <> Top then meet old v else v in
-    if nw <> old then begin
-      Hashtbl.replace value t nw;
-      ssa_work := t :: !ssa_work
-    end
-  in
-  let push e = edge_work := e :: !edge_work in
-  let visit b item =
-    match item with
-    | IPhi p ->
-      let v =
-        List.fold_left
-          (fun v (pr, a) -> if Hashtbl.mem exec_edges (pr, b) then meet v (get a) else v)
-          Top p.pargs
-      in
-      set p.pdst v
-    | IQuad q -> (
-      match q with
-      | Bin { dst; op; a; b = y } -> (
-        match get a, get y with
-        | Const x, Const y -> set dst (Const (evaluate op x y))
-        | vx, vy when vx = Bot || vy = Bot ->
-          if (op = MUL || op = AND) && (vx = Const 0L || vy = Const 0L) then set dst (Const 0L)
-          else set dst Bot
-        | _ -> ())
-      | Copy { dst; src } -> set dst (get src)
-      | Load { dst; _ } | FrameAddr { dst; _ } | Addr { dst; _ } -> set dst Bot
-      | Call { dst = Some d; _ } -> set d Bot
+  { f; value; exec_edges = Hashtbl.create 64; reached = Hashtbl.create 16; users;
+    edge_work = [ (-1, f.entry) ]; ssa_work = [] }
+
+let get s = function Imm v -> Const v | Temp t -> Tbl.find_or s.value t ~default:Top
+
+(* Lower t's value to (its meet with) v; if it changed, its uses go on the SSA worklist. *)
+let set s t v =
+  let old = get s (Temp t) in
+  let nw = if old <> Top then meet old v else v in
+  if nw <> old then begin
+    Hashtbl.replace s.value t nw;
+    s.ssa_work <- t :: s.ssa_work
+  end
+
+let push s e = s.edge_work <- e :: s.edge_work
+
+(* Evaluate one item of block b. *)
+let visit s b item =
+  match item with
+  | IPhi p ->
+    let v =
+      List.fold_left (fun v (pr, a) -> if Hashtbl.mem s.exec_edges (pr, b) then meet v (get s a) else v) Top p.pargs
+    in
+    set s p.pdst v
+  | IQuad q -> (
+    match q with
+    | Bin { dst; op; a; b = y } -> (
+      match get s a, get s y with
+      | Const x, Const y -> set s dst (Const (evaluate op x y))
+      | vx, vy when vx = Bot || vy = Bot ->
+        if (op = MUL || op = AND) && (vx = Const 0L || vy = Const 0L) then set s dst (Const 0L)
+        else set s dst Bot
       | _ -> ())
-    | ITerm -> (
-      match (block f b).term with
-      | Branch { rel; a; b = y; then_; else_ } -> (
-        match get a, get y with
-        | Const x, Const y -> push (b, if evaluate rel x y <> 0L then then_ else else_)
-        | vx, vy when vx = Bot || vy = Bot ->
-          push (b, then_);
-          push (b, else_)
-        | _ -> ())
-      | Jump { target } -> push (b, target)
-      | Ret _ -> ())
-  in
-  let visit_edge ((_, b) as e) =
-    if not (Hashtbl.mem exec_edges e) then begin
-      Hashtbl.replace exec_edges e ();
-      let blk = block f b in
-      List.iter (fun p -> visit b (IPhi p)) blk.phis;
-      if not (Hashtbl.mem reached b) then begin
-        Hashtbl.replace reached b ();
-        List.iter (fun q -> visit b (IQuad q)) blk.body;
-        visit b ITerm
-      end
+    | Copy { dst; src } -> set s dst (get s src)
+    | Load { dst; _ } | FrameAddr { dst; _ } | Addr { dst; _ } -> set s dst Bot
+    | Call { dst = Some d; _ } -> set s d Bot
+    | _ -> ())
+  | ITerm -> (
+    match (block s.f b).term with
+    | Branch { rel; a; b = y; then_; else_ } -> (
+      match get s a, get s y with
+      | Const x, Const y -> push s (b, if evaluate rel x y <> 0L then then_ else else_)
+      | vx, vy when vx = Bot || vy = Bot ->
+        push s (b, then_);
+        push s (b, else_)
+      | _ -> ())
+    | Jump { target } -> push s (b, target)
+    | Ret _ -> ())
+
+let visit_edge s ((_, b) as e) =
+  if not (Hashtbl.mem s.exec_edges e) then begin
+    Hashtbl.replace s.exec_edges e ();
+    let blk = block s.f b in
+    List.iter (fun p -> visit s b (IPhi p)) blk.phis;
+    if not (Hashtbl.mem s.reached b) then begin
+      Hashtbl.replace s.reached b ();
+      List.iter (fun q -> visit s b (IQuad q)) blk.body;
+      visit s b ITerm
     end
-  in
-  let visit_users t = List.iter (fun (b, item) -> if Hashtbl.mem reached b then visit b item) (Tbl.list users t) in
-  (* as Python: all the flow edges, then all the SSA edges, until neither has work *)
-  let rec drain work visit =
-    match !work with
-    | [] -> ()
-    | x :: rest ->
-      work := rest;
-      visit x;
-      drain work visit
-  in
-  let rec run () =
-    if !edge_work <> [] || !ssa_work <> [] then begin
-      drain edge_work visit_edge;
-      drain ssa_work visit_users;
-      run ()
-    end
-  in
-  run ();
-  (* rewrite *)
+  end
+
+let visit_users s t =
+  List.iter (fun (b, item) -> if Hashtbl.mem s.reached b then visit s b item) (Tbl.list s.users t)
+
+(* The propagation: as Python, all the flow edges, then all the SSA edges,
+   until neither has work. *)
+let rec run s =
+  if s.edge_work <> [] || s.ssa_work <> [] then begin
+    let rec drain_edges () =
+      match s.edge_work with
+      | [] -> ()
+      | e :: rest -> s.edge_work <- rest; visit_edge s e; drain_edges ()
+    in
+    let rec drain_ssa () =
+      match s.ssa_work with
+      | [] -> ()
+      | t :: rest -> s.ssa_work <- rest; visit_users s t; drain_ssa ()
+    in
+    drain_edges ();
+    drain_ssa ();
+    run s
+  end
+
+(* A temp with a constant value becomes an immediate. *)
+let sub s o = match o, get s o with Temp _, Const v -> Imm v | _ -> o
+
+(* The body of a reached block rewritten: a pure definition of a constant
+   becomes a copy of it, a check that always passes goes. *)
+let rewrite_body s (b : block) changed =
+  List.filter_map
+    (fun q ->
+      let const_def =
+        match defs q with
+        | d :: _ -> (match get s (Temp d) with Const v -> Some (d, v) | _ -> None)
+        | [] -> None
+      in
+      match const_def with
+      | Some (d, v) when is_pure q && (match q with Copy _ -> false | _ -> true) ->
+        changed := true;
+        Some (Copy { dst = d; src = Imm v })
+      | _ -> (
+        map_operands (sub s) q;
+        match q with
+        | Check { rel; a = Imm x; b = Imm y; _ } when evaluate rel x y <> 0L ->
+          changed := true;
+          None
+        | _ -> Some q))
+    b.body
+
+(* Rewrite with what the propagation found; whether anything changed. *)
+let rewrite s =
+  let f = s.f in
   let changed = ref false in
-  let sub o = match o, get o with Temp _, Const v -> Imm v | _ -> o in
   List.iter
     (fun b ->
-      if Hashtbl.mem reached b.id then begin
+      if Hashtbl.mem s.reached b.id then begin
         List.iter
           (fun p ->
             p.pargs <-
               List.filter_map
-                (fun (k, a) -> if Hashtbl.mem exec_edges (k, b.id) then Some (k, sub a) else None)
+                (fun (k, a) -> if Hashtbl.mem s.exec_edges (k, b.id) then Some (k, sub s a) else None)
                 p.pargs)
           b.phis;
-        let body =
-          List.filter_map
-            (fun q ->
-              let const_def =
-                match defs q with
-                | d :: _ -> (match get (Temp d) with Const v -> Some (d, v) | _ -> None)
-                | [] -> None
-              in
-              match const_def with
-              | Some (d, v) when is_pure q && (match q with Copy _ -> false | _ -> true) ->
-                changed := true;
-                Some (Copy { dst = d; src = Imm v })
-              | _ -> (
-                map_operands sub q;
-                match q with
-                | Check { rel; a = Imm x; b = Imm y; _ } when evaluate rel x y <> 0L ->
-                  changed := true;
-                  None
-                | _ -> Some q))
-            b.body
-        in
-        b.body <- body;
-        map_term_operands sub b.term;
+        b.body <- rewrite_body s b changed;
+        map_term_operands (sub s) b.term;
+        (* a branch with one executable edge becomes a jump *)
         match b.term with
         | Branch { then_; else_; _ } -> (
-          let live = List.filter (fun s -> Hashtbl.mem exec_edges (b.id, s)) [ then_; else_ ] in
-          match live with
+          match List.filter (fun t -> Hashtbl.mem s.exec_edges (b.id, t)) [ then_; else_ ] with
           | [ l ] ->
             b.term <- Jump { target = l };
             changed := true;
@@ -157,3 +191,8 @@ let sccp (f : function_) : bool =
     (blocks f);
   if Cfg.remove_unreachable f <> [] then changed := true;
   !changed
+
+let sccp (f : function_) : bool =
+  let s = create f in
+  run s;
+  rewrite s

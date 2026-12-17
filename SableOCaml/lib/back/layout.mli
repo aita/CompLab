@@ -5,6 +5,7 @@
 
 open Sable_ir
 
+(** Sets of block numbers. *)
 module IS : Set.S with type elt = int and type t = Set.Make(Int).t
 
 (** The order of the blocks, and the branches that should branch to their

@@ -1,5 +1,7 @@
-(* AArch64 (ARMv8-A, Linux): registers, instruction selection, frames (port
-   of Sable/sable/target/aarch64.py).
+(* AArch64 (ARMv8-A, Linux): registers, instruction selection, frames.
+
+   Python counterpart: Sable/sable/target/aarch64.py.
+   Book: Sable/doc/18-targets.md (reals: Sable/doc/23-real.md).
 
    Temp 0 is xzr and temp n is x(n-1). Arguments x0..x7, the result in x0,
    the static link in x18; x8..x15 and x18 are caller-saved temps, x19..x28
@@ -352,6 +354,28 @@ let frame_offset text off =
       Target.replace_all (Target.replace_first text ins ins') "{off}" ("#" ^ string_of_int off)
     else movx16 () ^ "\n    " ^ Target.replace_all text "{off}" "x16"
 
+(* The routine's instructions (Common.run with this machine's parts). *)
+let select (target : Target.t) fsig f callee_saved tune =
+  let fpu, callee_saved = C.prepare f callee_saved fsig in
+  C.use_counts f counts;
+  Hashtbl.reset fused;
+  C.run
+    (C.make target f ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm:(fun fn -> "bl " ^ fn)
+       ~jump_asm:(fun l -> "b " ^ l) ~quad ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore
+       ~start_block:fused_compares)
+
+(* x29 is the stack pointer at entry, the return address at fp-8, the
+   caller's fp at fp-16, the slots below. *)
+let prologue size =
+  [ "    stp x29, x30, [sp, #-16]!"; "    add x29, sp, #16" ]
+  @
+  if size > 16 then
+    if fits_arith_i (size - 16) then [ Printf.sprintf "    sub sp, sp, #%d" (size - 16) ]
+    else List.map (fun l -> "    " ^ l) (mov_imm ~d:"x16" (Int64.of_int (size - 16))) @ [ "    sub sp, sp, x16" ]
+  else []
+
+let epilogue = [ "    sub sp, x29, #16"; "    ldp x29, x30, [sp], #16" ]
+
 let rec target : Target.t =
   { machine = Aarch64;
     regs;
@@ -375,24 +399,7 @@ let rec target : Target.t =
     fnaive_scratch = [ dreg 16; dreg 17; dreg 18 ];
     prelude = [ "    .text" ];
     format = (fun phys colour i -> Target.generic_format target phys colour i);
-    select =
-      (fun fsig f callee_saved _long tune ->
-        let fpu, callee_saved = C.prepare f callee_saved fsig in
-        Hashtbl.reset counts;
-        Hashtbl.reset fused;
-        let count t = Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0) in
-        List.iter
-          (fun (blk : block) ->
-            List.iter (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs) blk.phis;
-            List.iter (fun q -> List.iter count (Quad.uses q)) blk.body;
-            List.iter count (Quad.term_uses blk.term))
-          (blocks f);
-        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
-                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
-                pending = Hashtbl.create 8; li; store_arg;
-                call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad; branch;
-                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore;
-                start_block = fused_compares });
+    select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);
     out_of_reach = (fun _ _ _ -> false);
     remat = Target.remat_with ~fp:fp ~remat_ops:[ "mov"; "movz"; "movn"; "adrp" ] ~frame_ops:[ "add" ];
     remat_size = Target.lines_size;
@@ -400,15 +407,5 @@ let rec target : Target.t =
     spill_store = (fun r slot _ -> oper ~slot "str `s0, [`s1, {off}]" [] [ r; fp ]);
     emit_function =
       (fun globl _light f code colour offsets ->
-        (* x29 is the stack pointer at entry, the return address at fp-8, the
-           caller's fp at fp-16, the slots below *)
-        let prologue size =
-          [ "    stp x29, x30, [sp, #-16]!"; "    add x29, sp, #16" ]
-          @
-          if size > 16 then
-            if fits_arith_i (size - 16) then [ Printf.sprintf "    sub sp, sp, #%d" (size - 16) ]
-            else List.map (fun l -> "    " ^ l) (mov_imm ~d:"x16" (Int64.of_int (size - 16))) @ [ "    sub sp, sp, x16" ]
-          else []
-        in
-        Common.emit_function target ~p2align:2 ~call:"bl " ~prologue
-          ~epilogue:[ "    sub sp, x29, #16"; "    ldp x29, x30, [sp], #16" ] ~frame_offset globl f code colour offsets) }
+        Common.emit_function target ~p2align:2 ~call:"bl " ~prologue ~epilogue ~frame_offset globl f code colour
+          offsets) }

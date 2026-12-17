@@ -1,5 +1,7 @@
-(* A Sin and a Cos of the same value become one call (port of
-   Sable/sable/opt/sincos.py, doc/23-real.md §6).
+(* A Sin and a Cos of the same value become one call (doc/23-real.md §6).
+
+   Python counterpart: Sable/sable/opt/sincos.py.
+   Book: Sable/doc/23-real.md §6, Sable/doc/21-backopt.md.
 
    SysReal's SinCos(x, c) reduces x once and returns Sin(x), with Cos(x) in
    c, exactly the bits of the two calls. At -O, before inlining, a call

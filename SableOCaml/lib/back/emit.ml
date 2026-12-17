@@ -1,6 +1,8 @@
-(* Assembly output: frames, prologues and epilogues, data (port of
-   Sable/sable/emit.py, without the runtime: the runtime is linked as
-   separate objects). *)
+(* Assembly output: frames, prologues and epilogues, data (without the
+   runtime: the runtime is linked as separate objects).
+
+   Python counterpart: Sable/sable/emit.py.
+   Book: Sable/doc/09-emit.md. *)
 
 open Sable_ir
 open Quad

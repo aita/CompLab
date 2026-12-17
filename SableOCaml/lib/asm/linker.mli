@@ -16,6 +16,7 @@ val fail : ('a, unit, string, 'b) format4 -> 'a
 
 (** The sections of the files the linkers write. *)
 module Section : sig
+  (** One section, in the order the linkers lay them out. *)
   type t =
     | Interp | Dynsym | Dynstr | Hash | Rela_dyn | Rela_plt | Plt | Text | Rodata
     | Dynamic | Got | Data | Bss | Symtab | Strtab | Shstrtab

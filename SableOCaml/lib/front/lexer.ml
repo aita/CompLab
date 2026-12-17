@@ -1,4 +1,8 @@
-(* The lexer: characters to tokens (Sable/sable/lexer.py).
+(* The lexer: characters to tokens.
+
+   Python counterpart: Sable/sable/lexer.py.
+   Book: Sable/doc/01-syntax.md.
+   Algorithm: a hand-written scanner (Appel, ch. 2).
 
    Identifiers and reserved words are case-insensitive, so both are folded to
    lower case here and the original spelling is kept for messages. A comment

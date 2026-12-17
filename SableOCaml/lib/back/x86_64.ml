@@ -1,5 +1,7 @@
-(* x86-64 (Linux), Intel syntax: registers, instruction selection, frames
-   (port of Sable/sable/target/x86_64.py).
+(* x86-64 (Linux), Intel syntax: registers, instruction selection, frames.
+
+   Python counterpart: Sable/sable/target/x86_64.py.
+   Book: Sable/doc/18-targets.md (reals: Sable/doc/23-real.md).
 
    Temp n is the hardware's register n-1 (rax=1 .. r15=16); temp 0 is not a
    register. Arguments rdi, rsi, rdx, rcx, r8, r9, r10, r11; the result and
@@ -251,7 +253,7 @@ let is_nan = function
 (* Is o a real constant that an SSE2 instruction reads from the literal pool
    as its memory operand: not 0.0 (xorpd), and not one that -O builds in a
    register before the loop? *)
-let pooled (s : C.sel) = function Imm v -> v <> 0L && C.fhoist_to s v = None | Temp _ -> false
+let pooled (s : C.sel) = function Imm v -> v <> 0L && C.hoist_to s s.fconsts v = None | Temp _ -> false
 
 (* The second operand of an SSE2 instruction, as `s1 and what follows it: a
    register, a constant in the literal pool, or a folded load. *)
@@ -379,6 +381,23 @@ let quad (s : C.sel) q =
     takes [C.real_quad] (movsd) as in Python's [Selector.store_arg]. *)
 let store_arg (s : C.sel) off a = C.quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 })
 
+(* The routine's instructions (Common.run with this machine's parts). *)
+let select (target : Target.t) fsig f callee_saved tune =
+  let fpu, callee_saved = C.prepare f callee_saved fsig in
+  truth_temps f;
+  C.use_counts f counts;
+  Hashtbl.reset folded;
+  C.run
+    (C.make target f ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm:(fun fn -> "call " ^ fn)
+       ~jump_asm:(fun l -> "jmp " ^ l) ~quad ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block:foldable)
+
+(* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the return
+   address at fp-8, the caller's rbp at fp-16, the slots below. *)
+let prologue size =
+  [ "    push rbp"; "    lea rbp, [rsp+16]" ] @ if size > 16 then [ Printf.sprintf "    sub rsp, %d" (size - 16) ] else []
+
+let epilogue = [ "    lea rsp, [rbp-16]"; "    pop rbp" ]
+
 let rec target : Target.t =
   { machine = X86_64;
     regs;
@@ -403,25 +422,7 @@ let rec target : Target.t =
     fnaive_scratch = [ 45; 46; 47 ];
     prelude = [ "    .intel_syntax noprefix"; "    .text" ];
     format = (fun phys colour i -> Target.generic_format target phys colour i);
-    select =
-      (fun fsig f callee_saved _long tune ->
-        let fpu, callee_saved = C.prepare f callee_saved fsig in
-        truth_temps f;
-        Hashtbl.reset counts;
-        Hashtbl.reset folded;
-        let count t = Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0) in
-        List.iter
-          (fun (blk : block) ->
-            List.iter (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs) blk.phis;
-            List.iter (fun q -> List.iter count (Quad.uses q)) blk.body;
-            List.iter count (Quad.term_uses blk.term))
-          (blocks f);
-        C.run { C.t = target; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
-                homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1; framed = (match tune with Some t -> t.Target.wrap = None | None -> true); consts = Hashtbl.create 8;
-                pending = Hashtbl.create 8; li; store_arg;
-                call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l); quad; branch;
-                fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore;
-                start_block = foldable });
+    select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);
     out_of_reach = (fun _ _ _ -> false);
     (* xor r32, r32 (a zero) writes the flags: safe while every flags reader is in
        the same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py) *)
@@ -439,11 +440,6 @@ let rec target : Target.t =
       (fun r slot real -> oper ~slot ((if real then "movsd" else "mov") ^ " qword ptr [`s1{off}], `s0") [] [ r; rbp ]);
     emit_function =
       (fun globl _light f code colour offsets ->
-        (* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the
-           return address at fp-8, the caller's rbp at fp-16, the slots below *)
-        let prologue size =
-          [ "    push rbp"; "    lea rbp, [rsp+16]" ] @ if size > 16 then [ Printf.sprintf "    sub rsp, %d" (size - 16) ] else []
-        in
-        Common.emit_function target ~p2align:4 ~call:"call " ~prologue ~epilogue:[ "    lea rsp, [rbp-16]"; "    pop rbp" ]
+        Common.emit_function target ~p2align:4 ~call:"call " ~prologue ~epilogue
           ~frame_offset:(fun text off -> Target.replace_all text "{off}" (disp off))
           globl f code colour offsets) }

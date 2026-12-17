@@ -1,5 +1,9 @@
 (* The assembler: RISC-V assembly text to a relocatable object.
 
+   Python counterpart: Sable/sable/asm/assembler.py.
+   Book: Sable/doc/13-asm.md.
+   Algorithm: a classic two-pass assembler (Levine, Linkers and Loaders, ch. 1).
+
    Two passes. The first reads each line, gives numeric local labels (1:, 1f,
    1b) unique names, handles the directives and fixes the size of every
    instruction -- the only instruction whose size depends on its operand is

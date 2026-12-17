@@ -1,5 +1,9 @@
 (* Copy propagation, dominator-based value numbering, dead-code elimination
-   and address folding (port of Sable/sable/opt/simple.py). *)
+   and address folding.
+
+   Python counterpart: Sable/sable/opt/simple.py.
+   Book: Sable/doc/05-scalar.md §2-§5.
+   Algorithm: dominator-based value numbering (Briggs, Cooper and Simpson 1997). *)
 
 open Sable_ir
 open Quad

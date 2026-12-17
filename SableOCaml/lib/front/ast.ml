@@ -1,4 +1,7 @@
-(* The abstract syntax tree (Sable/sable/ast.py).
+(* The abstract syntax tree.
+
+   Python counterpart: Sable/sable/ast.py.
+   Book: Sable/doc/01-syntax.md.
 
    Nodes carry syntax and a position and nothing else. What the semantic
    analysis learns about a node goes into side tables keyed by the node.

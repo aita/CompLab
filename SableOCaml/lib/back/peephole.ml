@@ -1,8 +1,12 @@
-(* The peephole optimiser (-O; port of Sable/sable/peephole.py,
-   doc/21-backopt.md §17): moves whose ends share a colour are merged away,
-   then a window of one or two instructions slides over the allocated code
-   and a table of rules rewrites it. Every rule asks the colours, never the
-   temps' numbers, whether two operands are one register. *)
+(* The peephole optimiser (-O; doc/21-backopt.md §17): moves whose ends share
+   a colour are merged away, then a window of one or two instructions slides
+   over the allocated code and a table of rules rewrites it. Every rule asks
+   the colours, never the temps' numbers, whether two operands are one
+   register.
+
+   Python counterpart: Sable/sable/peephole.py.
+   Book: Sable/doc/21-backopt.md §17.
+   Algorithm: McKeeman, "Peephole optimization" (1965). *)
 
 open Assem
 

@@ -1,5 +1,8 @@
 (* The table of CPython's setobject.c for non-negative ints: [empty] marks
-   a free entry. *)
+   a free entry.
+
+   Python counterpart: (Python's set of ints, iteration order included).
+   Book: Sable/doc/04-ssa.md. *)
 
 let empty = -1
 let linear_probes = 9

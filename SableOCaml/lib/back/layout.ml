@@ -1,6 +1,8 @@
-(* -O: the block order with loops rotated (port of Sable/sable/cfg.py's
-   natural_loops and rotated_layout, doc/21-backopt.md §1).  A module of its
-   own because it needs Dom, which needs Cfg. *)
+(* -O: the block order with loops rotated (doc/21-backopt.md §1).  A module
+   of its own because it needs Dom, which needs Cfg.
+
+   Python counterpart: Sable/sable/cfg.py (natural_loops, rotated_layout, hoist_homes, shrink_wrap).
+   Book: Sable/doc/21-backopt.md §1-§3, §9. *)
 
 open Sable_ir
 open Quad

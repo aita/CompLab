@@ -1,5 +1,8 @@
-(* The parser: one function per grammar rule, recursive descent, LL(1)
-   (Sable/sable/parser.py).
+(* The parser: one function per grammar rule, recursive descent, LL(1).
+
+   Python counterpart: Sable/sable/parser.py.
+   Book: Sable/doc/01-syntax.md.
+   Algorithm: recursive descent, LL(1) (Appel, ch. 3).
 
    The grammar has exactly two LL(1) conflicts and both are resolved here the
    way Turbo Pascal resolves them:

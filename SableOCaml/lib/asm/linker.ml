@@ -1,6 +1,10 @@
 (* The static linker: relocatable objects to a static ELF64 executable for
    RISC-V, AArch64 or x86-64 (the objects' machine).
 
+   Python counterpart: Sable/sable/asm/linker.py.
+   Book: Sable/doc/13-asm.md.
+   Algorithm: Levine, Linkers and Loaders, ch. 2-4, 7.
+
    1. Layout. The sections of the same name from every object are laid end to
       end, each object's part aligned as that object asked. .text and .rodata
       go in one read-and-execute segment, .data and .bss in one read-write

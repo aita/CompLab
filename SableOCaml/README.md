@@ -85,13 +85,17 @@ the same error messages and exit codes. `--viz`, `--cert`, `--verify` and
 - **Other targets**: every example and unit example with `--target aarch64`
   and `--target x86_64` at `-O`, `-O0`, `--k 9` and with the naive allocator,
   run against its expected output (skipped when the tools are missing).
-- **Against Python**: `test/identity/compare.sh` compares the assembly,
-  executables and shared libraries byte for byte, and for AArch64 and x86-64
-  the assembly, every dump and the executables, and `sableas --target` on
-  each example's assembly; `test_interop` runs
+- **Against Python**: `test/identity/compare.sh` builds every example with
+  both compilers on the three machines (statically and dynamically on RISC-V)
+  and runs both executables, and the executables `sableas` and Python's
+  assembler make of Python's assembly: each must print the expected output and
+  exit with the expected code. The ports may write other assembly than Python,
+  so the bytes of the assembly, executables, libraries and dumps are compared
+  for information only (counted, never failing). `test_interop` runs
   Python-built libraries under SableOCaml-built executables and the other way
   round. `test/identity/driver.sh` (run at the end of `compare.sh`) compares
-  standard output, standard error, exit codes and every file written for a
+  standard output, standard error and exit codes (and, for information, every
+  file written) for a
   unit as the source, `-c`, `--emit-quad`, `--interp` (faults, fuel, deep
   recursion), `--toolchain gnu`, RISC-V dumps, `--run` on the three targets,
   about 90 bad or unusual command lines and files, and malformed assembly for

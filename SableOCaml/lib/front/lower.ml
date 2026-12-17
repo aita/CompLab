@@ -1,17 +1,25 @@
-(* Lowering: the checked AST to Quad IR, one Function per routine
-   (Sable/sable/lower.py).
+(* Lowering: the checked AST to Quad IR, one Function per routine.
 
-   Appel's chapter 7 without the trees: a condition is never turned into a
-   value unless a value is wanted; [cond e t f] emits branches to the two
-   blocks it is given, and and/or/not only rearrange those targets.
+   Python counterpart: Sable/sable/lower.py.  Book: Sable/doc/03-quad.md
+   (reals: doc/23-real.md).  Entry points: [lower] and [lower_ex] (which also
+   gives a unit's exports).
 
-   Where a variable lives was decided by the escape analysis:
+   Appel, Modern Compiler Implementation, ch. 7 (translation to intermediate
+   code) without the trees: a condition is never turned into a value unless a
+   value is wanted; [cond e t f] emits branches to the two blocks it is given,
+   and and/or/not only rearrange those targets.
+
+   Where a variable lives was decided by the escape analysis (Semant):
      - in a temp (Reg)          scalars used only by their own routine;
      - in a frame slot (Frame)  everything else declared in a routine;
      - in static data (Global)  everything else declared in the main program,
                                 every variable at the top of a unit, typed constants;
      - behind a pointer (Ref)   var parameters, const aggregates and the
-                                hidden result of a string function. *)
+                                hidden result of a string function.
+
+   The file goes: module state and storage, one routine's state ([fl]),
+   variables and places, conditions, values, calls and builtins, statements,
+   whole routines ([run]), the module ([lower_ex]). *)
 
 open Ast
 open Types
@@ -48,6 +56,10 @@ let arith = function
 let division_by_zero = 200
 let range_check_error = 201
 let nil_pointer_error = 204
+let invalid_float_operation = 207
+
+(* 2^63: the reals that Trunc takes lie in [-2^63, 2^63). *)
+let two_to_63 = 9223372036854775808.0
 
 let imm n = Q.Imm n
 let imm_i n = Q.Imm (Int64.of_int n)
@@ -716,11 +728,23 @@ and real_format fl (a : arg) : Q.operand list =
 
 (* Trunc: run-time error 207 unless -2^63 <= x < 2^63 (a NaN fails both). *)
 and trunc fl x : Q.operand =
-  let lo = bin fl Q.FLE (real_imm (-9223372036854775808.0)) x in
-  emit fl (Q.Check { code = 207; rel = Q.NE; a = tw lo; b = imm 0L });
-  let hi = bin fl Q.FLT x (real_imm 9223372036854775808.0) in
-  emit fl (Q.Check { code = 207; rel = Q.NE; a = tw hi; b = imm 0L });
+  let lo = bin fl Q.FLE (real_imm (-.two_to_63)) x in
+  emit fl (Q.Check { code = invalid_float_operation; rel = Q.NE; a = tw lo; b = imm 0L });
+  let hi = bin fl Q.FLT x (real_imm two_to_63) in
+  emit fl (Q.Check { code = invalid_float_operation; rel = Q.NE; a = tw hi; b = imm 0L });
   fbin fl Q.F2I x
+
+(* Sqrt(-0.0) is -0.0; a negative or a NaN: run-time error 207. *)
+and sqrt fl x : Q.operand =
+  let ok = bin fl Q.FLE (imm 0L) x in
+  emit fl (Q.Check { code = invalid_float_operation; rel = Q.NE; a = tw ok; b = imm 0L });
+  fbin fl Q.FSQRT x
+
+(* A real function of SysReal (Sin, Exp, Round, ...) applied to x. *)
+and lib_function fl (fn : Sysreal.t) x : Q.operand =
+  match lib fl fn [ x ] with
+  | Some d -> tw d
+  | None -> assert false
 
 (* A binary operator's value: Boolean results that need branches go through
    [as_bool]; strings and sets in memory use the runtime. *)
@@ -865,43 +889,18 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
   match Hashtbl.find (info fl).calls e.eid with
   | CBuiltin name -> builtin fl e name args
   | CRoutine r ->
+      (* the caller provides the buffer for a string result, as a hidden first argument *)
       let result = if returns_string r then Some (temp_slot fl 256 1 "result") else None in
-      let rec zip a p =
-        match a, p with
+      let rec arguments args params =
+        match args, params with
         | a :: ar, p :: pr ->
-            let v =
-              if p.vmode = Var then tw (address fl a.aexpr)
-              else if is_string p.vty then tw (string_addr fl a.aexpr)
-              else if (match p.vty with TSet _ -> true | _ -> false) then begin
-                let v = set_value fl a.aexpr p.vty in
-                if is_small_set p.vty then v else tw (as_temp fl v)
-              end
-              else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
-              else if p.vty == TReal then real_value fl a.aexpr
-              else if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
-                (* passing a value parameter is an assignment: a wider value wraps to the byte *)
-                match value fl a.aexpr with
-                | Q.Imm n -> imm (Int64.logand n 255L)
-                | v -> tw (bin fl Q.AND v (imm 255L))
-              else value fl a.aexpr
-            in
-            v :: zip ar pr
+            let v = argument fl a p in
+            v :: arguments ar pr
         | _ -> []
       in
-      let argv = List.map tw (Option.to_list result) @ zip args r.params in
+      let argv = List.map tw (Option.to_list result) @ arguments args r.params in
       (let a, res = signature r in sign fl.ms r.label a res);
-      let link =
-        if has_link r then begin
-          let parent = match r.parent with Some p -> p | None -> assert false in
-          match frame_of fl parent.level with
-          | Some fp -> Some (tw fp)
-          | None ->
-              let fp = tmp fl in
-              emit fl (Q.FrameAddr { dst = fp; slot = None; base = None });
-              Some (tw fp)
-        end
-        else None
-      in
+      let link = if has_link r then Some (static_link fl r) else None in
       match result with
       | Some res ->
           ignore (call fl ~result:false ?link r.label argv);
@@ -911,91 +910,79 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
           | Some d -> tw d
           | None -> imm 0L)
 
+(* The operand passed for parameter p: an address for a var parameter or an
+   aggregate, a value otherwise. *)
+and argument fl (a : arg) (p : var_sym) : Q.operand =
+  if p.vmode = Var then tw (address fl a.aexpr)
+  else if is_string p.vty then tw (string_addr fl a.aexpr)
+  else if (match p.vty with TSet _ -> true | _ -> false) then begin
+    let v = set_value fl a.aexpr p.vty in
+    if is_small_set p.vty then v else tw (as_temp fl v)
+  end
+  else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
+  else if p.vty == TReal then real_value fl a.aexpr
+  else if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
+    (* passing a value parameter is an assignment: a wider value wraps to the byte *)
+    match value fl a.aexpr with
+    | Q.Imm n -> imm (Int64.logand n 255L)
+    | v -> tw (bin fl Q.AND v (imm 255L))
+  else value fl a.aexpr
+
+(* A nested routine gets the frame of its parent as the static link. *)
+and static_link fl (r : routine_sym) : Q.operand =
+  let parent = match r.parent with Some p -> p | None -> assert false in
+  match frame_of fl parent.level with
+  | Some fp -> tw fp
+  | None ->
+      let fp = tmp fl in
+      emit fl (Q.FrameAddr { dst = fp; slot = None; base = None });
+      tw fp
+
 (* A call of a builtin: Write and Read become calls of the runtime, one per
-   argument; the arithmetic ones become Quad instructions. *)
+   argument; the arithmetic ones become Quad instructions.  A procedure gives
+   Imm 0. *)
 and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
+  if Builtin.is_procedure name then begin
+    builtin_procedure fl name args;
+    imm 0L
+  end
+  else builtin_function fl e name args
+
+(* Write, Read, Inc, Break, Exit, Halt, New, Str, ...: called for their effect *)
+and builtin_procedure fl (name : Builtin.t) (args : arg list) : unit =
   let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
   let first () = match first_arg with Some x -> x | None -> assert false in
   let argn k = (List.nth args k).aexpr in
   match name with
   | Write | Writeln ->
-      List.iter
-        (fun a ->
-          let t = ty fl a.aexpr in
-          if t == TReal then ignore (lib fl Write_real (real_format fl a)) else
-          let w = match a.width with Some w -> value fl w | None -> imm 0L in
-          match t with
-          | TString _ ->
-              let s = string_addr fl a.aexpr in
-              rt_proc fl Rt.Write_str [ tw s; w ]
-          | _ ->
-              let routine =
-                match base_of t with
-                | TChar -> Rt.Write_char
-                | TBool -> Rt.Write_bool
-                | _ -> Rt.Write_int
-              in
-              let v = value fl a.aexpr in
-              rt_proc fl routine [ v; w ])
-        args;
-      if name = Writeln then rt_proc fl Rt.Writeln [];
-      imm 0L
+      write fl args;
+      if name = Writeln then rt_proc fl Rt.Writeln []
   | Read | Readln ->
-      List.iter
-        (fun a ->
-          let t = ty fl a.aexpr in
-          match t with
-          | TString { maxlen } ->
-              let ad = address fl a.aexpr in
-              rt_proc fl Rt.Read_str [ tw ad; imm_i maxlen ]
-          | _ ->
-              let routine = match base_of t with TChar -> Rt.Read_char | _ -> Rt.Read_int in
-              let v = rt fl routine [] in
-              store fl a.aexpr (tw v) t)
-        args;
-      if name = Readln then rt_proc fl Rt.Readln [];
-      imm 0L
+      read fl args;
+      if name = Readln then rt_proc fl Rt.Readln []
   | Inc | Dec ->
-      let x = first () in
-      let t = ty fl x in
       let step = if List.length args = 2 then value fl (argn 1) else imm 1L in
-      let op = if name = Inc then Q.ADD else Q.SUB in
-      (match is_reg fl x with
-       | Some r -> store fl x (tw (bin fl op (tw r) step)) t
-       | None ->
-           let b, o = place fl x in
-           let old = tmp fl in
-           emit fl (Q.Load { dst = old; base = b; off = o; width = width t });
-           let nv = bin fl op (tw old) step in
-           emit fl (Q.Store { base = b; off = o; src = tw nv; width = width t }));
-      imm 0L
+      increment fl (first ()) (if name = Inc then Q.ADD else Q.SUB) step
   | Break | Continue ->
       let brk, cont = List.hd fl.loops in
-      end_ fl (Q.Jump { target = (if name = Break then brk else cont) });
-      imm 0L
+      end_ fl (Q.Jump { target = (if name = Break then brk else cont) })
   | Exit ->
-      end_ fl (Q.Jump { target = fl.exit.id });
-      imm 0L
+      end_ fl (Q.Jump { target = fl.exit.id })
   | Runerror ->
       (* a check that always fails: the code is a constant (semant) *)
       let code = match const_opt fl (first ()) with Some (CInt c) -> Int64.to_int c | _ -> assert false in
-      emit fl (Q.Check { code; rel = Q.NE; a = imm 0L; b = imm 0L });
-      imm 0L
-  | Realbits -> fbin fl Q.F2B (real_value fl (first ()))
-  | Bitsreal -> fbin fl Q.B2F (value fl (first ()))
+      emit fl (Q.Check { code; rel = Q.NE; a = imm 0L; b = imm 0L })
   | Halt ->
       let v = match first_arg with Some x -> value fl x | None -> imm 0L in
-      rt_proc fl Rt.Halt [ v ];
-      imm 0L
+      rt_proc fl Rt.Halt [ v ]
   | New -> (
       let x = first () in
       match ty fl x with
       | TPointer { target = Some tt; _ } as pt ->
           let p = rt fl Rt.New [ imm_i (size_of tt) ] in
-          store fl x (tw p) pt;
-          imm 0L
+          store fl x (tw p) pt
       | _ -> assert false)
-  | Dispose -> imm 0L
+  | Dispose -> ()
   | Str -> (
       let x = first () in
       match ty fl (argn 1) with
@@ -1009,9 +996,18 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
           else begin
             let v = value fl x in
             rt_proc fl Rt.Int_str [ v; tw (ad ()); imm_i maxlen ]
-          end;
-          imm 0L
+          end
       | _ -> assert false)
+  | _ -> assert false
+
+(* Ord, Chr, Abs, Sqrt, Length, Copy, ...: called for their value *)
+and builtin_function fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
+  let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
+  let first () = match first_arg with Some x -> x | None -> assert false in
+  let argn k = (List.nth args k).aexpr in
+  match name with
+  | Realbits -> fbin fl Q.F2B (real_value fl (first ()))
+  | Bitsreal -> fbin fl Q.B2F (value fl (first ()))
   | (Chr | Cast) when size_of (ty fl e) = 1 && size_of (ty fl (first ())) <> 1 -> (
       (* Chr, Byte(...), Char(...): a wider value wraps to the byte, as when folded *)
       match value fl (first ()) with
@@ -1025,19 +1021,10 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
   | Sqr when ty fl (first ()) == TReal ->
       let v = as_temp fl (value fl (first ())) in
       tw (bin fl Q.FMUL (tw v) (tw v))
-  | Sqrt ->
-      let v = real_value fl (first ()) in
-      (* Sqrt(-0.0) is -0.0; a negative or a NaN: run-time error 207 *)
-      let ok = bin fl Q.FLE (imm 0L) v in
-      emit fl (Q.Check { code = 207; rel = Q.NE; a = tw ok; b = imm 0L });
-      fbin fl Q.FSQRT v
+  | Sqrt -> sqrt fl (real_value fl (first ()))
   | Trunc -> trunc fl (real_value fl (first ()))
   | Sin | Cos | Arctan | Exp | Ln | Round | Int | Frac ->
-      (* SysReal's function of that name *)
-      let v = real_value fl (first ()) in
-      (match lib fl (Sysreal.of_builtin name) [ v ] with
-       | Some d -> tw d
-       | None -> assert false)
+      lib_function fl (Sysreal.of_builtin name) (real_value fl (first ()))
   | Abs ->
       (* |v| = (v xor s) - s, where s = v >> 63 is 0 or -1 *)
       let v = value fl (first ()) in
@@ -1072,6 +1059,57 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
       let b = string_addr fl (argn 1) in
       tw (rt fl Rt.Str_pos [ tw a; tw b ])
   | _ -> raise (Source.error e.epos (Printf.sprintf "builtin %s not lowered" (Builtin.to_string name)))
+
+(* Write each argument with the runtime routine for its type. *)
+and write fl (args : arg list) =
+  List.iter
+    (fun a ->
+      let t = ty fl a.aexpr in
+      if t == TReal then ignore (lib fl Write_real (real_format fl a))
+      else begin
+        let w = match a.width with Some w -> value fl w | None -> imm 0L in
+        match t with
+        | TString _ ->
+            let s = string_addr fl a.aexpr in
+            rt_proc fl Rt.Write_str [ tw s; w ]
+        | _ ->
+            let routine =
+              match base_of t with
+              | TChar -> Rt.Write_char
+              | TBool -> Rt.Write_bool
+              | _ -> Rt.Write_int
+            in
+            let v = value fl a.aexpr in
+            rt_proc fl routine [ v; w ]
+      end)
+    args
+
+(* Read each argument: a string, a Char or an integer. *)
+and read fl (args : arg list) =
+  List.iter
+    (fun a ->
+      let t = ty fl a.aexpr in
+      match t with
+      | TString { maxlen } ->
+          let ad = address fl a.aexpr in
+          rt_proc fl Rt.Read_str [ tw ad; imm_i maxlen ]
+      | _ ->
+          let routine = match base_of t with TChar -> Rt.Read_char | _ -> Rt.Read_int in
+          let v = rt fl routine [] in
+          store fl a.aexpr (tw v) t)
+    args
+
+(* Inc and Dec: x := x op step, loading and storing x once if it is in memory. *)
+and increment fl (x : expr) op step =
+  let t = ty fl x in
+  match is_reg fl x with
+  | Some r -> store fl x (tw (bin fl op (tw r) step)) t
+  | None ->
+      let b, o = place fl x in
+      let old = tmp fl in
+      emit fl (Q.Load { dst = old; base = b; off = o; width = width t });
+      let nv = bin fl op (tw old) step in
+      emit fl (Q.Store { base = b; off = o; src = tw nv; width = width t })
 
 (* Statements. *)
 
@@ -1270,7 +1308,7 @@ let bind_params fl =
 
 (* Locals start as zero (a Sable rule), in a temp, a frame slot or static data.
    A string function's result is the caller's buffer, which starts empty. *)
-let bind_locals fl =
+let init_locals fl =
   let ms = fl.ms and r = fl.r in
   let locals = r.locals @ (match r.result_var with Some v -> [ v ] | None -> []) in
   List.iter
@@ -1343,7 +1381,7 @@ let run ms (r : routine_sym) : Q.function_ =
     f.params <- f.params @ [ p ]
   end;
   bind_params fl;
-  bind_locals fl;
+  init_locals fl;
   List.iter (fun g -> Hashtbl.replace fl.loc g.vid (Global (global_label g))) ms.info.globals;
   (match ms.info.main with Some m when m == r -> init_units fl | _ -> ());
 
@@ -1366,16 +1404,11 @@ let run ms (r : routine_sym) : Q.function_ =
 
 type lowered = { m : Q.module_; exports : string list }
 
-(* Lower a checked module: storage for the escaping variables and typed
-   constants first, then one function per routine. *)
-let lower_ex (info : info) : lowered =
-  let ms =
-    { info; data = []; strings = Hashtbl.create 16; nstrings = 0; slots = Hashtbl.create 32; slot_owner = [];
-      var_slot = Hashtbl.create 32; link_slot = Hashtbl.create 8; next_slot = 1;
-      prefix = (if info.unit <> "" then info.unit ^ "$" else ""); fsig = [] }
-  in
-  (* Every escaping variable gets its storage before any routine is lowered,
-     because nested routines must know the slots of their parents. *)
+(* A frame slot or a data label for every variable that lives in memory, and
+   a slot for the static link of each routine that has nested ones; then the
+   typed constants as initialised data. *)
+let allocate_storage ms =
+  let info = ms.info in
   List.iter
     (fun (r : routine_sym) ->
       List.iter
@@ -1402,7 +1435,19 @@ let lower_ex (info : info) : lowered =
       add_data ms
         { Q.label = global_label v; dsize = size_of v.vty; dalign = max (align_of v.vty) 8;
           init = Some (encode_init info init v.vty); readonly = false })
-    info.globals;
+    info.globals
+
+(* Lower a checked module: storage for the escaping variables and typed
+   constants first, then one function per routine. *)
+let lower_ex (info : info) : lowered =
+  let ms =
+    { info; data = []; strings = Hashtbl.create 16; nstrings = 0; slots = Hashtbl.create 32; slot_owner = [];
+      var_slot = Hashtbl.create 32; link_slot = Hashtbl.create 8; next_slot = 1;
+      prefix = (if info.unit <> "" then info.unit ^ "$" else ""); fsig = [] }
+  in
+  (* Every escaping variable gets its storage before any routine is lowered,
+     because nested routines must know the slots of their parents. *)
+  allocate_storage ms;
   let main = match info.main with Some m -> m | None -> assert false in
   let exports =
     if info.unit <> "" then begin

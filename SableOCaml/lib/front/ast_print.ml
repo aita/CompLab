@@ -2,6 +2,9 @@
    same tree up to positions and node numbers. Used by the parser's
    round-trip property (test/front) and for debugging.
 
+   Python counterpart: (none: OCaml tests only).
+   Book: Sable/doc/01-syntax.md, Sable/doc/16-props.md.
+
    Precedence levels: 0 an expression (relational), 1 a simple expression
    (adding operators, and a leading sign), 2 a term (multiplying operators),
    3 a factor. A sub-expression whose level is below the one its place needs
