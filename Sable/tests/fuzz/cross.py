@@ -13,7 +13,8 @@ with standard input from /dev/null and a time limit. Then:
   read as ``sable:``); no traceback, uncaught exception, panic, signal or
   timeout;
 * the three agree: the same exit code, the same standard error byte for
-  byte, and the same files written (the .s files) byte for byte.
+  byte, and the same files written (the .s files, by name: the ports need
+  not write Python's instructions byte for byte).
 
 The compilers: ``python3 -m sable``; SableOCaml's ``sablec.exe`` (or
 ``$SABLEC_OCAML``); the Lean ``sablec`` (or ``$SABLEC_LEAN``). One that is
@@ -142,7 +143,7 @@ def check(i: int, tree: Tree, args: list[str], cs: dict[str, list[str]],
             problems.append(f"{name}: exit {r.code}, py {ref.code}")
         elif r.err != ref.err:
             problems.append(f"{name}: stderr differs")
-        elif r.files != ref.files:
+        elif sorted(r.files) != sorted(ref.files):
             problems.append(f"{name}: files differ")
     shutil.rmtree(d, ignore_errors=True)
     return ("; ".join(problems) if problems else None), runs
