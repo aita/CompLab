@@ -1,5 +1,6 @@
 /-
   QuadJson：Quad IR を JSON に書く（形は `lean/QUAD.md`、Python の `sable/quadjson.py` の書く側）。
+  本：doc/17-sablec.md §1（前半と後半を JSON でつなぐ）。
 -/
 import Lean.Data.Json
 import SableC.Quad

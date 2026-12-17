@@ -1,5 +1,6 @@
 /-
   Assem：temp の上の機械命令（Appel の Assem モジュールの形）。Python の `sable/assem.py` と同じ。
+  本：doc/07-select.md §1（Appel, Modern Compiler Implementation 9 章の Assem）。
 
   命令は書式文字列と、読む temp・書く temp の列。書式の ``d0`` は最初の dst、``s1`` は 2 番目の src。
   割付器は文字列を見ず、dst・src・jumps だけを見る。レジスタ名の代入は emit が最後に行う。

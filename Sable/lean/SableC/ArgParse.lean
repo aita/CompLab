@@ -1,5 +1,6 @@
 /-
   ArgParse：Python の argparse（3.13）を、sablec が使う範囲で（SableOCaml の `pyargparse.ml` と同じ写し）。
+  本：doc/17-sablec.md §1（コマンド行）。
   同じ引数を同じ意味で受け、同じものを同じ文で断る：長いオプションの一意な頭（`--du` は `--dump`）、
   値をつなげて書く形（`-ofoo`、`-o=foo`、`--k=9`）、ダッシュ 1 つのフラグの連なり（`-cO`）、`--`、
   値としての負の数、整数の値は Python の `int()`（`+9`、`1_0`、前後の空白、Unicode の数字）。
@@ -126,17 +127,14 @@ structure Parsed where
   positional : Option String := none
   extras : Array String := #[]
 
-/-- argparse の `_parse_known_args`（位置引数は `nargs='?'` の 1 つ）。`check i v` は各アクションを
-    受け取る順に呼ばれ（Python の `type=` と `choices=`）、その誤りで止まる。 -/
-def parse (options : Array OptSpec) (groups : List (List Nat)) (check : Nat → Option String → Except String Unit)
-    (argv : List String) : Except String Parsed := do
-  let strs : List (String × Nat) :=
-    (options.toList.enum.map fun (i, o) => o.names.map (·, i)).flatten
-  let actionName (i : Nat) := "/".intercalate options[i]!.names
-  let takesArg (i : Nat) := options[i]!.takesArg
-  let args := argv.toArray
+/-- オプションの名前（誤りの文の形：名前を `/` でつなぐ）。 -/
+private def actionName (options : Array OptSpec) (i : Nat) : String := "/".intercalate options[i]!.names
+
+/-- argparse の pattern：`O` はオプション、`-` は最初の "--"、`A` はそれ以外（"--" の後は全て A）。
+    オプションの位置には、その読み方（候補）も返す。 -/
+private def classifyArgs (strs : List (String × Nat)) (args : Array String) :
+    Array (Option (List Tup)) × Array Char := Id.run do
   let n := args.size
-  -- argparse の pattern：O はオプション、- は最初の "--"、A はそれ以外（"--" の後は全て A）
   let mut optionals : Array (Option (List Tup)) := Array.mkArray n none
   let mut pattern : Array Char := Array.mkArray n 'A'
   for i in [0:n] do
@@ -146,6 +144,77 @@ def parse (options : Array OptSpec) (groups : List (List Nat)) (check : Nat → 
     if let some ts := parseOptional strs args[i]! then
       optionals := optionals.set! i (some ts)
       pattern := pattern.set! i 'O'
+  return (optionals, pattern)
+
+/-- argparse の `consume_optional`：位置 `next` のオプション `t`（とダッシュ 1 つのフラグの連なり
+    `-cO`）が受け取るアクション、次に読む位置、そして余り（知らないオプション）。 -/
+private def consumeOptional (options : Array OptSpec) (strs : List (String × Nat)) (args : Array String)
+    (pattern : Array Char) (next : Nat) (t : Tup) :
+    Except String (Array (Nat × Option String) × Nat × Option String) := do
+  let n := args.size
+  let takesArg (i : Nat) := options[i]!.takesArg
+  let ignored (i : Nat) (e : String) : Except String Unit :=
+    throw s!"argument {actionName options i}: ignored explicit argument {pyRepr e}"
+  let mut acts : Array (Nat × Option String) := #[]
+  let mut act := t.act
+  let mut ostr := t.ostr
+  let mut sep := t.sep
+  let mut explicit := t.explicit
+  let mut stop := next + 1
+  let mut extra : Option String := none
+  -- 1 回ごとに明示の値が 1 文字以上短くなるので、値の長さ + 1 回で終わる
+  let bound := (t.explicit.map String.length).getD 0 + 1
+  let mut finished := false
+  for _ in [0:bound] do
+    match act, explicit with
+    | none, _ =>
+      extra := some args[next]!
+      finished := true
+      break
+    | some i, some e =>
+      if !takesArg i && ostr.get ⟨1⟩ != '-' && e != "" then
+        -- ダッシュ 1 つのフラグの連なり：-cO
+        if (match sep with | some s => s != "" | none => false) || e.front == '-' then ignored i e
+        acts := acts.push (i, none)
+        let o := "-" ++ String.singleton e.front
+        match strs.lookup o with
+        | some j =>
+          let e := e.drop 1
+          act := some j
+          ostr := o
+          if e.isEmpty then sep := none; explicit := none
+          else if e.front == '=' then sep := some "="; explicit := some (e.drop 1)
+          else sep := some ""; explicit := some e
+        | none =>
+          extra := some ("-" ++ e)
+          finished := true
+          break
+      else if takesArg i then
+        acts := acts.push (i, some e)
+        finished := true
+        break
+      else ignored i e
+    | some i, none =>
+      if !takesArg i then acts := acts.push (i, none)
+      else if next + 1 < n && pattern[next + 1]! == 'A' then
+        acts := acts.push (i, some args[next + 1]!)
+        stop := next + 2
+      else throw s!"argument {actionName options i}: expected one argument"
+      finished := true
+      break
+  if !finished then throw "internal error: argparse's loop over run-together flags did not finish"
+  return (acts, stop, extra)
+
+/-- argparse の `_parse_known_args`（位置引数は `nargs='?'` の 1 つ）。`check i v` は各アクションを
+    受け取る順に呼ばれ（Python の `type=` と `choices=`）、その誤りで止まる。
+    左から、位置引数を読めるだけ読み、次のオプションを `consumeOptional` で読む、を繰り返す。 -/
+def parse (options : Array OptSpec) (groups : List (List Nat)) (check : Nat → Option String → Except String Unit)
+    (argv : List String) : Except String Parsed := do
+  let strs : List (String × Nat) :=
+    (options.toList.enum.map fun (i, o) => o.names.map (·, i)).flatten
+  let args := argv.toArray
+  let n := args.size
+  let (optionals, pattern) := classifyArgs strs args
   let isOption (i : Nat) := (optionals[i]!).isSome
   let skipWhile (p : Char → Bool) (k0 : Nat) : Nat := Id.run do
     let mut k := k0
@@ -181,67 +250,20 @@ def parse (options : Array OptSpec) (groups : List (List Nat)) (check : Nat → 
       res := { res with positional := v }
       positionalsLeft := false
     res := { res with extras := res.extras ++ (slice start next).toArray }
+
     -- next のオプション（とそれに連なるもの）
     let ts := (optionals[next]!).getD []
     let t ← match ts with
       | [t] => pure t
       | _ => throw s!"ambiguous option: {args[next]!} could match {", ".intercalate (ts.map (·.ostr))}"
-    let ignored (i : Nat) (e : String) : Except String Unit :=
-      throw s!"argument {actionName i}: ignored explicit argument {pyRepr e}"
-    let mut acts : Array (Nat × Option String) := #[]
-    let mut act := t.act
-    let mut ostr := t.ostr
-    let mut sep := t.sep
-    let mut explicit := t.explicit
-    let mut stop := next + 1
-    let mut extra : Option String := none
-    -- 1 回ごとに明示の値が 1 文字以上短くなるので、値の長さ + 1 回で終わる
-    let fuel := (t.explicit.map String.length).getD 0 + 1
-    let mut finished := false
-    for _ in [0:fuel] do
-      match act, explicit with
-      | none, _ =>
-        extra := some args[next]!
-        finished := true
-        break
-      | some i, some e =>
-        if !takesArg i && ostr.get ⟨1⟩ != '-' && e != "" then
-          -- ダッシュ 1 つのフラグの連なり：-cO
-          if (match sep with | some s => s != "" | none => false) || e.front == '-' then ignored i e
-          acts := acts.push (i, none)
-          let o := "-" ++ String.singleton e.front
-          match strs.lookup o with
-          | some j =>
-            let e := e.drop 1
-            act := some j
-            ostr := o
-            if e.isEmpty then sep := none; explicit := none
-            else if e.front == '=' then sep := some "="; explicit := some (e.drop 1)
-            else sep := some ""; explicit := some e
-          | none =>
-            extra := some ("-" ++ e)
-            finished := true
-            break
-        else if takesArg i then
-          acts := acts.push (i, some e)
-          finished := true
-          break
-        else ignored i e
-      | some i, none =>
-        if !takesArg i then acts := acts.push (i, none)
-        else if next + 1 < n && pattern[next + 1]! == 'A' then
-          acts := acts.push (i, some args[next + 1]!)
-          stop := next + 2
-        else throw s!"argument {actionName i}: expected one argument"
-        finished := true
-        break
-    if !finished then throw "internal error: argparse's loop over run-together flags did not finish"
+    let (acts, stop, extra) ← consumeOptional options strs args pattern next t
     for (i, v) in acts do
+      -- 互いに排他なグループ
       for g in groups do
         if g.contains i then
           for j in g do
             if j != i && seen.contains j then
-              throw s!"argument {actionName i}: not allowed with argument {actionName j}"
+              throw s!"argument {actionName options i}: not allowed with argument {actionName options j}"
       seen := i :: seen
       check i v
       res := { res with actions := res.actions.push (i, v) }

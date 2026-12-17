@@ -1,5 +1,6 @@
 /-
   sable-check：証明書を読み、関数ごとに全ての検査器を走らせる（検査そのものは `SableProof.Check`）。
+  本：doc/11-lean.md §1（使い方）と §8（信頼の基盤）。
 -/
 import SableProof
 import SableProof.Check

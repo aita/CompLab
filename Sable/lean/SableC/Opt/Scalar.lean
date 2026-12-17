@@ -1,6 +1,11 @@
 /-
-  Scalar：SSA の上のスカラー最適化。Python の `opt/sccp.py` と `opt/simple.py`。
-    SCCP（Wegman・Zadeck）、写しの伝播、支配木に沿った値番号（DVNT）、不要コードの除去、番地の畳み込み。
+  Scalar：SSA の上のスカラー最適化（doc/05-scalar.md）。Python の `opt/sccp.py` と `opt/simple.py`。
+    `sccp`      疎な条件付き定数伝播（Wegman・Zadeck 1991。§1）
+    `copyprop`  写しの伝播（§2）
+    `dvnt`      支配木に沿った値番号付け（Briggs・Cooper・Simpson 1997 の DVNT。§3）
+    `dce`       不要コードの除去（使われるものに印を付ける、Appel 19.3。§4）
+    `addrfold`  番地の畳み込み（§5）
+  どれも「何か変えたか」を返し、`Pipeline.scalar` が不動点まで回す（§6）。
 -/
 import SableC.Opt.Dom
 import SableC.Real
@@ -139,17 +144,24 @@ private def visit (s : SccpSt) (b : BlockId) : Item → SccpSt
     | .jump t => { s with edgeWork := s.edgeWork.push (some b, t) }
     | .ret _ => s
 
-/-- SCCP。何か変えたか。 -/
-def sccp (f0 : Fn) : Fn × Bool := Id.run do
+/-- 各 temp を使う命令（`ssaWork` から評価し直すもの）。 -/
+private def sccpUsers (f : Fn) : HashMap Temp (Array (BlockId × Item)) := Id.run do
   let mut users : HashMap Temp (Array (BlockId × Item)) := {}
   let addUse (users : HashMap Temp (Array (BlockId × Item))) (ts : List Temp) (b : BlockId) (it : Item) :=
     ts.foldl (fun u t => u.insert t ((u.getD t #[]).push (b, it))) users
-  for x in f0.blockList do
+  for x in f.blockList do
     for p in x.phis do users := addUse users (phiUses p) x.id (.phi p)
     for q in x.body do users := addUse users (uses q) x.id (.quad q)
     users := addUse users (termUses x.term) x.id (.term x.term)
-  let mut s : SccpSt := { edgeWork := #[(none, f0.entry)] }
-  for t in f0.params ++ f0.link.toList do s := { s with val := s.val.insert t .bot }
+  return users
+
+/-- 伝播（Python の `SCCP.run`）：2 つの作業リストを空になるまで回す。辺の作業リストは、初めて
+    実行される辺の行き先の φ を（初めて届いたブロックなら本体と終端も）評価し、SSA の作業リストは、
+    値が下がった temp の使用を（届いたブロックにあれば）評価し直す。 -/
+private def SccpSt.run (f : Fn) : SccpSt := Id.run do
+  let users := sccpUsers f
+  let mut s : SccpSt := { edgeWork := #[(none, f.entry)] }
+  for t in f.params ++ f.link.toList do s := { s with val := s.val.insert t .bot }
   -- 各段で格子は下がるか辺が増えるかするので止まる（Python と同じ while）
   while !s.edgeWork.isEmpty || !s.ssaWork.isEmpty do
     while h : s.edgeWork.size > 0 do
@@ -158,7 +170,7 @@ def sccp (f0 : Fn) : Fn × Bool := Id.run do
       if s.execEdges.contains e then continue
       s := { s with execEdges := s.execEdges.insert e }
       let b := e.2
-      let blk := f0.blk b
+      let blk := f.blk b
       for p in blk.phis do s := visit s b (.phi p)
       if !s.reached.contains b then
         s := { s with reached := s.reached.insert b }
@@ -169,8 +181,12 @@ def sccp (f0 : Fn) : Fn × Bool := Id.run do
       s := { s with ssaWork := s.ssaWork.pop }
       for (b, it) in users.getD t #[] do
         if s.reached.contains b then s := visit s b it
-  -- 書き換え
-  let st := s
+  return s
+
+/-- 書き換え（Python の `SCCP.rewrite`）：定数になった temp の定義を定数の写しに、使用を即値に。
+    実行されない辺の φ の引数を外し、片側にしか行かない分岐をジャンプにし、成り立つ検査を消す。
+    届かなかったブロックは最後に除く。何か変えたか。 -/
+private def SccpSt.rewrite (st : SccpSt) (f0 : Fn) : Fn × Bool := Id.run do
   let sub (o : Operand) : Operand := match o, st.get o with
     | .temp _, .const v => .imm v
     | o, _ => o
@@ -197,6 +213,7 @@ def sccp (f0 : Fn) : Fn × Bool := Id.run do
       body := body.push q
     let term := mapTerm sub x.term
     f := f.set { x with phis, body, term }
+
     if let .branch _ _ _ th el := term then
       let live := [th, el].filter fun s => st.execEdges.contains (some b, s)
       if let [l] := live then
@@ -207,6 +224,10 @@ def sccp (f0 : Fn) : Fn × Bool := Id.run do
           f := f.modify dead fun y => { y with phis := y.phis.map (popArg · b) }
   let (f', gone) := f.removeUnreachable
   return (f', changed || !gone.isEmpty)
+
+/-- 疎な条件付き定数伝播（SCCP。Wegman・Zadeck 1991、Appel 19.3、doc/05-scalar.md §1）：
+    実行されうる辺だけを通って定数を伝える。何か変えたか。 -/
+def sccp (f : Fn) : Fn × Bool := (SccpSt.run f).rewrite f
 
 /-! 写しの伝播 -/
 
@@ -222,9 +243,9 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
   let mut kept : HashSet Temp := {}
   -- 1 周ごとに写しか φ が消える（または kept が増える）：命令の数の分で足りる
   let n := f.order.foldl (fun n b => n + (f.blk b).body.size + (f.blk b).phis.size) 0
-  let fuelBound := 2 * n + 2
-  for fuelStep in [0:fuelBound + 1] do
-    if fuelStep == fuelBound then return fuelOut "Scalar.copyprop"
+  let bound := 2 * n + 2
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Scalar.copyprop"
     let mut alias : HashMap Temp Operand := {}
     for x in f.blockList do
       for p in x.phis do
@@ -239,9 +260,9 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
     let al := alias
     let find (o : Operand) : Operand := Id.run do
       let mut o := o
-      let fuelBound := al.size + 1
-      for fuelStep in [0:fuelBound + 1] do
-        if fuelStep == fuelBound then return fuelOut "Scalar.copyprop.find"
+      let bound := al.size + 1
+      for step in [0:bound + 1] do
+        if step == bound then return fuelOut "Scalar.copyprop.find"
         match o with
         | .temp t => match al[t]? with
           | some n => o := n
@@ -250,9 +271,9 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
       return o
     let findBase (t : Temp) : Temp := Id.run do
       let mut t := t
-      let fuelBound := al.size + 1
-      for fuelStep in [0:fuelBound + 1] do
-        if fuelStep == fuelBound then return fuelOut "Scalar.copyprop.findBase"
+      let bound := al.size + 1
+      for step in [0:bound + 1] do
+        if step == bound then return fuelOut "Scalar.copyprop.findBase"
         match al[t]? with
         | some (.temp n) => t := n
         | _ => return t

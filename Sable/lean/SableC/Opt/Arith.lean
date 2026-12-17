@@ -1,5 +1,6 @@
 /-
   Arith：定数での割り算と 0 除算の検査（doc/21-backopt.md §11・§12、I と J）。Python の `opt/arith.py`。
+  （advanced：-O だけ。2^k の割り算は Granlund・Montgomery 1994 の特別な場合、区間は値域解析。）
 
   どちらも「この temp はここで何を持ちうるか」を `Ranges`（SSA の上の一度きりの区間解析）に問う。
   区間は 64 ビット符号つきの閉区間か、なし（何でも）。ブロックに条件分岐の片側からしか入らなければ、
@@ -141,9 +142,9 @@ def make (f : Fn) : Ranges := Id.run do
 def conditions (r : Ranges) (block : BlockId) : Array (Op × Operand × Operand) := Id.run do
   let mut out := #[]
   let mut b := block
-  let fuelBound := r.d.rpo.size + 1
-  for fuelStep in [0:fuelBound + 1] do
-    if fuelStep == fuelBound then return fuelOut "Arith.conditions"
+  let bound := r.d.rpo.size + 1
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Arith.conditions"
     let ps := r.d.predsOf b
     if ps.size == 1 then
       if let .branch rel a c th el := (r.f.blk ps[0]!).term then

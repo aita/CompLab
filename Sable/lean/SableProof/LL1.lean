@@ -1,5 +1,6 @@
 /-
   LL1：Sable の文法（設計書の「文法」節）を文脈自由文法として書き、
+  本：doc/01-syntax.md §5–§6、doc/11-lean.md §7。主な定理は `sable_conflicts`。
   nullable・FIRST・FOLLOW を燃料付きの構造再帰で計算して、LL(1) 表の衝突セルを列挙する。
 
   終端記号の集合は Nat のビット列（カーネルの GMP 演算で速い）。

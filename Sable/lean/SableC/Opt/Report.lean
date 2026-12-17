@@ -1,5 +1,6 @@
 /-
   Report：`--cert` の証明書と `--viz` の記録を、Python 版と同じ JSON の値にする。
+  本：doc/17-sablec.md §10、記録の再生は doc/10-viz.md、証明書は doc/11-lean.md。
     証明書：Python の `ssa/dom.dom_cert`・`ssa/build.ssa_cert`・`ssa/destruct.destruct` の返す形・
             `regalloc.certificate`（"target" も）。検査器 `sable-check` がそのまま読む。
     記録  ：Python の `trace.dom_trace` と `trace.regalloc_trace`（`viz/viewer.html` が再生する）。
@@ -94,13 +95,13 @@ private def graph (g : Regalloc.Snapshot) : Value :=
          ("cost", .obj (g.cost.map fun (n, c) => (toString n, .float c))),
          ("K", (g.K : Nat)), ("colours", nats g.colours)]
 
-/-- 色の表を Python の `irc.color` の挿入の順に：最後の回で色を選んだ順、次に併合された temp を
-    Python の `set`（`irc.coalesced`）の反復の順に。 -/
+/-- 色の表の順（Python の `irc.color` の挿入の順に近く）：最後の回で色を選んだ順、次に併合された
+    temp を併合した順に（重複なし）。 -/
 private def colourOrder (events : Array Regalloc.Event) : Array Nat :=
   let selected := events.filterMap fun e => if e.kind == "select" then e.node else none
   let merged := events.filterMap fun e =>
     if e.kind == "coalesce" && e.note != "same" then e.other else none
-  selected ++ (ProbeSet.ofArray merged).toArray
+  selected ++ (OrderedSet.ofArray merged).toArray
 
 /-- 割付けの記録（Python の `regalloc_trace`）。`selected` は選んだ命令列（割付けの前）。 -/
 def regallocTrace (r : Regalloc.Result) : Value :=
