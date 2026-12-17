@@ -1,4 +1,8 @@
-"""Sparse conditional constant propagation (Wegman and Zadeck, 1991).
+"""Sparse conditional constant propagation (Wegman and Zadeck, 1991) (doc/05-scalar.md).
+
+Entry point: ``sccp(f)``. Wegman and Zadeck, "Constant Propagation with
+Conditional Branches", TOPLAS 1991; Appel, Modern Compiler Implementation,
+ch. 19.3.
 
 Each temp has a lattice value: ⊤ (no definition seen yet), a constant, or
 ⊥ (varies). Each CFG edge is executable or not. Two worklists drive it:

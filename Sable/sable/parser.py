@@ -1,4 +1,9 @@
-"""The parser: one function per grammar rule, recursive descent, LL(1).
+"""The parser: one function per grammar rule, recursive descent, LL(1) (doc/01-syntax.md).
+
+Entry points: ``parse(text)`` for a program and ``parse_comp_unit(text)`` for
+a program or a unit (doc/14-units.md). Textbook: predictive parsing,
+Appel, Modern Compiler Implementation, ch. 3.3; the grammar is in
+doc/A-language.md.
 
 The grammar has exactly two LL(1) conflicts and both are resolved here the
 way Turbo Pascal resolves them:
@@ -33,6 +38,8 @@ MUL_WORDS = ("div", "mod", "and", "shl", "shr")
 # long chain like 1 + x + x + ... (a tree as deep as it is long) is bounded too.
 MAX_DEPTH = 256
 MAX_HEIGHT = 1000
+# Python frames the later passes need for a tree of MAX_DEPTH and MAX_HEIGHT.
+RECURSION_LIMIT = 20000
 
 
 class Parser:
@@ -45,7 +52,7 @@ class Parser:
         self.depth = 0              # the nesting now (MAX_DEPTH)
         self.h = 0                  # the height of the expression parsed last (MAX_HEIGHT)
         # The passes recurse on the tree: room for MAX_DEPTH and MAX_HEIGHT.
-        sys.setrecursionlimit(max(sys.getrecursionlimit(), 20000))
+        sys.setrecursionlimit(max(sys.getrecursionlimit(), RECURSION_LIMIT))
         self.skip_directives()
 
     # Looking at and consuming tokens.
