@@ -1,5 +1,6 @@
 /-
   sablec-front：前半だけを動かす。`sablec-front prog.pas out.json` で Quad IR を JSON に書く。
+  本：doc/17-sablec.md §1、ユニットは doc/14-units.md §7。
   後半は Python（`python3 -m sable out.json --run`）でも Lean でも動かせる。
   ユニットを使うプログラムは、使う全てのユニットのモジュールを 1 つにまとめて書く
   （Python の `--emit-quad` と同じ `merge`）。

@@ -1,5 +1,6 @@
 /-
   Backend：SSA を出た後の -O の変形と、命令選択に渡す -O の情報（doc/21-backopt.md §1–§3、§7、§9）。
+  （advanced：-O だけ。RISC-V に向けた後半の調整で、教科書の核の外にある。）
   Python の `ssa/destruct.merge_latch_copies`、`cfg.py`（peel_entry、shrink_wrap、hoist_homes、
   rotated_layout）、`compiler.py`（wrap_ok、near_routines）。
 

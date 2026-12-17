@@ -1,5 +1,6 @@
 /-
   Arith：定数での割り算と 0 除算の検査（doc/21-backopt.md §11・§12、I と J）。Python の `opt/arith.py`。
+  （advanced：-O だけ。2^k の割り算は Granlund・Montgomery 1994 の特別な場合、区間は値域解析。）
 
   どちらも「この temp はここで何を持ちうるか」を `Ranges`（SSA の上の一度きりの区間解析）に問う。
   区間は 64 ビット符号つきの閉区間か、なし（何でも）。ブロックに条件分岐の片側からしか入らなければ、

@@ -1,5 +1,6 @@
 /-
   Quad IR：Lean 版コンパイラの前半と後半の境界。Python の `sable/quad.py` と同じ形。
+  本：doc/03-quad.md §1–§3。
   JSON での形は `lean/QUAD.md`（Python の `sable/quadjson.py` と同じ）。
 
   temp は 0..31 が物理レジスタ、32 以上が仮想。前半は 32 から振る。

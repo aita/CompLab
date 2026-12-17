@@ -1,5 +1,6 @@
 /-
   Parser：文法規則ごとに一つの関数を持つ再帰下降、LL(1)（Python の `sable/parser.py`）。
+  本：doc/01-syntax.md §3–§6（文法の LL(1) 性の証明は SableProof/LL1.lean、doc/11-lean.md §7）。
 
   文法の LL(1) 衝突は二つだけで、どちらも Turbo Pascal と同じに解く：
     1. `if e then s` の後の `else` は常にその（最も内側の）if のもの（case の腕の中でも）；

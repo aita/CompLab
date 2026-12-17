@@ -1,5 +1,6 @@
 /-
   Back：コンパイラの後半（-O0）。Python の `compiler.compile_module` の -O0・IRC の道筋。
+  本：doc/17-sablec.md §3（検査器を関門にする）、各段は doc/07・08・09 章。
     tidy ─ 命令選択 ─ IRC ─（検査器 checkRegalloc）─ emit ─► RISC-V アセンブリ
   関数ごとに割付の証明書を作り、証明済みの検査器 `Sable.checkRegalloc` が受理しなければ止まる。
   受理されたので、定理 `Sable.regalloc_sound` が割付後の命令列（= 出力する命令列）に当てはまる。

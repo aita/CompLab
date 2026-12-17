@@ -825,7 +825,7 @@ structure Rewritten where
   /-- 実数の temp（spill で作ったものも）。 -/
   freal : HashSet Nat
 
-/-- 書き換え（Appel 11.3 の RewriteProgram）：spill した temp の使用の前に load、定義の後に store。
+/-- 書き換え（Appel 11.4 の RewriteProgram）：spill した temp の使用の前に load、定義の後に store。
     新しい temp は寿命が短く、二度と spill しない。
     -O で `cheap` の temp（命令は `remat`）は枠を持たない：定義を消し、使う所ごとに命令をやり直す
     （advanced：再実体化、doc/08-regalloc.md §12）。 -/
