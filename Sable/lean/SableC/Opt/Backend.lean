@@ -31,11 +31,16 @@ private def renameQuad (ren : Temp → Temp) (q : Quad) : Quad :=
   | some d => setDst q (ren d)
   | none => q
 
-/-- G：ラッチの末尾のコピーの融合（Python の `merge_latch_copies`）。融合した数も返す。 -/
+/-- `mergeLatchCopies` の回数の上限（Python と同じ数）：1 回に 1 つ融合するので、ふつうは
+    ループの数だけで終わる。届いても誤りではない（そこまで融合したものを使う）。 -/
+def mergeRounds : Nat := 64
+
+/-- G：ラッチの末尾のコピーの融合（Python の `merge_latch_copies`。advanced：-O だけ、
+    doc/21-backopt.md §7）。融合した数も返す。 -/
 def mergeLatchCopies (f0 : Fn) : Fn × Nat := Id.run do
   let mut f := f0
   let mut merged := 0
-  for _ in [0:64] do
+  for _ in [0:mergeRounds] do
     let d := dominators f
     let (_, liveOut) := liveness f
     let mut defsAt : HashMap Temp (Array (BlockId × Nat)) := {}
@@ -110,9 +115,9 @@ def peelEntry (f : Fn) : Option Fn := Id.run do
   let mut body := entry.body
   let mut cur := f.entry
   let mut t := entry.term
-  let fuelBound := f.order.size + 1
-  for fuelStep in [0:fuelBound + 1] do
-    if fuelStep == fuelBound then return fuelOut "Backend.peelEntry"
+  let bound := f.order.size + 1
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Backend.peelEntry"
     match t with
     | .jump tg =>
       if preds.getD tg #[] == #[cur] && tg != f.entry then
@@ -234,9 +239,9 @@ def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
   let mut placed : HashSet BlockId := {}
   for start in f.reachable do
     let mut b := start
-    let fuelBound := f.order.size + 1
-    for fuelStep in [0:fuelBound + 1] do
-      if fuelStep == fuelBound then return fuelOut "Backend.rotatedLayout"
+    let bound := f.order.size + 1
+    for step in [0:bound + 1] do
+      if step == bound then return fuelOut "Backend.rotatedLayout"
       if placed.contains b then break
       order := order.push b
       placed := placed.insert b
@@ -292,12 +297,20 @@ def rotatedLayout (f : Fn) : Array BlockId × HashSet BlockId := Id.run do
       if nxt != some th && nxt != some el && weight b el > weight b th then flip := flip.insert b
   return (order, flip)
 
-/-- jal で届く手続き（Python の `near_routines`）：モジュールの、外に出さないもの。コードが 1 MiB 未満と分かるときだけ。 -/
+/-- 1 つの quad とそのオペランドごとに見積もる、コードのバイト数（多めに：どの quad の命令列も
+    これより短い）。 -/
+private def bytesPerQuadPart : Nat := 64
+
+/-- `jal` の届く範囲（±1 MiB）。 -/
+private def jalReach : Nat := 2 ^ 20
+
+/-- jal で届く手続き（Python の `near_routines`、doc/21-backopt.md §2）：モジュールの、外に出さないもの。
+    コードが 1 MiB 未満と分かるときだけ。 -/
 def nearRoutines (fns : Array Fn) (exports : List String) : List String :=
   let size := fns.foldl (init := 0) fun n f => f.blockList.foldl (init := n) fun n x =>
-    let n := x.body.foldl (fun n q => n + 64 * ((operands q).length + 1)) n
-    n + 64 * ((termOperands x.term).length + 1)
-  if size ≥ 2 ^ 20 then [] else (fns.filter (!exports.contains ·.name)).toList.map (·.name)
+    let n := x.body.foldl (fun n q => n + bytesPerQuadPart * ((operands q).length + 1)) n
+    n + bytesPerQuadPart * ((termOperands x.term).length + 1)
+  if size ≥ jalReach then [] else (fns.filter (!exports.contains ·.name)).toList.map (·.name)
 
 /-- フレームのラベルより前で何もフレームを使わないか（Python の `wrap_ok`）。 -/
 def wrapOk (name : String) (code : Array Assem.Instr) : Bool := Id.run do

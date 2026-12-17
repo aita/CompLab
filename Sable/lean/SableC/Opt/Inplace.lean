@@ -367,9 +367,9 @@ private def block (bid : BlockId) : PM (Option BlockId) := do
   let mut j := 0
   let n0 := ((← get).f.blk bid).body.size
   -- 書き換えるたびに呼出しが 1 つ減るので止まる（燃料は命令の数の倍で足りる）
-  let fuelBound := (n0 + 4) * (n0 + 4)
-  for fuelStep in [0:fuelBound + 1] do
-    if fuelStep == fuelBound then return fuelOut "Inplace.block"
+  let bound := (n0 + 4) * (n0 + 4)
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Inplace.block"
     let body := ((← get).f.blk bid).body
     if j ≥ body.size then break
     let .call _ fn args _ := body[j]! | j := j + 1; continue
@@ -390,9 +390,9 @@ private def block (bid : BlockId) : PM (Option BlockId) := do
     | none => j := j + 1
   j := 0
   let n1 := ((← get).f.blk bid).body.size
-  let fuelBound := 16 * n1 + 16
-  for fuelStep in [0:fuelBound + 1] do
-    if fuelStep == fuelBound then return fuelOut "Inplace.block"
+  let bound := 16 * n1 + 16
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Inplace.block"
     let body := ((← get).f.blk bid).body
     if j ≥ body.size then break
     match ← local_ body j with

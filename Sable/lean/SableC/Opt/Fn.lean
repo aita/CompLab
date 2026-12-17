@@ -404,9 +404,9 @@ def threadJumps (f : Fn) : Fn := Id.run do
   let final (f : Fn) (b0 : BlockId) : BlockId := Id.run do
     let mut seen : HashSet BlockId := {}
     let mut b := b0
-    let fuelBound := f.order.size + 1
-    for fuelStep in [0:fuelBound + 1] do
-      if fuelStep == fuelBound then return fuelOut "Fn.threadJumps"
+    let bound := f.order.size + 1
+    for step in [0:bound + 1] do
+      if step == bound then return fuelOut "Fn.threadJumps"
       let x := f.blk b
       match x.term with
       | .jump nxt =>

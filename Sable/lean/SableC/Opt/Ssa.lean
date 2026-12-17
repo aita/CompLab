@@ -80,15 +80,15 @@ def ensureEntryHasNoPreds (f : Fn) : Fn :=
   else f
 
 /-- 引数と静的リンク（Python の `set(f.params) | {f.link}`。反復の順まで）。 -/
-def paramSet (f : Fn) : ProbeSet :=
-  ProbeSet.union (ProbeSet.ofList f.params) (ProbeSet.ofList f.link.toList)
+def paramSet (f : Fn) : OrderedSet :=
+  OrderedSet.union (OrderedSet.ofList f.params) (OrderedSet.ofList f.link.toList)
 
 /-- 定義のあるブロック（Python の `defsites`）：temp ごとに、それを定義するブロックの集合。
     引数と静的リンクは入口で定義されるとみなす。`defOrder` は Python の dict の挿入順。 -/
-private def defSites (f : Fn) (params : ProbeSet) : HashMap Temp ProbeSet × Array Temp := Id.run do
-  let mut sites : HashMap Temp ProbeSet := {}
+private def defSites (f : Fn) (params : OrderedSet) : HashMap Temp OrderedSet × Array Temp := Id.run do
+  let mut sites : HashMap Temp OrderedSet := {}
   let mut defOrder : Array Temp := #[]
-  let add := fun (sites : HashMap Temp ProbeSet) (t : Temp) (b : BlockId) => sites.insert t ((sites.getD t {}).insert b)
+  let add := fun (sites : HashMap Temp OrderedSet) (t : Temp) (b : BlockId) => sites.insert t ((sites.getD t {}).insert b)
   for b in f.blockList do
     for q in b.body do
       for t in defs q do
@@ -102,7 +102,7 @@ private def defSites (f : Fn) (params : ProbeSet) : HashMap Temp ProbeSet × Arr
 /-- φ を置く（Python の `place_phis`。Cytron ら 1991 の「繰り返した支配辺境」、Appel 19.1）：
     各 temp の定義のあるブロックから支配辺境をたどり、temp が入口で生きているブロックにだけ置く
     （刈り込んだ SSA）。置いた φ はそれ自身が新しい定義なので、そのブロックからもたどる。 -/
-def placePhis (f0 : Fn) (d : DomInfo) (live : HashMap BlockId (HashSet Temp)) (params : ProbeSet) : Fn := Id.run do
+def placePhis (f0 : Fn) (d : DomInfo) (live : HashMap BlockId (HashSet Temp)) (params : OrderedSet) : Fn := Id.run do
   let mut f := f0
   let (defsites, defOrder) := defSites f params
   for v in defOrder do
@@ -126,7 +126,7 @@ def placePhis (f0 : Fn) (d : DomInfo) (live : HashMap BlockId (HashSet Temp)) (p
     たどり、各定義に新しい temp を与え、各使用をそこに届く名前（temp ごとのスタックの頂上）に替える。
     後継の φ には、この辺の上で届く名前を引数として入れる。再帰の代わりに明示したスタックで、
     ブロックを出るときに、そのブロックが積んだ名前を外す。 -/
-def rename (f0 : Fn) (d : DomInfo) (params : ProbeSet) : Fn := Id.run do
+def rename (f0 : Fn) (d : DomInfo) (params : OrderedSet) : Fn := Id.run do
   let mut f := f0
   -- 各 φ が置かれた変数（Python では id(φ) で引く）
   let phiVar : HashMap BlockId (Array Temp) := f.order.foldl (fun m b => m.insert b ((f.blk b).phis.map (·.dst))) {}

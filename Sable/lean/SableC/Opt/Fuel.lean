@@ -12,7 +12,7 @@
      上限はブロック・定義・表の大きさ。上限に届くのは内部の誤りなので `fuelOut` で知らせる
      （Python ならそこで AssertionError や KeyError、または止まらない）。
 
-  `fuelOut` は純粋な関数の奥（`ProbeSet.contains` のように、`Bool` を返し、あちこちから呼ばれる
+  `fuelOut` は純粋な関数の奥（`Scalar.copyprop` の `find` のように、値を返し、あちこちから呼ばれる
   ものも）から呼ばれるので、`Except` を通さず、Lean の実行時の panic を使う。sablec は始めに
   `exitOnPanic` を呼んでおくので、panic は文を標準エラーに書いて終了コード 1 でプロセスを終える
   （Python の、捕まえない例外のトレースバックと同じ終了コード）。.s は全ての関数をコンパイルした
