@@ -11,6 +11,10 @@ A slot's offset is known only now, after allocation has added its spill
 slots, which is why selected instructions carry ``{off}`` and a slot id.
 An offset that does not fit in 12 bits is built in t6, the one register
 reserved for this.
+
+The book's chapter is doc/09-emit.md. Entry points: ``emit_module`` and
+``emit_function`` (RISC-V; the other targets have their own
+``emit_function``), and ``runtime_source``.
 """
 
 from __future__ import annotations

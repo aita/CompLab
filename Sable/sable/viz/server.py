@@ -8,6 +8,8 @@ so no RISC-V toolchain is needed.
 
 The server listens on 127.0.0.1 only and uses nothing but the standard
 library.
+
+The book's chapter is doc/10-viz.md §5. Entry point: ``serve``.
 """
 
 from __future__ import annotations

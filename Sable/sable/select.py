@@ -23,6 +23,11 @@ stack with the ninth and later as above, in the order of the arguments. A
 real result is in fa0. A temp used in the other class's register is moved
 across with ``fmv.x.d`` or ``fmv.d.x``; a real constant is built in t6 and
 moved across.
+
+The book's chapter is doc/07-select.md (reals: doc/23-real.md §4). Entry
+point: ``select``; the work is ``Selector.run``. The -O parts (rotated
+loops, constants built before a loop, ``jal``, shrink-wrapping) are those
+that look at ``tune`` (doc/21-backopt.md §1–§3).
 """
 
 from __future__ import annotations

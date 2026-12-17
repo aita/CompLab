@@ -5,6 +5,9 @@ Nothing is new here: the registers are ``assem``'s, the selector is
 ``select.select``, the emitter ``emit.emit_function``, the runtime
 ``runtime/crt0.s`` and ``rt.s``. This class only says so, so that the code
 that takes a ``Target`` gives exactly the output it gave before targets.
+
+The book's chapters are doc/07-select.md and doc/18-targets.md §1. Entry
+point: ``RiscV64``.
 """
 
 from __future__ import annotations

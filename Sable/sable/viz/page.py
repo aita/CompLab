@@ -2,6 +2,9 @@
 
 The trace is embedded as JSON; the viewer is plain JavaScript and SVG with no
 library and no network access, so the page opens from a file anywhere.
+
+The book's chapter is doc/10-viz.md §2. Entry points: ``render`` and
+``write_page``.
 """
 
 from __future__ import annotations

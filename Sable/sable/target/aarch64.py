@@ -43,6 +43,9 @@ Instruction selection is RISC-V's, with AArch64's immediates:
   is ``cmp``/``sdiv``/``csinv``; ``rem`` is ``sdiv`` and ``msub``, which gives
   the dividend for a zero divisor and 0 for INT_MIN rem -1, exactly as RV64;
 * shifts by a register take the amount modulo 64, as Quad requires.
+
+The book's chapter is doc/18-targets.md §2. Entry points: ``AArch64`` and
+its ``Selector``.
 """
 
 from __future__ import annotations

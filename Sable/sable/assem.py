@@ -7,6 +7,9 @@ the allocator never looks at the text, only at ``dst``, ``src`` and
 
 Temps 0..31 are the physical registers x0..x31, numbered as the hardware
 numbers them. Virtual temps start at 32.
+
+The book's chapter is doc/07-select.md §1. Entry points: ``Oper``,
+``MoveI``, ``LabelI``, ``defs``, ``uses`` and ``format_instr``.
 """
 
 from __future__ import annotations
