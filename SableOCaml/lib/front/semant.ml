@@ -551,7 +551,9 @@ and set_cons c e elems want : ty =
      (of 0..255 for integers and characters) *)
   let st =
     match want with
-    | Some (TSet _ as w) -> w
+    (* an untyped [] (the other side of [] = [k]) wants nothing: its small
+       set would drop k = 255 *)
+    | Some (TSet { sbase; _ } as w) when not (is_error sbase) -> w
     | _ -> (
         match base with
         | Some (TError | TEnum _ | TBool) | None ->
