@@ -13,7 +13,6 @@ open Assembler
 module Machine = Sable_ir.Machine
 
 type isa = {
-  machine : Machine.t;
   comment : string;                       (* what starts a comment *)
   line_comment : string;                  (* starts a comment at the start of a line only *)
   split : string -> string list;          (* operands *)
@@ -47,8 +46,7 @@ let split_plain s =
 
 let isa : Machine.t -> isa = function
   | Aarch64 ->
-      { machine = Aarch64;
-        comment = "//";
+      { comment = "//";
         line_comment = "#";
         split = A64.split;
         parse = A64.parse;
@@ -59,8 +57,7 @@ let isa : Machine.t -> isa = function
         ignored = [];
         short = 127 }
   | X86_64 ->
-      { machine = X86_64;
-        comment = "#";
+      { comment = "#";
         line_comment = "";
         split = split_plain;
         parse = X64.parse;
@@ -86,7 +83,7 @@ let starts_with s p = String.length s >= String.length p && String.sub s 0 (Stri
 
 (* The lines of a program: what each holds and where it goes. *)
 
-type line = { no : int; op : string; mutable args : string array; mutable insn : Insn.t option }
+type line = { no : int; op : string; args : string array; mutable insn : Insn.t option }
 
 type item =
   | Lbl of string
