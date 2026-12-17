@@ -1,5 +1,6 @@
 /-
   PyJson：Python の `json.dumps`（既定の区切り `", "`・`": "`）と同じ文字列を書く JSON。
+  本：doc/17-sablec.md §10。
   sablec の `--cert`・`--viz` が Python 版と同じバイト列を書くために使う。
 
   * 文字列は Python と同じく `"`・`\`・`\b\f\n\r\t` とその他の制御文字（`\u00XX`）を逃がす。

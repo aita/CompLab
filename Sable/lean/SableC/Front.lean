@@ -1,5 +1,6 @@
 /-
   Front：コンパイラの前半。ソース → 構文解析 → 意味解析 → 下降 → Quad IR（Python の `driver.py`）。
+  本：doc/00-pipeline.md §1–§4、ユニットは doc/14-units.md §4–§7。
   誤りは位置つきの診断 `Diag` の並び `FrontError`（Python の `CompileError` と同じ並び）。
   表示（`ファイル名:行:桁: メッセージ`）は呼ぶ側がする。
 

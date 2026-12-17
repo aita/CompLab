@@ -1,5 +1,6 @@
 /-
   Dom：支配木の検査器と、その健全性（木の祖先は CFG の意味での支配者）。
+  本：doc/11-lean.md §4。主な定理は `dom_sound`。
 -/
 import SableProof.Mach
 

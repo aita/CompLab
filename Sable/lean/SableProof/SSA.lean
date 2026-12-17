@@ -1,5 +1,6 @@
 /-
   SSA：厳格 SSA の検査器。支配は Dom の検査器と定理を再利用する。
+  本：doc/04-ssa.md §6、doc/11-lean.md §5。主な定理は `ssa_single_def`・`ssa_use_dominated`・`ssa_phi_dominated`。
 -/
 import SableProof.Dom
 

@@ -1,5 +1,6 @@
 /-
-  Regalloc：反復レジスタ合併（George と Appel, 1996; Appel 11 章）。Python の `sable/regalloc.py`（trace・snapshot は除く）。
+  Regalloc：反復レジスタ合併（IRC。George と Appel, 1996; Appel, Modern Compiler Implementation 11 章。
+  doc/08-regalloc.md）。Python の `sable/regalloc.py`（trace・snapshot は除く）。入口は `allocate`。
 
     Build ─► MakeWorklist ─► repeat { Simplify | Coalesce | Freeze | SelectSpill }
           ─► AssignColors ─►（実際の spill があれば）RewriteProgram してやり直す
@@ -387,12 +388,14 @@ private def addEdge (u v : Nat) : ST σ Unit := do
     g.adjList.modify (·.modify v (·.push u))
     g.degree.modify (·.modify v (· + 1))
 
+/-- spill のコストの重み 10^深さ の、深さの上限：10^308 を超えると `Float` があふれる。 -/
+private def maxCostDepth : Nat := 300
+
 /-- 命令 1 つ分の Build。（長いループの本体は関数に分ける：ST の中で継続のクロージャを作るとスタックが伸びるため） -/
 private def buildInstr (i : Instr) (liveOut : Array Nat) (depth : Nat) : ST σ Unit := do
   let inG (n : Nat) : Bool := match g.member with | some m => m.contains n | none => true
   let d := i.defs.filter inG
-  let u := i.uses.filter inG
-  let w := Float.pow 10.0 (min depth 300).toFloat
+  let w := Float.pow 10.0 (min depth maxCostDepth).toFloat
   for n in i.defs ++ i.uses do
     if !inG n then continue
     node g n
@@ -806,14 +809,29 @@ def deadDefs (code : Array Instr) (spilled : Array Nat) (remat : HashMap Nat Ins
           if u == 0 then todo := s :: todo
   return gone
 
-/-- 書き換え：spill した temp の使用の前に load、定義の後に store。新しい temp は二度と spill しない。
+/-- `rewrite` の結果。 -/
+structure Rewritten where
+  code : Array Instr
+  nextTemp : Nat
+  nextSlot : Nat
+  /-- spill のために足したスロット。 -/
+  slots : Array Slot
+  /-- spill のコードが作った temp（これまでのものも。二度と spill しない）。 -/
+  fresh : Array Nat
+  /-- 作り直した temp、その命令、コピーの temp（証明書の `remat` のため）。 -/
+  made : Array (Nat × Instr × Nat)
+  /-- 定義を消した temp（証明書の `removed`）。 -/
+  removed : Array Nat
+  /-- 実数の temp（spill で作ったものも）。 -/
+  freal : HashSet Nat
+
+/-- 書き換え（Appel 11.4 の RewriteProgram）：spill した temp の使用の前に load、定義の後に store。
+    新しい temp は寿命が短く、二度と spill しない。
     -O で `cheap` の temp（命令は `remat`）は枠を持たない：定義を消し、使う所ごとに命令をやり直す
-    （doc/08-regalloc.md §12）。 -/
+    （advanced：再実体化、doc/08-regalloc.md §12）。 -/
 def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
     (fresh : Array Nat) (remat : HashMap Nat Instr := {}) (cheap : Array Nat := #[])
-    (freal0 : HashSet Nat := {}) :
-    Array Instr × Nat × Nat × Array Slot × Array Nat × Array (Nat × Instr × Nat) × Array Nat × HashSet Nat :=
-    Id.run do
+    (freal0 : HashSet Nat := {}) : Rewritten := Id.run do
   let mut freal := freal0
   let again : HashMap Nat Instr := spilled.foldl (init := {}) fun m t =>
     if cheap.contains t then match remat[t]? with | some i => m.insert t i | none => m else m
@@ -874,7 +892,7 @@ def rewrite (code : Array Instr) (spilled : Array Nat) (nextTemp nextSlot : Nat)
       if let some s := slotOf[t]? then
         out := out.push (.oper (if freal.contains t then "fsd `s0, {off}(`s1)" else "sd `s0, {off}(`s1)")
           [] [ren[t]!, FP] none (some s))
-  return (out, nt, ns, slots, fresh, made, removed, freal)
+  return { code := out, nextTemp := nt, nextSlot := ns, slots, fresh, made, removed, freal }
 
 /-- 割付けの結果：書き換えた命令列、色、足したスロット、次の temp とスロットの番号。 -/
 structure Result where
@@ -922,7 +940,71 @@ def rematOf (code : Array Instr) (made : Array (Nat × Instr × Nat)) : Array (N
       out := out.push (t, o, copies.toArray)
   return out
 
-/-- IRC を spill がなくなるまで繰り返す（20 回で諦める）。実数を使う手続き（`fregs`）では
+/-- spill と書き換えを繰り返す回数の上限（Python の `allocate` と同じ数）：書き換えで作る temp は
+    二度と spill しないので、実際には数回で spill がなくなる。届けば内部の誤り（`noConvergence`）。 -/
+def maxRounds : Nat := 20
+
+/-- -O：呼ばれ側保存レジスタ → それを入口で受け取る temp（spill で作った temp でないもの）と、
+    前の回で退避したレジスタ（Python の `allocate` の `saves` と `opened`、doc/08-regalloc.md §6、§9）。 -/
+private def calleeSaveHints (code : Array Instr) (callee : List Temp) (phys : Nat) (fresh : Array Nat) :
+    Array (Temp × Nat) × List Temp := Id.run do
+  let mut saves : Array (Temp × Nat) := #[]
+  let mut opened : List Temp := []
+  for i in code do
+    if let .move _ d s := i then
+      if callee.contains s then
+        if d ≥ phys && !fresh.contains d then
+          saves := match saves.findIdx? (·.1 == s) with
+            | some j => saves.set! j (s, d)
+            | none => saves.push (s, d)
+        else if fresh.contains d && !opened.contains s then opened := opened ++ [s]
+  return (saves, opened)
+
+/-- 割付けの全ての回に共通の設定。 -/
+private structure Setup where
+  colours : List Temp
+  /-- 浮動小数点のレジスタの色（実数を使う手続きだけ）。 -/
+  fcolours : List Temp
+  callee : List Temp
+  phys : Nat
+  /-- 実数を使うか（レジスタのクラスが 2 つ）。 -/
+  real : Bool
+  tuned : Bool
+  trace : Bool
+
+/-- 1 回の彩色：実数を使わなければ 1 つのグラフ、使えばレジスタのクラスごとに 1 つのグラフを、
+    それぞれ別に塗る（doc/23-real.md §5）。 -/
+private def colourClasses (st : Setup) (code : Array Instr) (n : Nat) (fresh : Array Nat) (freal : HashSet Nat) :
+    Array Round := Id.run do
+  let mut noSpill : Array Bool := Array.mkArray n false
+  for t in fresh do noSpill := noSpill.set! t true
+  let (saves, opened) := if st.tuned then calleeSaveHints code st.callee st.phys fresh else (#[], [])
+  let remat := if st.tuned then rematValues code st.phys else {}
+  let sizes : HashMap Nat Nat := remat.fold (init := {}) fun m t i => m.insert t (rematSize i)
+  let round (cs : List Temp) (member : Option (HashSet Nat)) (live : Option (Array (Array Nat)))
+      (depth : Option (Array Nat)) :=
+    ircRound code n cs noSpill saves opened st.tuned st.trace sizes st.phys member live depth
+  if !st.real then return #[round st.colours none none none]
+  let temps : HashSet Nat := code.foldl (fun s i => (i.defs ++ i.uses).foldl (·.insert ·) s) {}
+  let isF (t : Nat) : Bool := (32 ≤ t && t < 64) || freal.contains t
+  let ints : HashSet Nat := temps.fold (fun s t => if isF t then s else s.insert t) {}
+  let fl : HashSet Nat := temps.fold (fun s t => if isF t then s.insert t else s) {}
+  let live := Liveness.liveness code
+  let depth := loopDepth code st.tuned
+  return #[round st.colours (some ints) (some live) (some depth),
+           round st.fcolours (some fl) (some live) (some depth)]
+
+/-- `--viz` の記録の 1 回分：事象と、グラフ（浮動小数点のグラフは整数のものの後に並べて 1 つにする。
+    Python の `regalloc_trace`）。 -/
+private def traceOfRound (rs : Array Round) : Array Event × Option Snapshot :=
+  let graph := rs.foldl (init := none) fun (g : Option Snapshot) r => match g, r.graph with
+    | none, x => x
+    | some a, some b => some (Snapshot.merge a b)
+    | some a, none => some a
+  (rs.foldl (fun e r => e ++ r.events) #[], graph)
+
+/-- 割付け（Python の `allocate`。Appel 11.4 の Main）：IRC で塗り、spill があれば書き換えて
+    （`rewrite`）やり直す。spill がなくなるまで、`maxRounds` 回まで。実数を使う手続き（`fregs`）では
     レジスタのクラスごとに 1 つのグラフを、それぞれ別に塗る（doc/23-real.md §5）。 -/
 def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot : Nat) (tuned : Bool := false)
     (trace : Bool := false) (fregs : Bool := false) (freal0 : HashSet Nat := {}) : Except BackError Result := do
@@ -931,7 +1013,7 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
   let real := fregs && (!freal0.isEmpty ||
     code0.any fun i => (i.defs ++ i.uses).any fun t => 32 ≤ t && t < 64)
   let fcolours := if real then Assem.fcolours k else []
-  let callee := CALLEE ++ (if real then FCALLEE else [])
+  let st : Setup := { colours, fcolours, callee := CALLEE ++ (if real then FCALLEE else []), phys, real, tuned, trace }
   let mut freal := freal0
   let mut code := code0
   let mut fresh : Array Nat := #[]
@@ -943,44 +1025,12 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
   let mut traced : Array (Array Event × Option Snapshot) := #[]
   let mut made : Array (Nat × Instr × Nat) := #[]
   let mut removed : Array Nat := #[]
+  -- 止まる：`maxRounds` 回を超えれば誤りで抜ける
   repeat
     rounds := rounds + 1
     let n := max (max nt (maxTemp code + 1)) phys
-    let mut noSpill : Array Bool := Array.mkArray n false
-    for t in fresh do noSpill := noSpill.set! t true
-    -- -O：呼ばれ側保存レジスタ → それを入口で受け取る temp（spill で作った temp でないもの）と、
-    -- 前の回で退避したレジスタ（doc/08-regalloc.md §6、§9）
-    let mut saves : Array (Temp × Nat) := #[]
-    let mut opened : List Temp := []
-    if tuned then
-      for i in code do
-        if let .move _ d s := i then
-          if callee.contains s then
-            if d ≥ phys && !fresh.contains d then
-              saves := match saves.findIdx? (·.1 == s) with
-                | some j => saves.set! j (s, d)
-                | none => saves.push (s, d)
-            else if fresh.contains d && !opened.contains s then opened := opened ++ [s]
-    let remat := if tuned then rematValues code phys else {}
-    let sizes : HashMap Nat Nat := remat.fold (init := {}) fun m t i => m.insert t (rematSize i)
-    let rs : Array Round ←
-      if !real then pure #[ircRound code n colours noSpill saves opened tuned trace sizes phys]
-      else
-        let temps : HashSet Nat := code.foldl (fun s i => (i.defs ++ i.uses).foldl (·.insert ·) s) {}
-        let isF (t : Nat) : Bool := (32 ≤ t && t < 64) || freal.contains t
-        let ints : HashSet Nat := temps.fold (fun s t => if isF t then s else s.insert t) {}
-        let fl : HashSet Nat := temps.fold (fun s t => if isF t then s.insert t else s) {}
-        let live := Liveness.liveness code
-        let depth := loopDepth code tuned
-        pure #[ircRound code n colours noSpill saves opened tuned trace sizes phys (some ints) (some live) (some depth),
-               ircRound code n fcolours noSpill saves opened tuned trace sizes phys (some fl) (some live) (some depth)]
-    if trace then
-      -- 浮動小数点のグラフは整数のものの後に並べて 1 つにする（Python の `regalloc_trace`）
-      let graph := rs.foldl (init := none) fun (g : Option Snapshot) r => match g, r.graph with
-        | none, x => x
-        | some a, some b => some (Snapshot.merge a b)
-        | some a, none => some a
-      traced := traced.push (rs.foldl (fun e r => e ++ r.events) #[], graph)
+    let rs := colourClasses st code n fresh freal
+    if trace then traced := traced.push (traceOfRound rs)
     let spilled := rs.foldl (fun a r => a ++ r.spilled) #[]
     if spilled.isEmpty then
       let colour := (List.range n).filterMap fun t =>
@@ -992,12 +1042,14 @@ def allocate (fname : String) (code0 : Array Instr) (k : Nat) (nextTemp nextSlot
                removed := (removed.qsort (· < ·)).toList.eraseDups.toArray,
                phys, classes := if real then [colours, fcolours] else [], freal,
                lastEvents := if trace then rs.map (·.events) else #[] }
-    if rounds > 20 then throw (.noConvergence fname)
+
+    if rounds > maxRounds then throw (.noConvergence fname)
     spilledAll := spilledAll ++ spilled
     let cheap := rs.foldl (fun a r => a ++ r.cheap) #[]
-    let (c, nt', ns', sl, fr, md, rm, fre) := rewrite code spilled nt ns fresh remat cheap freal
-    code := c; nt := nt'; ns := ns'; slots := slots ++ sl; fresh := fr; made := made ++ md
-    removed := removed ++ rm; freal := fre
+    let remat := if tuned then rematValues code phys else {}
+    let w := rewrite code spilled nt ns fresh remat cheap freal
+    code := w.code; nt := w.nextTemp; ns := w.nextSlot; slots := slots ++ w.slots; fresh := w.fresh
+    made := made ++ w.made; removed := removed ++ w.removed; freal := w.freal
   throw (.unreachable fname)
 
 /-! ## 証明書：割付の結果を検査器（SableProof）の形にする -/
