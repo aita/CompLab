@@ -1,5 +1,14 @@
 """Shaping the control-flow graph: unreachable blocks, critical edges, order.
 
+Book: doc/03-quad.md §12 (``tidy``), doc/04-ssa.md (critical edges,
+liveness), doc/07-select.md (``layout``); the second half of the module,
+shrink-wrapping and loop rotation, is advanced (-O only, doc/21-backopt.md).
+
+Entry points: ``reachable`` (reverse postorder), ``remove_unreachable``,
+``split_critical_edges``, ``tidy``, ``layout``, ``liveness`` (the iterative
+backward dataflow of Appel, Modern Compiler Implementation, ch. 10), and
+``shrink_wrap``, ``peel_entry``, ``hoist_homes``, ``rotated_layout`` (advanced).
+
 Lowering leaves blocks behind that nothing jumps to (the code after an
 ``Exit`` or a ``Break``). They would confuse the dominator computation —
 a block that cannot be reached has no dominator — so they go first.
@@ -128,34 +137,6 @@ def layout(f: Q.Function) -> list[int]:
     return order
 
 
-# What follows is used at -O only: block orders that rotate loops, shrink-wrapping,
-# and where to build constants used in loops.
-
-def natural_loops(f: Q.Function) -> list[tuple[int, set[int]]]:
-    """Every natural loop as (header, blocks), innermost (smallest) first.
-
-    loop/forest.py's ``find_loops`` does the same on SSA, but it also sets the
-    loop depths the register allocator reads; this one changes nothing.
-    """
-    from .ssa.dom import dominators
-    d = dominators(f)
-    body: dict[int, set[int]] = {}
-    headers: list[int] = []
-    for b in d.rpo:
-        for s in Q.successors(f.blocks[b].term):
-            if d.dominates(s, b):
-                if s not in body:
-                    body[s] = {s}
-                    headers.append(s)
-                work = [b]
-                while work:
-                    x = work.pop()
-                    if x not in body[s]:
-                        body[s].add(x)
-                        work.extend(d.preds[x])
-    return sorted(((h, body[h]) for h in headers), key=lambda l: len(l[1]))
-
-
 def live_out(f: Q.Function) -> dict[int, set[int]]:
     """The temps live at the end of each block (out of SSA)."""
     return liveness(f)[1]
@@ -189,6 +170,39 @@ def liveness(f: Q.Function) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
     return live_in, out
 
 
+# What follows is used at -O only (advanced, doc/21-backopt.md): block orders
+# that rotate loops, shrink-wrapping, and where to build constants used in loops.
+
+def natural_loops(f: Q.Function) -> list[tuple[int, set[int]]]:
+    """Every natural loop as (header, blocks), innermost (smallest) first.
+
+    loop/forest.py's ``find_loops`` does the same on SSA, but it also sets the
+    loop depths the register allocator reads; this one changes nothing.
+    """
+    from .ssa.dom import dominators
+    d = dominators(f)
+    body: dict[int, set[int]] = {}
+    headers: list[int] = []
+    for b in d.rpo:
+        for s in Q.successors(f.blocks[b].term):
+            if d.dominates(s, b):
+                if s not in body:
+                    body[s] = {s}
+                    headers.append(s)
+                work = [b]
+                while work:
+                    x = work.pop()
+                    if x not in body[s]:
+                        body[s].add(x)
+                        work.extend(d.preds[x])
+    return sorted(((h, body[h]) for h in headers), key=lambda l: len(l[1]))
+
+
+# A routine with more parameters receives some on the stack, in its caller's
+# frame: it is never shrink-wrapped.
+MAX_REGISTER_ARGS = 8
+
+
 def frame_label(f: Q.Function) -> str:
     """The label where a shrink-wrapped routine sets up its frame."""
     return f".L{f.name}.frame"
@@ -210,7 +224,7 @@ def returns(f: Q.Function, b: Q.Block) -> Q.Ret | None:
     return t if isinstance(t, Q.Ret) else None
 
 
-PEEL_MAX = 8
+PEEL_MAX = 8                # the most quads of a loop head copied into the entry
 
 
 def peel_entry(f: Q.Function) -> bool:
@@ -228,7 +242,7 @@ def peel_entry(f: Q.Function) -> bool:
     carries twice). Returns whether it did; the caller (compiler.py) undoes
     it with ``restore`` when shrink-wrapping does not follow."""
     preds = Q.predecessors(f)
-    if len(f.params) > 8 or preds[f.entry]:
+    if len(f.params) > MAX_REGISTER_ARGS or preds[f.entry]:
         return False
     entry = f.blocks[f.entry]
     body = list(entry.body)
@@ -296,53 +310,54 @@ def shrink_wrap(f: Q.Function) -> int | None:
     preds = Q.predecessors(f)
     entry = f.blocks[f.entry]
     t = entry.term
-    if len(f.params) > 8 or preds[f.entry] or not isinstance(t, Q.Branch) or t.then == t.else_ \
-            or not frameless(entry):
+    if len(f.params) > MAX_REGISTER_ARGS or preds[f.entry] or not isinstance(t, Q.Branch) \
+            or t.then == t.else_ or not frameless(entry):
         return None
     for x, y in ((t.then, t.else_), (t.else_, t.then)):
         xb = f.blocks[x]
         if preds[x] != [f.entry] or not frameless(xb):
             continue
-        ret = xb.term
-        if isinstance(ret, Q.Jump):
-            r = f.blocks[ret.target]
-            if r.body or not isinstance(r.term, Q.Ret):
-                continue
-            ret = Q.Ret(r.term.value)
-        if not isinstance(ret, Q.Ret):
+        ret = returns(f, xb)
+        if ret is None:
             continue
         rest = [b for b in reachable(f) if b not in (f.entry, x)]
         if all(frameless(f.blocks[b]) for b in rest):
             return None
 
-        xb.term = ret
+        if ret is not xb.term:
+            xb.term = Q.Ret(ret.value)      # X gets a return of its own
         remove_unreachable(f)
-        rest = [b for b in reachable(f) if b not in (f.entry, x)]
-
-        # F copies every temp live into Y to a new temp; the rest of the routine uses the new ones.
-        live = sorted(liveness(f)[0][y])
-        new = {v: f.new_temp() for v in live}
-        fb = f.new_block()
-        fb.body = [Q.Copy(new[v], v) for v in live]
-        fb.term = Q.Jump(y)
-        if t.then == y:
-            t.then = fb.id
-        else:
-            t.else_ = fb.id
-
-        def ren(o: Q.Operand) -> Q.Operand:
-            return new.get(o, o) if isinstance(o, int) else o
-
-        for b in rest:
-            blk = f.blocks[b]
-            for q in [*blk.body, blk.term]:
-                Q.map_operands(q, ren)
-                if isinstance(q, (Q.Bin, Q.Copy, Q.Load, Q.FrameAddr, Q.Addr)):
-                    q.dst = new.get(q.dst, q.dst)
-                elif isinstance(q, Q.Call) and q.dst is not None:
-                    q.dst = new.get(q.dst, q.dst)
-        return fb.id
+        return _frame_setup_block(f, t, x, y)
     return None
+
+
+def _frame_setup_block(f: Q.Function, t: Q.Branch, x: int, y: int) -> int:
+    """The block F on the entry's edge to Y, where the frame is set up: it
+    copies every temp live into Y to a new temp, and the rest of the routine
+    uses the new ones. Returns F."""
+    rest = [b for b in reachable(f) if b not in (f.entry, x)]
+    live = sorted(liveness(f)[0][y])
+    new = {v: f.new_temp() for v in live}
+    fb = f.new_block()
+    fb.body = [Q.Copy(new[v], v) for v in live]
+    fb.term = Q.Jump(y)
+    if t.then == y:
+        t.then = fb.id
+    else:
+        t.else_ = fb.id
+
+    def ren(o: Q.Operand) -> Q.Operand:
+        return new.get(o, o) if isinstance(o, int) else o
+
+    for b in rest:
+        blk = f.blocks[b]
+        for q in [*blk.body, blk.term]:
+            Q.map_operands(q, ren)
+            if isinstance(q, (Q.Bin, Q.Copy, Q.Load, Q.FrameAddr, Q.Addr)):
+                q.dst = new.get(q.dst, q.dst)
+            elif isinstance(q, Q.Call) and q.dst is not None:
+                q.dst = new.get(q.dst, q.dst)
+    return fb.id
 
 
 def hoist_homes(f: Q.Function, saved: int) -> tuple[dict[int, int], dict[int, int | None]]:

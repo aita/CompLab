@@ -1,5 +1,9 @@
 """Copy propagation, dominator-based value numbering, dead-code elimination
-and address folding: the small SSA passes.
+and address folding: the small SSA passes (doc/05-scalar.md).
+
+Entry points: ``copyprop``, ``dvnt``, ``dce`` and ``addrfold``; pipeline.py
+runs them to a fixpoint with SCCP (opt/sccp.py). Textbook: Appel, Modern
+Compiler Implementation, ch. 19.3 (optimisations on SSA).
 
 All four lean on the SSA property — one definition per temp, dominating
 every use — which turns each into a single walk:
@@ -28,6 +32,9 @@ from ..quad import Imm, Op, Operand
 from ..ssa.dom import dominators
 
 COMMUTATIVE = {Op.ADD, Op.MUL, Op.AND, Op.OR, Op.XOR, Op.EQ, Op.NE}
+
+# A RISC-V load or store takes a 12-bit signed offset: -2048..2047.
+IMM12_LIMIT = 2048
 
 
 def copyprop(f: Q.Function) -> bool:
@@ -97,29 +104,18 @@ def _bases(q: Q.Quad | Q.Term) -> list[int]:
     return []
 
 
+type _Key = tuple[object, ...]
+
+
 def dvnt(f: Q.Function) -> bool:
     """Dominator-based value numbering; returns whether anything changed."""
     d = dominators(f)
     changed = False
-    table: dict[tuple[object, ...], int] = {}       # computation -> the temp that holds it
-    checks: set[tuple[object, ...]] = set()         # the checks that dominate this point
-
-    def key(q: Q.Quad) -> tuple[object, ...] | None:
-        """What q computes, as a hashable key; None if it is not numbered."""
-        match q:
-            case Q.Bin(op=op, a=a, b=b):
-                x, y = _k(a), _k(b)
-                if op in COMMUTATIVE and repr(x) > repr(y):
-                    x, y = y, x
-                return ("bin", op, x, y)
-            case Q.Addr(sym=s):
-                return ("addr", s)
-            case Q.FrameAddr(slot=s, base=b):
-                return ("frame", s, b)
-        return None
+    table: dict[_Key, int] = {}       # computation -> the temp that holds it
+    checks: set[_Key] = set()         # the checks that dominate this point
 
     # Walk the dominator tree; leaving a block removes what it added to the tables.
-    stack: list[tuple[int, bool, list[tuple[object, ...]], list[tuple[object, ...]]]] = [(f.entry, False, [], [])]
+    stack: list[tuple[int, bool, list[_Key], list[_Key]]] = [(f.entry, False, [], [])]
     while stack:
         b, leaving, added, added_checks = stack.pop()
         if leaving:
@@ -129,30 +125,54 @@ def dvnt(f: Q.Function) -> bool:
                 checks.discard(k)
             continue
 
-        blk = f.blocks[b]
-        body: list[Q.Quad] = []
-        for q in blk.body:
-            k = key(q)
-            if k is not None:
-                dst = Q.defs(q)[0]
-                if k in table:
-                    body.append(Q.Copy(dst, table[k]))
-                    changed = True
-                    continue
-                table[k] = dst
-                added.append(k)
-            elif isinstance(q, Q.Check):
-                ck = ("check", q.code, q.rel, _k(q.a), _k(q.b))
-                if ck in checks:
-                    changed = True
-                    continue
-                checks.add(ck)
-                added_checks.append(ck)
-            body.append(q)
-        blk.body = body
+        changed |= _number_block(f.blocks[b], table, checks, added, added_checks)
         stack.append((b, True, added, added_checks))
         for c in reversed(d.children[b]):
             stack.append((c, False, [], []))
+    return changed
+
+
+def _vn_key(q: Q.Quad) -> _Key | None:
+    """What q computes, as a hashable key; None if it is not numbered."""
+    match q:
+        case Q.Bin(op=op, a=a, b=b):
+            x, y = _k(a), _k(b)
+            if op in COMMUTATIVE and repr(x) > repr(y):
+                x, y = y, x
+            return ("bin", op, x, y)
+        case Q.Addr(sym=s):
+            return ("addr", s)
+        case Q.FrameAddr(slot=s, base=b):
+            return ("frame", s, b)
+    return None
+
+
+def _number_block(blk: Q.Block, table: dict[_Key, int], checks: set[_Key],
+                  added: list[_Key], added_checks: list[_Key]) -> bool:
+    """Value-number one block: a computation in the table becomes a copy, a
+    check already made goes; what the block adds is noted in added and
+    added_checks. Returns whether anything changed."""
+    changed = False
+    body: list[Q.Quad] = []
+    for q in blk.body:
+        k = _vn_key(q)
+        if k is not None:
+            dst = Q.defs(q)[0]
+            if k in table:
+                body.append(Q.Copy(dst, table[k]))
+                changed = True
+                continue
+            table[k] = dst
+            added.append(k)
+        elif isinstance(q, Q.Check):
+            ck = ("check", q.code, q.rel, _k(q.a), _k(q.b))
+            if ck in checks:
+                changed = True
+                continue
+            checks.add(ck)
+            added_checks.append(ck)
+        body.append(q)
+    blk.body = body
     return changed
 
 
@@ -227,7 +247,7 @@ def addrfold(f: Q.Function) -> bool:
         for q in b.body:
             if isinstance(q, (Q.Load, Q.Store)) and q.base in sums:
                 base, c = sums[q.base]
-                if -2048 <= q.off + c < 2048:         # a 12-bit signed offset
+                if -IMM12_LIMIT <= q.off + c < IMM12_LIMIT:
                     q.base, q.off = base, q.off + c
                     changed = True
     return changed

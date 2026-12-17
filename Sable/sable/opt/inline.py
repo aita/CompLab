@@ -1,5 +1,10 @@
 """Calls that -O removes before SSA (doc/21-backopt.md §5).
 
+Entry points: ``tailrec_module`` and ``inline_module``. Advanced: -O only.
+Textbook: tail-recursion elimination and procedure integration (inline
+expansion), Muchnick, Advanced Compiler Design and Implementation, ch. 15;
+Appel, Modern Compiler Implementation, ch. 15.4.
+
 **Tail recursion.** In a routine ``F`` without frame slots, a call of ``F``
 itself whose result is at once ``F``'s own (``r := F(a…); return r``, or a
 procedure's call followed by its return) becomes a jump back to the start
@@ -257,73 +262,87 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
     assert isinstance(call, Q.Call)
     after = f.new_block()
     after.body, after.term = blk.body[k + 1:], blk.term
+    body_copy = _BodyCopy(f, g, lslot)
 
-    temps: dict[int, int] = {}        # g's temp -> its copy in f
-    parent: set[int] = set()          # g's temps that hold the address of f's link slot
-    if g.link is not None:
-        for gb in g.blocks.values():
-            for q in gb.body:
-                if (isinstance(q, Q.FrameAddr) and q.base == g.link and q.slot == lslot
-                        and lslot is not None):
-                    parent.add(q.dst)
-        assert f.link is not None or not parent
-
-    def temp(o: Q.Operand) -> Q.Operand:
-        """The copy in f of g's operand o."""
-        if isinstance(o, Q.Imm):
-            return o
-        assert isinstance(o, int)
-        if o not in temps:
-            temps[o] = f.new_temp()
-        return temps[o]
-
-    # A copy of each of g's blocks.
     blocks = {b: f.new_block().id for b in g.blocks}
     for b, gb in g.blocks.items():
         nb = f.blocks[blocks[b]]
         for q in gb.body:
-            if g.link is not None and isinstance(q, Q.FrameAddr) and q.base == g.link:
-                if q.dst in parent:
-                    continue
-                d = temp(q.dst)
-                assert isinstance(d, int)
-                nb.body.append(Q.FrameAddr(d, q.slot))
-                continue
-            if isinstance(q, Q.Load) and q.base in parent:
-                assert f.link is not None
-                if q.dst not in temps and ndefs(g, q.dst) == 1:
-                    temps[q.dst] = f.link       # the loaded value is f's static link itself
-                else:
-                    d = temp(q.dst)
-                    assert isinstance(d, int)
-                    nb.body.append(Q.Copy(d, f.link))
-                continue
-            c = copy.copy(q)
-            Q.map_operands(c, temp)
-            # a call of the copy defines its own copy of the result (g may call others)
-            if isinstance(c, (Q.Bin, Q.Copy, Q.Load, Q.Addr, Q.FrameAddr, Q.Call)) and c.dst is not None:
-                d = temp(c.dst)
-                assert isinstance(d, int)
-                c.dst = d
-            nb.body.append(c)
-
-        # A return becomes an assignment to the call's result and a jump to the block after the call.
-        t = gb.term
-        match t:
-            case Q.Ret(value=v):
-                if call.dst is not None and v is not None:
-                    nb.body.append(Q.Copy(call.dst, temp(v)))
-                nb.term = Q.Jump(after.id)
-            case Q.Jump(target=x):
-                nb.term = Q.Jump(blocks[x])
-            case Q.Branch():
-                nb.term = Q.Branch(t.rel, temp(t.a), temp(t.b), blocks[t.then], blocks[t.else_])
+            body_copy.quad(q, nb.body)
+        nb.term = body_copy.term(gb.term, call.dst, nb.body, blocks, after.id)
 
     # The block of the call assigns the arguments to the copies of the parameters.
-    params = [temp(p) for p in g.params]
+    params = [body_copy.temp(p) for p in g.params]
     blk.body = blk.body[:k] + [Q.Copy(p, a) for p, a in zip(params, call.args) if isinstance(p, int)]
     blk.term = Q.Jump(blocks[g.entry])
     return after
+
+
+class _BodyCopy:
+    """Copies g's quads into f, with a fresh temp of f for each temp of g."""
+
+    def __init__(self, f: Q.Function, g: Q.Function, lslot: int | None) -> None:
+        self.f, self.g = f, g
+        self.temps: dict[int, int] = {}        # g's temp -> its copy in f
+        self.parent: set[int] = set()          # g's temps that hold the address of f's link slot
+        if g.link is not None:
+            for gb in g.blocks.values():
+                for q in gb.body:
+                    if (isinstance(q, Q.FrameAddr) and q.base == g.link and q.slot == lslot
+                            and lslot is not None):
+                        self.parent.add(q.dst)
+            assert f.link is not None or not self.parent
+
+    def temp(self, o: Q.Operand) -> Q.Operand:
+        """The copy in f of g's operand o."""
+        if isinstance(o, Q.Imm):
+            return o
+        assert isinstance(o, int)
+        if o not in self.temps:
+            self.temps[o] = self.f.new_temp()
+        return self.temps[o]
+
+    def dst(self, t: int) -> int:
+        """The copy in f of a temp g defines."""
+        d = self.temp(t)
+        assert isinstance(d, int)
+        return d
+
+    def quad(self, q: Q.Quad, out: list[Q.Quad]) -> None:
+        """Append the copy of q to out. Through g's static link, a slot of the
+        parent is f's own, and the parent's link slot holds f's static link."""
+        f, g = self.f, self.g
+        if g.link is not None and isinstance(q, Q.FrameAddr) and q.base == g.link:
+            if q.dst not in self.parent:
+                out.append(Q.FrameAddr(self.dst(q.dst), q.slot))
+            return
+        if isinstance(q, Q.Load) and q.base in self.parent:
+            assert f.link is not None
+            if q.dst not in self.temps and ndefs(g, q.dst) == 1:
+                self.temps[q.dst] = f.link       # the loaded value is f's static link itself
+            else:
+                out.append(Q.Copy(self.dst(q.dst), f.link))
+            return
+        c = copy.copy(q)
+        Q.map_operands(c, self.temp)
+        # a call of the copy defines its own copy of the result (g may call others)
+        if isinstance(c, (Q.Bin, Q.Copy, Q.Load, Q.Addr, Q.FrameAddr, Q.Call)) and c.dst is not None:
+            c.dst = self.dst(c.dst)
+        out.append(c)
+
+    def term(self, t: Q.Term, result: int | None, out: list[Q.Quad], blocks: dict[int, int],
+             after: int) -> Q.Term:
+        """The copy of a terminator of g. A return becomes an assignment to the
+        call's result (appended to out) and a jump to the block after the call."""
+        match t:
+            case Q.Ret(value=v):
+                if result is not None and v is not None:
+                    out.append(Q.Copy(result, self.temp(v)))
+                return Q.Jump(after)
+            case Q.Jump(target=x):
+                return Q.Jump(blocks[x])
+            case Q.Branch():
+                return Q.Branch(t.rel, self.temp(t.a), self.temp(t.b), blocks[t.then], blocks[t.else_])
 
 
 def drop_written_only(m: Q.Module, f: Q.Function) -> int:
@@ -377,21 +396,9 @@ def inline_module(m: Q.Module, tails: dict[str, int] | None = None) -> dict[str,
         for f in m.functions:
             if size(f) >= BIG:
                 continue
-            for b in list(f.blocks):
-                blk = f.blocks[b]
-                k = 0
-                while k < len(blk.body):
-                    q = blk.body[k]
-                    g, limit = small.get(q.fn, (None, 0)) if isinstance(q, Q.Call) else (None, 0)
-                    if (isinstance(q, Q.Call) and g is not None and q.fn != f.name and size(f) < BIG
-                            and size(g) <= limit and (q.link is None) == (g.link is None)
-                            and (q.link is None or own_frame(f, blk, k, q.link))):
-                        blk = inline_call(f, blk, k, g, link_slot(m, f))
-                        inlined[f.name] += 1
-                        changed = True
-                        k = 0
-                    else:
-                        k += 1
+            n = _inline_calls_in(m, f, small)
+            inlined[f.name] += n
+            changed |= n > 0
             if inlined[f.name]:
                 drop_unused_frame_pointers(f)
                 tidy(f)
@@ -399,6 +406,27 @@ def inline_module(m: Q.Module, tails: dict[str, int] | None = None) -> dict[str,
             break
         drop_dead_nested(m)
     return {f.name: (tails[f.name], inlined[f.name]) for f in m.functions}
+
+
+def _inline_calls_in(m: Q.Module, f: Q.Function, small: dict[str, tuple[Q.Function, int]]) -> int:
+    """One round of inlining in f: each call of a routine in ``small`` that
+    fits its bound; returns how many calls were inlined."""
+    count = 0
+    for b in list(f.blocks):
+        blk = f.blocks[b]
+        k = 0
+        while k < len(blk.body):
+            q = blk.body[k]
+            g, limit = small.get(q.fn, (None, 0)) if isinstance(q, Q.Call) else (None, 0)
+            if (isinstance(q, Q.Call) and g is not None and q.fn != f.name and size(f) < BIG
+                    and size(g) <= limit and (q.link is None) == (g.link is None)
+                    and (q.link is None or own_frame(f, blk, k, q.link))):
+                blk = inline_call(f, blk, k, g, link_slot(m, f))
+                count += 1
+                k = 0
+            else:
+                k += 1
+    return count
 
 
 def drop_unused_frame_pointers(f: Q.Function) -> None:

@@ -1,4 +1,11 @@
-"""Quad IR: three-address code in a control-flow graph of basic blocks.
+"""Quad IR: three-address code in a control-flow graph of basic blocks (doc/03-quad.md).
+
+Entry points: the instructions (``Bin`` ... ``Phi``, ``Branch``, ``Jump``,
+``Ret``), ``Block``, ``Function`` and ``Module``; ``evaluate`` (the meaning
+of every operator, shared by the interpreter and constant folding); ``uses``,
+``defs``, ``map_operands``, ``successors``, ``predecessors``; and
+``show_function`` for --dump. Textbook: quadruples in basic blocks, Aho,
+Lam, Sethi and Ullman, Compilers, §6.2 and §8.4; Appel, ch. 7-8.
 
 Every operand is an atom, a temp or an immediate. Every block ends in
 exactly one terminator, and a Branch names both of its targets, so the
@@ -57,7 +64,7 @@ def is_check_code(v: object) -> TypeIs[CheckCode]:
     """Is v the code of a run-time error that a Check can raise?"""
     return v in CHECK_CODES
 
-MASK = (1 << 64) - 1
+MASK = (1 << 64) - 1        # the low 64 bits: a value as unsigned
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,7 +217,11 @@ def evaluate(op: Op, a: int, b: int) -> int:
     """The meaning of every binary operator, as RV64 computes it."""
     if op in REAL_RESULT or op in REAL_OPERANDS:
         return evaluate_real(op, a, b)
+    return evaluate_int(op, a, b)
 
+
+def evaluate_int(op: Op, a: int, b: int) -> int:
+    """The meaning of an operator on integers (64-bit two's complement)."""
     ua, ub = a & MASK, b & MASK
     match op:
         case Op.ADD:
