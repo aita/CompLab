@@ -138,83 +138,112 @@ def region (preds : HashMap BlockId (Array BlockId)) (x y : BlockId) : Option (H
 
 end Loads
 
+namespace Loads
+
+/-- load・store の場所（Python の `loadvn` の `loc`）：基底を、コピーと定数の足し引きで遡った錨と
+    オフセットに。錨が `addr G.x` か `frameAddr slot s` で定まるなら、大域・スロットという「もの」。 -/
+def memLoc (defsOf : HashMap Temp Quad) (base0 : Temp) (off0 : Int) (width : Nat) : MemLoc := Id.run do
+  let mut base := base0
+  let mut off := off0
+  -- 定義の鎖を遡る：定義の数の分で足りる
+  let bound := defsOf.size + 1
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Loads.loc"
+    match defsOf[base]? with
+    | some (.copy _ (.temp s)) => base := s
+    | some (.bin _ op (.temp a) (.imm v)) =>
+      if op == .add || op == .sub then
+        let c := if op == .add then v else -v
+        if !(inRange c && inRange (off + c)) then break
+        base := a
+        off := off + c
+      else break
+    | _ => break
+  let obj := match defsOf[base]? with
+    | some (.addr _ sym) => Obj.addr sym
+    | some (.frameAddr _ (some s) b) => Obj.frame s (match b with | some b => (b : Int) | none => -1)
+    | _ => Obj.temp base
+  return { obj, off, width }
+
+/-- 各ブロックの store が書く場所（呼出しがあれば `none`：何でも書きうる）。 -/
+private def storeEffects (f : Fn) (rpo : Array BlockId) (loc : Temp → Int → Nat → MemLoc) :
+    HashMap BlockId (Option (Array MemLoc)) := Id.run do
+  let mut effects : HashMap BlockId (Option (Array MemLoc)) := {}
+  for b in rpo do
+    let mut eff : Option (Array MemLoc) := some #[]
+    for q in (f.blk b).body do
+      match q with
+      | .call .. => eff := none; break
+      | .store base off _ w => eff := eff.map (·.push (loc base off w))
+      | _ => pure ()
+    effects := effects.insert b eff
+  return effects
+
+/-- ブロック `y` の入口の表：直接支配者 `x` の出口の表から、`x` から `y` への道の上で書かれうる
+    場所を忘れたもの。道の上に呼出しがあるか、道が多すぎれば空の表。 -/
+private def entryTable (d : DomInfo) (effects : HashMap BlockId (Option (Array MemLoc)))
+    (exitTables : HashMap BlockId Table) (y : BlockId) : Table := Id.run do
+  if y == d.entry then return {}
+  let x := d.idom.getD y y
+  let some reg := region d.preds x y | return {}
+  let mut table := exitTables.getD x {}
+  for r in reg do
+    match effects.getD r none with
+    | none => return {}
+    | some eff =>
+      for w in eff do table := table.forget w
+      if table.vals.isEmpty then break
+  return table
+
+/-- 1 ブロックの値番号付け：表にある場所の load をコピーにし、store は書いた値を表に入れる。
+    返すのは新しい本体、出口の表、変えたか。 -/
+private def numberBlock (blk : OBlock) (table0 : Table) (loc : Temp → Int → Nat → MemLoc) :
+    Array Quad × Table × Bool := Id.run do
+  let mut table := table0
+  let mut changed := false
+  let mut body : Array Quad := #[]
+  for q in blk.body do
+    match q with
+    | .load dst base off w =>
+      let k := loc base off w
+      match table.vals[k]? with
+      | some v =>
+        body := body.push (.copy dst v)
+        changed := true
+        continue
+      | none => table := table.put k (.temp dst)
+    | .store base off src w =>
+      let k := loc base off w
+      table := table.forget k
+      if w == 8 then table := table.put k src
+      else if let .imm v := src then table := table.put k (.imm (v % 256))
+    | .call .. => table := {}
+    | _ => pure ()
+    body := body.push q
+  return (body, table, changed)
+
+end Loads
+
 open Loads in
-/-- 冗長な load をコピーに置き換える（Python の `loadvn`）。 -/
+/-- 冗長な load をコピーに置き換える（Python の `loadvn`）：支配木を前順にたどり、各ブロックで
+    入口の表（`entryTable`）から値番号を付ける（`numberBlock`）。 -/
 def loadvn (f0 : Fn) : Fn × Bool := Id.run do
   let d := dominators f0
   let mut defsOf : HashMap Temp Quad := {}
   for x in f0.blockList do
     for q in x.body do
       for t in defs q do defsOf := defsOf.insert t q
-  let fuel := defsOf.size + 1
-  let loc (base0 : Temp) (off0 : Int) (width : Nat) : MemLoc := Id.run do
-    let mut base := base0
-    let mut off := off0
-    let bound := fuel
-    for step in [0:bound + 1] do
-      if step == bound then return fuelOut "Loads.loc"
-      match defsOf[base]? with
-      | some (.copy _ (.temp s)) => base := s
-      | some (.bin _ op (.temp a) (.imm v)) =>
-        if op == .add || op == .sub then
-          let c := if op == .add then v else -v
-          if !(inRange c && inRange (off + c)) then break
-          base := a
-          off := off + c
-        else break
-      | _ => break
-    let obj := match defsOf[base]? with
-      | some (.addr _ sym) => Obj.addr sym
-      | some (.frameAddr _ (some s) b) => Obj.frame s (match b with | some b => (b : Int) | none => -1)
-      | _ => Obj.temp base
-    return { obj, off, width }
-  -- effects[b]：b の store が書く場所。呼出しがあれば none
-  let mut effects : HashMap BlockId (Option (Array MemLoc)) := {}
-  for b in d.rpo do
-    let mut eff : Option (Array MemLoc) := some #[]
-    for q in (f0.blk b).body do
-      match q with
-      | .call .. => eff := none; break
-      | .store base off _ w => eff := eff.map (·.push (loc base off w))
-      | _ => pure ()
-    effects := effects.insert b eff
+  let loc := memLoc defsOf
+  let effects := storeEffects f0 d.rpo loc
   let mut f := f0
   let mut exitTables : HashMap BlockId Table := {}
   let mut changed := false
   for y in d.preorder do
-    let mut table : Table := {}
-    if y != d.entry then
-      let x := d.idom.getD y y
-      if let some reg := region d.preds x y then
-        table := exitTables.getD x {}
-        for r in reg do
-          match effects.getD r none with
-          | none => table := {}; break
-          | some eff =>
-            for w in eff do table := table.forget w
-            if table.vals.isEmpty then break
     let blk := f.blk y
-    let mut body : Array Quad := #[]
-    for q in blk.body do
-      match q with
-      | .load dst base off w =>
-        let k := loc base off w
-        match table.vals[k]? with
-        | some v =>
-          body := body.push (.copy dst v)
-          changed := true
-          continue
-        | none => table := table.put k (.temp dst)
-      | .store base off src w =>
-        let k := loc base off w
-        table := table.forget k
-        if w == 8 then table := table.put k src
-        else if let .imm v := src then table := table.put k (.imm (v % 256))
-      | .call .. => table := {}
-      | _ => pure ()
-      body := body.push q
+    let (body, table, ch) := numberBlock blk (entryTable d effects exitTables y) loc
     f := f.set { blk with body }
     exitTables := exitTables.insert y table
+    changed := changed || ch
   return (f, changed)
 
 /-- 書くだけで読まないフレームのスロットへの store を除く（Python の `loads.deadslots`）。
