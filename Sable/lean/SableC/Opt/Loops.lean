@@ -1,5 +1,7 @@
 /-
   Loops：自然ループ、ループの入れ子の森、前ヘッダ、そして SSA の上のループ最適化。
+  本：doc/06-loops.md（Appel 18 章：自然ループ 18.1、LICM 18.2、帰納変数 18.3、範囲検査 18.4）。
+  番地の帰納変数と LFTR は advanced（-O だけ、doc/21-backopt.md §4）。
   Python の `loop/forest.py` と `loop/opts.py`：
     不変式の移動（LICM）、基本帰納変数と範囲検査の除去、強さの低減、帰納変数としての番地（ポインタ）と
     出口の検査の付け替え（LFTR）。

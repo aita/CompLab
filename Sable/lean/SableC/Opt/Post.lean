@@ -1,5 +1,6 @@
 /-
   Post：割付けの後の -O の変形（doc/21-backopt.md §17、§18）。Python の `sable/peephole.py` と
+  （advanced：-O だけ。覗き穴は McKeeman 1965、スケジューリングは臨界路を優先度にしたリストスケジューリング。）
   `sable/sched.py` の RISC-V の部分（sablec は RISC-V だけなので、x86-64 の `lea` と AArch64 の
   番地の形の規則は要らない）。
 

@@ -1,5 +1,6 @@
 /-
   Report：`--cert` の証明書と `--viz` の記録を、Python 版と同じ JSON の値にする。
+  本：doc/17-sablec.md §10、記録の再生は doc/10-viz.md、証明書は doc/11-lean.md。
     証明書：Python の `ssa/dom.dom_cert`・`ssa/build.ssa_cert`・`ssa/destruct.destruct` の返す形・
             `regalloc.certificate`（"target" も）。検査器 `sable-check` がそのまま読む。
     記録  ：Python の `trace.dom_trace` と `trace.regalloc_trace`（`viz/viewer.html` が再生する）。

@@ -1,5 +1,6 @@
 /-
   Select：命令選択（Quad IR → temp の上の RISC-V 命令）。Python の `sable/select.py`。
+  本：doc/07-select.md（Appel 9 章の Maximal Munch）。
 
   Quad IR は既に RISC-V の形（オペランドは原子、メモリは base + off、比較は分岐と一体）なので、
   Maximal Munch のタイル貼りは quad ごとの 1 つの場合分けになる。残るのは 12 ビットに収まる即値の形を選び、

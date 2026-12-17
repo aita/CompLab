@@ -1,5 +1,6 @@
 /-
   Types：Pascal の型、その大きさ、代入互換（Python の `sable/types.py`）。
+  本：doc/02-semant.md §3–§5。
 
   型は同一性で比べる（Turbo Pascal の名前等価：別々に宣言した配列型は見た目が同じでも別の型）。
   そこで型はすべて表（`TyTab`）に置き、その添字 `Ty` で指す。添字が等しいことが同一性。

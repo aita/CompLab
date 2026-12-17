@@ -1,5 +1,6 @@
 /-
   Fn：-O の中間段（SSA とその前後）で使う関数の形。Python の `quad.py` の `Function` を、
+  本：doc/17-sablec.md §9、Quad IR の形は doc/03-quad.md §1。
   φ と「辞書の挿入順」まで写したもの。
 
   - ブロックは `order`（Python の `f.blocks` の挿入順）と、番号からブロックへの表 `blocks` で持つ。

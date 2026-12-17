@@ -1,5 +1,6 @@
 /-
   Cfg：制御フローグラフの整形（到達不能ブロックの除去、ジャンプの短絡）と配置。Python の `sable/cfg.py`（-O0 で使う部分）。
+  本：doc/03-quad.md §12（tidy）、doc/07-select.md §7（ブロックの並べ方）。
   ブロックは `Function.blocks` の配列の順に扱う（Python の dict の挿入順に当たる）。
 -/
 import SableC.Quad

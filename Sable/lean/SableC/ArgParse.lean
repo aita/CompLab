@@ -1,5 +1,6 @@
 /-
   ArgParse：Python の argparse（3.13）を、sablec が使う範囲で（SableOCaml の `pyargparse.ml` と同じ写し）。
+  本：doc/17-sablec.md §1（コマンド行）。
   同じ引数を同じ意味で受け、同じものを同じ文で断る：長いオプションの一意な頭（`--du` は `--dump`）、
   値をつなげて書く形（`-ofoo`、`-o=foo`、`--k=9`）、ダッシュ 1 つのフラグの連なり（`-cO`）、`--`、
   値としての負の数、整数の値は Python の `int()`（`+9`、`1_0`、前後の空白、Unicode の数字）。

@@ -1,5 +1,6 @@
 /-
   QuadRead：Quad IR の JSON（`lean/QUAD.md`、Python の `sable/quadjson.py`）を読んで `SableC.Module` にする。
+  本：doc/17-sablec.md §1（前半と後半を JSON でつなぐ）。
   -O0 の境界なので φ は無いはず（あれば拒否する）。
 -/
 import SableC.Quad

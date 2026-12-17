@@ -1,5 +1,6 @@
 /-
   Lower：検査済みの AST から Quad IR へ。手続きごとに一つの Function（Python の `sable/lower.py`）。
+  本：doc/03-quad.md §4–§10。
 
   Appel 7 章を木なしで：値が要らない限り条件は値にしない。`cond e t f` は与えられた二つの
   ブロックへの分岐を出し、`and`/`or`/`not` は行き先を組み替えるだけ（短絡評価）。

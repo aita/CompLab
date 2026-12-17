@@ -1,5 +1,6 @@
 /-
   Source：ソース中の位置と診断（Python の `sable/source.py`）。
+  本：doc/02-semant.md §10（誤りを集める）。
   前半の各段はエラーを `Diag` の並びで返す。表示は「行:桁: メッセージ」。
 -/
 namespace SableC
