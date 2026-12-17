@@ -1,7 +1,23 @@
-(* SSA construction: pruned φ placement and renaming (Cytron et al.), a port
-   of Sable/sable/ssa/build.py.  The sets Python iterates over (definition
-   sites, frontiers, parameters) are [Probe_set]s so that the φs come out in the
-   same order. *)
+(* SSA construction: pruned φ placement and renaming.
+
+   Python counterpart: Sable/sable/ssa/build.py.  Book: Sable/doc/04-ssa.md §4-§6.
+   Algorithm: Cytron, Ferrante, Rosen, Wegman and Zadeck, "Efficiently
+   computing static single assignment form and the control dependence graph"
+   (TOPLAS 1991); Appel, Modern Compiler Implementation, §19.1.
+
+   1. Liveness on blocks tells, for every temp, where it is live on entry.
+   2. φ placement ([place_phis]): a φ for v goes in each block of the
+      iterated dominance frontier of v's definitions where v is live on
+      entry (pruned SSA).
+   3. Renaming ([rename]) walks the dominator tree with a stack of current
+      names per temp.
+
+   A temp read where nothing defined it is live on entry to the function and
+   gets v := 0 there, so that the result is strict.  Entry points: [build],
+   [check_ssa].
+
+   The sets Python iterates over (definition sites, frontiers, parameters)
+   are [Probe_set]s so that the φs come out in the same order. *)
 
 open Sable_ir
 open Quad
@@ -60,17 +76,9 @@ let ensure_entry_has_no_preds (f : function_) =
     f.entry <- e.id
   end
 
-let build (f : function_) : Dom.t =
-  ignore (Cfg.remove_unreachable f);
-  ensure_entry_has_no_preds f;
-  let d = Dom.dominators f in
-  let live = block_liveness f in
-  let params = Probe_set.union (Probe_set.of_list f.params) (Probe_set.of_list (Option.to_list f.link)) in
-  (* Strictness: what is live on entry and is not a parameter starts at 0. *)
-  let undefined = IS.elements (IS.filter (fun t -> not (Probe_set.mem params t)) (Hashtbl.find live f.entry)) in
-  let eb = block f f.entry in
-  eb.body <- List.map (fun t -> Copy { dst = t; src = Imm 0L }) undefined @ eb.body;
-  (* φ placement on the iterated dominance frontier. *)
+(* φ placement on the iterated dominance frontier of each temp's definition
+   sites, where the temp is live on entry (pruned SSA). *)
+let place_phis (f : function_) (d : Dom.t) live params =
   let defsites : (temp, Probe_set.t) Ordered_table.t = Ordered_table.create () in
   let site t b =
     match Ordered_table.find_opt defsites t with
@@ -105,13 +113,18 @@ let build (f : function_) : Dom.t =
     (fun y phis ->
       let yb = block f y in
       yb.phis <- yb.phis @ List.rev phis)
-    placed;
+    placed
+
+(* Renaming along the dominator tree: every definition gets a fresh name and
+   pushes it; every use reads the top; at the end of a block the φs of its
+   successors get their argument for this edge; leaving the block pops what
+   it pushed. *)
+let rename (f : function_) (d : Dom.t) params =
   (* the variable of each φ (Python keys this by id(φ)): beside its block's
      φs, in their order, taken before the renaming changes their pdst *)
   let phi_vars = Hashtbl.create 64 in
   List.iter (fun b -> Hashtbl.replace phi_vars b.id (List.map (fun p -> p.pdst) b.phis)) (blocks f);
   let with_vars b fn = List.iter2 fn (block f b).phis (Hashtbl.find phi_vars b) in
-  (* Renaming along the dominator tree. *)
   let stacks : (temp, temp list) Hashtbl.t = Hashtbl.create 64 in
   Probe_set.iter (fun t -> Hashtbl.replace stacks t [ t ]) params;
   let top t =
@@ -153,7 +166,23 @@ let build (f : function_) : Dom.t =
         (successors blk.term);
       walk (List.map (fun c -> `Enter c) (Dom.children d b) @ (`Leave !pushed :: rest))
   in
-  walk [ `Enter f.entry ];
+  walk [ `Enter f.entry ]
+
+(** Put [f] into strict SSA form, in place; its dominator information. *)
+let build (f : function_) : Dom.t =
+  ignore (Cfg.remove_unreachable f);
+  ensure_entry_has_no_preds f;
+  let d = Dom.dominators f in
+  let live = block_liveness f in
+  let params = Probe_set.union (Probe_set.of_list f.params) (Probe_set.of_list (Option.to_list f.link)) in
+
+  (* Strictness: what is live on entry and is not a parameter starts at 0. *)
+  let undefined = IS.elements (IS.filter (fun t -> not (Probe_set.mem params t)) (Hashtbl.find live f.entry)) in
+  let eb = block f f.entry in
+  eb.body <- List.map (fun t -> Copy { dst = t; src = Imm 0L }) undefined @ eb.body;
+
+  place_phis f d live params;
+  rename f d params;
   d
 
 (** Strict SSA: every temp defined once, every use dominated by its
