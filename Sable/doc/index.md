@@ -16,6 +16,9 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 
 ## 目次
 
+**[学習の手引き](00-guide.md)** — コンパイラを学ぶために読む人へ。どの章をどの順で読むか、`-O0` の
+最小の道筋をたどるファイルと関数、各段の出力を見るコマンド、小さな演習。
+
 **[0. プログラムが機械語になるまで](00-pipeline.md)** — 1 本のプログラムが全ての段を通り抜けるまでを、
 1 段ずつ追います。まずここを読むと、以降の章がどこの話か分かります。
 
@@ -24,7 +27,7 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | | | |
 |---|---|---|
 | 1 | [字句解析と構文解析](01-syntax.md) | `lexer.py`・`parser.py`。LL(1) の再帰下降と、わざと残した 2 つの衝突 |
-| 2 | [意味解析](02-semant.md) | `semant.py`・`types.py`。有効範囲、型、定数、脱出解析 |
+| 2 | [意味解析](02-semant.md) | `semant.py`・`types.py`・`constfold.py`。有効範囲、型、定数、脱出解析 |
 | 3 | [Quad IR と下降](03-quad.md) | `quad.py`・`lower.py`・`quadinterp.py`。三番地コードと、その意味を決める解釈実行器 |
 
 ### 中盤 — SSA と最適化
@@ -40,7 +43,7 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | | | |
 |---|---|---|
 | 7 | [命令選択](07-select.md) | `select.py`・`assem.py`・`cfg.py`。命令の形と呼び出し規約 |
-| 8 | [レジスタ割り付け](08-regalloc.md) | `liveness.py`・`regalloc.py`。生存解析と反復レジスタ融合、`-O` の再実体化と偏りのある彩色。この処理系の中心 |
+| 8 | [レジスタ割り付け](08-regalloc.md) | `liveness.py`・`regalloc/`。生存解析と反復レジスタ融合、`-O` の再実体化と偏りのある彩色。この処理系の中心 |
 | 9 | [出力とランタイム](09-emit.md) | `emit.py`・`runtime/rt.s`。フレーム、データ、手書きのランタイム |
 
 ### 見る・確かめる
@@ -54,13 +57,13 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | 14 | [ユニット](14-units.md) | `driver.py` ほか。ソースを分けて別々にコンパイルする。uses の有効範囲、`U$` のラベル、初期化の順序 |
 | 15 | [動的リンク](15-dynlink.md) | `asm/dynamic.py`・`runtime/ldsable.s`。共有ライブラリ、PLT と GOT、手書きのローダ `ld-sable.so` |
 | 16 | [性質に基づく試験](16-props.md) | `tests/props/`。でたらめなプログラムでの差分試験、定義との比較、縮小。見つけたバグ |
-| 17 | [Lean だけのコンパイラ](17-sablec.md) | `lean/SableC/`。`sablec` は Python を使わずに `.pas` から `.s` まで。ユニットも、`-O` の SSA と最適化も写してあり、出力は `-O0` でも `-O` でも Python とバイト単位で同じ。割り付けは毎回証明済みの検査器を通す |
+| 17 | [Lean だけのコンパイラ](17-sablec.md) | `lean/SableC/`。`sablec` は Python を使わずに `.pas` から `.s` まで。ユニットも、`-O` の SSA と最適化も写してあり、`-O0` でも `-O` でも Python と同じ振る舞いと診断。割り付けは毎回証明済みの検査器を通す |
 | 18 | [3 つの機械](18-targets.md) | `target/`。AArch64 と x86-64 を足す。`Target` の抽象、即値、2 番地と precolour、RV64 の除算の意味、レジスタの数とスピル |
 | 19 | [脱出した変数のレジスタ昇格](19-promote.md) | `opt/promote.py`。入れ子の手続きと共有する変数を持ち主の中で temp にする。手続き値がないから分かること、呼び出しの要約、測定 |
 | 20 | [ベンチマーク](20-bench.md) | `bench/run.py`・`bench/programs/`。gcc と比べた命令数と時間、3 つのコンパイラのコンパイル時間、負けている所と次に入れる最適化の順位、21 章の後の測り直し（§9〜§12） |
-| 21 | [順位表の後で](21-backopt.md) | `cfg.py`・`loop/opts.py`・`opt/inline.py`・`opt/inplace.py`・`ssa/destruct.py`・`opt/loads.py`・`opt/arith.py`・`regalloc.py`ほか。ループの回転、ループの中の定数と `jal`、軽いフレームと shrink-wrapping、番地の帰納変数と LFTR、末尾再帰とインライン展開、文字列と集合のその場の更新、ラッチの写しの融合、入れ子の手続きの展開、ループで始まる手続きの shrink-wrapping、読み出しの値番号付け、2 の冪の乗除算と x86-64 の逆数の乗算、0 除算検査の除去、callee-saved の費用を見る割り付け。gcc -O2 との比（RISC-V の幾何平均）が 2.25 から 0.89 に（C 版の `words` と `sets` もその場で更新するように直した後の比では 1.13、最後の 4 つを入れた後は 1.14） |
+| 21 | [順位表の後で](21-backopt.md) | `cfg.py`・`loop/opts.py`・`opt/inline.py`・`opt/inplace.py`・`ssa/destruct.py`・`opt/loads.py`・`opt/arith.py`・`regalloc/`ほか。ループの回転、ループの中の定数と `jal`、軽いフレームと shrink-wrapping、番地の帰納変数と LFTR、末尾再帰とインライン展開、文字列と集合のその場の更新、ラッチの写しの融合、入れ子の手続きの展開、ループで始まる手続きの shrink-wrapping、読み出しの値番号付け、2 の冪の乗除算と x86-64 の逆数の乗算、0 除算検査の除去、callee-saved の費用を見る割り付け。gcc -O2 との比（RISC-V の幾何平均）が 2.25 から 0.89 に（C 版の `words` と `sets` もその場で更新するように直した後の比では 1.13、最後の 4 つを入れた後は 1.14） |
 | 22 | [前半のファジング](22-fuzz.md) | `tests/fuzz/`。壊れた入力（でたらめなバイト、字句と文法の変異、型の合わないプログラム、ユニットの木）を 3 つの実装に通し、行儀よく終わることと診断が 1 文字まで同じことを確かめる。見つけたバグ |
-| 23 | [実数](23-real.md) | `runtime/sysreal.pas`・`fclass.py`・`regalloc.py`ほか。IEEE 754 の double を、3 つの実装・3 つの機械・解釈実行器で同じビットに。数学関数と書式を Pascal で書く理由、浮動小数点のレジスタと呼び出し規約、クラスごとの割り付けと証明書、最適化でしてはいけないこと、aobench |
+| 23 | [実数](23-real.md) | `runtime/sysreal.pas`・`fclass.py`・`regalloc/`ほか。IEEE 754 の double を、3 つの実装・3 つの機械・解釈実行器で同じビットに。数学関数と書式を Pascal で書く理由、浮動小数点のレジスタと呼び出し規約、クラスごとの割り付けと証明書、最適化でしてはいけないこと、aobench |
 
 ### 付録
 
@@ -70,6 +73,8 @@ SSA と疎な条件付き定数伝播、ループ最適化、George と Appel �
 | B | [ユニットと動的リンクの仕様](B-units-dynlink.md) | ユニットの構文と分割コンパイル、共有ライブラリとローダの形 |
 
 ## 読み方
+
+**コンパイラを学びたいなら** [学習の手引き](00-guide.md)から。読む順と、コードを読む順と、演習があります。
 
 **言語そのものを知りたいなら** [付録 A](A-language.md) です。
 
