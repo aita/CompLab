@@ -8,6 +8,7 @@ open Sable_ir
 
 (** The stages whose output can be dumped, in the order they run. *)
 module Stage : sig
+  (** One stage of the back end. *)
   type t = Quad | Ssa | Opt | Dessa | Asm | Alloc | Peep | Sched
 
   (** Every stage, in order. *)
@@ -20,8 +21,10 @@ module Stage : sig
   val of_name : string -> t option
 end
 
+(** A value of --stats: a count, or a pair such as (quads before, quads after). *)
 type stat = Int of int | Pair of int * int
 
+(** What compiling one module gives. *)
 type output = {
   program : string;  (** the module's assembly, without the runtime *)
   dumps : (Stage.t * string) list;  (** stage -> text, for the stages that ran, in [Stage.all] order *)

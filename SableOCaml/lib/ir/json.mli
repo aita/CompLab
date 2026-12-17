@@ -5,6 +5,7 @@
     [", "] and [": "] and [ensure_ascii], so that files can be compared with
     Python's. *)
 
+(** A JSON value. *)
 type t =
   | Null
   | Bool of bool

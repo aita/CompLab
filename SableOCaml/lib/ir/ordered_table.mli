@@ -5,6 +5,7 @@
     [Ordered_table]s where Python iterates over dicts, so that the output
     follows the same order. *)
 
+(** A table from ['k] to ['v] that remembers the order of first insertion. *)
 type ('k, 'v) t
 
 (** A new empty table. *)

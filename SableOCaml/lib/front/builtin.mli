@@ -2,6 +2,7 @@
     semantic analysis and the lowering match on this variant; the lower-case
     name appears only in messages. *)
 
+(** One predefined routine. *)
 type t =
   | Write | Writeln | Read | Readln
   | Inc | Dec
