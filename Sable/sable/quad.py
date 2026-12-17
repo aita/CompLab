@@ -47,6 +47,10 @@ type Width = Literal[1, 8]
 # Pascal's codes, printed by the runtime.
 type CheckCode = Literal[106, 200, 201, 203, 204, 207]
 CHECK_CODES: tuple[CheckCode, ...] = (106, 200, 201, 203, 204, 207)
+DIVISION_BY_ZERO: CheckCode = 200
+RANGE_CHECK: CheckCode = 201
+NIL_POINTER: CheckCode = 204
+INVALID_FLOAT_OP: CheckCode = 207
 
 
 def is_check_code(v: object) -> TypeIs[CheckCode]:
