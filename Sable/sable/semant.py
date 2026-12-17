@@ -1054,8 +1054,9 @@ class Checker:
                     self.err(x.pos, "set elements of different types")
 
         # Integers and characters make a set of 0..255; an enumeration or
-        # Boolean a set of that type.
-        if isinstance(want, T.SetT):
+        # Boolean a set of that type. An untyped ``[]`` (on the other side of
+        # ``[] = [k]``) wants nothing: its small set would drop k = 255.
+        if isinstance(want, T.SetT) and not isinstance(want.base, T.ErrorT):
             st = want
         elif base is not None and not isinstance(base, (T.ErrorT, T.EnumT, T.BoolT)):
             st = T.SetT(T.SubrangeT(base, 0, 255))

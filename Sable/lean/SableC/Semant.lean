@@ -611,7 +611,8 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
           err_ x.pos "set elements of different types"
     let ts ← tys
     let st ← match want with
-      | some w => if ts.isSet w then pure w else mkSet base
+      -- 型のない [] （[] = [k] の反対側）は何も求めない：小さい集合では k = 255 が落ちる
+      | some w => if ts.isSet w && !ts.isError (ts.setBase w) then pure w else mkSet base
       | none => mkSet base
     modInfo fun I => { I with setCtx := I.setCtx.insert e.nid st }
     let ts ← tys
