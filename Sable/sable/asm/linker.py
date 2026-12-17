@@ -26,17 +26,22 @@ The three steps are functions of their own (``place``, ``symbols`` and
 ``lookup``, ``patch``) because dynamic linking (``dynamic.py``) does the same
 three with more sections, and changes only what a reference to *another file*
 becomes.
+
+The book's chapter is doc/13-asm.md §5 and §6. Entry points: ``link``,
+``layout_and_relocate`` and ``write_elf``.
 """
 
 from __future__ import annotations
 
-import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from . import a64, isa, x64
 from .assembler import SECTIONS, Object, RelocKind
+from .elf import ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD, SHDR_SIZE, SHF_ALLOC, SHF_EXECINSTR, SHF_WRITE, SHT_NOBITS, \
+    SHT_PROGBITS, SHT_STRTAB, SHT_SYMTAB, STB_GLOBAL, SYM_SIZE, append_tables, elf_header, program_header, \
+    section_header, string_table, symbol
 
 if TYPE_CHECKING:
     from .dynamic import Dynamic
@@ -231,77 +236,82 @@ def layout_and_relocate(objs: list[Object], entry: str) -> Image:
     return Image(exported[entry], lay.addr, lay.out, lay.size[".bss"], table, text_off, machine_of(objs))
 
 
+# The section headers of a static executable, in order (index 0 is the null one).
+STATIC_SECTIONS = (".text", ".rodata", ".data", ".bss", ".symtab", ".strtab", ".shstrtab")
+
+
 def write_elf(im: Image) -> bytes:
     """The ELF file of a static executable: the loaded image, then a symbol
     table and section headers for objdump."""
+    off = {s: a - im.machine.base for s, a in im.addr.items()}       # file offset == address - base
+    blob = loaded_image(im, off)
+    symtab, strtab = static_symbols(im)
+    shstr, names = string_table(list(STATIC_SECTIONS))
+    symtab_off, strtab_off, shstr_off, shoff = append_tables(blob, symtab, strtab, shstr)
+
+    shdrs = static_section_headers(im, off, names, (symtab_off, len(symtab)), (strtab_off, len(strtab)),
+                                   (shstr_off, len(shstr)))
+    blob += b"".join(shdrs)
+    headers = elf_header(ET_EXEC, im.machine.em, im.entry, shoff, 2, len(shdrs),
+                         STATIC_SECTIONS.index(".shstrtab") + 1) + static_program_headers(im, off)
+    blob[0:len(headers)] = headers
+    return bytes(blob)
+
+
+def loaded_image(im: Image, off: dict[str, int]) -> bytearray:
+    """The bytes of [base, end of .data), which the kernel maps; .bss takes no space."""
     text, ro, data = im.data[".text"], im.data[".rodata"], im.data[".data"]
-    mach = im.machine
-    base = mach.base
-    off = {s: a - base for s, a in im.addr.items()}       # file offset == address - base
-    # The file is the image of [BASE, end of .data); .bss takes no space.
     end_data = off[".data"] + len(data)
     body = bytearray(max(end_data, off[".rodata"] + len(ro)))
     body[off[".text"]:off[".text"] + len(text)] = text
     body[off[".rodata"]:off[".rodata"] + len(ro)] = ro
     body[off[".data"]:off[".data"] + len(data)] = data
+    return body
 
-    # symbol and string tables, section headers after the loaded image
-    shstr = bytearray(b"\0")
 
-    def sname(n: str) -> int:
-        shstr.extend(n.encode() + b"\0")
-        return len(shstr) - len(n) - 1
-
-    strtab = bytearray(b"\0")
-    syms = [bytes(24)]
-    secidx = {".text": 1, ".rodata": 2, ".data": 3, ".bss": 4}
+def static_symbols(im: Image) -> tuple[bytes, bytes]:
+    """.symtab and .strtab: every symbol, by address, as a global of no type."""
+    secidx = {s: STATIC_SECTIONS.index(s) + 1 for s in (".text", ".rodata", ".data", ".bss")}
 
     def section_of(a: int) -> int:
         for s in (".bss", ".data", ".rodata", ".text"):
             if a >= im.addr[s]:
                 return secidx[s]
-        return 1
+        return secidx[".text"]
 
+    strtab = bytearray(b"\0")
+    syms = [bytes(SYM_SIZE)]
     for name, a in sorted(im.symbols.items(), key=lambda kv: kv[1]):
         n = len(strtab)
         strtab.extend(name.encode() + b"\0")
-        info = 1 << 4           # STB_GLOBAL binding, no type
-        syms.append(struct.pack("<IBBHQQ", n, info, 0, section_of(a), a, 0))
-    symtab = b"".join(syms)
+        syms.append(symbol(n, STB_GLOBAL << 4, section_of(a), a))
+    return b"".join(syms), bytes(strtab)
 
-    blob = bytearray(body)
-    symtab_off = (len(blob) + 7) & ~7
-    blob += bytes(symtab_off - len(blob)) + symtab
-    strtab_off = len(blob)
-    blob += strtab
-    names = {s: sname(s) for s in (".text", ".rodata", ".data", ".bss", ".symtab", ".strtab", ".shstrtab")}
-    shstr_off = len(blob)
-    blob += shstr
-    shoff = (len(blob) + 7) & ~7
-    blob += bytes(shoff - len(blob))
 
-    def sh(name: int, typ: int, flags: int, addr: int, offset: int, size: int, link: int = 0,
-           info: int = 0, align: int = 1, entsize: int = 0) -> bytes:
-        return struct.pack("<IIQQQQIIQQ", name, typ, flags, addr, offset, size, link, info, align, entsize)
+def static_section_headers(im: Image, off: dict[str, int], names: dict[str, int], symtab: tuple[int, int],
+                           strtab: tuple[int, int], shstr: tuple[int, int]) -> list[bytes]:
+    """The section headers; the last three tables are given as (offset, size)."""
+    text, ro, data = im.data[".text"], im.data[".rodata"], im.data[".data"]
+    A, W, X = SHF_ALLOC, SHF_WRITE, SHF_EXECINSTR
+    strtab_index = STATIC_SECTIONS.index(".strtab") + 1
+    return [bytes(SHDR_SIZE),
+            section_header(names[".text"], SHT_PROGBITS, A | X, im.addr[".text"], off[".text"], len(text),
+                           align=im.machine.code_align),
+            section_header(names[".rodata"], SHT_PROGBITS, A, im.addr[".rodata"], off[".rodata"], len(ro), align=8),
+            section_header(names[".data"], SHT_PROGBITS, A | W, im.addr[".data"], off[".data"], len(data), align=8),
+            section_header(names[".bss"], SHT_NOBITS, A | W, im.addr[".bss"], off[".data"] + len(data), im.bss_size,
+                           align=8),
+            section_header(names[".symtab"], SHT_SYMTAB, 0, 0, *symtab, link=strtab_index, info=1, align=8,
+                           entsize=SYM_SIZE),
+            section_header(names[".strtab"], SHT_STRTAB, 0, 0, *strtab),
+            section_header(names[".shstrtab"], SHT_STRTAB, 0, 0, *shstr)]
 
-    A, W, X = 2, 1, 4                                     # SHF_ALLOC, SHF_WRITE, SHF_EXECINSTR
-    shdrs = [bytes(64),
-             sh(names[".text"], 1, A | X, im.addr[".text"], off[".text"], len(text), align=mach.code_align),
-             sh(names[".rodata"], 1, A, im.addr[".rodata"], off[".rodata"], len(ro), align=8),
-             sh(names[".data"], 1, A | W, im.addr[".data"], off[".data"], len(data), align=8),
-             sh(names[".bss"], 8, A | W, im.addr[".bss"], off[".data"] + len(data), im.bss_size, align=8),
-             sh(names[".symtab"], 2, 0, 0, symtab_off, len(symtab), link=6, info=1, align=8, entsize=24),
-             sh(names[".strtab"], 3, 0, 0, strtab_off, len(strtab)),
-             sh(names[".shstrtab"], 3, 0, 0, shstr_off, len(shstr))]
-    blob += b"".join(shdrs)
 
-    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8)
-    ehdr = ident + struct.pack("<HHIQQQIHHHHHH", 2, mach.em, 1, im.entry, 64, shoff, 0,
-                               64, 56, 2, 64, len(shdrs), 7)
-    rx_size = off[".rodata"] + len(ro)
+def static_program_headers(im: Image, off: dict[str, int]) -> bytes:
+    """Two segments: .text and .rodata read and execute, .data and .bss read and write."""
+    base, page = im.machine.base, im.machine.page
+    rx_size = off[".rodata"] + len(im.data[".rodata"])
     rw_mem = im.addr[".bss"] + im.bss_size - im.addr[".data"]
-    ph = struct.pack("<IIQQQQQQ", 1, 4 | 1, 0, base, base, rx_size, rx_size, mach.page)
-    ph += struct.pack("<IIQQQQQQ", 1, 4 | 2, off[".data"], im.addr[".data"], im.addr[".data"],
-                      len(data), rw_mem, mach.page)
-    blob[0:len(ehdr) + len(ph)] = ehdr + ph
-    return bytes(blob)
+    return (program_header(PT_LOAD, PF_R | PF_X, 0, base, rx_size, rx_size, page)
+            + program_header(PT_LOAD, PF_R | PF_W, off[".data"], im.addr[".data"], len(im.data[".data"]), rw_mem,
+                             page))

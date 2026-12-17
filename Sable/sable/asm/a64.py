@@ -27,6 +27,9 @@ The aliases are GNU as's: ``mov`` is ``movz``, ``movn``, ``orr`` from ``xzr``
 or ``add`` from ``sp``, ``cmp`` is ``subs xzr``, ``lsl`` is ``ubfm``, ``cset``
 is ``csinc`` with the inverted condition, an ``ldr`` with an offset that
 cannot be scaled is ``ldur``, and so on: the same text gives the same bits.
+
+The book's chapter is doc/13-asm.md §8.3. Entry points: ``parse`` (for
+twopass.py), ``encode``, and ``patch`` (for the linker).
 """
 
 from __future__ import annotations
@@ -451,6 +454,15 @@ def branch_to(w: int, kind: RelocKind, o: Operand) -> Code:
 
 def encode(op: str, ops: list[Operand]) -> Code:
     """The bytes of instruction ``op`` with operands ``ops``."""
+    for group in (encode_arith, encode_memory, encode_float, encode_control):
+        code = group(op, ops)
+        if code is not None:
+            return code
+    raise EncodeError(f"unknown instruction or operands: {op}")
+
+
+def encode_arith(op: str, ops: list[Operand]) -> Code | None:
+    """An integer data-processing instruction; None for any other."""
     n = len(ops)
     if op in ADDSUB and n >= 3:
         d, s = regs(ops, 2)
@@ -505,6 +517,12 @@ def encode(op: str, ops: list[Operand]) -> Code:
             raise EncodeError(f"{op} takes a condition other than al and nv")
         return word(CSEL["csinc" if op == "cset" else "csinv"] | ZR << 16 | (ops[1].code ^ 1) << 12
                     | ZR << 5 | rd(d))
+    return None
+
+
+def encode_memory(op: str, ops: list[Operand]) -> Code | None:
+    """A load or store, of one register or a pair, or ``adrp``; None for any other."""
+    n = len(ops)
     if op in LDST and n in (2, 3):
         (t,) = regs(ops, 1)
         m = ops[1]
@@ -515,6 +533,19 @@ def encode(op: str, ops: list[Operand]) -> Code:
                 | (t.num if t.d else rd(t))
             return Code(w.to_bytes(4, "little"), [Fixup(0, RelocKind.LDST64_LO12, m.offset.sym, 0)])
         return word(load_store(op, t, ops[1:]))
+    if op in PAIR and n in (3, 4):
+        t1, t2 = regs(ops, 2)
+        return word(pair(op, t1, t2, ops[2:]))
+    if op == "adrp" and n == 2 and isinstance(ops[1], Sym):
+        (d,) = regs(ops, 1)
+        x_only(d)
+        return Code((0x90000000 | rd(d)).to_bytes(4, "little"), [Fixup(0, RelocKind.ADR_PAGE, ops[1].name, 0)])
+    return None
+
+
+def encode_float(op: str, ops: list[Operand]) -> Code | None:
+    """A floating-point instruction, or a conversion; None for any other."""
+    n = len(ops)
     if op in FP2 and n == 3:
         d, s, m = regs(ops, 3)
         return word(FP2[op] | fd(m) << 16 | fd(s) << 5 | fd(d))
@@ -541,13 +572,12 @@ def encode(op: str, ops: list[Operand]) -> Code:
         d, s = regs(ops, 2)
         x_only(d)
         return word(FCVTZS | fd(s) << 5 | rd(d))
-    if op in PAIR and n in (3, 4):
-        t1, t2 = regs(ops, 2)
-        return word(pair(op, t1, t2, ops[2:]))
-    if op == "adrp" and n == 2 and isinstance(ops[1], Sym):
-        (d,) = regs(ops, 1)
-        x_only(d)
-        return Code((0x90000000 | rd(d)).to_bytes(4, "little"), [Fixup(0, RelocKind.ADR_PAGE, ops[1].name, 0)])
+    return None
+
+
+def encode_control(op: str, ops: list[Operand]) -> Code | None:
+    """A branch, a return, ``svc`` or ``nop``; None for any other."""
+    n = len(ops)
     if op in BRANCH and n == 1:
         return branch_to(BRANCH[op], RelocKind.JUMP26, ops[0])
     if op.startswith("b.") and op[2:] in COND and n == 1:
@@ -563,7 +593,7 @@ def encode(op: str, ops: list[Operand]) -> Code:
         return word(0xD4000001 | field(ops[0].value, 16, False, "immediate") << 5)
     if op == "nop" and n == 0:
         return word(NOP)
-    raise EncodeError(f"unknown instruction or operands: {op}")
+    return None
 
 
 @dataclass(slots=True)
