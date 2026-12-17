@@ -1,5 +1,8 @@
-(* What the selectors of AArch64 and x86-64 share (port of
-   Sable/sable/target/common.py; RISC-V keeps its own selector, select.ml).
+(* What the selectors of AArch64 and x86-64 share (RISC-V keeps its own
+   selector, select.ml).
+
+   Python counterpart: Sable/sable/target/common.py.
+   Book: Sable/doc/07-select.md, Sable/doc/18-targets.md.
 
    The shape of a routine is Appel's: at entry the callee-saved registers are
    moved into temps, then the parameters out of the argument registers and

@@ -1,6 +1,9 @@
 (* Calls that -O removes before SSA: tail recursion becomes a loop, small
    routines are inlined, also ones that call others, but none on a cycle of
-   calls (port of Sable/sable/opt/inline.py; doc/21-backopt.md §5). *)
+   calls (doc/21-backopt.md §5).
+
+   Python counterpart: Sable/sable/opt/inline.py.
+   Book: Sable/doc/21-backopt.md §5, §8. *)
 
 open Sable_ir
 open Quad

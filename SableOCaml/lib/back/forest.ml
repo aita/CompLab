@@ -1,7 +1,10 @@
-(* Natural loops, the loop-nesting forest, and preheaders (port of
-   Sable/sable/loop/forest.py).  A loop's blocks are a [Probe_set], as in
+(* Natural loops, the loop-nesting forest, and preheaders.  A loop's blocks are a [Probe_set], as in
    Python, because the induction-variable code takes the first exit test
-   it finds in that set. *)
+   it finds in that set.
+
+   Python counterpart: Sable/sable/loop/forest.py.
+   Book: Sable/doc/06-loops.md §1-§3.
+   Algorithm: natural loops and the loop-nesting forest (Appel, ch. 18.1). *)
 
 open Sable_ir
 open Quad

@@ -1,5 +1,8 @@
-(* Instruction selection: Quad IR to RISC-V instructions over temps (port of
-   Sable/sable/select.py). *)
+(* Instruction selection: Quad IR to RISC-V instructions over temps.
+
+   Python counterpart: Sable/sable/select.py.
+   Book: Sable/doc/07-select.md (reals: Sable/doc/23-real.md §4).
+   Algorithm: maximal munch over Quad, one quad at a time (Appel, ch. 9). *)
 
 open Sable_ir
 open Quad

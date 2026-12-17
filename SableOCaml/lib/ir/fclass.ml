@@ -2,7 +2,11 @@
    doc/23-real.md §4). The evidence is an operator whose result or operands
    are reals, and a call, parameter or return that [fsig] says is a real;
    copies and φs put their temps in one group (union-find), and a group is
-   real when any of its temps has such evidence. *)
+   real when any of its temps has such evidence.
+
+   Python counterpart: Sable/sable/fclass.py.
+   Book: Sable/doc/23-real.md §4.
+   Algorithm: union-find over copies and φs. *)
 
 open Quad
 

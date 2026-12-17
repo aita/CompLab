@@ -1,5 +1,7 @@
-(* Targets: what the back end needs to know about one machine (port of
-   Sable/sable/target/__init__.py).
+(* Targets: what the back end needs to know about one machine.
+
+   Python counterpart: Sable/sable/target/__init__.py.
+   Book: Sable/doc/18-targets.md.
 
    From instruction selection on, everything that depends on a machine is in
    a [Target.t]: register names (temps 0..31 are the machine's registers on

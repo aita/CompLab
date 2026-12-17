@@ -5,7 +5,10 @@
    them; the first that matches is used (for the forms of the table, the
    bytes GNU as writes). A memory operand of no stated width that no register
    operand gives a width is ambiguous, and an immediate out of its field's
-   range is an error, as in GNU as. *)
+   range is an error, as in GNU as.
+
+   Python counterpart: Sable/sable/asm/x64.py.
+   Book: Sable/doc/13-asm.md, Sable/doc/18-targets.md. *)
 
 open Insn
 

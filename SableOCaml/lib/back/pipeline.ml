@@ -1,4 +1,7 @@
-(* The middle end: which passes run, in which order (port of pipeline.py). *)
+(* The middle end: which passes run, in which order.
+
+   Python counterpart: Sable/sable/pipeline.py.
+   Book: Sable/doc/05-scalar.md §6, Sable/doc/06-loops.md. *)
 
 open Sable_ir
 

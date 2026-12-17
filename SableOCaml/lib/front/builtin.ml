@@ -1,5 +1,8 @@
 (* The predefined routines (Write, Inc, Ord, ...), named once here so that the
-   semantic analysis and the lowering match on a variant, not on a string. *)
+   semantic analysis and the lowering match on a variant, not on a string.
+
+   Python counterpart: (the builtin names of sable/semant.py and sable/lower.py).
+   Book: Sable/doc/02-semant.md, Sable/doc/A-language.md. *)
 
 type t =
   | Write | Writeln | Read | Readln

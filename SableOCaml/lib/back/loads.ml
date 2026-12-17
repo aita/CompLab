@@ -1,5 +1,8 @@
-(* Redundant loads: value numbering of memory (port of Sable/sable/opt/loads.py,
-   doc/21-backopt.md §10, H).
+(* Redundant loads: value numbering of memory (doc/21-backopt.md §10, H).
+
+   Python counterpart: Sable/sable/opt/loads.py.
+   Book: Sable/doc/21-backopt.md §10.
+   Algorithm: value numbering of memory.
 
    A load reads what an earlier load of the same location read, or what an
    earlier store wrote there, if nothing between them may have changed it.

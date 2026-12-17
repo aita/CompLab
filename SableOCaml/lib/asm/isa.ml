@@ -1,5 +1,9 @@
 (* RV64IM instruction encodings: the six formats and the base instructions.
 
+   Python counterpart: Sable/sable/asm/isa.py.
+   Book: Sable/doc/13-asm.md.
+   Algorithm: the RISC-V ISA manual, vol. I (RV64IM, D).
+
    Every RISC-V instruction is 32 bits in one of six formats, which differ
    only in where the immediate's bits go:
 

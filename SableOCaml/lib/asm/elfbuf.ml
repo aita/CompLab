@@ -1,4 +1,7 @@
-(* Little-endian byte buffers for writing ELF files. *)
+(* Little-endian byte buffers for writing ELF files.
+
+   Python counterpart: (the struct.pack calls of sable/asm/linker.py).
+   Book: Sable/doc/13-asm.md. *)
 
 type t = Buffer.t
 

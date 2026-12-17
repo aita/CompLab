@@ -1,5 +1,8 @@
 (* Decoding: a 32-bit word back to the instruction it encodes.
 
+   Python counterpart: (none: OCaml tests only; sable/asm/isa.py has the encodings).
+   Book: Sable/doc/13-asm.md, Sable/doc/16-props.md.
+
    Used by the property tests (encode -> decode round trip, the little RV64
    model that checks li_sequence) and to print words for debugging. *)
 

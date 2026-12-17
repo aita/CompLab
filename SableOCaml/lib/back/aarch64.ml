@@ -1,5 +1,7 @@
-(* AArch64 (ARMv8-A, Linux): registers, instruction selection, frames (port
-   of Sable/sable/target/aarch64.py).
+(* AArch64 (ARMv8-A, Linux): registers, instruction selection, frames.
+
+   Python counterpart: Sable/sable/target/aarch64.py.
+   Book: Sable/doc/18-targets.md (reals: Sable/doc/23-real.md).
 
    Temp 0 is xzr and temp n is x(n-1). Arguments x0..x7, the result in x0,
    the static link in x18; x8..x15 and x18 are caller-saved temps, x19..x28

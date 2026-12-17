@@ -1,6 +1,9 @@
 (* An interpreter for Quad IR, before or after SSA (port of quadinterp.py and
    of the run-time library of runtime.py).
 
+   Python counterpart: Sable/sable/quadinterp.py.
+   Book: Sable/doc/03-quad.md.
+
    It is the reference the optimisations are tested against.  φ-functions
    are evaluated at the entry of their block, all at once, with the values
    on the edge just taken.  Values are [int64]. *)
