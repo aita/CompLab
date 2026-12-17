@@ -9,14 +9,15 @@ LICM もレジスタ割り付けも効きません。この章のパスは、`-O
 入口で 1 回だけ辿り、外側の変数を同じように temp に持ちます（§4 の後半）。
 
 ```python
-# compiler.py（compile_module）
-    if opt.optimize:            # モジュール全体の事実を、どの手続きも変える前に
-        from .opt.promote import Promotion
-        promotion = Promotion(m)
-    for f in m.functions:
+# compiler.py（ModuleCompiler）
+    def optimise_module(self) -> None:
         ...
-            promotion.rewrite(f)
-            d = build(f)
+        self.promotion = Promotion(m)       # module-wide facts, before any routine changes
+
+    def optimise(self, f: Q.Function, r: _Routine) -> None:
+        ...
+        self.promotion.rewrite(f)
+        d = build(f)
 ```
 
 `-O0` の出力は変わりません。Lean だけのコンパイラ（[17 章](17-sablec.md)）の `-O` には、同じパスを
@@ -479,7 +480,8 @@ list, matrix, optimistic, phibase, predmin, quicksort, ranges, readsum, setleft,
   変数（`ByRef` の `a`。同じ手続きの `b` は昇格します）、`Byte` の変数（`Bytes`、切り詰め）、
   持ち主のループから読み出しが出ていく例（`Hoist`）、結果をスロットに持つ関数（`Result3`）。
 - OCaml 版（`SableOCaml/lib/back/promote.ml`）は同じアルゴリズムを同じ順序で書いたもので、
-  全ての例と乱数の Quad モジュールで Python とバイト単位で同じ出力です。QCheck の性質
+  全ての例で Python と同じ振る舞いです（試験が求めるのは振る舞いで、出力のバイト列の違いは
+  参考として数えるだけです）。QCheck の性質
   「入れ子の手続きがスロットを共有する乱数のモジュールで、昇格の後も、その後の中間部全体の後も
   解釈実行器の結果が変わらない」も持っています（`SableOCaml/test/back/quadgen.ml` の `nested_gen`）。
 
@@ -487,11 +489,11 @@ list, matrix, optimistic, phibase, predmin, quicksort, ranges, readsum, setleft,
 
 | 場所 | 中身 |
 |---|---|
-| `opt/promote.py` `Promotion.__init__` | 条件 1–3 と、`may_read`・`may_write` の不動点 |
+| `opt/promote.py` `Promotion.__init__` | 条件 1–3（`_frame_addresses`・`_check_accesses`）と、`may_read`・`may_write` の不動点（`_close_over_calls`）。呼び出しの要約は `touches` |
 | `opt/promote.py` `Promotion.rewrite_own` | 条件 4、書き換え、ループ入口の格納、要らない格納の除去 |
 | `opt/promote.py` `Promotion.rewrite_outer` | 入れ子の手続きの中：鎖の鍵、入口での鎖、「値を持つ」解析、遅延した読み出し、合流と `ret` の前の格納 |
 | `opt/promote.py` `Promotion.stable` | 動かないスロット（`base` 付きで格納されないもの） |
-| `compiler.py` `compile_module` | モジュールごとに 1 回の解析と、手続きごとの書き換え |
+| `compiler.py` `ModuleCompiler.optimise_module`・`optimise` | モジュールごとに 1 回の解析と、手続きごとの書き換え |
 
 ---
 

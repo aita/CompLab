@@ -56,8 +56,8 @@ x、y は `fa0`、`fa1` に、整数の n は `a0` に来ます。実数の引�
 ## 1. 方針：どこでも同じビット
 
 Sable には同じ言語の実装が 3 つ（Python、OCaml、Lean の `sablec`）と、機械が 3 つ（RISC-V、AArch64、
-x86-64）と、Quad IR の解釈実行器があります。整数だけのときは、どの組み合わせでも出力がバイト単位で
-同じであることを試験で確かめてきました。実数でもこれを崩さないことにしました。決めたことは 3 つです。
+x86-64）と、Quad IR の解釈実行器があります。整数だけのときは、どの組み合わせでもプログラムの出力が
+バイト単位で同じであることを試験で確かめてきました。実数でもこれを崩さないことにしました。決めたことは 3 つです。
 
 1. **機械に頼むのは、IEEE 754 が結果を 1 つに決めている演算だけ**。加減乗除、平方根、整数との変換、
    比較、符号の反転と絶対値です。どれも「正確な値を最近接偶数に丸めたもの」と規格が決めているので、
@@ -180,9 +180,9 @@ x86-64 には callee-saved の xmm レジスタがないので、呼び出しを
 
 ### クラスごとの IRC
 
-干渉は同じクラスの temp の間にしかありません。そこで `regalloc.allocate` は、生存解析とループの深さを
-1 回計算し、整数の temp と実数の temp で**別々の干渉グラフ**を作って、別々に IRC を回します
-（`IRC(member, phys)`）。どちらかがスピルしたら、両方のスピルをまとめて 1 回書き換え、最初からやり直し
+干渉は同じクラスの temp の間にしかありません。そこで `regalloc.allocate` は、まずクラスごとの色を決め
+（`register_classes`）、回ごとに `colour_round` で、生存解析とループの深さを 1 回計算し、整数の temp と
+実数の temp で**別々の干渉グラフ**を作って、別々に IRC を回します（`IRC` の `member` と `phys`）。どちらかがスピルしたら、両方のスピルをまとめて 1 回書き換え、最初からやり直し
 ます。実数のスピルには `fld`/`fsd`、`ldr`/`str` の d レジスタ、`movsd` を使い、スロットは整数と同じく
 8 バイトです。融合（coalescing）も同じクラスの中の `Copy` だけです。
 
@@ -386,12 +386,13 @@ fdlibm が保証する誤差（1 ulp 未満）のとおりです。fdlibm は正
 - `tests/test_props_arith.py`：RISC-V の命令を 1 つずつ実行するモデル（`tests/props/rv64.py`）に D 拡張の
   命令を足し、選択した命令が Quad IR の演算と同じ値を出すことを確かめます。
 
-OCaml 版（3 つの機械）と Lean の `sablec`（RISC-V）も Real を持ち、Python とバイト単位で同じ `.s`、
-`sysreal.s`、ダンプ、2 つのクラスの証明書、`--viz` の記録を出します。リテラルの値と `Write` の書式に使う
+OCaml 版（3 つの機械）と Lean の `sablec`（RISC-V）も Real を持ち、Python と同じビットを出すプログラム
+（と `sysreal.s`）を作ります。`sablec` の 2 つのクラスの証明書も検査器に通ります。リテラルの値と `Write` の書式に使う
 最短の 10 進表記（Python の `repr`）は、どちらも正確な有理数の計算で自前に持っています
 （`SableOCaml/lib/ir/pyfloat.ml`、`lean/SableC/Real.lean`）。Python と比べる試験（`lean/tests/*.sh`、
 `tests/test_sablec.py`、`SableOCaml/test/back/oracle.py`、`SableOCaml/test/front/front_vs_python.sh`、
-`tests/test_props_opt.py` の 3 つの実装の比較）は、実数の例題とでたらめなプログラムも含めて全てを比べます。
+`tests/test_props_opt.py` の 2 つの移植の振る舞いの性質）は、実数の例題とでたらめなプログラムも含めて、
+プログラムの出力と終了コードを比べます。
 
 Sable 自身のアセンブラとリンカ（`--toolchain sable`、既定。[13 章](13-asm.md)）は、3 つの機械の浮動小数点の
 命令を符号化します：RISC-V の D 拡張、AArch64 の `d` レジスタの命令（`fadd`、`fcvtzs`、`scvtf`、`fmov`、
@@ -415,7 +416,7 @@ Sable 自身のアセンブラとリンカ（`--toolchain sable`、既定。[13 
 | `quad.py` `evaluate_real`・`Module.fsig`・`Function.fregs` | Quad IR（§3） |
 | `fclass.py` `real_temps` | temp の種類（§4） |
 | `select.py` `arg_places`・`target/common.py` `BaseSelector` | 命令選択と呼び出し規約（§4） |
-| `regalloc.py` `allocate`・`certificate`、`target/__init__.py` `fcolours` | クラスごとの割り付け、証明書（§5） |
+| `regalloc/__init__.py` `allocate`・`register_classes`・`colour_round`、`regalloc/certificate.py` `certificate`、`target/__init__.py` `fcolours` | クラスごとの割り付け、証明書（§5） |
 | `opt/arith.py` `real_reciprocal` | 2 の冪の割り算（§6） |
 | `opt/sincos.py` `sincos_module`・`runtime/sysreal.pas` `SinCos` | `Sin` と `Cos` の対（§6） |
 | `opt/loads.py` `deadslots`・`lower.py` `copy_block` | 書かれるだけのスロット、語ごとのコピー（§6） |

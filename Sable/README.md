@@ -37,17 +37,20 @@ unchanged. These two are assembled and linked with GNU `as` and `ld`
 ([chapter 18](doc/18-targets.md)).
 
 `lean/` also holds **`sablec`**, a second compiler written in Lean alone: the
-whole compiler from source to RISC-V assembly, units and `-O` included, byte
-for byte the same as the Python's output at `-O0` and at `-O`, whose SSA (at
-`-O`) and register allocation go through the proved checkers on every run
-([chapter 17](doc/17-sablec.md)). And **property tests**
+whole compiler from source to RISC-V assembly, units and `-O` included, whose
+programs behave as the Python's do (the same output, exit codes and
+diagnostics; the Python is the reference, and the port need not write its
+bytes), and whose SSA (at `-O`) and register allocation go through the proved
+checkers on every run ([chapter 17](doc/17-sablec.md)). And **property tests**
 (`tests/props/`, Hypothesis) generate random programs and require every
 configuration to agree with the interpreter ([chapter 16](doc/16-props.md)). A **fuzzer**
 (`tests/fuzz/`) feeds broken input — bytes, mutated programs, ill-typed
 programs, trees of units — to the front ends of all three compilers and
 requires a clean diagnostic, the same in each ([chapter 22](doc/22-fuzz.md)).
 
-The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese.
+The write-up, a chapter per stage, is in [`doc/`](doc/index.md), in Japanese;
+[`doc/00-guide.md`](doc/00-guide.md) is a learner's guide to it and to the code
+(what to read in which order, the `-O0` path through the sources, exercises).
 
 ```
 python3 -m sable examples/queens.pas --run          # compile, assemble, run under qemu
@@ -149,7 +152,7 @@ configurations and send every certificate to the Lean checker.
 | | |
 |---|---|
 | `sable/lexer.py`, `parser.py` | tokens; one function per grammar rule |
-| `sable/semant.py`, `types.py` | scopes, types, constants, escape analysis |
+| `sable/semant.py`, `types.py`, `constfold.py` | scopes, types, constants (folded in `constfold.py`), escape analysis |
 | `sable/driver.py` | units: finding them, reading each interface once, a module each |
 | `sable/quad.py`, `lower.py`, `quadinterp.py` | the IR, lowering, the interpreter |
 | `sable/ssa/` | dominators, SSA construction and destruction |
@@ -158,7 +161,7 @@ configurations and send every certificate to the Lean checker.
 | `sable/opt/inplace.py` | in-place updates of strings and sets (-O) |
 | `sable/opt/inline.py` | tail recursion to loops and inlining, nested routines included (-O) |
 | `sable/opt/loads.py`, `opt/arith.py` | redundant loads; division by constants, zero checks proved away (-O) |
-| `sable/select.py`, `liveness.py`, `regalloc.py` | instructions, liveness, IRC |
+| `sable/select.py`, `liveness.py`, `regalloc/` | instructions, liveness, IRC (one module per phase: `irc.py`, `spill.py`, `loopdepth.py`, ...) |
 | `sable/emit.py`, `runtime/rt.s` | frames and data; the run-time library in assembly |
 | `sable/target/`, `runtime/aarch64/`, `runtime/x86_64/` | the machines: RISC-V, AArch64, x86-64 |
 | `sable/asm/` | the assembler and the linker, static and dynamic |
