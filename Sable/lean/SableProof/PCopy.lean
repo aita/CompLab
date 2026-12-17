@@ -1,5 +1,6 @@
 /-
   PCopy：並列コピーの逐次化。
+  本：doc/04-ssa.md §8、doc/11-lean.md §6。主な定理は `pcopy_sound` と `sequentialize_correct`。
   (a) Python が出した逐次化を記号実行で確かめる検査器と、その健全性。
   (b) Lean 自身の逐次化アルゴリズムと、その正しさ（水準 A）。
 -/

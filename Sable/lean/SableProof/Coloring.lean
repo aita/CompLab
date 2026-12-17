@@ -1,5 +1,6 @@
 /-
   Coloring：干渉の検査、彩色の検査、割付後の命令列の再構成、そして模倣の定理。
+  本：doc/11-lean.md §3。主な定理は `regalloc_sound`（割付け前後の模倣）とその変種、`remat_sound`。
 -/
 import SableProof.Liveness
 import SableProof.Fast
