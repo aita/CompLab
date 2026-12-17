@@ -1,4 +1,10 @@
-"""Semantic analysis: scopes, types, constants, and escape analysis.
+"""Semantic analysis: scopes, types, constants, and escape analysis (doc/02-semant.md).
+
+Entry points: ``check(prog)`` for a program; ``Checker.unit_interface`` and
+``Checker.unit_implementation`` for the two halves of a unit (doc/14-units.md).
+Textbook: symbol tables and type checking, Appel, Modern Compiler
+Implementation, ch. 5; constant folding of Pascal's arithmetic is in
+``constfold.py``.
 
 The result is a set of side tables keyed by AST nodes (``Info``). The AST is
 not changed. Errors are collected, not raised one at a time: an expression
@@ -10,6 +16,10 @@ escapes, and must live in memory, if it is used from a routine other than
 the one that declares it, if its address is taken (``@x`` or passing it to
 a ``var`` parameter), or if it is an aggregate. Everything else lives in a
 temp and is subject to SSA and register allocation.
+
+Reals (doc/23-real.md): a module that uses Real uses the unit SysReal
+without saying so (``Info.reals``), and the real built-ins are folded here
+as SysReal computes them at run time.
 """
 
 from __future__ import annotations
@@ -21,6 +31,7 @@ from enum import Enum, auto
 
 from . import ast as A
 from . import types as T
+from .constfold import compare, fold, real_fold, real_int, real_round, real_trunc, wrap
 from .quad import is_check_code
 from .source import CompileError, Pos
 from .types import PType
@@ -155,6 +166,14 @@ REAL_UNIT = "SysReal"
 # run-time error of a constant code.
 REAL_UNIT_BUILTINS = ("realbits", "bitsreal", "runerror")
 
+# The predefined type names.
+PREDEFINED_TYPES: tuple[tuple[str, PType], ...] = (
+    ("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE), ("char", T.CHAR),
+    ("boolean", T.BOOLEAN), ("real", T.REAL), ("double", T.REAL))
+
+# The largest array or record: sizes and offsets stay far from 2^63.
+MAX_AGGREGATE_SIZE = 1 << 26
+
 
 @dataclass(slots=True)
 class Info:
@@ -218,10 +237,7 @@ class Checker:
         self.routine: RoutineSym | None = None
         self.loops = 0
         top = Scope(None, None)
-        builtin_types: list[tuple[str, PType]] = [("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE),
-                                                  ("char", T.CHAR), ("boolean", T.BOOLEAN), ("real", T.REAL),
-                                                  ("double", T.REAL)]
-        for name, t in builtin_types:
+        for name, t in PREDEFINED_TYPES:
             top.names[name] = TypeSym(name, t)
         top.names["false"] = ConstSym("false", T.BOOLEAN, 0)
         top.names["true"] = ConstSym("true", T.BOOLEAN, 1)
@@ -491,75 +507,103 @@ class Checker:
         with ("" if none), and a pointer to a type not declared yet goes on pending."""
         match te:
             case A.TName(name=n, unit=u):
-                sym = self.lookup_in(u, n)
-                if isinstance(sym, TypeSym):
-                    if has_real(sym.type):
-                        self.info.reals = True
-                    return sym.type
-                return self.err(te.pos, f"'{n if u is None else u + '.' + n}' is not a type")
+                return self.named_type(te, n, u)
             case A.TString(length=None):
                 return T.STRING
-            case A.TString(length=e):
-                assert e is not None
-                self.expr(e)
-                n = self.info.consts.get(e)
-                if not isinstance(n, int) or not 1 <= n <= 255:
-                    return self.err(te.pos, "string length must be a constant in 1..255")
-                return T.StringT(n)
+            case A.TString():
+                return self.string_type(te)
             case A.TEnum(names=names):
                 et = T.EnumT(name, [n.text for n in names])
                 for k, n in enumerate(names):
                     self.declare(n, ConstSym(n.id, et, k))
                 return et
-            case A.TSubrange(lo=lo, hi=hi):
-                lt, ht = self.expr(lo), self.expr(hi)
-                lv, hv = self.info.consts.get(lo), self.info.consts.get(hi)
-                if lv is None or hv is None:
-                    return self.err(te.pos, "subrange bounds must be constants")
-                if not T.is_ordinal(lt) or not T.is_ordinal(ht):
-                    return self.err(te.pos, "subrange bounds must be ordinal")
-                if not T.same_ordinal_family(lt, ht):
-                    return self.err(te.pos, "subrange bounds have different types")
-                a, b = ordinal_value(lv), ordinal_value(hv)
-                if a > b:
-                    return self.err(te.pos, "empty subrange")
-                return T.SubrangeT(T.base_of(lt), a, b, name)
-            case A.TArray(index=ix, elem=el):
-                it = self.type_expr(ix, "", pending)
-                et = self.type_expr(el, "", pending)
-                if isinstance(it, T.ErrorT) or isinstance(et, T.ErrorT):
-                    return T.ERROR
-                if not T.is_ordinal(it) or isinstance(it, T.IntT):
-                    return self.err(ix.pos, "array index must be a bounded ordinal type")
-                lo, hi = T.bounds(it)
-                if (hi - lo + 1) * T.size_of(et) > 1 << 26:
-                    return self.err(te.pos, "array is too large")
-                return T.ArrayT(it, et, name)
+            case A.TSubrange():
+                return self.subrange_type(te, name)
+            case A.TArray():
+                return self.array_type(te, name, pending)
             case A.TRecord(fields=groups):
                 return self.record_type(te, name, groups, pending)
-            case A.TSet(base=b):
-                bt = self.type_expr(b, "", pending)
-                if isinstance(bt, T.ErrorT):
-                    return bt
-                if not T.is_ordinal(bt):
-                    return self.err(te.pos, "set base must be an ordinal type")
-                lo, hi = T.bounds(bt)
-                if lo < 0 or hi > 255:
-                    return self.err(te.pos, "set elements must have ordinal values in 0..255")
-                return T.SetT(bt, name)
-            case A.TPointer(target=tn, unit=u) if u is not None:
-                sym = self.lookup_in(u, tn)
-                if isinstance(sym, TypeSym):
-                    return T.PointerT(sym.type, name)
-                return self.err(te.pos, f"type '{u}.{tn}' in '^{u}.{tn}' is not declared")
-            case A.TPointer(target=tn):
-                sym = self.scope.lookup(tn)
-                if isinstance(sym, TypeSym):
-                    return T.PointerT(sym.type, name)
-                p = T.PointerT(None, name)
-                pending.append((p, tn, te.pos))
-                return p
+            case A.TSet():
+                return self.set_type(te, name, pending)
+            case A.TPointer():
+                return self.pointer_type(te, name, pending)
         return self.err(te.pos, "bad type")
+
+    def named_type(self, te: A.TName, n: str, u: str | None) -> PType:
+        """A type name, maybe qualified by its unit (U.T)."""
+        sym = self.lookup_in(u, n)
+        if isinstance(sym, TypeSym):
+            if has_real(sym.type):
+                self.info.reals = True
+            return sym.type
+        return self.err(te.pos, f"'{n if u is None else u + '.' + n}' is not a type")
+
+    def string_type(self, te: A.TString) -> PType:
+        """string[n]: n a constant in 1..255."""
+        e = te.length
+        assert e is not None
+        self.expr(e)
+        n = self.info.consts.get(e)
+        if not isinstance(n, int) or not 1 <= n <= T.MAX_STRING_LENGTH:
+            return self.err(te.pos, "string length must be a constant in 1..255")
+        return T.StringT(n)
+
+    def subrange_type(self, te: A.TSubrange, name: str) -> PType:
+        """lo..hi: constants of one ordinal type, lo <= hi."""
+        lo, hi = te.lo, te.hi
+        lt, ht = self.expr(lo), self.expr(hi)
+        lv, hv = self.info.consts.get(lo), self.info.consts.get(hi)
+        if lv is None or hv is None:
+            return self.err(te.pos, "subrange bounds must be constants")
+        if not T.is_ordinal(lt) or not T.is_ordinal(ht):
+            return self.err(te.pos, "subrange bounds must be ordinal")
+        if not T.same_ordinal_family(lt, ht):
+            return self.err(te.pos, "subrange bounds have different types")
+        a, b = ordinal_value(lv), ordinal_value(hv)
+        if a > b:
+            return self.err(te.pos, "empty subrange")
+        return T.SubrangeT(T.base_of(lt), a, b, name)
+
+    def array_type(self, te: A.TArray, name: str, pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
+        """array[I] of E: I a bounded ordinal type."""
+        it = self.type_expr(te.index, "", pending)
+        et = self.type_expr(te.elem, "", pending)
+        if isinstance(it, T.ErrorT) or isinstance(et, T.ErrorT):
+            return T.ERROR
+        if not T.is_ordinal(it) or isinstance(it, T.IntT):
+            return self.err(te.index.pos, "array index must be a bounded ordinal type")
+        lo, hi = T.bounds(it)
+        if (hi - lo + 1) * T.size_of(et) > MAX_AGGREGATE_SIZE:
+            return self.err(te.pos, "array is too large")
+        return T.ArrayT(it, et, name)
+
+    def set_type(self, te: A.TSet, name: str, pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
+        """set of B: B an ordinal type whose values lie in 0..255."""
+        bt = self.type_expr(te.base, "", pending)
+        if isinstance(bt, T.ErrorT):
+            return bt
+        if not T.is_ordinal(bt):
+            return self.err(te.pos, "set base must be an ordinal type")
+        lo, hi = T.bounds(bt)
+        if lo < 0 or hi > T.SET_MAX_ELEMENT:
+            return self.err(te.pos, "set elements must have ordinal values in 0..255")
+        return T.SetT(bt, name)
+
+    def pointer_type(self, te: A.TPointer, name: str, pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
+        """^T. A T not declared yet (^Node before Node) is resolved later,
+        through pending; a qualified one (^U.T) must be declared."""
+        tn, u = te.target, te.unit
+        if u is not None:
+            sym = self.lookup_in(u, tn)
+            if isinstance(sym, TypeSym):
+                return T.PointerT(sym.type, name)
+            return self.err(te.pos, f"type '{u}.{tn}' in '^{u}.{tn}' is not declared")
+        sym = self.scope.lookup(tn)
+        if isinstance(sym, TypeSym):
+            return T.PointerT(sym.type, name)
+        p = T.PointerT(None, name)
+        pending.append((p, tn, te.pos))
+        return p
 
     def record_type(self, te: A.TRecord, name: str, groups: tuple[tuple[tuple[A.Name, ...], A.TypeExpr], ...],
                     pending: list[tuple[T.PointerT, str, Pos]]) -> PType:
@@ -581,7 +625,7 @@ class Checker:
         # The record is aligned for its most demanding field, and padded to a multiple of that.
         rec.align = max((T.align_of(ft) for _, ft in rec.fields.values()), default=1)
         rec.size = max(1, align_up(off, rec.align))
-        if rec.size > 1 << 26:      # as for arrays: sizes stay far from 2^63
+        if rec.size > MAX_AGGREGATE_SIZE:
             return self.err(te.pos, "record is too large")
         return rec
 
@@ -876,54 +920,14 @@ class Checker:
         match e:
             case A.InitList():
                 return self.err(e.pos, "a parenthesised list is only the value of a typed constant")
-            case A.IntLit(value=v):
-                if v > T.INT_MAX:
-                    return self.err(e.pos, "integer constant out of range")
-                self.const(e, v)
-                return T.INTEGER
-            case A.RealLit(value=v):
-                self.const(e, v)
-                return T.REAL
-            case A.StrLit(value=s):
-                self.const(e, s)
-                if len(s) == 1:
-                    return T.CHAR
-                return T.StringT(max(len(s), 1))
-            case A.NilLit():
-                return T.NIL
+            case A.IntLit() | A.RealLit() | A.StrLit() | A.NilLit():
+                return self.literal(e)
             case A.Name():
                 return self.name(e, stmt)
-            case A.Field(base=b, name=f):
-                bt = self.expr(b)
-                if isinstance(bt, T.ErrorT):
-                    return bt
-                if not isinstance(bt, T.RecordT):
-                    return self.err(e.pos, f"'{T.show(bt)}' has no fields")
-                if f not in bt.fields:
-                    return self.err(e.pos, f"no field '{f}'")
-                return bt.fields[f][1]
-            case A.Index(base=b, index=ix):
-                bt = self.expr(b)
-                it = self.expr(ix)
-                if isinstance(bt, T.ErrorT):
-                    return bt
-                if isinstance(bt, T.StringT):
-                    sv = self.info.consts.get(ix)
-                    if not isinstance(T.base_of(it), (T.IntT, T.ErrorT)):
-                        self.err(ix.pos, "string index must be an integer")
-                    elif isinstance(sv, int) and not 0 <= sv <= bt.maxlen:
-                        self.err(ix.pos, "constant index out of range")
-                    return T.CHAR
-                if not isinstance(bt, T.ArrayT):
-                    return self.err(e.pos, f"'{T.show(bt)}' cannot be indexed")
-                if not T.assignable(bt.index, it):
-                    self.err(ix.pos, f"index of type {T.show(it)} for {T.show(bt.index)}")
-                v = self.info.consts.get(ix)
-                if v is not None and T.is_ordinal(it):
-                    lo, hi = T.bounds(bt.index)
-                    if not lo <= ordinal_value(v) <= hi:
-                        self.err(ix.pos, "constant index out of range")
-                return bt.elem
+            case A.Field():
+                return self.field_type(e)
+            case A.Index():
+                return self.index_type(e)
             case A.Deref(base=b):
                 bt = self.expr(b)
                 if isinstance(bt, T.ErrorT):
@@ -946,6 +950,61 @@ class Checker:
                 self.address_taken(x)
                 return T.PointerT(xt)
         return self.err(e.pos, "bad expression")
+
+    def literal(self, e: A.IntLit | A.RealLit | A.StrLit | A.NilLit) -> PType:
+        """A literal is a constant; a string of one character is a Char."""
+        match e:
+            case A.IntLit(value=v):
+                if v > T.INT_MAX:
+                    return self.err(e.pos, "integer constant out of range")
+                self.const(e, v)
+                return T.INTEGER
+            case A.RealLit(value=v):
+                self.const(e, v)
+                return T.REAL
+            case A.StrLit(value=s):
+                self.const(e, s)
+                if len(s) == 1:
+                    return T.CHAR
+                return T.StringT(max(len(s), 1))
+        return T.NIL
+
+    def field_type(self, e: A.Field) -> PType:
+        """r.f: a field of a record."""
+        bt = self.expr(e.base)
+        if isinstance(bt, T.ErrorT):
+            return bt
+        if not isinstance(bt, T.RecordT):
+            return self.err(e.pos, f"'{T.show(bt)}' has no fields")
+        if e.name not in bt.fields:
+            return self.err(e.pos, f"no field '{e.name}'")
+        return bt.fields[e.name][1]
+
+    def index_type(self, e: A.Index) -> PType:
+        """a[i] of an array, or s[i] of a string (a Char); a constant index
+        must be in range."""
+        bt = self.expr(e.base)
+        ix = e.index
+        it = self.expr(ix)
+        if isinstance(bt, T.ErrorT):
+            return bt
+        if isinstance(bt, T.StringT):
+            sv = self.info.consts.get(ix)
+            if not isinstance(T.base_of(it), (T.IntT, T.ErrorT)):
+                self.err(ix.pos, "string index must be an integer")
+            elif isinstance(sv, int) and not 0 <= sv <= bt.maxlen:
+                self.err(ix.pos, "constant index out of range")
+            return T.CHAR
+        if not isinstance(bt, T.ArrayT):
+            return self.err(e.pos, f"'{T.show(bt)}' cannot be indexed")
+        if not T.assignable(bt.index, it):
+            self.err(ix.pos, f"index of type {T.show(it)} for {T.show(bt.index)}")
+        v = self.info.consts.get(ix)
+        if v is not None and T.is_ordinal(it):
+            lo, hi = T.bounds(bt.index)
+            if not lo <= ordinal_value(v) <= hi:
+                self.err(ix.pos, "constant index out of range")
+        return bt.elem
 
     def unary(self, e: A.Unary, want: PType | None) -> PType:
         """-x and +x on integers and reals; not on Booleans and (bitwise) on integers."""
@@ -1021,15 +1080,7 @@ class Checker:
     def binary(self, e: A.Binary, want: PType | None) -> PType:
         """The type of a binary operation, and its value if both sides are constants."""
         op = e.op
-        # A set constructor on one side takes its type from the other side.
-        lt = self.expr(e.left, want if op in ("+", "-", "*") else None)
-        if op == "in":
-            rt = self.expr(e.right)
-        else:
-            rt = self.expr(e.right, lt if isinstance(lt, T.SetT) else None)
-            if isinstance(rt, T.SetT) and isinstance(e.left, A.SetCons):
-                lt = self.expr(e.left, rt)
-
+        lt, rt = self.binary_operands(e, want)
         lv, rv = self.info.consts.get(e.left), self.info.consts.get(e.right)
         if isinstance(lt, T.ErrorT) or isinstance(rt, T.ErrorT):
             return T.ERROR
@@ -1052,35 +1103,51 @@ class Checker:
                 assert folded is not None
                 self.const(e, folded)
             return T.BOOLEAN
-
         if op == "+" and is_stringish(lt) and is_stringish(rt) and (
                 isinstance(lt, T.StringT) or isinstance(rt, T.StringT)
                 or isinstance(e.left, A.StrLit) or isinstance(e.right, A.StrLit)):
-            if isinstance(lv, str) and isinstance(rv, str):
-                if len(lv) + len(rv) > 255:
-                    self.err(e.pos, "string constant longer than 255 characters")
-                self.const(e, (lv + rv)[:255])
-            return T.STRING
-
+            return self.concatenation(e, lv, rv)
         if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
             # A set in memory on either side makes the result one: no element is lost.
             return rt if T.is_small_set(lt) and not T.is_small_set(rt) else lt
-
         if op in ("+", "-", "*", "/") and T.is_numeric(lt) and T.is_numeric(rt) and (
                 op == "/" or isinstance(lt, T.RealT) or isinstance(rt, T.RealT)):
             return self.real_arithmetic(e, lv, rv)
         if op in ("div", "mod") and (isinstance(lt, T.RealT) or isinstance(rt, T.RealT)):
             return self.err(e.pos, f"'{op}' is integer division; '/' divides reals")
-
         if isinstance(lb, T.IntT) and isinstance(rb, T.IntT) and op in (
                 "+", "-", "*", "div", "mod", "and", "or", "xor", "shl", "shr"):
-            if isinstance(lv, int) and isinstance(rv, int):
-                v = fold(op, lv, rv)
-                if v is None:
-                    return self.err(e.pos, "division by zero in a constant expression")
-                self.const(e, v)
-            return T.INTEGER
+            return self.integer_arithmetic(e, lv, rv)
         return self.err(e.pos, f"operator '{op}' on {T.show(lt)} and {T.show(rt)}")
+
+    def binary_operands(self, e: A.Binary, want: PType | None) -> tuple[PType, PType]:
+        """The types of both operands. A set constructor on one side takes its
+        type from the other side (or from ``want``, for + - *)."""
+        op = e.op
+        lt = self.expr(e.left, want if op in ("+", "-", "*") else None)
+        if op == "in":
+            return lt, self.expr(e.right)
+        rt = self.expr(e.right, lt if isinstance(lt, T.SetT) else None)
+        if isinstance(rt, T.SetT) and isinstance(e.left, A.SetCons):
+            lt = self.expr(e.left, rt)
+        return lt, rt
+
+    def concatenation(self, e: A.Binary, lv: ConstValue | None, rv: ConstValue | None) -> PType:
+        """s + t on strings and Chars; two constants make a constant of at most 255 characters."""
+        if isinstance(lv, str) and isinstance(rv, str):
+            if len(lv) + len(rv) > T.MAX_STRING_LENGTH:
+                self.err(e.pos, "string constant longer than 255 characters")
+            self.const(e, (lv + rv)[:T.MAX_STRING_LENGTH])
+        return T.STRING
+
+    def integer_arithmetic(self, e: A.Binary, lv: ConstValue | None, rv: ConstValue | None) -> PType:
+        """An arithmetic or bitwise operator on integers, folded on constants."""
+        if isinstance(lv, int) and isinstance(rv, int):
+            v = fold(e.op, lv, rv)
+            if v is None:
+                return self.err(e.pos, "division by zero in a constant expression")
+            self.const(e, v)
+        return T.INTEGER
 
     def real_arithmetic(self, e: A.Binary, lv: ConstValue | None, rv: ConstValue | None) -> PType:
         """+ - * / with a real on either side, or / on integers: an integer
@@ -1263,49 +1330,27 @@ class Checker:
     def builtin_procedure(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> None:
         """The builtin procedures other than Write."""
         if name in ("read", "readln"):
-            for a in args:
-                t = self.expr(a.expr)
-                if not self.is_designator(a.expr):
-                    self.err(a.pos, "Read needs variables")
-                elif not isinstance(T.base_of(t), (T.IntT, T.CharT, T.ErrorT)) and not isinstance(t, T.StringT):
-                    self.err(a.pos, f"cannot read a {T.show(t)}")
-                else:
-                    self.no_const(a.expr)
-                self.address_taken(a.expr)
-
+            self.builtin_read(args)
         elif name in ("break", "continue"):
             self.arity(e, name, args, 0, 0)
             if self.loops == 0:
                 self.err(e.pos, f"{name} outside a loop")
-
         elif name == "exit":
             self.arity(e, name, args, 0, 0)
-
         elif name == "runerror":
             if self.arity(e, name, args, 1, 1):
                 self.expr(args[0].expr)
                 if not is_check_code(self.info.consts.get(args[0].expr)):
                     self.err(args[0].pos, "RunError needs the constant code of a run-time error")
-
         elif name in ("inc", "dec"):
             if self.arity(e, name, args, 1, 2):
-                t = self.expr(args[0].expr)
-                if not self.is_designator(args[0].expr) or not T.is_ordinal(t) and not isinstance(t, T.ErrorT):
-                    self.err(args[0].pos, f"{name} needs an ordinal variable")
-                else:
-                    self.no_const(args[0].expr)
-                if len(args) == 2:
-                    nt = self.expr(args[1].expr)
-                    if not isinstance(T.base_of(nt), (T.IntT, T.ErrorT)):
-                        self.err(args[1].pos, "the step must be an integer")
-
+                self.builtin_inc_dec(name, args)
         elif name == "halt":
             if self.arity(e, name, args, 0, 1) and args:
                 t = self.expr(args[0].expr)
                 if isinstance(t, T.RealT):      # the exit code would be the low byte of its bits
                     self.err(args[0].pos, f"argument of type {T.show(t)} for {T.show(T.INTEGER)}"
                                           f"{trunc_hint(T.INTEGER, t)}")
-
         elif name in ("new", "dispose"):
             if self.arity(e, name, args, 1, 1):
                 t = self.expr(args[0].expr)
@@ -1313,21 +1358,48 @@ class Checker:
                     self.err(args[0].pos, f"{name} needs a pointer variable")
                 elif name == "new":
                     self.no_const(args[0].expr)
-
         elif name == "str":
             if self.arity(e, name, args, 2, 2):
-                t = self.expr(args[0].expr)
-                if not isinstance(T.base_of(t), (T.IntT, T.ErrorT, T.RealT)):
-                    self.err(args[0].pos, "Str converts an integer or a real")
-                self.format_args(args[0], t)
-                if args[1].width is not None:
-                    self.err(args[1].pos, "a width is allowed only in Write and Str")
-                st = self.expr(args[1].expr)
-                if not isinstance(st, (T.StringT, T.ErrorT)) or not self.is_designator(args[1].expr):
-                    self.err(args[1].pos, "Str needs a string variable")
-                else:
-                    self.no_const(args[1].expr)
-                self.address_taken(args[1].expr)
+                self.builtin_str(args)
+
+    def builtin_read(self, args: tuple[A.Arg, ...]) -> None:
+        """Read and ReadLn: into integer, Char and string variables."""
+        for a in args:
+            t = self.expr(a.expr)
+            if not self.is_designator(a.expr):
+                self.err(a.pos, "Read needs variables")
+            elif not isinstance(T.base_of(t), (T.IntT, T.CharT, T.ErrorT)) and not isinstance(t, T.StringT):
+                self.err(a.pos, f"cannot read a {T.show(t)}")
+            else:
+                self.no_const(a.expr)
+            self.address_taken(a.expr)
+
+    def builtin_inc_dec(self, name: str, args: tuple[A.Arg, ...]) -> None:
+        """Inc(x) and Dec(x), with an optional integer step."""
+        t = self.expr(args[0].expr)
+        if not self.is_designator(args[0].expr) or not T.is_ordinal(t) and not isinstance(t, T.ErrorT):
+            self.err(args[0].pos, f"{name} needs an ordinal variable")
+        else:
+            self.no_const(args[0].expr)
+        if len(args) == 2:
+            nt = self.expr(args[1].expr)
+            if not isinstance(T.base_of(nt), (T.IntT, T.ErrorT)):
+                self.err(args[1].pos, "the step must be an integer")
+
+    def builtin_str(self, args: tuple[A.Arg, ...]) -> None:
+        """Str(x[:w[:d]], s): an integer or a real into a string variable."""
+        t = self.expr(args[0].expr)
+        if not isinstance(T.base_of(t), (T.IntT, T.ErrorT, T.RealT)):
+            self.err(args[0].pos, "Str converts an integer or a real")
+        self.format_args(args[0], t)
+        if args[1].width is not None:
+            self.err(args[1].pos, "a width is allowed only in Write and Str")
+        st = self.expr(args[1].expr)
+        if not isinstance(st, (T.StringT, T.ErrorT)) or not self.is_designator(args[1].expr):
+            self.err(args[1].pos, "Str needs a string variable")
+        else:
+            self.no_const(args[1].expr)
+        self.address_taken(args[1].expr)
 
     def builtin_sizeof(self, e: A.Expr, arg: A.Arg) -> None:
         """SizeOf(T) or SizeOf(x): a constant."""
@@ -1371,8 +1443,20 @@ class Checker:
         v = self.info.consts.get(args[0].expr)
         if isinstance(t, T.ErrorT):
             return t
-        b = T.base_of(t)
 
+        if name in ("ord", "chr", "succ", "pred"):
+            return self.ordinal_function(e, name, t, v)
+        if name in REAL_FUNCTIONS or (name in ("abs", "sqr") and isinstance(t, T.RealT)):
+            return self.real_function(e, name, t, v)
+        if name in ("abs", "sqr", "odd"):
+            return self.integer_function(e, name, t, v)
+        if name in ("upcase", "length", "copy", "pos"):
+            return self.string_function(e, name, args, t, v)
+        return self.err(e.pos, f"unknown builtin {name}")
+
+    def ordinal_function(self, e: A.Expr, name: str, t: PType, v: ConstValue | None) -> PType:
+        """Ord, Chr, Succ and Pred."""
+        b = T.base_of(t)
         if name == "ord":
             if not T.is_ordinal(t):
                 return self.err(e.pos, "Ord needs an ordinal")
@@ -1387,33 +1471,30 @@ class Checker:
                 self.const(e, chr(v & 255))
             return T.CHAR
 
-        if name in ("succ", "pred"):
-            if not T.is_ordinal(t):
-                return self.err(e.pos, f"{name} needs an ordinal")
-            if v is not None:
-                nv = wrap(ordinal_value(v) + (1 if name == "succ" else -1))
-                self.const(e, chr(nv) if isinstance(b, T.CharT) and 0 <= nv <= 255 else nv)
-            return t
+        if not T.is_ordinal(t):
+            return self.err(e.pos, f"{name} needs an ordinal")
+        if v is not None:
+            nv = wrap(ordinal_value(v) + (1 if name == "succ" else -1))
+            self.const(e, chr(nv) if isinstance(b, T.CharT) and 0 <= nv <= 255 else nv)
+        return t
 
-        if name in REAL_FUNCTIONS or (name in ("abs", "sqr") and isinstance(t, T.RealT)):
-            return self.real_function(e, name, t, v)
-
-        if name in ("abs", "sqr"):
-            if not isinstance(b, T.IntT):
-                return self.err(e.pos, f"{name} needs an integer")
-            if isinstance(v, int):
-                self.const(e, wrap(abs(v) if name == "abs" else v * v))
-            return T.INTEGER
-
+    def integer_function(self, e: A.Expr, name: str, t: PType, v: ConstValue | None) -> PType:
+        """Abs, Sqr and Odd of an integer."""
+        if not isinstance(T.base_of(t), T.IntT):
+            return self.err(e.pos, "Odd needs an integer" if name == "odd" else f"{name} needs an integer")
         if name == "odd":
-            if not isinstance(b, T.IntT):
-                return self.err(e.pos, "Odd needs an integer")
             if isinstance(v, int):
                 self.const(e, v & 1)
             return T.BOOLEAN
+        if isinstance(v, int):
+            self.const(e, wrap(abs(v) if name == "abs" else v * v))
+        return T.INTEGER
 
+    def string_function(self, e: A.Expr, name: str, args: tuple[A.Arg, ...], t: PType,
+                        v: ConstValue | None) -> PType:
+        """UpCase of a Char; Length, Copy and Pos of strings."""
         if name == "upcase":
-            if not isinstance(b, T.CharT):
+            if not isinstance(T.base_of(t), T.CharT):
                 return self.err(e.pos, "UpCase needs a Char")
             if isinstance(v, str):
                 self.const(e, v.upper() if "a" <= v <= "z" else v)
@@ -1437,15 +1518,12 @@ class Checker:
                     self.err(a.pos, "Copy's position and count are integers")
             return T.STRING
 
-        if name == "pos":
-            if len(args) != 2:
-                return self.err(e.pos, "Pos takes 2 arguments")
-            st = self.expr(args[1].expr)
-            if not is_stringish(t) or not is_stringish(st):
-                self.err(e.pos, "Pos needs strings")
-            return T.INTEGER
-
-        return self.err(e.pos, f"unknown builtin {name}")
+        if len(args) != 2:
+            return self.err(e.pos, "Pos takes 2 arguments")
+        st = self.expr(args[1].expr)
+        if not is_stringish(t) or not is_stringish(st):
+            self.err(e.pos, "Pos needs strings")
+        return T.INTEGER
 
     def builtin_bits(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> PType:
         """RealBits(x), a real's bits as an integer, and BitsReal(n), the other
@@ -1509,34 +1587,6 @@ def trunc_hint(dst: PType, src: PType) -> str:
     return ""
 
 
-def real_int(x: float) -> float:
-    """Int(x): x with its fraction cut off, as a real; the sign of a zero stays
-    (Int(-0.5) is -0.0), and NaN, the infinities and every x of 2^52 or more,
-    which have no fraction, are themselves. SysReal's Int computes the same."""
-    if not abs(x) < 4503599627370496.0:
-        return x
-    r = float(math.trunc(x))
-    return r if r != 0 else math.copysign(0.0, x)
-
-
-def real_trunc(x: float) -> int | None:
-    """Trunc(x); None outside the Integer range (or for a NaN): run-time error 207."""
-    if not -9223372036854775808.0 <= x < 9223372036854775808.0:
-        return None
-    return math.trunc(x)
-
-
-def real_round(x: float) -> int | None:
-    """Round(x): to the nearest integer, a half away from zero (Turbo Pascal's);
-    None outside the Integer range. Exact: x - Int(x) has no rounding error."""
-    t = real_int(x)
-    if x - t >= 0.5:
-        t += 1.0
-    elif x - t <= -0.5:
-        t -= 1.0
-    return real_trunc(t)
-
-
 def same_heading(a: A.Routine, b: A.Routine) -> bool:
     """The implementation repeats the interface's heading: the same parameters,
     names, modes and type names, and the same result type."""
@@ -1566,77 +1616,6 @@ def same_for_var(p: PType, a: PType) -> bool:
 def is_stringish(t: PType) -> bool:
     """A string, a Char, or a subrange of Char: what a string operation accepts."""
     return isinstance(t, (T.StringT, T.CharT)) or (isinstance(t, T.SubrangeT) and isinstance(T.base_of(t), T.CharT))
-
-
-def wrap(v: int) -> int:
-    """v as a 64-bit two's-complement integer."""
-    v &= (1 << 64) - 1
-    return v - (1 << 64) if v >> 63 else v
-
-
-def compare(op: str, a: float, b: float) -> bool:
-    """a op b for a relational operator, on integers or reals."""
-    match op:
-        case "=":
-            return a == b
-        case "<>":
-            return a != b
-        case "<":
-            return a < b
-        case "<=":
-            return a <= b
-        case ">":
-            return a > b
-        case ">=":
-            return a >= b
-    raise ValueError(f"not a relational operator: {op}")
-
-
-def real_fold(op: str, x: float, y: float) -> float:
-    """x op y for + - * / on reals; the caller has ruled out a zero divisor."""
-    match op:
-        case "+":
-            return x + y
-        case "-":
-            return x - y
-        case "*":
-            return x * y
-        case "/":
-            return x / y
-    raise ValueError(f"not an operator on reals: {op}")
-
-
-def fold(op: str, a: int, b: int) -> int | None:
-    """The value of a op b on 64-bit integers, wrapping as the machine does;
-    None for a division by zero (or an operator that is not arithmetic)."""
-    match op:
-        case "+":
-            return wrap(a + b)
-        case "-":
-            return wrap(a - b)
-        case "*":
-            return wrap(a * b)
-        case "div":
-            if b == 0:
-                return None
-            q = abs(a) // abs(b)
-            return wrap(q if (a < 0) == (b < 0) else -q)
-        case "mod":
-            if b == 0:
-                return None
-            r = abs(a) % abs(b)
-            return wrap(r if a >= 0 else -r)
-        case "and":
-            return a & b
-        case "or":
-            return a | b
-        case "xor":
-            return a ^ b
-        case "shl":
-            return wrap(a << (b & 63))
-        case "shr":
-            return wrap((a & ((1 << 64) - 1)) >> (b & 63))
-    return None
 
 
 def check(prog: A.Program) -> Info:
