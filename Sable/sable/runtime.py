@@ -18,6 +18,8 @@ MEM_SIZE = 1 << 25            # 32 MiB of guest memory
 DATA_BASE = 0x10000
 STACK_TOP = MEM_SIZE - 16
 
+# The meaning of each run-time error code, as Turbo Pascal numbers them (the
+# table of doc/09-emit.md §5); the program prints only "Runtime error N".
 RUNTIME_ERRORS = {200: "Division by zero", 201: "Range check error",
                   203: "Heap overflow error", 204: "Invalid pointer operation",
                   106: "Invalid numeric format", 207: "Invalid floating point operation"}
