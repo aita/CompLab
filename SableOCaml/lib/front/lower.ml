@@ -942,49 +942,47 @@ and static_link fl (r : routine_sym) : Q.operand =
    argument; the arithmetic ones become Quad instructions.  A procedure gives
    Imm 0. *)
 and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
+  if Builtin.is_procedure name then begin
+    builtin_procedure fl name args;
+    imm 0L
+  end
+  else builtin_function fl e name args
+
+(* Write, Read, Inc, Break, Exit, Halt, New, Str, ...: called for their effect *)
+and builtin_procedure fl (name : Builtin.t) (args : arg list) : unit =
   let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
   let first () = match first_arg with Some x -> x | None -> assert false in
   let argn k = (List.nth args k).aexpr in
   match name with
   | Write | Writeln ->
       write fl args;
-      if name = Writeln then rt_proc fl Rt.Writeln [];
-      imm 0L
+      if name = Writeln then rt_proc fl Rt.Writeln []
   | Read | Readln ->
       read fl args;
-      if name = Readln then rt_proc fl Rt.Readln [];
-      imm 0L
+      if name = Readln then rt_proc fl Rt.Readln []
   | Inc | Dec ->
       let step = if List.length args = 2 then value fl (argn 1) else imm 1L in
-      increment fl (first ()) (if name = Inc then Q.ADD else Q.SUB) step;
-      imm 0L
+      increment fl (first ()) (if name = Inc then Q.ADD else Q.SUB) step
   | Break | Continue ->
       let brk, cont = List.hd fl.loops in
-      end_ fl (Q.Jump { target = (if name = Break then brk else cont) });
-      imm 0L
+      end_ fl (Q.Jump { target = (if name = Break then brk else cont) })
   | Exit ->
-      end_ fl (Q.Jump { target = fl.exit.id });
-      imm 0L
+      end_ fl (Q.Jump { target = fl.exit.id })
   | Runerror ->
       (* a check that always fails: the code is a constant (semant) *)
       let code = match const_opt fl (first ()) with Some (CInt c) -> Int64.to_int c | _ -> assert false in
-      emit fl (Q.Check { code; rel = Q.NE; a = imm 0L; b = imm 0L });
-      imm 0L
-  | Realbits -> fbin fl Q.F2B (real_value fl (first ()))
-  | Bitsreal -> fbin fl Q.B2F (value fl (first ()))
+      emit fl (Q.Check { code; rel = Q.NE; a = imm 0L; b = imm 0L })
   | Halt ->
       let v = match first_arg with Some x -> value fl x | None -> imm 0L in
-      rt_proc fl Rt.Halt [ v ];
-      imm 0L
+      rt_proc fl Rt.Halt [ v ]
   | New -> (
       let x = first () in
       match ty fl x with
       | TPointer { target = Some tt; _ } as pt ->
           let p = rt fl Rt.New [ imm_i (size_of tt) ] in
-          store fl x (tw p) pt;
-          imm 0L
+          store fl x (tw p) pt
       | _ -> assert false)
-  | Dispose -> imm 0L
+  | Dispose -> ()
   | Str -> (
       let x = first () in
       match ty fl (argn 1) with
@@ -998,9 +996,18 @@ and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
           else begin
             let v = value fl x in
             rt_proc fl Rt.Int_str [ v; tw (ad ()); imm_i maxlen ]
-          end;
-          imm 0L
+          end
       | _ -> assert false)
+  | _ -> assert false
+
+(* Ord, Chr, Abs, Sqrt, Length, Copy, ...: called for their value *)
+and builtin_function fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
+  let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
+  let first () = match first_arg with Some x -> x | None -> assert false in
+  let argn k = (List.nth args k).aexpr in
+  match name with
+  | Realbits -> fbin fl Q.F2B (real_value fl (first ()))
+  | Bitsreal -> fbin fl Q.B2F (value fl (first ()))
   | (Chr | Cast) when size_of (ty fl e) = 1 && size_of (ty fl (first ())) <> 1 -> (
       (* Chr, Byte(...), Char(...): a wider value wraps to the byte, as when folded *)
       match value fl (first ()) with

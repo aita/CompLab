@@ -973,11 +973,10 @@ and builtin_low_high c e (name : Builtin.t) (x : expr) : ty =
       end
 
 (* The builtin functions of one main argument, of type [t] and constant value
-   [v] (if it has one): Ord, Chr, Succ, Pred, Abs, Sqr, Odd, UpCase, Length,
-   Copy and Pos. *)
+   [v] (if it has one): Ord, Chr, Succ, Pred, Abs, Sqr, Odd, UpCase and the
+   real functions here, Length, Copy and Pos in [string_function]. *)
 and builtin_function c e (name : Builtin.t) args t v : ty =
   let text = Builtin.to_string name in
-  let n = List.length args in
   let b = base_of t in
   match name with
   | Ord ->
@@ -1040,6 +1039,14 @@ and builtin_function c e (name : Builtin.t) args t v : ty =
          | _ -> ());
         TChar
       end
+  | Length | Copy | Pos -> string_function c e name args t v
+  | _ -> err c e.epos ("unknown builtin " ^ text)
+
+(* Length, Copy and Pos, whose main argument (of type [t] and constant
+   value [v]) is a string. *)
+and string_function c e (name : Builtin.t) args t v : ty =
+  let n = List.length args in
+  match name with
   | Length ->
       if not (is_stringish t) then err c e.epos "Length needs a string"
       else begin
@@ -1068,7 +1075,7 @@ and builtin_function c e (name : Builtin.t) args t v : ty =
         if (not (is_stringish t)) || not (is_stringish st) then err_ c e.epos "Pos needs strings";
         TInt
       end
-  | _ -> err c e.epos ("unknown builtin " ^ text)
+  | _ -> invalid_arg ("string_function " ^ Builtin.to_string name)
 
 (* A real function of a constant [x] is a constant: Trunc and Round give an
    integer (an error outside Integer), the others a real. *)
