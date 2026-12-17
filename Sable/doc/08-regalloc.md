@@ -1208,6 +1208,88 @@ Lean の `sablec -O`（[17 章 §9](17-sablec.md)）は `Regalloc.lean` の `isR
 `rematCosts`・`deadDefs`・`biased` に、OCaml 版は `lib/back/regalloc.ml` と `Target.remat`・`remat_size`
 に同じものを持ち、Python とバイト単位で同じ出力を出します。
 
+## 13. 呼び出しをまたぐ実数を呼び出しの所で分ける（x86-64、`-O`）
+
+x86-64 の System V ABI には callee-saved の xmm レジスタがありません（[23 章 §4](23-real.md)）。
+呼び出しは 16 本全てを壊すので、呼び出しをまたいで生きる実数の temp は、xmm のどの色とも干渉し、
+必ず実スピルになります。§5 のスピルは「定義の後に store、使う所ごとに load」なので、呼び出しの
+前後だけでなく、呼び出しから離れた所の使用も全てメモリを通ります。aobench の `AmbientOcclusion` の
+`theta`（`Sqrt(Rand)`）は `SinCos` の呼び出しをまたぎ、その後で 4 回使われるので、呼び出しの後に
+`movsd xmm, [rbp-280]` が 4 回ありました（`theta * theta` では同じ枠を 2 回読みます）。
+`SysReal.SinCos` も、`KernelCos` の結果を枠に置いてから読み直して符号を反転し、また枠に書いていました。
+
+### 選んだ方法
+
+3 つの案を比べました。
+
+- **(a) Sable の中だけの約束で、xmm8〜xmm15 を callee-saved にする。** 呼び出しをまたぐ実数は
+  レジスタに残せますが、その約束で呼ばれうる全ての手続き（`SysReal`、ユニット、`--dynamic` の共有
+  ライブラリ、ランタイムのアセンブリ）が守らなければ壊れます。守る側は、使う xmm8〜xmm15 を入口で保存し
+  出口で戻すので、`SinCos`・`KernelSin`・`KernelCos` のような葉の手続きが、呼ばれるたびに払うことに
+  なります。証明書の検査器（Lean の `Coloring.lean` と `tests/certcheck.py`）の「呼び出しが壊す
+  レジスタ」の表も、呼ぶ相手によって変えねばなりません。
+- **(b) 呼び出しの所で分ける。** 値を呼び出しの直前に 1 回 store し、直後に 1 回 load して、ほかの所では
+  レジスタに置く。どの約束も変えず、呼ばれる側も検査器も変わりません。
+- **(c) 呼び出しそのものを減らす。** 呼び出しを含む手続きのインライン展開（[21 章 §5](21-backopt.md)）。
+  aobench では `Trace` を展開すると、`AmbientOcclusion` の内側のループで実数がまたぐ呼び出しは
+  `SinCos` だけになります（`RaySphere`・`RayPlane` には番地しか渡さず、実数は全てメモリの中です）。
+
+(c) を入れた後の aobench で呼び出しをまたぐ実数は、`AmbientOcclusion` の `theta` 1 つと、`SinCos` の
+中の 2 つ（引数 `x` と最初の結果）だけです。(a) で得られるのはこの 3 つの store と load ですが、その代わりに
+`SinCos` は xmm8〜xmm15 の保存を毎回払います。(b) は同じ 3 つを 1 組の store と load に減らし、
+危険がないので、(b) を選びました。(a) を AArch64 と RISC-V に当てはめる必要もありません（どちらも
+callee-saved の浮動小数点のレジスタを持ち、呼び出しをまたぐ実数はそこに入ります）。
+
+### `split_around_calls`
+
+`regalloc.split_around_calls` は、`-O` で、callee-saved の浮動小数点のレジスタを持たない機械
+（`Target.fcallee` が空、つまり x86-64）の、実数を使う関数で、割り付けの前に 1 回だけ働きます。
+
+1. 呼び出し（浮動小数点の caller-saved を全て `defs` に持つ `Oper`）ごとに、その後で生きていて呼び出しが
+   定義しない実数の仮想 temp を集める。作り直せる temp（§12 の `remat_values`。定数など）は除く。
+2. temp ごとに、またぐ呼び出しを、間に temp の使用も定義もラベルも分岐もない並び（`straight`）でまとめる。
+   `Touch; Touch; Touch` のような続けての呼び出しは 1 組になる。
+3. 分けたときの費用は「組ごとに store と load の 2 つ」を、スピルの費用（§5）と同じ 10 の深さ乗で重みを付けて
+   足したもの。スピルしたときの費用は temp の定義と使用の重みの和（§5 の `cost` そのもの）。分けた方が
+   **真に**小さいときだけ分ける。ループの中の呼び出しをまたぎ、1 周に 1 回しか使わない値（`Render` の
+   `col`）は、分けると 1 周に 2 つの命令ですが、スピルなら定義と使用の 2 つなので、分けません。
+4. 分ける temp `t` ごとに新しい実数の temp `s` を作り、組の最初の呼び出しの直前に `movapd s, t`、最後の
+   呼び出しの直後に `movapd t, s` を置く。
+
+`s` は呼び出しをまたいでしか生きないので、xmm の全ての色と干渉し、§5 のとおり実スピルになって、
+2 つの move は `movsd [枠], t` と `movsd t, [枠]` になります（スピルの書き換えが作る短い temp は
+`t` と融合します）。`t` 自身はもう呼び出しをまたがないので、ほかの temp と同じように色をもらいます。
+2 つの move と `s` は割り付けに渡す命令列（証明書の `input`）の一部なので、証明書の形も検査器も
+変わりません。
+
+```
+    movsd qword ptr [rbp-296], xmm9     ← theta を 1 回書く
+    call SysReal$SinCos
+    movsd xmm9, qword ptr [rbp-296]     ← 1 回読む
+    lea rax, [rbp-208]
+    movsd xmm8, qword ptr [rax]
+    mulsd xmm8, xmm9                    ← 前は 4 回とも枠から読んでいた
+    mulsd xmm0, xmm9
+    mulsd xmm9, xmm9
+```
+
+RISC-V と AArch64 では何もしないので、出力は 1 バイトも変わりません（Lean の `sablec` は RISC-V だけ
+なので、変える所はありません）。OCaml 版は `lib/back/regalloc.ml` の `split_around_calls` に同じものを
+持ち、x86-64 の出力は Python とバイト単位で同じです。
+
+### 測った数
+
+aobench を x86-64 の callgrind で数えると（64×64、副画素 2、サンプル 8）、これだけで 2 億 7439 万命令が
+2 億 7227 万に（−0.8%）減りました。`SinCos` が 2691 万から 2648 万、`AmbientOcclusion` が 5389 万から
+5219 万です。小さいのは、呼び出しをまたぐ実数がもともと少ないからです（上の (c)）。
+`examples/realcalls.pas` は、1 つの呼び出しの後で何度も使う値、続けての 3 つの呼び出し、ループの中の
+呼び出し（分けない）、呼び出しの引数でもある値、片方の枝の呼び出しを試します。`tests/test_calls.py` は、
+手で書いた命令列で、呼び出しの前後に move が入ること、RISC-V と AArch64 では何もしないこと、スピルの方が
+安いときは分けないことを確かめ、`realcalls.pas` の `Row` の 3 つの呼び出しに store と load が 1 つずつ
+であること、証明書を Python の写しと Lean の検査器が受け付けることを確かめます。さらに、呼び出しをまたぐ
+実数をループと枝の中で計算するでたらめなプログラムを x86-64 の `-O` で実行し、Quad IR のインタプリタと
+ビット単位で同じ出力になることを確かめます。
+
 ---
 
 [← 7. 命令選択](07-select.md) ／ [目次](index.md) ／ [9. 出力とランタイム →](09-emit.md)

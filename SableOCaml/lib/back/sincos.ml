@@ -2,7 +2,7 @@
    Sable/sable/opt/sincos.py, doc/23-real.md §6).
 
    SysReal's SinCos(x, c) reduces x once and returns Sin(x), with Cos(x) in
-   c, exactly the bits of the two calls. At -O, after inlining, a call
+   c, exactly the bits of the two calls. At -O, before inlining, a call
    s := SysReal$Sin(x) and a later c := SysReal$Cos(x) in one block (or the
    other way round), with nothing between them assigning x and the later
    result neither read nor assigned between them, become

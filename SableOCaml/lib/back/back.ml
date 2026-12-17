@@ -97,9 +97,9 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
   let calls =
     if optimize then begin
       List.iter Cfg.tidy m.functions;
-      let calls = Inline.inline_module m in
+      (* Sin and Cos are paired before inlining, which splits blocks (doc/23-real.md §6) *)
       ignore (Sincos.sincos_module m);
-      calls
+      Inline.inline_module m
     end
     else []
   in

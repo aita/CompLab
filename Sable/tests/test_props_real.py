@@ -113,8 +113,8 @@ def test_sincos_pairs_only_one_value_in_one_block() -> None:
     inplace_module(m)
     for f in m.functions:
         tidy(f)
-    inline_module(m)
     got = sincos_module(m)
+    inline_module(m)
     assert got["sable_main"] == 2
     assert all(n == 0 for name, n in got.items() if name != "sable_main")
     assert m.fsig["SysReal$SinCos"] == ((True, False), True)

@@ -877,6 +877,84 @@ def rewrite(f: Q.Function, code: list[Instr], spilled: list[int], fresh: set[int
     return out
 
 
+def split_around_calls(f: Q.Function, code: list[Instr], target: Target) -> list[Instr]:
+    """-O, on a machine with no callee-saved floating-point register (x86-64,
+    doc/08-regalloc.md §13): a real live across a call can only be in memory
+    there, and a spilled temp is loaded before every use and stored after every
+    definition, also where no call is near. So a temp for which that costs more
+    is split around its calls instead: a move to a new temp just before each
+    call it is live across, and a move back just after. The new temp lives only
+    across calls, where every floating-point register is clobbered, so it is
+    spilled (a store before the call and a load after it) and the temp itself
+    keeps a register everywhere else.
+
+    Calls that follow each other in straight-line code with no use or
+    definition of the temp between them share one save and one restore. The
+    cost of the split is a store and a load per such group, weighted by 10 to the
+    loop depth, as the allocator weighs spill code; the temp is split only when
+    that is less than its own spill cost (its uses and definitions, weighted the
+    same way). A temp that can be computed again (rematerialised) is left alone."""
+    if target.fcallee or not f.freal:
+        return code
+    clobbered = set(target.fcaller)
+    calls = [k for k, i in enumerate(code)
+             if isinstance(i, Oper) and i.jumps is None and clobbered <= set(i.dst)]
+    if not calls:
+        return code
+    phys = f.phys
+    live = liveness(code)
+    depth = loop_depth(code, recursion=True)
+    remat = remat_values(code, target, phys)
+
+    def weight(k: int) -> float:
+        return 10.0 ** min(depth[k], 300)
+
+    cost: dict[int, float] = {}                  # real temp -> its spill cost
+    for k, i in enumerate(code):
+        for n in (*R.defs(i), *R.uses(i)):
+            if n >= phys and n in f.freal:
+                cost[n] = cost.get(n, 0.0) + weight(k)
+    across: dict[int, list[int]] = {}            # real temp -> the calls it is live across
+    for k in calls:
+        for t in live[k]:
+            if t >= phys and t in f.freal and t not in remat and t not in R.defs(code[k]):
+                across.setdefault(t, []).append(k)
+
+    def straight(a: int, b: int, t: int) -> bool:
+        """Whether the code from after ``a`` to ``b`` is straight-line and leaves t alone."""
+        for i in code[a + 1:b + 1]:
+            if isinstance(i, LabelI) or (isinstance(i, Oper) and i.jumps is not None):
+                return False
+            if t in R.defs(i) or t in R.uses(i):
+                return False
+        return True
+
+    before: dict[int, list[Instr]] = {}
+    after: dict[int, list[Instr]] = {}
+    for t in sorted(across):
+        groups: list[list[int]] = []
+        for k in across[t]:
+            if groups and straight(groups[-1][-1], k, t):
+                groups[-1].append(k)
+            else:
+                groups.append([k])
+        if sum(2 * weight(g[0]) for g in groups) >= cost[t]:
+            continue
+        s = f.new_temp()
+        f.freal.add(s)
+        for g in groups:
+            before.setdefault(g[0], []).append(MoveI(target.fmove_asm, s, t))
+            after.setdefault(g[-1], []).append(MoveI(target.fmove_asm, t, s))
+    if not before:
+        return code
+    out: list[Instr] = []
+    for k, i in enumerate(code):
+        out += before.get(k, [])
+        out.append(i)
+        out += after.get(k, [])
+    return out
+
+
 def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = True,
              target: Target | None = None, tuned: bool = False) -> Result:
     """Colour ``code`` with ``k`` registers of ``target`` (RISC-V by default);
@@ -891,6 +969,8 @@ def allocate(f: Q.Function, code: list[Instr], k: int = 25, snapshots: bool = Tr
     real = f.fregs and (bool(f.freal) or any(32 <= t < 64 for i in code for t in (*R.defs(i), *R.uses(i))))
     fcolours = target.fcolours(k) if real else []
     callee = target.callee + (target.fcallee if real else [])
+    if tuned and real:
+        code = split_around_calls(f, code, target)
 
     given = code
     fresh: set[int] = set()                         # temps made by spill code

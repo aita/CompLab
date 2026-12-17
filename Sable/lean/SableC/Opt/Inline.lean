@@ -1,6 +1,7 @@
 /-
   Inline：SSA の前に -O が消す呼出し（21 章 §5・§8）。Python の `opt/inline.py`。
   末尾再帰をループにし、このモジュールの小さな手続き（入れ子の手続きも）を呼出し元に展開する。
+  ほかの手続きを呼ぶものも展開するが、呼出しグラフの閉路の上のもの（再帰するもの）は展開しない。
 -/
 import SableC.Opt.Fn
 
@@ -94,20 +95,52 @@ def linkOnlyAsBase (g : Fn) : Bool := Id.run do
     if (termUses x.term).contains l then return false
   return !g.params.contains l
 
-/-- 展開できる手続き（名前から `fns` の添字へ）。 -/
-def inlinable (fns : Array Fn) (exports : Array String) (main : String) : HashMap String Nat := Id.run do
+/-- `g` が呼ぶ手続き。 -/
+def callees (g : Fn) : Array String :=
+  g.blockList.foldl (init := #[]) fun acc x => x.body.foldl (init := acc) fun acc q =>
+    match q with
+    | .call _ fn _ _ => if acc.contains fn then acc else acc.push fn
+    | _ => acc
+
+/-- 自分を（直接か、このモジュールのほかの手続きを通して）呼びうる手続き：呼出しグラフの閉路の上にあるもの。 -/
+def recursive (fns : Array Fn) : HashSet String := Id.run do
+  let calls : HashMap String (Array String) := fns.foldl (init := {}) fun m g => m.insert g.name (callees g)
+  let mut out : HashSet String := {}
+  for g in fns do
+    let mut seen : HashSet String := {}
+    let mut todo := calls.getD g.name #[]
+    -- どの名前も 1 度しか積まないので、`calls` の辺の数だけ回れば尽きる
+    for _ in [0:(fns.foldl (fun n f => n + (calls.getD f.name #[]).size) 0) + 1] do
+      let some h := todo.back? | break
+      todo := todo.pop
+      if h == g.name then
+        out := out.insert g.name
+        break
+      if seen.contains h || !calls.contains h then continue
+      seen := seen.insert h
+      todo := todo ++ calls.getD h #[]
+  return out
+
+/-- 展開してよい `g` の命令の数の上限：1 か所からしか呼ばれない入れ子の手続きは `ONCE`、ほかは `SMALL`。 -/
+def bound (g : Fn) (sites : HashMap String Nat) : Nat :=
+  if g.link.isSome && sites.getD g.name 0 == 1 then ONCE else SMALL
+
+/-- 展開できる手続き（名前から `fns` の添字と `bound` へ）。呼出しを含んでもよいが、再帰するものは除く。 -/
+def inlinable (fns : Array Fn) (exports : Array String) (main : String) : HashMap String (Nat × Nat) := Id.run do
   let sites := callSites fns
+  let cycles := recursive fns
   let mut out := {}
   for i in [0:fns.size] do
     let g := fns[i]!
-    let limit := if g.link.isSome && sites.getD g.name 0 == 1 then ONCE else SMALL
+    let limit := bound g sites
     if exports.contains g.name || g.name == main || !g.slots.isEmpty || size g > limit then continue
+    if cycles.contains g.name then continue
     if g.blockList.any (·.body.any fun q => match q with
-        | .call .. => true | .frameAddr _ _ none => true | _ => false) then continue
+        | .frameAddr _ _ none => true | _ => false) then continue
     if g.link.isSome && !linkOnlyAsBase g then continue
     if g.link.isNone && g.blockList.any (·.body.any fun q => match q with | .frameAddr .. => true | _ => false) then
       continue
-    out := out.insert g.name i
+    out := out.insert g.name (i, limit)
   return out
 
 /-- 呼出し `blk.body[k]` の静的リンク `link` が、`f` 自身のフレームポインタか。 -/
@@ -213,7 +246,7 @@ def inlineCall (f0 : Fn) (b : BlockId) (k : Nat) (g : Fn) (lslot : Option SlotId
       let act : RenM Quad := do
         let c ← mapOperandsM temp q
         match c with
-        | .bin .. | .copy .. | .load .. | .addr .. | .frameAddr .. =>
+        | .bin .. | .copy .. | .load .. | .addr .. | .frameAddr .. | .call (some _) .. =>
           match def? c with
           | some d => return setDst c (← tempT d)
           | none => return c
@@ -306,9 +339,9 @@ def inlineModule (fns0 : Array Fn) (exports : Array String) (main : String) :
           let q := x.body[k]!
           let mut done := false
           if let .call _ fn _ link := q then
-            if let some gi := small[fn]? then
+            if let some (gi, limit) := small[fn]? then
               let g := fns[gi]!
-              if fn != f.name && size f < BIG && link.isNone == g.link.isNone &&
+              if fn != f.name && size f < BIG && size g ≤ limit && link.isNone == g.link.isNone &&
                   (match link with | none => true | some l => ownFrame f x k l) then
                 let (f', after) := inlineCall f blk k g (linkSlot fns f)
                 fns := fns.set! i f'

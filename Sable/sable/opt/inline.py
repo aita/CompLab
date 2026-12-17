@@ -19,9 +19,14 @@ of ``G``'s body when ``G``:
     and is not the main program,
   * has no frame slots and takes no address in its own frame (its body then
     means the same in any frame),
-  * calls nothing, itself included (so inlining terminates),
+  * is on no cycle of calls within the module (``recursive``: it cannot call
+    itself, directly or through others), so inlining terminates; it may call
+    other routines, and the copy then calls them from the caller (``Trace`` in
+    aobench, doc/20-bench.md §14),
   * has at most ``SMALL`` instructions (terminators included), or ``ONCE``
-    if it is nested and called from one place only;
+    if it is nested and called from one place only (``bound``). The bound is
+    checked again on the body that is copied: a routine whose own calls were
+    inlined earlier in the same round may have grown past it;
   * if nested, uses its static link only as the base of ``FrameAddr``s of
     slots of its parent (``link_only_as_base``), and is called with the
     caller's own frame as the link (``own_frame``): the call is then in the
@@ -32,12 +37,12 @@ of ``G``'s body when ``G``:
 and the caller has fewer than ``BIG``. The caller's block is split at the
 call: the part before it copies the arguments to fresh copies of ``G``'s
 parameters and jumps to the copy of ``G``'s entry; a ``return v`` becomes
-``dst := v`` and a jump to the part after. A routine whose calls were all
-inlined may then be inlined itself, so this runs in rounds (``ROUNDS`` at
-most). ``G`` itself stays, for its other callers, unless it is nested and no
-call names it any more: then it is removed, and a slot of its parent that is
-then only stored to (the link slot) goes with its stores
-(``drop_written_only``).
+``dst := v`` and a jump to the part after. The calls in the copy are not
+looked at again in the same round; the next round may inline them, so this
+runs in rounds (``ROUNDS`` at most). ``G`` itself stays, for its other
+callers, unless it is nested and no call names it any more: then it is
+removed, and a slot of its parent that is then only stored to (the link
+slot) goes with its stores (``drop_written_only``).
 """
 
 from __future__ import annotations
@@ -126,22 +131,55 @@ def call_sites(m: Q.Module) -> dict[str, int]:
     return n
 
 
-def inlinable(m: Q.Module) -> dict[str, Q.Function]:
-    """The routines that may be inlined (see the module's docstring), by name."""
-    out: dict[str, Q.Function] = {}
-    sites = call_sites(m)
+def callees(g: Q.Function) -> set[str]:
+    """The routines that ``g`` calls."""
+    return {q.fn for b in g.blocks.values() for q in b.body if isinstance(q, Q.Call)}
+
+
+def recursive(m: Q.Module) -> set[str]:
+    """The routines of ``m`` that can call themselves, directly or through others
+    of ``m``: those on a cycle of the call graph."""
+    calls = {g.name: callees(g) for g in m.functions}
+    out: set[str] = set()
     for g in m.functions:
-        limit = ONCE if g.link is not None and sites.get(g.name, 0) == 1 else SMALL
+        seen: set[str] = set()
+        todo = list(calls[g.name])
+        while todo:
+            h = todo.pop()
+            if h == g.name:
+                out.add(g.name)
+                break
+            if h in seen or h not in calls:
+                continue
+            seen.add(h)
+            todo.extend(calls[h])
+    return out
+
+
+def bound(g: Q.Function, sites: dict[str, int]) -> int:
+    """The most instructions ``g`` may have to be inlined: ``ONCE`` for a nested
+    routine called from one place, else ``SMALL``."""
+    return ONCE if g.link is not None and sites.get(g.name, 0) == 1 else SMALL
+
+
+def inlinable(m: Q.Module) -> dict[str, tuple[Q.Function, int]]:
+    """The routines that may be inlined (see the module's docstring), by name,
+    each with its ``bound``."""
+    out: dict[str, tuple[Q.Function, int]] = {}
+    sites = call_sites(m)
+    cycles = recursive(m)
+    for g in m.functions:
+        limit = bound(g, sites)
         if g.name in m.exports or g.name == m.main or g.slots or size(g) > limit:
             continue
-        if any(isinstance(q, Q.Call) or (isinstance(q, Q.FrameAddr) and q.base is None)
-               for b in g.blocks.values() for q in b.body):
+        if g.name in cycles or any(isinstance(q, Q.FrameAddr) and q.base is None
+                                   for b in g.blocks.values() for q in b.body):
             continue
         if g.link is not None and not link_only_as_base(g):
             continue
         if g.link is None and any(isinstance(q, Q.FrameAddr) for b in g.blocks.values() for q in b.body):
             continue
-        out[g.name] = g
+        out[g.name] = (g, limit)
     return out
 
 
@@ -262,7 +300,8 @@ def inline_call(f: Q.Function, blk: Q.Block, k: int, g: Q.Function,
                 continue
             c = copy.copy(q)
             Q.map_operands(c, temp)
-            if isinstance(c, (Q.Bin, Q.Copy, Q.Load, Q.Addr, Q.FrameAddr)):
+            # a call of the copy defines its own copy of the result (g may call others)
+            if isinstance(c, (Q.Bin, Q.Copy, Q.Load, Q.Addr, Q.FrameAddr, Q.Call)) and c.dst is not None:
                 d = temp(c.dst)
                 assert isinstance(d, int)
                 c.dst = d
@@ -336,10 +375,11 @@ def inline_module(m: Q.Module) -> dict[str, tuple[int, int]]:
                 k = 0
                 while k < len(blk.body):
                     q = blk.body[k]
-                    if (isinstance(q, Q.Call) and q.fn in small and q.fn != f.name and size(f) < BIG
-                            and (q.link is None) == (small[q.fn].link is None)
+                    g, limit = small.get(q.fn, (None, 0)) if isinstance(q, Q.Call) else (None, 0)
+                    if (isinstance(q, Q.Call) and g is not None and q.fn != f.name and size(f) < BIG
+                            and size(g) <= limit and (q.link is None) == (g.link is None)
                             and (q.link is None or own_frame(f, blk, k, q.link))):
-                        blk = inline_call(f, blk, k, small[q.fn], link_slot(m, f))
+                        blk = inline_call(f, blk, k, g, link_slot(m, f))
                         inlined[f.name] += 1
                         changed = True
                         k = 0

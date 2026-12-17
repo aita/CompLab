@@ -1,5 +1,6 @@
 (* Calls that -O removes before SSA: tail recursion becomes a loop, small
-   routines are inlined (port of Sable/sable/opt/inline.py; doc/21-backopt.md §5). *)
+   routines are inlined, also ones that call others, but none on a cycle of
+   calls (port of Sable/sable/opt/inline.py; doc/21-backopt.md §5). *)
 
 open Sable_ir
 open Quad
@@ -136,20 +137,50 @@ let link_only_as_base (g : function_) =
       (blocks g)
     && not (List.mem l g.params)
 
-let inlinable (m : module_) : (string, function_) Hashtbl.t =
+(** The routines that [g] calls. *)
+let callees (g : function_) =
+  List.sort_uniq compare (List.filter_map (function Call { fn; _ } -> Some fn | _ -> None) (all_quads g))
+
+(** The routines of [m] that can call themselves, directly or through others
+    of [m]: those on a cycle of the call graph. *)
+let recursive (m : module_) : (string, unit) Hashtbl.t =
+  let calls = Hashtbl.create 16 in
+  List.iter (fun g -> Hashtbl.replace calls g.name (callees g)) m.functions;
   let out = Hashtbl.create 8 in
-  let sites = call_sites m in
   List.iter
     (fun g ->
-      let limit =
-        if g.link <> None && Tbl.count sites g.name = 1 then once_limit else small_limit
+      let seen = Hashtbl.create 16 in
+      let rec reaches = function
+        | [] -> false
+        | h :: _ when h = g.name -> true
+        | h :: rest when Hashtbl.mem seen h || not (Hashtbl.mem calls h) -> reaches rest
+        | h :: rest ->
+          Hashtbl.replace seen h ();
+          reaches (Hashtbl.find calls h @ rest)
       in
+      if reaches (Hashtbl.find calls g.name) then Hashtbl.replace out g.name ())
+    m.functions;
+  out
+
+(** The most instructions [g] may have to be inlined: [once_limit] for a nested
+    routine called from one place, else [small_limit]. *)
+let bound (g : function_) sites = if g.link <> None && Tbl.count sites g.name = 1 then once_limit else small_limit
+
+(** The routines that may be inlined, by name, each with its [bound]. *)
+let inlinable (m : module_) : (string, function_ * int) Hashtbl.t =
+  let out = Hashtbl.create 8 in
+  let sites = call_sites m in
+  let cycles = recursive m in
+  List.iter
+    (fun g ->
+      let limit = bound g sites in
       let qs = all_quads g in
       if not (List.mem g.name m.exports || g.name = m.main || Ordered_table.length g.slots > 0 || size g > limit
-              || List.exists (function Call _ | FrameAddr { base = None; _ } -> true | _ -> false) qs
+              || Hashtbl.mem cycles g.name
+              || List.exists (function FrameAddr { base = None; _ } -> true | _ -> false) qs
               || (g.link <> None && not (link_only_as_base g))
               || (g.link = None && List.exists (function FrameAddr _ -> true | _ -> false) qs))
-      then Hashtbl.replace out g.name g)
+      then Hashtbl.replace out g.name (g, limit))
     m.functions;
   out
 
@@ -257,6 +288,7 @@ let inline_call ?lslot (f : function_) (blk : block) (k : int) (g : function_) :
              | Load r -> r.dst <- temp_of r.dst
              | Addr r -> r.dst <- temp_of r.dst
              | FrameAddr r -> r.dst <- temp_of r.dst
+             | Call ({ dst = Some d; _ } as r) -> r.dst <- Some (temp_of d)
              | _ -> ());
             [ c ]
         in
@@ -328,10 +360,13 @@ let inline_module (m : module_) : (string * (int * int)) list =
     let small = inlinable m in
     let inline_into f =
       let inlinable_call blk k = function
-        | Call { fn; link; _ } ->
-          Hashtbl.mem small fn && fn <> f.name && size f < big_limit
-          && (link = None) = ((Hashtbl.find small fn).link = None)
-          && (link = None || own_frame f blk k link)
+        | Call { fn; link; _ } -> (
+          match Hashtbl.find_opt small fn with
+          | Some (g, limit) ->
+            fn <> f.name && size f < big_limit && size g <= limit
+            && (link = None) = (g.link = None)
+            && (link = None || own_frame f blk k link)
+          | None -> false)
         | _ -> false
       in
       (* after inlining a call, the rest of the block is a new block: scan it from its start *)
@@ -339,7 +374,7 @@ let inline_module (m : module_) : (string * (int * int)) list =
         | [] -> ()
         | (Call { fn; _ } as q) :: _ when inlinable_call blk k q ->
           let lslot = link_slot m f in
-          let after = inline_call ?lslot f blk k (Hashtbl.find small fn) in
+          let after = inline_call ?lslot f blk k (fst (Hashtbl.find small fn)) in
           Tbl.incr inlined f.name;
           scan after 0 after.body
         | _ :: rest -> scan blk (k + 1) rest

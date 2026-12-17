@@ -369,8 +369,8 @@ let map_term_operands f t =
   | Ret _ -> ()
 
 (** A fresh instruction with the same fields, to be changed apart from the
-    original.  Calls and φs, which the passes that copy blocks never copy,
-    are returned as they are. *)
+    original (a call too: the inliner copies the calls of the routine it
+    inlines; doc/21-backopt.md §5). *)
 let copy_quad = function
   | Bin r -> Bin { r with dst = r.dst }
   | Copy r -> Copy { r with dst = r.dst }
