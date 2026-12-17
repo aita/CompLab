@@ -1,8 +1,14 @@
-"""Pascal types, their sizes, and assignment compatibility.
+"""Pascal types, their sizes, and assignment compatibility (doc/02-semant.md).
 
 Types are compared by identity (``eq=False``), which is Turbo Pascal's name
 equivalence: two array types declared separately are different types even if
 they look the same. The predefined scalar types are singletons.
+
+Main entry points: the type classes (``IntT`` ... ``ErrorT``, ``PType``),
+``size_of``/``align_of`` (the data layout, doc/A-language.md), ``bounds``,
+``assignable`` (assignment compatibility) and ``show`` (types in messages).
+Textbook background: type checking with name equivalence, Appel, Modern
+Compiler Implementation, ch. 5.
 """
 
 from __future__ import annotations
@@ -13,6 +19,16 @@ from dataclasses import dataclass, field
 # Integer is 64-bit two's complement.
 INT_MIN = -(1 << 63)
 INT_MAX = (1 << 63) - 1
+
+# A string's length is kept in its first byte, so it holds at most 255 characters.
+MAX_STRING_LENGTH = 255
+# A whole string buffer: the length byte and the longest string.
+STRING_BUFFER_SIZE = MAX_STRING_LENGTH + 1
+# A set's elements have ordinal values in 0..255; one bit each is 32 bytes.
+SET_MAX_ELEMENT = 255
+SET_SIZE = 32
+# A set of elements numbered 0..63 is the 64 bits of one register.
+SMALL_SET_BITS = 64
 
 
 @dataclass_transform(eq_default=False)
@@ -97,7 +113,7 @@ class PointerT:
 @tdef
 class StringT:
     """string[maxlen]: a length byte, then up to maxlen characters."""
-    maxlen: int = 255
+    maxlen: int = MAX_STRING_LENGTH
 
 
 @tdef
@@ -119,7 +135,7 @@ INTEGER = IntT()
 BOOLEAN = BoolT()
 CHAR = CharT()
 REAL = RealT()
-STRING = StringT(255)
+STRING = StringT(MAX_STRING_LENGTH)
 NIL = NilT()
 ERROR = ErrorT()
 BYTE = SubrangeT(INTEGER, 0, 255, "Byte")
@@ -160,7 +176,7 @@ def is_small_set(t: SetT) -> bool:
     if isinstance(t.base, ErrorT):
         return True
     lo, hi = bounds(t.base)
-    return lo >= 0 and hi <= 63
+    return lo >= 0 and hi < SMALL_SET_BITS
 
 
 def is_scalar(t: PType) -> bool:
@@ -168,11 +184,6 @@ def is_scalar(t: PType) -> bool:
     if isinstance(t, SetT):
         return is_small_set(t)
     return is_ordinal(t) or isinstance(t, (RealT, PointerT, NilT, ErrorT))
-
-
-def is_real(t: PType) -> bool:
-    """Is this the type Real?"""
-    return isinstance(t, RealT)
 
 
 def is_numeric(t: PType) -> bool:
@@ -192,7 +203,7 @@ def size_of(t: PType) -> int:
         case SubrangeT(lo=lo, hi=hi):
             return 1 if 0 <= lo and hi <= 255 else 8
         case SetT():
-            return 8 if is_small_set(t) else 32
+            return 8 if is_small_set(t) else SET_SIZE
         case StringT(maxlen=n):
             return n + 1
         case ArrayT(index=ix, elem=el):
@@ -236,7 +247,7 @@ def show(t: PType) -> str:
         case PointerT(target=tt):
             return f"^{show(tt) if tt else '?'}"
         case StringT(maxlen=n):
-            return "string" if n == 255 else f"string[{n}]"
+            return "string" if n == MAX_STRING_LENGTH else f"string[{n}]"
         case NilT():
             return "nil"
         case ErrorT():

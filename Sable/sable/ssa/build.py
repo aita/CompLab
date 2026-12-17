@@ -1,4 +1,9 @@
-"""SSA construction: pruned φ placement and renaming (Cytron et al., 1991).
+"""SSA construction: pruned φ placement and renaming (Cytron et al., 1991) (doc/04-ssa.md).
+
+Entry points: ``build(f)`` (with its certificate, ``ssa_cert``) and
+``check_ssa``. Cytron, Ferrante, Rosen, Wegman and Zadeck, "Efficiently
+Computing Static Single Assignment Form and the Control Dependence Graph";
+Appel, Modern Compiler Implementation, ch. 19.1.
 
 1. Liveness on blocks tells, for every temp, where it is live on entry.
 2. φ placement: for a temp ``v`` defined in the blocks ``D``, the iterated
@@ -23,6 +28,9 @@ from typing import Any
 from .. import quad as Q
 from ..cfg import remove_unreachable
 from .dom import DomInfo, dom_cert, dominators
+
+# An index past every instruction of a block, for check_ssa.
+END_OF_BLOCK = 1 << 30
 
 
 def block_liveness(f: Q.Function) -> dict[int, set[int]]:
@@ -210,7 +218,8 @@ def check_ssa(f: Q.Function) -> None:
         for p in blk.phis:
             for pred, a in p.args.items():
                 if isinstance(a, int):
-                    assert a in where and avail(a, pred, 1 << 30), f"φ arg %{a} from B{pred}"
+                    # a φ argument is read at the very end of the predecessor
+                    assert a in where and avail(a, pred, END_OF_BLOCK), f"φ arg %{a} from B{pred}"
         for k, q in enumerate([*blk.body, blk.term]):
             for t in Q.uses(q):
                 assert t in where and avail(t, b, k), f"%{t} used in B{b} not dominated by its definition"

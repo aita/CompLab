@@ -1,4 +1,8 @@
-"""The abstract syntax tree.
+"""The abstract syntax tree (doc/01-syntax.md).
+
+The parser makes it, the semantic analysis (semant.py) reads it, lowering
+(lower.py) walks it. Textbook: abstract syntax, Appel, Modern Compiler
+Implementation, ch. 4.
 
 Nodes carry syntax and a position and nothing else. What the semantic
 analysis learns about a node (its type, the symbol a name refers to) goes

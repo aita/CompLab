@@ -1,5 +1,8 @@
 """A Sin and a Cos of the same value become one call (doc/23-real.md §6).
 
+Entry point: ``sincos_module(m)``. Advanced: -O only. A local
+common-subexpression elimination of two library calls into one.
+
 ``Sin(x)`` and ``Cos(x)`` each reduce x by multiples of pi/2 (SysReal's
 ``RemPio2``) before the polynomial. SysReal's ``SinCos(x, c)`` reduces
 once and returns ``Sin(x)``, with ``Cos(x)`` in ``c``; it is Sin and Cos

@@ -1,5 +1,13 @@
 """Loop optimisations on SSA: invariant code motion, range-check elimination
-and strength reduction of induction variables.
+and strength reduction of induction variables (doc/06-loops.md).
+
+Entry points, in the order pipeline.py runs them: ``licm``, ``checkelim``,
+``strength_reduce`` (the textbook core, doc/06-loops.md) and ``ivpointers``
+(advanced: induction-variable pointers and linear-function test
+replacement, doc/21-backopt.md). Textbook: Appel, Modern Compiler
+Implementation, ch. 18 (loop-invariant hoisting, induction variables,
+strength reduction, array-bounds checks); Allen, Cocke and Kennedy,
+"Reduction of Operator Strength" (1981).
 
 **LICM.** An instruction in a loop is invariant if it is pure and each of
 its operands is an immediate, is defined outside the loop, or is defined by
@@ -43,11 +51,16 @@ more than 2⁴⁴ of them.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from .. import quad as Q
 from ..quad import Imm, Op, Operand
 from ..ssa.dom import DomInfo
 from .forest import Loop
+
+# Test replacement needs a pointer step below this: the two tests then agree
+# unless the loop runs more than 2^44 times (see the module docstring).
+MAX_LFTR_STEP = 1 << 20
 
 
 def defsite(f: Q.Function) -> dict[int, tuple[int, Q.Quad]]:
@@ -59,6 +72,8 @@ def defsite(f: Q.Function) -> dict[int, tuple[int, Q.Quad]]:
                 out[t] = (b.id, q)
     return out
 
+
+# Loop-invariant code motion.
 
 def licm(f: Q.Function, loops: list[Loop]) -> int:
     """Loop-invariant code motion; returns how many instructions moved."""
@@ -93,6 +108,8 @@ def licm(f: Q.Function, loops: list[Loop]) -> int:
                 blk.body = keep
     return moved
 
+
+# Basic induction variables and their ranges.
 
 @dataclass(slots=True)
 class BasicIV:
@@ -169,6 +186,8 @@ def bound_iv(f: Q.Function, iv: BasicIV, d: DomInfo) -> None:
             return
 
 
+# Range-check elimination.
+
 def checkelim(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
     """Range-check elimination; returns how many checks were removed."""
     removed = 0
@@ -213,6 +232,8 @@ def checkelim(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
     return removed
 
 
+# Strength reduction.
+
 def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
     """Strength reduction of i × c and i shl k; returns how many."""
     count = 0
@@ -256,6 +277,17 @@ def strength_reduce(f: Q.Function, loops: list[Loop], d: DomInfo) -> int:
     return count
 
 
+# Induction-variable pointers and test replacement (advanced: doc/21-backopt.md).
+
+class IVStep(NamedTuple):
+    """An induction variable as the pointer passes see it: its start, its step,
+    the temp of its increment and the block of the increment."""
+    init: Operand
+    step: int
+    inc: int
+    inc_block: int
+
+
 def readers(f: Q.Function, t: int) -> list[Q.Quad | Q.Term]:
     """Every instruction (φs and terminators included) that reads ``t``."""
     out: list[Q.Quad | Q.Term] = []
@@ -288,27 +320,24 @@ def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
             blk = f.blocks[b]
             for q in [*blk.phis, *blk.body]:
                 inside.update(Q.defs(q))
-        # φ -> (start, step, the increment, its block)
-        ivs: dict[int, tuple[Operand, int, int, int]] = {
-            iv.phi.dst: (iv.init, iv.step, iv.inc, iv.inc_block) for iv in basics}
+        ivs: dict[int, IVStep] = {iv.phi.dst: IVStep(iv.init, iv.step, iv.inc, iv.inc_block) for iv in basics}
 
         made_here = _make_pointers(f, l, d, copies, inside, ivs)
         made += len(made_here)
 
         # the pointers something still reads, besides a longer sum
-        useful = [p for p, x in made_here if readers(f, x) and 0 < abs(ivs[p][1]) < 1 << 20]
+        useful = [p for p, x in made_here if readers(f, x) and 0 < abs(ivs[p].step) < MAX_LFTR_STEP]
         if useful:
             tests += _replace_tests(f, l, basics, inside, ivs, useful[0])
     return made, tests
 
 
 def _make_pointers(f: Q.Function, l: Loop, d: DomInfo, copies: dict[int, int], inside: set[int],
-                   ivs: dict[int, tuple[Operand, int, int, int]]) -> list[tuple[int, int]]:
+                   ivs: dict[int, IVStep]) -> list[tuple[int, int]]:
     """Turn each x = p + inv in loop l into an induction variable of its own;
     returns (pointer, x) for each. A new pointer goes into ivs and inside."""
     assert l.preheader is not None
-    latch, pre = l.latches[0], f.blocks[l.preheader]
-    header = f.blocks[l.header]
+    latch, header = l.latches[0], f.blocks[l.header]
 
     def root(t: int) -> int:
         """The temp at the start of t's chain of copies."""
@@ -338,27 +367,8 @@ def _make_pointers(f: Q.Function, l: Loop, d: DomInfo, copies: dict[int, int], i
             else:
                 continue
 
-            # The pointer's start; a single offset of every access through x moves into it.
             init, step, inc, ib = ivs[p]
-            us = readers(f, q.dst)
-            offs = {u.off for u in us if isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst}
-            fold = (len(offs) == 1 and 0 not in offs and all(
-                isinstance(u, (Q.Load, Q.Store)) and u.base == q.dst
-                and not (isinstance(u, Q.Store) and u.src == q.dst) for u in us))
-            if init == Imm(0):
-                start = inv
-            else:
-                start = f.new_temp()
-                pre.body.append(Q.Bin(start, Op.ADD, inv, init))
-            if fold:
-                o = next(iter(offs))
-                moved = f.new_temp()
-                pre.body.append(Q.Bin(moved, Op.ADD, start, Imm(o)))
-                start = moved
-                for u in us:
-                    assert isinstance(u, (Q.Load, Q.Store))
-                    u.off = 0
-
+            start = _pointer_start(f, l, q.dst, inv, init)
             ptr, nxt = f.new_temp(), f.new_temp()
             header.phis.append(Q.Phi(ptr, {l.preheader: start, latch: nxt}))
             blk.body[k - 1] = Q.Copy(q.dst, ptr)
@@ -368,14 +378,44 @@ def _make_pointers(f: Q.Function, l: Loop, d: DomInfo, copies: dict[int, int], i
             if ib == b and at + 1 < k:
                 k += 1
             inside.update((ptr, nxt))
-            ivs[ptr] = (start, step, nxt, ib)
+            ivs[ptr] = IVStep(start, step, nxt, ib)
             alias[q.dst] = ptr
             made_here.append((ptr, q.dst))
     return made_here
 
 
+def _pointer_start(f: Q.Function, l: Loop, x: int, inv: Operand, init: Operand) -> Operand:
+    """The start of the pointer that replaces x = p + inv, computed in the
+    preheader: inv + p's start. If every reader of x is a load or store
+    through it at one offset o (not 0), o moves into the start and the
+    accesses get offset 0."""
+    assert l.preheader is not None
+    pre = f.blocks[l.preheader]
+    us = readers(f, x)
+    offs = {u.off for u in us if isinstance(u, (Q.Load, Q.Store)) and u.base == x}
+    fold = (len(offs) == 1 and 0 not in offs and all(
+        isinstance(u, (Q.Load, Q.Store)) and u.base == x
+        and not (isinstance(u, Q.Store) and u.src == x) for u in us))
+
+    start: Operand
+    if init == Imm(0):
+        start = inv
+    else:
+        start = f.new_temp()
+        pre.body.append(Q.Bin(start, Op.ADD, inv, init))
+    if fold:
+        o = next(iter(offs))
+        moved = f.new_temp()
+        pre.body.append(Q.Bin(moved, Op.ADD, start, Imm(o)))
+        start = moved
+        for u in us:
+            assert isinstance(u, (Q.Load, Q.Store))
+            u.off = 0
+    return start
+
+
 def _replace_tests(f: Q.Function, l: Loop, basics: list[BasicIV], inside: set[int],
-                   ivs: dict[int, tuple[Operand, int, int, int]], ptr: int) -> int:
+                   ivs: dict[int, IVStep], ptr: int) -> int:
     """Linear-function test replacement onto pointer ptr; returns how many tests."""
     assert l.preheader is not None
     pre = f.blocks[l.preheader]
@@ -400,7 +440,7 @@ def _replace_tests(f: Q.Function, l: Loop, basics: list[BasicIV], inside: set[in
             continue
 
         # The test becomes ptr = start + (n - init) × c × step.
-        start, c = ivs[ptr][0], ivs[ptr][1]
+        start, c = ivs[ptr].init, ivs[ptr].step
         delta: Operand = n
         if iv.init != Imm(0):
             delta = f.new_temp()

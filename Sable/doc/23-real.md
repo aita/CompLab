@@ -410,7 +410,7 @@ Sable 自身のアセンブラとリンカ（`--toolchain sable`、既定。[13 
 
 | 場所 | |
 |---|---|
-| `lexer.py` `real_value`・`semant.py` `real_int`・`real_round` | リテラル、定数式（§6） |
+| `lexer.py` `real_value`・`constfold.py` `real_int`・`real_round` | リテラル、定数式（§6） |
 | `runtime/sysreal.pas` | 数学関数と書式（§2） |
 | `quad.py` `evaluate_real`・`Module.fsig`・`Function.fregs` | Quad IR（§3） |
 | `fclass.py` `real_temps` | temp の種類（§4） |

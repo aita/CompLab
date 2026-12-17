@@ -1,4 +1,9 @@
-"""Lowering: the checked AST to Quad IR, one Function per routine.
+"""Lowering: the checked AST to Quad IR, one Function per routine (doc/03-quad.md).
+
+Entry point: ``lower(info)``, which makes a ``Q.Module``; ``FnLower`` lowers
+one routine. Textbook: translation to intermediate code, Appel, Modern
+Compiler Implementation, ch. 7 (with static links, ch. 6), and the
+short-circuit code for conditions of the Dragon book (Aho et al., §6.6).
 
 This is Appel's chapter 7 without the trees: a condition is never turned
 into a value unless a value is wanted; ``cond(e, t, f)`` emits branches
@@ -18,6 +23,11 @@ Where a variable lives was decided by the escape analysis:
 A routine nested at level ≥ 2 receives the frame pointer of its parent as
 the static link, and finds the frame of any enclosing routine by following
 links saved in each frame's link slot.
+
+Strings and sets in memory are built in frame temporaries and copied by
+run-time routines; -O later updates them in place (opt/inplace.py). Reals
+are bit patterns in temps; the real functions are calls of SysReal
+(doc/23-real.md).
 """
 
 from __future__ import annotations
@@ -29,7 +39,8 @@ from typing import Literal, TypeIs
 from . import ast as A
 from . import quad as Q
 from . import types as T
-from .quad import Imm, Op, Operand, Temp
+from .constfold import TWO_TO_63
+from .quad import DIVISION_BY_ZERO, INVALID_FLOAT_OP, NIL_POINTER, RANGE_CHECK, Imm, Op, Operand, Temp
 from .semant import REAL_UNIT, BuiltinSym, ConstSym, Info, RoutineSym, VarKind, VarSym, WithField, ordinal_value
 from .source import Pos, error
 from .types import PType
@@ -191,14 +202,27 @@ REAL_LIB: dict[RealLibRoutine, Q.FSig] = {
     "WriteReal": ((True, False, False), False), "StrReal": ((True, False, False, False, False), False),
 }
 
+# The builtins that are procedures, lowered as statements.
+BUILTIN_STATEMENTS = ("write", "writeln", "read", "readln", "inc", "dec", "break", "continue", "exit",
+                      "runerror", "halt", "new", "dispose", "str")
+
 # The builtin functions of reals that are SysReal's routines.
 REAL_FUNCTIONS: dict[str, RealLibRoutine] = {
     "sin": "Sin", "cos": "Cos", "arctan": "ArcTan", "exp": "Exp", "ln": "Ln",
     "round": "Round", "int": "Int", "frac": "Frac",
 }
 
-# 2^63: the reals that Trunc takes lie in [-2^63, 2^63).
-TWO_TO_63 = 9223372036854775808.0
+# Write and Str of a real without a width use 17 columns (` 1.0000000000E+00`),
+# and without decimals, scientific notation.
+REAL_DEFAULT_WIDTH = 17
+REAL_SCIENTIFIC = -1
+
+# With reals, temps 32..63 are the floating-point registers (doc/23-real.md).
+INT_REGISTERS = 32
+INT_AND_REAL_REGISTERS = 64
+
+# A one-byte value kept in a register is truncated with this mask.
+BYTE_MASK = 255
 
 
 def allocate_storage(ms: ModuleState) -> None:
@@ -238,8 +262,8 @@ class FnLower:
         self.ms = ms
         self.info = ms.info
         self.r = r
-        # with reals, temps 32..63 are the floating-point registers (doc/23-real.md)
-        self.f = Q.Function(r.label, [], None, 0, {}, {}, 64 if ms.info.reals else 32, 0, fregs=ms.info.reals)
+        first_temp = INT_AND_REAL_REGISTERS if ms.info.reals else INT_REGISTERS
+        self.f = Q.Function(r.label, [], None, 0, {}, {}, first_temp, 0, fregs=ms.info.reals)
         self.cur = self.f.new_block()
         self.f.entry = self.cur.id
         self.loc: dict[VarSym, Loc] = {}
@@ -351,25 +375,24 @@ class FnLower:
         return self.fbin(Op.FLE, b, a)
 
     def real_format(self, a: A.Arg) -> list[Operand]:
-        """x, its width and its decimals for SysReal's WriteReal and StrReal: no
-        width is 17 (` 1.0000000000E+00`), no decimals -1 (scientific notation)."""
-        w = self.value(a.width) if a.width is not None else Imm(17)
-        d = self.value(a.decimals) if a.decimals is not None else Imm(-1)
+        """x, its width and its decimals for SysReal's WriteReal and StrReal."""
+        w = self.value(a.width) if a.width is not None else Imm(REAL_DEFAULT_WIDTH)
+        d = self.value(a.decimals) if a.decimals is not None else Imm(REAL_SCIENTIFIC)
         return [self.real_value(a.expr), w, d]
 
     def trunc(self, x: Operand) -> Temp:
         """Trunc: run-time error 207 unless -2^63 <= x < 2^63 (a NaN fails both)."""
         lo = self.fbin(Op.FLE, Imm(Q.real_bits(-TWO_TO_63)), x)
-        self.emit(Q.Check(207, Op.NE, lo, Imm(0)))
+        self.emit(Q.Check(INVALID_FLOAT_OP, Op.NE, lo, Imm(0)))
 
         hi = self.fbin(Op.FLT, x, Imm(Q.real_bits(TWO_TO_63)))
-        self.emit(Q.Check(207, Op.NE, hi, Imm(0)))
+        self.emit(Q.Check(INVALID_FLOAT_OP, Op.NE, hi, Imm(0)))
         return self.fbin(Op.F2I, x)
 
     def sqrt(self, x: Operand) -> Temp:
         """Sqrt: run-time error 207 for a negative x or a NaN; Sqrt(-0.0) is -0.0."""
         ok = self.fbin(Op.FLE, Imm(0), x)
-        self.emit(Q.Check(207, Op.NE, ok, Imm(0)))
+        self.emit(Q.Check(INVALID_FLOAT_OP, Op.NE, ok, Imm(0)))
         return self.fbin(Op.FSQRT, x)
 
     def slot_addr(self, slot: int, base: Temp | None = None) -> Temp:
@@ -598,7 +621,7 @@ class FnLower:
                 i = self.value(ix)
                 if rc:
                     k = self.bin(Op.SUB, i, Imm(lo)) if lo else i
-                    self.emit(Q.Check(201, Op.LEU, k, Imm(Q.signed(hi - lo))))
+                    self.emit(Q.Check(RANGE_CHECK, Op.LEU, k, Imm(Q.signed(hi - lo))))
                     lo_off = 0
                 else:
                     k, lo_off = i, lo * es
@@ -608,7 +631,7 @@ class FnLower:
             case A.Deref(base=b, rcheck=rc):
                 p = self.as_temp(self.value(b))
                 if rc:
-                    self.emit(Q.Check(204, Op.NE, p, Imm(0)))
+                    self.emit(Q.Check(NIL_POINTER, Op.NE, p, Imm(0)))
                 return (p, 0)
         # An aggregate value that is not a variable (a string function's result, a literal).
         return (self.as_temp(self.value(e)), 0)
@@ -643,9 +666,9 @@ class FnLower:
         if r is not None:
             # A one-byte variable kept in a register wraps like the byte in memory would.
             if width(t) == 1 and isinstance(v, Imm):
-                self.emit(Q.Copy(r, Imm(v.value & 255)))
+                self.emit(Q.Copy(r, Imm(v.value & BYTE_MASK)))
             elif width(t) == 1:
-                self.emit(Q.Bin(r, Op.AND, v, Imm(255)))
+                self.emit(Q.Bin(r, Op.AND, v, Imm(BYTE_MASK)))
             else:
                 self.emit(Q.Copy(r, v))
             return
@@ -657,7 +680,7 @@ class FnLower:
         if isinstance(t, T.SubrangeT) or isinstance(t, T.EnumT):
             lo, hi = T.bounds(t)
             k = self.bin(Op.SUB, v, Imm(lo)) if lo else v
-            self.emit(Q.Check(201, Op.LEU, k, Imm(Q.signed(hi - lo))))   # unsigned: 2^64 - 1 at most
+            self.emit(Q.Check(RANGE_CHECK, Op.LEU, k, Imm(Q.signed(hi - lo))))   # unsigned: 2^64 - 1 at most
 
     # Statements.
 
@@ -675,40 +698,12 @@ class FnLower:
                 self.value(c, want_result=False)
             case A.Compound():
                 self.compound(s)
-            case A.If(cond=c, then=th, else_=el):
-                bt, join = self.f.new_block(), self.f.new_block()
-                bf = self.f.new_block() if el is not None else join
-                self.cond(c, bt.id, bf.id)
-                self.start(bt)
-                self.stmt(th)
-                if el is None:
-                    self.jump_to(join)
-                else:
-                    self.end_to(join)
-                if el is not None:
-                    self.start(bf)
-                    self.stmt(el)
-                    self.jump_to(join)
-            case A.While(cond=c, body=b):
-                test, body, done = self.f.new_block(), self.f.new_block(), self.f.new_block()
-                self.jump_to(test)
-                self.cond(c, body.id, done.id)
-                self.start(body)
-                self.loops.append((done.id, test.id))
-                self.stmt(b)
-                self.loops.pop()
-                self.jump_to(test)
-                self.start(done)
-            case A.Repeat(body=b, cond=c):
-                body, test, done = self.f.new_block(), self.f.new_block(), self.f.new_block()
-                self.jump_to(body)
-                self.loops.append((done.id, test.id))
-                for x in b:
-                    self.stmt(x)
-                self.loops.pop()
-                self.jump_to(test)
-                self.cond(c, done.id, body.id)
-                self.start(done)
+            case A.If():
+                self.if_(s)
+            case A.While():
+                self.while_(s)
+            case A.Repeat():
+                self.repeat(s)
             case A.For():
                 self.for_(s)
             case A.Case():
@@ -720,6 +715,45 @@ class FnLower:
                 self.stmt(b)
             case A.Empty():
                 pass
+
+    def if_(self, s: A.If) -> None:
+        """if c then s1 [else s2]: the condition jumps to one of the branches."""
+        bt, join = self.f.new_block(), self.f.new_block()
+        bf = self.f.new_block() if s.else_ is not None else join
+        self.cond(s.cond, bt.id, bf.id)
+        self.start(bt)
+        self.stmt(s.then)
+        if s.else_ is None:
+            self.jump_to(join)
+            return
+        self.end_to(join)
+        self.start(bf)
+        self.stmt(s.else_)
+        self.jump_to(join)
+
+    def while_(self, s: A.While) -> None:
+        """while c do body: the test at the top; continue goes back to it."""
+        test, body, done = self.f.new_block(), self.f.new_block(), self.f.new_block()
+        self.jump_to(test)
+        self.cond(s.cond, body.id, done.id)
+        self.start(body)
+        self.loops.append((done.id, test.id))
+        self.stmt(s.body)
+        self.loops.pop()
+        self.jump_to(test)
+        self.start(done)
+
+    def repeat(self, s: A.Repeat) -> None:
+        """repeat body until c: the test at the bottom; continue goes to it."""
+        body, test, done = self.f.new_block(), self.f.new_block(), self.f.new_block()
+        self.jump_to(body)
+        self.loops.append((done.id, test.id))
+        for x in s.body:
+            self.stmt(x)
+        self.loops.pop()
+        self.jump_to(test)
+        self.cond(s.cond, done.id, body.id)
+        self.start(done)
 
     def end_to(self, b: Q.Block) -> None:
         """End the current block with a jump to b; what follows is unreachable until a start()."""
@@ -770,8 +804,8 @@ class FnLower:
             self.emit(Q.Load(d, self.as_temp(v), 0, 8))
             return d
         # A register to 32 bytes: the bits are bytes 0..7, little-endian; the rest are empty.
-        m = self.temp_slot(32, 8, "set")
-        self.rt_proc("memzero", m, Imm(32))
+        m = self.temp_slot(T.SET_SIZE, 8, "set")
+        self.rt_proc("memzero", m, Imm(T.SET_SIZE))
         self.emit(Q.Store(m, 0, v, 8))
         return m
 
@@ -783,7 +817,7 @@ class FnLower:
         hi = self.value(s.hi)
         if width(v.type) == 1 and T.size_of(self.ty(s.hi)) != 1:
             # The bound is converted to the control variable's type, as Turbo Pascal does.
-            hi = Imm(hi.value & 255) if isinstance(hi, Imm) else self.bin(Op.AND, hi, Imm(255))
+            hi = self.to_byte(hi)
         elif isinstance(hi, int):
             hi = self.copy_of(hi)          # the bound is evaluated once
 
@@ -813,6 +847,10 @@ class FnLower:
         d = self.tmp()
         self.emit(Q.Copy(d, t))
         return d
+
+    def to_byte(self, v: Operand) -> Operand:
+        """v wrapped to one byte, as an assignment to a one-byte variable does."""
+        return Imm(v.value & BYTE_MASK) if isinstance(v, Imm) else self.bin(Op.AND, v, Imm(BYTE_MASK))
 
     def case(self, s: A.Case) -> None:
         """A chain of comparisons, one per label; a range is one unsigned comparison."""
@@ -934,7 +972,7 @@ class FnLower:
             s = self.value(r)
             x = self.as_temp(self.value(l))
             inrange = self.f.new_block()
-            self.end(Q.Branch(Op.LTU, x, Imm(64), inrange.id, f))
+            self.end(Q.Branch(Op.LTU, x, Imm(T.SMALL_SET_BITS), inrange.id, f))
             self.start(inrange)
             bit = self.bin(Op.AND, self.bin(Op.SHR, s, x), Imm(1))
             self.end(Q.Branch(Op.NE, bit, Imm(0), t, f))
@@ -1034,7 +1072,7 @@ class FnLower:
             return self.fbin(REAL_ARITH[op], self.real_value(l), self.real_value(r))
         if isinstance(rest, T.StringT):
             a, b = self.string_addr(l), self.string_addr(r)
-            dst = self.temp_slot(256, 1, "concat")
+            dst = self.temp_slot(T.STRING_BUFFER_SIZE, 1, "concat")
             self.rt_proc("str_concat", dst, a, b)
             return dst
         if isinstance(rest, T.SetT):
@@ -1045,12 +1083,12 @@ class FnLower:
                 if op == "*":
                     return self.bin(Op.AND, a, b)
                 return self.bin(Op.AND, a, self.bin(Op.XOR, b, Imm(-1)))
-            dst = self.temp_slot(32, 8, "set")
+            dst = self.temp_slot(T.SET_SIZE, 8, "set")
             self.rt_proc({"+": "set_union", "*": "set_inter", "-": "set_diff"}[op], dst, a, b)
             return dst
         a, b = self.value(l), self.value(r)
         if op in ("div", "mod"):
-            self.emit(Q.Check(200, Op.NE, b, Imm(0)))
+            self.emit(Q.Check(DIVISION_BY_ZERO, Op.NE, b, Imm(0)))
             return self.bin(Op.DIV if op == "div" else Op.REM, a, b)
         return self.bin(ARITH[op], a, b)
 
@@ -1064,7 +1102,7 @@ class FnLower:
             for lo, hi in e.elems:
                 a = self.value(lo)
                 if hi is None:
-                    m = self.bin(Op.SHL, Imm(1) if isinstance(a, Imm) else self.bin(Op.LTU, a, Imm(64)), a)
+                    m = self.bin(Op.SHL, Imm(1) if isinstance(a, Imm) else self.bin(Op.LTU, a, Imm(T.SMALL_SET_BITS)), a)
                 else:
                     b = self.value(hi)
                     if isinstance(a, Imm) and isinstance(b, Imm):
@@ -1074,8 +1112,8 @@ class FnLower:
                         m = self.small_range(a, b)
                 acc = self.bin(Op.OR, acc, m)
             return acc
-        dst = self.temp_slot(32, 8, "set")
-        self.rt_proc("memzero", dst, Imm(32))
+        dst = self.temp_slot(T.SET_SIZE, 8, "set")
+        self.rt_proc("memzero", dst, Imm(T.SET_SIZE))
         for lo, hi in e.elems:
             a = self.value(lo)
             if hi is None:
@@ -1132,7 +1170,7 @@ class FnLower:
         result: Temp | None = None
         if r.returns_string:
             # The caller provides the buffer for a string result, as a hidden first argument.
-            result = self.temp_slot(256, 1, "result")
+            result = self.temp_slot(T.STRING_BUFFER_SIZE, 1, "result")
             argv.append(result)
         for a, p in zip(args, r.params):
             argv.append(self.argument(a, p))
@@ -1170,12 +1208,31 @@ class FnLower:
             return self.real_value(a.expr)
         if width(p.type) == 1 and T.size_of(self.ty(a.expr)) != 1:
             # Passing a value parameter is an assignment: a wider value wraps to the byte.
-            v = self.value(a.expr)
-            return Imm(v.value & 255) if isinstance(v, Imm) else self.bin(Op.AND, v, Imm(255))
+            return self.to_byte(self.value(a.expr))
         return self.value(a.expr)
 
     def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> Operand:
         """A call of a builtin: inline code or a call of the runtime. A procedure gives Imm(0)."""
+        x = args[0].expr if args else None
+        if name in BUILTIN_STATEMENTS:
+            self.builtin_statement(name, args)
+            return Imm(0)
+        if x is None:
+            raise error(e.pos if hasattr(e, "pos") else Pos(0, 0), f"builtin {name} not lowered")
+        if name in ("ord", "chr", "cast", "succ", "pred"):
+            return self.ordinal_builtin(e, name, x)
+        if name in ("realbits", "bitsreal", "sqrt", "trunc") or name in REAL_FUNCTIONS or (
+                name in ("abs", "sqr") and isinstance(self.ty(x), T.RealT)):
+            return self.real_builtin(name, x)
+        if name in ("abs", "sqr", "odd"):
+            return self.integer_builtin(name, x)
+        if name in ("upcase", "length", "copy", "pos"):
+            return self.string_builtin(name, args, x)
+        raise error(e.pos if hasattr(e, "pos") else Pos(0, 0), f"builtin {name} not lowered")
+
+    def builtin_statement(self, name: str, args: tuple[A.Arg, ...]) -> None:
+        """The builtin procedures: input and output, Inc and Dec, the jumps
+        (Break, Continue, Exit), the run-time errors and the heap."""
         x = args[0].expr if args else None
         match name:
             case "write" | "writeln":
@@ -1201,12 +1258,6 @@ class FnLower:
                 code = self.info.consts[x]
                 assert Q.is_check_code(code)
                 self.emit(Q.Check(code, Op.NE, Imm(0), Imm(0)))
-            case "realbits":
-                assert x is not None
-                return self.fbin(Op.F2B, self.real_value(x))
-            case "bitsreal":
-                assert x is not None
-                return self.fbin(Op.B2F, self.value(x))
             case "halt":
                 self.rt_proc("halt", self.value(x) if x is not None else Imm(0))
             case "new":
@@ -1224,65 +1275,64 @@ class FnLower:
                     self.lib("StrReal", *self.real_format(args[0]), self.address(args[1].expr), Imm(st.maxlen))
                 else:
                     self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
-            case "chr" | "cast" if x is not None and T.size_of(self.ty(e)) == 1 and T.size_of(self.ty(x)) != 1:
-                # Chr, Byte(...), Char(...): a wider value wraps to the byte, as when folded
-                v = self.value(x)
-                return Imm(v.value & 255) if isinstance(v, Imm) else self.bin(Op.AND, v, Imm(255))
-            case "ord" | "chr" | "cast":
-                assert x is not None
-                return self.value(x)
-            case "succ" | "pred":
-                assert x is not None
-                return self.bin(Op.ADD if name == "succ" else Op.SUB, self.value(x), Imm(1))
-            case "abs" | "sqr" if x is not None and isinstance(self.ty(x), T.RealT):
-                v = self.value(x)
-                if name == "abs":
-                    return self.fbin(Op.FABS, v)
-                v = self.as_temp(v)
+
+    def ordinal_builtin(self, e: A.Expr, name: str, x: A.Expr) -> Operand:
+        """Ord, Chr, a cast and Succ, Pred: no code but the step, or the
+        wrap of a wider value to a byte (as when folded)."""
+        if name in ("succ", "pred"):
+            return self.bin(Op.ADD if name == "succ" else Op.SUB, self.value(x), Imm(1))
+        if name in ("chr", "cast") and T.size_of(self.ty(e)) == 1 and T.size_of(self.ty(x)) != 1:
+            return self.to_byte(self.value(x))
+        return self.value(x)
+
+    def real_builtin(self, name: str, x: A.Expr) -> Operand:
+        """The builtins of reals: inline (Abs, Sqr, Sqrt, Trunc, the bits) or a
+        call of SysReal."""
+        match name:
+            case "realbits":
+                return self.fbin(Op.F2B, self.real_value(x))
+            case "bitsreal":
+                return self.fbin(Op.B2F, self.value(x))
+            case "abs":
+                return self.fbin(Op.FABS, self.value(x))
+            case "sqr":
+                v = self.as_temp(self.value(x))
                 return self.fbin(Op.FMUL, v, v)
             case "sqrt":
-                assert x is not None
                 return self.sqrt(self.real_value(x))
             case "trunc":
-                assert x is not None
                 return self.trunc(self.real_value(x))
-            case _ if name in REAL_FUNCTIONS:
-                assert x is not None
-                return self.lib_function(REAL_FUNCTIONS[name], self.real_value(x))
-            case "abs":
-                assert x is not None
-                v = self.value(x)
-                s = self.bin(Op.SAR, v, Imm(63))
-                return self.bin(Op.SUB, self.bin(Op.XOR, v, s), s)
-            case "sqr":
-                assert x is not None
-                v = self.as_temp(self.value(x))
-                return self.bin(Op.MUL, v, v)
-            case "odd":
-                assert x is not None
-                return self.bin(Op.AND, self.value(x), Imm(1))
+        return self.lib_function(REAL_FUNCTIONS[name], self.real_value(x))
+
+    def integer_builtin(self, name: str, x: A.Expr) -> Operand:
+        """Abs, Sqr and Odd of an integer."""
+        if name == "abs":
+            # (x xor s) - s with s the sign of x, all ones or zero: no branch.
+            v = self.value(x)
+            s = self.bin(Op.SAR, v, Imm(63))
+            return self.bin(Op.SUB, self.bin(Op.XOR, v, s), s)
+        if name == "sqr":
+            v = self.as_temp(self.value(x))
+            return self.bin(Op.MUL, v, v)
+        return self.bin(Op.AND, self.value(x), Imm(1))
+
+    def string_builtin(self, name: str, args: tuple[A.Arg, ...], x: A.Expr) -> Operand:
+        """UpCase, Length, Copy and Pos."""
+        match name:
             case "upcase":
-                assert x is not None
                 return self.rt("upcase", self.value(x))
             case "length":
-                assert x is not None
                 if not isinstance(self.ty(x), T.StringT):
                     return Imm(1)
                 d = self.tmp()
                 self.emit(Q.Load(d, self.string_addr(x), 0, 1))
                 return d
             case "copy":
-                assert x is not None
-                dst = self.temp_slot(256, 1, "copy")
+                dst = self.temp_slot(T.STRING_BUFFER_SIZE, 1, "copy")
                 self.rt_proc("str_copy", dst, self.string_addr(x), self.value(args[1].expr),
                              self.value(args[2].expr))
                 return dst
-            case "pos":
-                assert x is not None
-                return self.rt("str_pos", self.string_addr(x), self.string_addr(args[1].expr))
-            case _:
-                raise error(e.pos if hasattr(e, "pos") else Pos(0, 0), f"builtin {name} not lowered")
-        return Imm(0)
+        return self.rt("str_pos", self.string_addr(x), self.string_addr(args[1].expr))
 
     def write(self, args: tuple[A.Arg, ...]) -> None:
         """Write each argument with the runtime routine for its type."""

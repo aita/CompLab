@@ -1,4 +1,7 @@
-"""Quad IR as JSON: the boundary between the Python and the Lean compilers.
+"""Quad IR as JSON: the boundary between the Python and the Lean compilers (doc/17-sablec.md).
+
+Entry points: ``module_json`` (for --emit-quad) and ``read_module`` (a .json
+source).
 
 Either front end can feed either back end through this format, so each half
 of the Lean compiler can be tested against the Python half it replaces.

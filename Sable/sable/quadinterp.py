@@ -1,4 +1,7 @@
-"""An interpreter for Quad IR, before or after SSA.
+"""An interpreter for Quad IR, before or after SSA (doc/03-quad.md §11).
+
+Entry point: ``run(m, stdin)``, which gives a ``Result``. ``frame_layout``
+is the frame the back end builds too (doc/09-emit.md).
 
 It is the reference the optimisations are tested against: every pass must
 leave what this prints unchanged. φ-functions are evaluated at the entry of
@@ -27,6 +30,8 @@ class Result:
 # The most instructions a run may execute before it is stopped.
 FUEL = 50_000_000
 SIGSEGV = -11
+STACK_SIZE = 1 << 23        # 8 MiB, as the machine's stack
+PAGE_SIZE = 4096            # the heap starts on a page of its own
 
 
 class OutOfFuel(Exception):
@@ -75,7 +80,7 @@ class Interp:
             if d.init is not None:
                 self.mem.b[a:a + len(d.init)] = d.init
             a += d.size
-        self.rt = Runtime(self.mem, (a + 4095) // 4096 * 4096, stdin)
+        self.rt = Runtime(self.mem, (a + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE, stdin)
 
         self.layouts = {f.name: frame_layout(f) for f in m.functions}
         self.slot_offset: dict[int, int] = {}
@@ -108,15 +113,12 @@ class Interp:
         size = self.layouts[f.name][1]
         fp = self.sp
         self.sp -= size
-        if self.sp < STACK_TOP - (1 << 23):
+        if self.sp < STACK_TOP - STACK_SIZE:
             raise MemoryError("stack overflow")
         env: dict[int, int] = dict(zip(f.params, args))
         if f.link is not None:
             assert link is not None
             env[f.link] = link
-
-        def val(o: Operand) -> int:
-            return o.value if isinstance(o, Imm) else env[o]
 
         prev: int | None = None         # the block control came from, for the φs
         b = f.blocks[f.entry]
@@ -124,55 +126,68 @@ class Interp:
             while True:
                 if b.phis:
                     assert prev is not None
-                    new = {p.dst: val(p.args[prev]) for p in b.phis}
+                    new = {p.dst: _value(env, p.args[prev]) for p in b.phis}
                     env.update(new)
                 for q in b.body:
-                    self.steps += 1
-                    if self.steps > self.fuel:
-                        raise OutOfFuel()
-                    match q:
-                        case Q.Bin(dst=d, op=op, a=x, b=y):
-                            env[d] = Q.evaluate(op, val(x), val(y))
-                        case Q.Copy(dst=d, src=x):
-                            env[d] = val(x)
-                        case Q.Load(dst=d, base=bs, off=o, width=w):
-                            env[d] = self.mem.load(env[bs] + o, w)
-                        case Q.Store(base=bs, off=o, src=x, width=w):
-                            self.mem.store(env[bs] + o, val(x), w)
-                        case Q.FrameAddr(dst=d, slot=s, base=bs):
-                            base = fp if bs is None else env[bs]
-                            env[d] = base + (0 if s is None else self.slot_offset[s])
-                        case Q.Addr(dst=d, sym=n):
-                            env[d] = self.labels[n]
-                        case Q.Call(dst=d, fn=fn, args=xs, link=lk):
-                            vs = [val(x) for x in xs]
-                            if fn in self.funcs:
-                                r = self.call(self.funcs[fn], vs, None if lk is None else val(lk))
-                            else:
-                                r = self.rt.call(fn, vs)
-                            if d is not None:
-                                env[d] = r
-                        case Q.Check(code=c, rel=r, a=x, b=y):
-                            if not Q.evaluate(r, val(x), val(y)):
-                                self.rt.fail(c)
-                        case Q.Phi():
-                            raise AssertionError("φ inside a block body")
+                    self.tick()
+                    self.execute(q, env, fp)
 
-                t = b.term
-                self.steps += 1
-                if self.steps > self.fuel:       # a loop of empty blocks must stop too
-                    raise OutOfFuel()
-                match t:
+                self.tick()                     # a loop of empty blocks must stop too
+                match b.term:
                     case Q.Branch(rel=r, a=x, b=y, then=bt, else_=be):
-                        nxt = bt if Q.evaluate(r, val(x), val(y)) else be
+                        nxt = bt if Q.evaluate(r, _value(env, x), _value(env, y)) else be
                     case Q.Jump(target=tg):
                         nxt = tg
                     case Q.Ret(value=v):
-                        return 0 if v is None else val(v)
+                        return 0 if v is None else _value(env, v)
                 prev = b.id
                 b = f.blocks[nxt]
         finally:
             self.sp = fp
+
+    def tick(self) -> None:
+        """Count one instruction executed; stop the run when the fuel is spent."""
+        self.steps += 1
+        if self.steps > self.fuel:
+            raise OutOfFuel()
+
+    def execute(self, q: Q.Quad, env: dict[int, int], fp: int) -> None:
+        """Execute one instruction of a block body, in the frame at fp."""
+        def val(o: Operand) -> int:
+            return o.value if isinstance(o, Imm) else env[o]
+
+        match q:
+            case Q.Bin(dst=d, op=op, a=x, b=y):
+                env[d] = Q.evaluate(op, val(x), val(y))
+            case Q.Copy(dst=d, src=x):
+                env[d] = val(x)
+            case Q.Load(dst=d, base=bs, off=o, width=w):
+                env[d] = self.mem.load(env[bs] + o, w)
+            case Q.Store(base=bs, off=o, src=x, width=w):
+                self.mem.store(env[bs] + o, val(x), w)
+            case Q.FrameAddr(dst=d, slot=s, base=bs):
+                base = fp if bs is None else env[bs]
+                env[d] = base + (0 if s is None else self.slot_offset[s])
+            case Q.Addr(dst=d, sym=n):
+                env[d] = self.labels[n]
+            case Q.Call(dst=d, fn=fn, args=xs, link=lk):
+                vs = [val(x) for x in xs]
+                if fn in self.funcs:
+                    r = self.call(self.funcs[fn], vs, None if lk is None else val(lk))
+                else:
+                    r = self.rt.call(fn, vs)
+                if d is not None:
+                    env[d] = r
+            case Q.Check(code=c, rel=r, a=x, b=y):
+                if not Q.evaluate(r, val(x), val(y)):
+                    self.rt.fail(c)
+            case Q.Phi():
+                raise AssertionError("φ inside a block body")
+
+
+def _value(env: dict[int, int], o: Operand) -> int:
+    """The value of an operand in a frame's environment."""
+    return o.value if isinstance(o, Imm) else env[o]
 
 
 def run(m: Q.Module, stdin: bytes = b"", fuel: int = FUEL) -> Result:
