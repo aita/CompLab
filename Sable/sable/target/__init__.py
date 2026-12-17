@@ -25,6 +25,9 @@ be in 1..31 (on RISC-V x0 is ``zero``; on AArch64 temp 0 is ``xzr`` and
 temp n is x(n-1); on x86-64 temp 0 is not a register at all).
 
 ``get(name)`` returns the one instance of each target.
+
+The book's chapter is doc/18-targets.md. Entry points: ``get`` and
+``default``; ``Target`` and ``Tuning``.
 """
 
 from __future__ import annotations

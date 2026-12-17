@@ -1,4 +1,8 @@
-"""The middle end: which passes run, in which order."""
+"""The middle end: which passes run, in which order.
+
+The book's chapters are doc/05-scalar.md (the scalar passes) and
+doc/06-loops.md (the loop passes). Entry point: ``optimize``.
+"""
 
 from __future__ import annotations
 

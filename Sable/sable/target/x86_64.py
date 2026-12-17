@@ -40,6 +40,9 @@ They are two-address too (``movapd t, a ; addsd t, b``). A compare is
 false for unordered operands, moved across and masked to 0 or 1: no flags,
 so no parity test for a NaN. A real constant is read from the literal pool;
 so are the masks of ``xorpd`` (negation) and ``andpd`` (absolute value).
+
+The book's chapter is doc/18-targets.md §3. Entry points: ``X86_64`` and
+its ``Selector``.
 """
 
 from __future__ import annotations

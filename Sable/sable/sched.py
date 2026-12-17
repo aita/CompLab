@@ -27,6 +27,9 @@ a cycle: of those whose predecessors are all issued and whose operands are
 ready, the one with the highest priority, the earliest in the code on a tie;
 if none is ready, it waits for the first. The new order is kept only if the
 model says the run finishes sooner than in the old one.
+
+Entry point: ``schedule``; ``list_schedule`` is the textbook list
+scheduler (Muchnick, Advanced Compiler Design and Implementation, ch. 17).
 """
 
 from __future__ import annotations

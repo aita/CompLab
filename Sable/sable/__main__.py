@@ -3,6 +3,9 @@
 A program that uses units is compiled with every unit it uses: one .s per
 unit next to the program's, linked statically by --exe and --run.
 ``-c`` compiles the file alone, a unit or a program, to one .s.
+
+The command line of the whole compiler (doc/00-pipeline.md). Entry point:
+``main``; the compiler itself is compiler.py.
 """
 
 from __future__ import annotations
@@ -73,16 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     from .target import get as get_target
     tg = get_target(a.target)
-    if a.k is None:
-        a.k = tg.kmax
-    if not tg.kmin <= a.k <= tg.kmax:
-        ap.error(tg.k_error())
-    if a.target != "riscv64":
-        if a.dynamic:
-            ap.error("--dynamic is RISC-V only (ld-sable.so is RISC-V code)")
-        if a.serve:
-            ap.error("--serve is RISC-V only")
-
+    check_arguments(ap, a, tg)
     if a.serve:
         from .viz.server import serve
         return serve(Path(a.source) if a.source else None, a.port)
@@ -94,22 +88,70 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--dynamic needs Sable's own linker (--toolchain sable)")
 
     src = Path(a.source)
-    try:
-        text = read_source(src)
-    except OSError as e:
-        print(f"sable: cannot read {src}: {e.strerror}", file=sys.stderr)
-        return 1
-    except UnicodeDecodeError:
-        print(f"sable: cannot read {src}: not a UTF-8 text file", file=sys.stderr)
+    text = read_text(src)
+    if text is None:
         return 1
     dumps = {s for s in a.dump.split(",") if s}
     bad = dumps - set(STAGES)
     if bad:
         ap.error(f"unknown stage(s) {', '.join(sorted(bad))}")
 
-    # The front end: the Quad module(s) to compile.
-    parts: list[Part] = []          # the program (or unit) and the units it uses
-    alone = False                   # one module, written without the runtime
+    compiled = compile_file(ap, a, src, text, dumps)
+    if isinstance(compiled, int):
+        return compiled
+    parts, alone, outs = compiled
+    print_dumps(dumps, outs, a.stats)
+    asm_path = write_assembly(a, src, text, parts, alone, outs)
+    code = write_certificate(a, outs)
+    if code != 0:
+        return code
+
+    exe_path = Path(a.exe) if a.exe else None
+    if a.run and exe_path is None:
+        exe_path = asm_path.with_suffix("") if asm_path.suffix else asm_path.with_suffix(".exe")
+    if exe_path is not None:
+        code = write_executable(a, tg, exe_path, parts, outs)
+        if code != 0:
+            return code
+    if a.run:
+        assert exe_path is not None
+        return run_program(a.target, tg, exe_path)
+    return 0
+
+
+def check_arguments(ap: argparse.ArgumentParser, a: argparse.Namespace, tg: Target) -> None:
+    """Fill in --k, and stop at what the target cannot do."""
+    if a.k is None:
+        a.k = tg.kmax
+    if not tg.kmin <= a.k <= tg.kmax:
+        ap.error(tg.k_error())
+    if a.target != "riscv64":
+        if a.dynamic:
+            ap.error("--dynamic is RISC-V only (ld-sable.so is RISC-V code)")
+        if a.serve:
+            ap.error("--serve is RISC-V only")
+
+
+def read_text(src: Path) -> str | None:
+    """The source file's text; None, with the reason on stderr, if it cannot be read."""
+    try:
+        return read_source(src)
+    except OSError as e:
+        print(f"sable: cannot read {src}: {e.strerror}", file=sys.stderr)
+        return None
+    except UnicodeDecodeError:
+        print(f"sable: cannot read {src}: not a UTF-8 text file", file=sys.stderr)
+        return None
+
+
+def compile_file(ap: argparse.ArgumentParser, a: argparse.Namespace, src: Path, text: str,
+                 dumps: set[str]) -> tuple[list[Part], bool, list[Output]] | int:
+    """The front end, then the rest of the compiler for each module: the
+    program (or unit) and the units it uses, whether the program is compiled
+    alone (one module, written without the runtime), and the outputs. An exit
+    code instead, after --interp or errors."""
+    parts: list[Part] = []
+    alone = False
     try:
         if src.suffix == ".json":
             from .quadjson import read_module
@@ -133,19 +175,29 @@ def main(argv: list[str] | None = None) -> int:
         for p, msg in e.diags:
             print(f"{e.path or src}:{p}: {msg}", file=sys.stderr)
         return 1
+    return parts, alone, outs
 
-    print_dumps(dumps, outs, a.stats)
+
+def write_assembly(a: argparse.Namespace, src: Path, text: str, parts: list[Part], alone: bool,
+                   outs: list[Output]) -> Path:
+    """The .s files (each unit's next to the program's), and --viz's page;
+    returns the program's .s."""
     out = outs[0]
     asm_path = Path(a.output) if a.output else src.with_suffix(".s")
     asm_path.write_text(out.program if alone else out.asm)
-    for p, o in zip(parts[1:], outs[1:]):     # each unit's assembly next to the program's
+    for p, o in zip(parts[1:], outs[1:]):
         (asm_path.parent / (p.name.lower() + ".s")).write_text(o.program)
     if a.viz:
         from .viz.page import write_page
         assert all(o.trace is not None for o in outs)
         functions = [f for o in outs if o.trace for f in o.trace["functions"]]
         write_page(Path(a.viz), src.name, text, {"functions": functions})
+    return asm_path
 
+
+def write_certificate(a: argparse.Namespace, outs: list[Output]) -> int:
+    """--cert and --verify; 0 unless the certificate is rejected."""
+    out = outs[0]
     cert_path = Path(a.cert) if a.cert else None
     if a.verify and cert_path is None:
         cert_path = Path(tempfile.mkdtemp()) / "cert.json"
@@ -153,20 +205,7 @@ def main(argv: list[str] | None = None) -> int:
         cert_path.write_text(json.dumps({**out.cert, "functions": [f for o in outs for f in o.cert["functions"]]}))
     if a.verify:
         assert cert_path is not None
-        code = verify(cert_path)
-        if code != 0:
-            return code
-
-    exe_path = Path(a.exe) if a.exe else None
-    if a.run and exe_path is None:
-        exe_path = asm_path.with_suffix("") if asm_path.suffix else asm_path.with_suffix(".exe")
-    if exe_path is not None:
-        code = write_executable(a, tg, exe_path, parts, outs)
-        if code != 0:
-            return code
-    if a.run:
-        assert exe_path is not None
-        return run_program(a.target, tg, exe_path)
+        return verify(cert_path)
     return 0
 
 

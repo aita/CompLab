@@ -3,6 +3,9 @@
 Only data goes here, as JSON-ready dicts; ``viz/page.py`` turns it into a
 page. The register allocator records its own events (``regalloc.Event``);
 for the dominator computation the result is small enough to show whole.
+
+The book's chapter is doc/10-viz.md §1. Entry points: ``dom_trace`` and
+``regalloc_trace``.
 """
 
 from __future__ import annotations

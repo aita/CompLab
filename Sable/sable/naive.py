@@ -6,6 +6,9 @@ stored back from t0. Nothing is ever
 kept in a register across instructions, so nothing can be wrong in the way
 an allocator is wrong. It is the first back end that runs and the yardstick
 the real allocator is measured against.
+
+The book's chapter is doc/08-regalloc.md §7. Entry points: ``allocate``
+and ``new_spill_slot``, which the real allocator's spill code uses too.
 """
 
 from __future__ import annotations

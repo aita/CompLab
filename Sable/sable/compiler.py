@@ -7,11 +7,15 @@
 Each stage can be dumped (``--dump``), the decisions of the stages that make
 them can be recorded for the visualiser (``--viz``), and the stages that
 leave something checkable write it into the certificate (``--cert``).
+
+The book's chapter is doc/00-pipeline.md. Entry points: ``compile_module``
+(one module of Quad IR), ``compile_source`` and ``compile_program`` (from
+source), and the assembling, linking and running at the end of the file
+(``link_own``, ``link_units``, ``link_dynamic``, ``run_exe``).
 """
 
 from __future__ import annotations
 
-import copy
 import os
 import shutil
 import subprocess
@@ -26,7 +30,6 @@ from . import quad as Q
 from .cfg import Snapshot, tidy
 from .driver import Part, front, front_file
 from .emit import emit_module
-from .select import select
 
 if TYPE_CHECKING:
     from .asm import Object
@@ -121,29 +124,13 @@ class ModuleCompiler:
 
     def run(self) -> Output:
         """Compile every routine, then emit the module."""
-        from .target import Tuning
         m, opt = self.m, self.opt
         self.calls: dict[str, tuple[int, int]] = {}
         self.places: dict[str, int] = {}
-        self.tune: Tuning | None
+        self.tune: Tuning | None = None
         self.promotion: Promotion
-        if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
-            from .opt.inline import inline_module, tailrec_module
-            from .opt.inplace import inplace_module
-            from .opt.sincos import sincos_module
-            self.places = inplace_module(m)
-            for f in m.functions:
-                tidy(f)
-            # Tail recursion first: it skips routines with a frame slot, and pairing
-            # gives one. Sin and Cos are paired before inlining: a copied body splits
-            # the block between them (doc/23-real.md §6)
-            tails = tailrec_module(m)
-            sincos_module(m)
-            self.calls = inline_module(m, tails)
-        self.tune = Tuning(near=near_routines(m), saved=len(self.callee)) if opt.optimize else None
-        if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
-            from .opt.promote import Promotion
-            self.promotion = Promotion(m)
+        if opt.optimize:
+            self.optimise_module()
 
         for f in m.functions:
             self.routine(f)
@@ -152,6 +139,29 @@ class ModuleCompiler:
         asm = program + self.tg.runtime_source()
         return Output(asm, program, {"version": 1, "functions": self.certs},
                       {k: "\n\n".join(v) for k, v in self.dumps.items() if v}, self.stats, self.trace)
+
+    def optimise_module(self) -> None:
+        """(advanced: -O only) What works on the whole module before its routines
+        are compiled: in-place updates, tail recursion, Sin/Cos pairing and
+        inlining (doc/21-backopt.md §5, §6, §8), the tuning of instruction
+        selection, and the facts promotion needs (doc/19-promote.md)."""
+        from .opt.inline import inline_module, tailrec_module
+        from .opt.inplace import inplace_module
+        from .opt.promote import Promotion
+        from .opt.sincos import sincos_module
+        from .target import Tuning
+        m = self.m
+        self.places = inplace_module(m)
+        for f in m.functions:
+            tidy(f)
+        # Tail recursion first: it skips routines with a frame slot, and pairing
+        # gives one. Sin and Cos are paired before inlining: a copied body splits
+        # the block between them (doc/23-real.md §6)
+        tails = tailrec_module(m)
+        sincos_module(m)
+        self.calls = inline_module(m, tails)
+        self.tune = Tuning(near=near_routines(m), saved=len(self.callee))
+        self.promotion = Promotion(m)       # module-wide facts, before any routine changes
 
     def routine(self, f: Q.Function) -> None:
         """Compile one routine: optimise it (at -O), select, allocate, and at -O
@@ -241,21 +251,9 @@ class ModuleCompiler:
             callee = self.callee + self.fcallee if f.fregs else self.callee
             instrs = tg.select(f, callee, long_branches, ftune, self.m.fsig)
             if opt.regalloc == "naive":
-                from . import naive
-                self.code[f.name] = naive.allocate(f, instrs, tg)
-                self.colours[f.name] = {}
-                r.cert["regalloc"] = self.naive_certificate(f)
+                self.allocate_naive(f, r, instrs)
             else:
-                from .regalloc import allocate
-                if self.trace is not None:
-                    r.trace["select"] = [tg.format_instr(i, None, f.phys) for i in instrs]
-                res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg, tuned=opt.optimize)
-                self.code[f.name], self.colours[f.name] = res.code, res.colour
-                r.cert["regalloc"] = res.cert
-                r.stats.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
-                if self.trace is not None:
-                    from .trace import regalloc_trace
-                    r.trace["regalloc"] = regalloc_trace(instrs, res, tg, f.phys)
+                res = self.allocate_irc(f, r, instrs)
 
             if r.wrap is not None and not wrap_ok(f, self.code[f.name], tg.fp):
                 r.wrap = None             # the routine as it was before shrink_wrap
@@ -268,6 +266,29 @@ class ModuleCompiler:
                 long_branches = True
             f.slots.clear()
             f.slots.update(slots)
+
+    def allocate_naive(self, f: Q.Function, r: _Routine, instrs: list[R.Instr]) -> None:
+        """--regalloc naive: every temp in the frame (naive.py)."""
+        from . import naive
+        self.code[f.name] = naive.allocate(f, instrs, self.tg)
+        self.colours[f.name] = {}
+        r.cert["regalloc"] = self.naive_certificate(f)
+
+    def allocate_irc(self, f: Q.Function, r: _Routine, instrs: list[R.Instr]) -> AllocResult:
+        """Iterated register coalescing (regalloc/), with its statistics,
+        certificate and trace."""
+        from .regalloc import allocate
+        opt, tg = self.opt, self.tg
+        if self.trace is not None:
+            r.trace["select"] = [tg.format_instr(i, None, f.phys) for i in instrs]
+        res = allocate(f, instrs, opt.k, snapshots=opt.trace, target=tg, tuned=opt.optimize)
+        self.code[f.name], self.colours[f.name] = res.code, res.colour
+        r.cert["regalloc"] = res.cert
+        r.stats.update(rounds=res.rounds, spilled=len(res.spilled), coalesced=res.coalesced)
+        if self.trace is not None:
+            from .trace import regalloc_trace
+            r.trace["regalloc"] = regalloc_trace(instrs, res, tg, f.phys)
+        return res
 
     def naive_certificate(self, f: Q.Function) -> dict[str, Any]:
         """The certificate of the naive allocator's code. With reals in it, the
@@ -451,19 +472,21 @@ def wrap_ok(f: Q.Function, code: list[R.Instr], fp: int) -> bool:
     return True
 
 
+# More bytes of machine code than any quad, or any operand of it, ever takes.
+QUAD_BYTES = 64
+
+# How far jal reaches: ±1 MiB.
+JAL_REACH = 1 << 20
+
+
 def near_routines(m: Q.Module) -> frozenset[str]:
     """The routines a RISC-V call reaches with ``jal`` (±1 MiB) at -O
     (doc/21-backopt.md §2): this module's own, except those it exports (a
     unit's interface, which a shared library may bind elsewhere), provided the
     module's code is surely shorter than 1 MiB — counted generously, at 64
     bytes for each operand of each quad and 64 for the quad itself."""
-    size = sum(64 * (len(Q.operands(q)) + 1) for f in m.functions
+    size = sum(QUAD_BYTES * (len(Q.operands(q)) + 1) for f in m.functions
                for b in f.blocks.values() for q in [*b.body, b.term])
-    if size >= 1 << 20:
+    if size >= JAL_REACH:
         return frozenset()
     return frozenset(f.name for f in m.functions if f.name not in m.exports)
-
-
-def deepcopy_module(m: Q.Module) -> Q.Module:
-    """An independent copy of a module."""
-    return copy.deepcopy(m)

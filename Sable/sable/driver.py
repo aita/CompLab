@@ -5,6 +5,10 @@ for the program (appendix B §1.4). ``front_file`` finds the units, reads
 each unit's interface once, checks every unit's implementation, and lowers
 each into its own module; ``merge`` puts the modules together for the
 interpreter, which runs one module.
+
+The book's chapters are doc/00-pipeline.md and doc/14-units.md. Entry
+points: ``front`` (a program as text), ``front_file`` (a file and its
+units) and ``merge``.
 """
 
 from __future__ import annotations

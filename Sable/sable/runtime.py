@@ -4,6 +4,9 @@
 behave identically, and the end-to-end tests compare them through every
 example. Both are written against the calling convention: arguments in
 order, one 64-bit result.
+
+The book's chapter is doc/09-emit.md §5. Entry points: ``Runtime`` and
+``Memory``, used by quadinterp.py.
 """
 
 from __future__ import annotations

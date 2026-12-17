@@ -34,6 +34,8 @@ None of them looks at the flags: a compare and the branch or set that reads
 it are one instruction (``Oper``) on every target, so the flags never live
 from one instruction to the next. None touches an instruction with a slot,
 a jump, or the stack or frame pointer or the zero register.
+
+Entry point: ``peephole``; the rules are the methods of ``Rules``.
 """
 
 from __future__ import annotations
