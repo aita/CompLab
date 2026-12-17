@@ -1,4 +1,8 @@
-"""Natural loops, the loop-nesting forest, and preheaders.
+"""Natural loops, the loop-nesting forest, and preheaders (doc/06-loops.md).
+
+Entry points: ``find_loops`` and ``loops_with_preheaders``. Textbook: Appel,
+Modern Compiler Implementation, ch. 18.1 (natural loops, loop-nest tree,
+loop preheaders).
 
 A back edge is an edge ``t → h`` whose target dominates its source. Its
 natural loop is ``h`` together with every block that reaches ``t`` without

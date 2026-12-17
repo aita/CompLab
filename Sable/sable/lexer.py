@@ -1,4 +1,7 @@
-"""The lexer: characters to tokens.
+"""The lexer: characters to tokens (doc/01-syntax.md).
+
+Entry point: ``lex(text)``, the list of ``Token``s of a source text. Textbook:
+a hand-written scanner, Appel, Modern Compiler Implementation, ch. 2.
 
 Identifiers and reserved words are case-insensitive, so both are folded to
 lower case here and the original spelling is kept for messages. A comment
@@ -39,6 +42,11 @@ BLANKS = " \t\r\n\f"
 
 HEX_DIGITS = "0123456789abcdefABCDEF"
 
+# A Char is one byte: the codes of Latin-1.
+MAX_CHAR_CODE = 255
+# A string's length is kept in one byte (types.MAX_STRING_LENGTH).
+MAX_STRING_LENGTH = 255
+
 # Longest first, so that maximal munch is a plain scan of this list.
 SYMBOLS = (":=", "<=", ">=", "<>", "..", "+", "-", "*", "/", "=", "<", ">",
            "(", ")", "[", "]", ",", ";", ":", ".", "^", "@")
@@ -51,10 +59,6 @@ class Token:
     value: str | int | float
     text: str
     pos: Pos
-
-    def is_(self, kind: K, value: str | int | float | None = None) -> bool:
-        """Is this a token of this kind (and, if given, with this value)?"""
-        return self.kind is kind and (value is None or self.value == value)
 
     def __str__(self) -> str:
         return "end of file" if self.kind is K.EOF else repr(self.text)
@@ -220,7 +224,7 @@ class Lexer:
                     ch = self.peek()
                     if ch == "" or ch == "\n":
                         raise self.fail(p, "unterminated string")
-                    if ord(ch) > 255:
+                    if ord(ch) > MAX_CHAR_CODE:
                         raise self.fail(p, f"character {show_char(ch)} cannot be in a string (codes 0..255 only)")
                     self.advance()
                     if ch == "'":
@@ -233,7 +237,7 @@ class Lexer:
             elif self.peek() == "#":
                 out.append(self.char_code(p))
             else:
-                if len(out) > 255:
+                if len(out) > MAX_STRING_LENGTH:
                     raise self.fail(p, "string constant longer than 255 characters")
                 return "".join(out)
 
@@ -255,7 +259,7 @@ class Lexer:
                 raise self.fail(p, "character code expected after '#'")
             code = decimal_int(self.s[digits:self.i])
 
-        if code > 255:
+        if code > MAX_CHAR_CODE:
             raise self.fail(p, f"character code {big_str(self.s[digits:self.i])} is out of range")
         return chr(code)
 
@@ -310,7 +314,7 @@ def is_digit(c: str) -> bool:
 
 def show_char(c: str) -> str:
     """A character in a message: Python's repr up to U+00FF, U+XXXX above."""
-    return repr(c) if ord(c) <= 255 else f"U+{ord(c):04X}"
+    return repr(c) if ord(c) <= MAX_CHAR_CODE else f"U+{ord(c):04X}"
 
 
 def lex(text: str) -> list[Token]:

@@ -1,5 +1,9 @@
 """Strings and sets in memory updated in place (doc/21-backopt.md §6, F).
 
+Entry point: ``inplace_module(m)``. Advanced: -O only, run before SSA, on
+the shapes of code that ``lower.py`` writes. Textbook relatives: peephole
+rewriting of whole statements and copy elimination ("update in place").
+
 Lowering builds every string or large-set value in a frame temporary and
 copies it to its destination: ``s := s + c`` concatenates ``s`` and a
 one-character string into a 256-byte slot (``__rt_str_concat``) and copies
@@ -52,8 +56,14 @@ from enum import Enum, auto
 
 from .. import quad as Q
 from ..quad import Imm, Op
+from ..types import SET_SIZE, STRING_BUFFER_SIZE
 
 SETOPS = ("__rt_set_union", "__rt_set_inter", "__rt_set_diff")
+
+# The temporaries lowering makes: their slot names and sizes (FnLower.temp_slot).
+CONCAT_SLOT = ("concat", STRING_BUFFER_SIZE)
+CHAR_SLOT = ("char", 2)                   # a Char made a one-character string
+SET_SLOT = ("set", SET_SIZE)
 
 
 class PlaceKind(Enum):
@@ -275,6 +285,8 @@ class _Pass:
 
     # The rewrites.
 
+    # The driver of one block.
+
     def block(self, blk: Q.Block) -> Q.Block | None:
         """The rewrites of ``blk``: first the whole statements (``shape``), then
         the single calls (``local``). Returns the block made by a split, to go
@@ -310,7 +322,7 @@ class _Pass:
         body = blk.body
         if q.fn == "__rt_str_assign":
             return self.append(blk, j, q)
-        if q.fn == "__rt_memcpy" and q.args[2] == Imm(32):
+        if q.fn == "__rt_memcpy" and q.args[2] == Imm(SET_SIZE):
             if self.direct(body, j, q) or self.build(body, j, q):
                 return blk
             return None
@@ -337,10 +349,12 @@ class _Pass:
             return self.replace(body, j, qs + [Q.Bin(v, Op.SHR, b, lo), Q.Bin(q.dst, Op.AND, v, inr)])
         if fn == "__rt_memzero" and isinstance(args[1], Imm):
             n = args[1].value
-            if 0 < n <= 32 and n % 8 == 0 and self.known_aligned(body, args[0], j):
+            if 0 < n <= SET_SIZE and n % 8 == 0 and self.known_aligned(body, args[0], j):
                 assert isinstance(args[0], int)
                 return self.replace(body, j, [Q.Store(args[0], o, Imm(0), 8) for o in range(0, n, 8)])
         return None
+
+    # The whole statements.
 
     def append(self, blk: Q.Block, j: int, q: Q.Call) -> Q.Block | None:
         """The append shape, ending at the str_assign q = body[j]; returns the block after the split."""
@@ -348,7 +362,7 @@ class _Pass:
         dst, mx, r = q.args
         if not isinstance(mx, Imm) or not isinstance(dst, int):
             return None
-        if self.private(body, r, j, "concat", 256) is None or self.uses(r) != 2:  # type: ignore[arg-type]
+        if self.private(body, r, j, *CONCAT_SLOT) is None or self.uses(r) != 2:  # type: ignore[arg-type]
             return None
         k = next((i for i in range(j - 1, -1, -1) if isinstance(body[i], Q.Call)), None)
         if k is None:
@@ -358,7 +372,7 @@ class _Pass:
         if cat.fn != "__rt_str_concat" or cat.args[0] != r:
             return None
         _, a, d = cat.args
-        if self.private(body, d, k, "char", 2) is None or self.uses(d) != 3:  # type: ignore[arg-type]
+        if self.private(body, d, k, *CHAR_SLOT) is None or self.uses(d) != 3:  # type: ignore[arg-type]
             return None
         assert isinstance(d, int)
         stores = [i for i in self.sites_before(body, d, k)
@@ -396,7 +410,7 @@ class _Pass:
     def direct(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
         """The direct shape, ending at the memcpy q = body[j]."""
         dst, r, _ = q.args
-        if not isinstance(r, int) or self.private(body, r, j, "set", 32) is None or self.uses(r) != 2:
+        if not isinstance(r, int) or self.private(body, r, j, *SET_SLOT) is None or self.uses(r) != 2:
             return False
         before = self.sites_before(body, r, j)
         if not before:
@@ -423,14 +437,14 @@ class _Pass:
     def build(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
         """The build shape, ending at the memcpy q = body[j]."""
         dst, r, _ = q.args
-        if not isinstance(r, int) or self.private(body, r, j, "set", 32) is None:
+        if not isinstance(r, int) or self.private(body, r, j, *SET_SLOT) is None:
             return False
         sites = self.sites_before(body, r, j)
         if not sites or 1 + len(sites) != self.uses(r):
             return False
         i0 = sites[0]
         z = body[i0]
-        if not (isinstance(z, Q.Call) and z.fn == "__rt_memzero" and z.args == [r, Imm(32)]):
+        if not (isinstance(z, Q.Call) and z.fn == "__rt_memzero" and z.args == [r, Imm(SET_SIZE)]):
             return False
         for i in sites[1:]:
             x = body[i]
@@ -452,14 +466,14 @@ class _Pass:
             self.add_counts(x)
         self.drop_counts(q)
         del body[j]
-        self.replace(body, i0, pend + [Q.Store(b, o, Imm(0), 8) for o in range(0, 32, 8)])
+        self.replace(body, i0, pend + [Q.Store(b, o, Imm(0), 8) for o in range(0, SET_SIZE, 8)])
         self.resume = i0
         return True
 
     def add(self, body: list[Q.Quad], j: int, q: Q.Call) -> bool:
         """The add shape, ending at the union or difference q = body[j]."""
         dst, a, t = q.args
-        if not isinstance(t, int) or self.private(body, t, j, "set", 32) is None:
+        if not isinstance(t, int) or self.private(body, t, j, *SET_SLOT) is None:
             return False
         if not self.same_place(body, a, j, dst, j) or not isinstance(a, int):
             return False
@@ -467,7 +481,7 @@ class _Pass:
         if len(sites) < 2 or 1 + len(sites) != self.uses(t):
             return False
         z = body[sites[0]]
-        if not (isinstance(z, Q.Call) and z.fn == "__rt_memzero" and z.args == [t, Imm(32)]):
+        if not (isinstance(z, Q.Call) and z.fn == "__rt_memzero" and z.args == [t, Imm(SET_SIZE)]):
             return False
         for i in sites[1:]:
             x = body[i]
@@ -513,13 +527,7 @@ class _Pass:
 def inplace_module(m: Q.Module) -> dict[str, int]:
     """Rewrite every routine of ``m`` (at -O, before inlining); returns the
     number of rewrites in each."""
-    refs: dict[int, int] = {}           # slot -> how many FrameAddrs name it
-    for f in m.functions:
-        for b in f.blocks.values():
-            for q in b.body:
-                if isinstance(q, Q.FrameAddr) and q.slot is not None:
-                    refs[q.slot] = refs.get(q.slot, 0) + 1
-
+    refs = _slot_refs(m)
     out: dict[str, int] = {}
     for f in m.functions:
         p = _Pass(m, f, refs)
@@ -529,23 +537,38 @@ def inplace_module(m: Q.Module) -> dict[str, int]:
             if nxt is not None:
                 work.appendleft(nxt)
         out[f.name] = p.count
+    _drop_dead_slots(m, {f.name for f in m.functions if out[f.name]})
+    return out
 
-    # Drop the FrameAddrs no longer used, then the slots no FrameAddr names.
-    used: set[int] = set()
+
+def _slot_refs(m: Q.Module) -> dict[int, int]:
+    """For each slot, how many ``FrameAddr``s in the module name it."""
+    refs: dict[int, int] = {}
     for f in m.functions:
-        if not out[f.name]:
+        for b in f.blocks.values():
+            for q in b.body:
+                if isinstance(q, Q.FrameAddr) and q.slot is not None:
+                    refs[q.slot] = refs.get(q.slot, 0) + 1
+    return refs
+
+
+def _drop_dead_slots(m: Q.Module, changed: set[str]) -> None:
+    """In the routines that changed, drop the ``FrameAddr``s no longer used,
+    then the slots no ``FrameAddr`` of the module names."""
+    for f in m.functions:
+        if f.name not in changed:
             continue
         live = {u for b in f.blocks.values() for q in [*b.body, b.term] for u in Q.uses(q)}
         for b in f.blocks.values():
             b.body = [q for q in b.body if not (isinstance(q, Q.FrameAddr) and q.dst not in live)]
+    used: set[int] = set()
     for f in m.functions:
         for b in f.blocks.values():
             for q in b.body:
                 if isinstance(q, Q.FrameAddr) and q.slot is not None:
                     used.add(q.slot)
     for f in m.functions:
-        if not out[f.name]:
+        if f.name not in changed:
             continue
         for s in [s for s in f.slots if s not in used]:
             del f.slots[s]
-    return out

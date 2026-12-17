@@ -1,4 +1,8 @@
-"""Positions in the source text, and the one exception every stage raises."""
+"""Positions in the source text, and the one exception every stage raises (doc/01-syntax.md).
+
+Entry points: ``Pos``, ``CompileError`` (a list of positioned messages),
+``error`` and ``read_source``.
+"""
 
 from __future__ import annotations
 
