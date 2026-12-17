@@ -7,7 +7,8 @@ written out side by side, so the two results have exactly the bits that the
 two calls would have given, for every x (NaN, the infinities and -0
 included).
 
-At -O, after inlining and before promotion and SSA, this pass looks in each
+At -O, before inlining (a copied body splits the block between a Sin and a
+Cos, doc/21-backopt.md §5), promotion and SSA, this pass looks in each
 block for a call ``s := SysReal$Sin(x)`` and a later ``c := SysReal$Cos(x)``
 (or the other way round) of the same operand x, where
 

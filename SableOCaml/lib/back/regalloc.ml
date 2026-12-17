@@ -691,6 +691,96 @@ type result = {
   coalesced : int;
 }
 
+(** -O, on a machine with no callee-saved floating-point register (x86-64,
+    doc/08-regalloc.md §13): a real temp live across calls whose spill code
+    (a load at every use, a store at every definition) would cost more than a
+    store and a load around each group of calls is split there instead, by a
+    move to a new temp before the calls and back after them
+    (regalloc.py split_around_calls).  The new temp lives only across calls,
+    where every floating-point register is clobbered, so it is the one that
+    spills. *)
+let split_around_calls (f : Quad.function_) (code : instr list) (tg : Target.t) : instr list =
+  if tg.fcallee <> [] || Hashtbl.length f.freal = 0 then code
+  else
+    let clobbered = Target.fcaller tg in
+    let arr = Array.of_list code in
+    let is_call = function
+      | Oper { jumps = None; dst; _ } -> List.for_all (fun r -> List.mem r dst) clobbered
+      | _ -> false
+    in
+    let calls = List.filter (fun k -> is_call arr.(k)) (List.init (Array.length arr) Fun.id) in
+    if calls = [] then code
+    else begin
+      let phys = Quad.phys f in
+      let real t = t >= phys && Hashtbl.mem f.freal t in
+      let live = Liveness.liveness arr in
+      let depth = loop_depth ~recursion:true arr in
+      let remat = remat_values ~phys tg code in
+      let weight k = 10.0 ** Float.of_int (min depth.(k) 300) in
+      let cost = Hashtbl.create 64 in
+      Array.iteri
+        (fun k i ->
+          List.iter
+            (fun n ->
+              if real n then
+                Hashtbl.replace cost n (Option.value ~default:0.0 (Hashtbl.find_opt cost n) +. weight k))
+            (defs i @ uses i))
+        arr;
+      (* real temp -> the calls it is live across, in order *)
+      let across = Hashtbl.create 16 in
+      List.iter
+        (fun k ->
+          IS.iter
+            (fun t ->
+              if real t && (not (Hashtbl.mem remat t)) && not (List.mem t (defs arr.(k))) then
+                Hashtbl.replace across t (k :: Option.value ~default:[] (Hashtbl.find_opt across t)))
+            live.(k))
+        calls;
+      (* whether the code after [a] up to [b] is straight-line and leaves [t] alone *)
+      let straight a b t =
+        let ok = ref true in
+        for j = a + 1 to b do
+          match arr.(j) with
+          | Label _ | Oper { jumps = Some _; _ } -> ok := false
+          | i -> if List.mem t (defs i) || List.mem t (uses i) then ok := false
+        done;
+        !ok
+      in
+      let before = Hashtbl.create 16 and after = Hashtbl.create 16 in
+      let push tbl k i = Hashtbl.replace tbl k (Option.value ~default:[] (Hashtbl.find_opt tbl k) @ [ i ]) in
+      let temps = List.sort compare (Hashtbl.fold (fun t _ acc -> t :: acc) across []) in
+      List.iter
+        (fun t ->
+          let groups =
+            List.fold_left
+              (fun groups k ->
+                match groups with
+                | (last :: _ as g) :: rest when straight last k t -> (k :: g) :: rest
+                | _ -> [ k ] :: groups)
+              [] (List.rev (Hashtbl.find across t))
+            |> List.rev_map List.rev
+          in
+          let split = List.fold_left (fun c g -> c +. (2.0 *. weight (List.hd g))) 0.0 groups in
+          if split < Hashtbl.find cost t then begin
+            let s = Quad.new_temp f in
+            Hashtbl.replace f.freal s ();
+            List.iter
+              (fun g ->
+                push before (List.hd g) (Move { asm = tg.fmove_asm; dst = s; src = t });
+                push after (List.nth g (List.length g - 1)) (Move { asm = tg.fmove_asm; dst = t; src = s }))
+              groups
+          end)
+        temps;
+      if Hashtbl.length before = 0 then code
+      else
+        List.concat
+          (List.mapi
+             (fun k i ->
+               let get tbl = Option.value ~default:[] (Hashtbl.find_opt tbl k) in
+               get before @ [ i ] @ get after)
+             code)
+    end
+
 (** Colour [code] with [k] registers of [target] (RISC-V by default). *)
 let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (code : instr list) (k : int) : result =
   let colours = Target.colours target k in
@@ -701,6 +791,7 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
   in
   let fcolours = if real then Target.fcolours target k else [] in
   let callee = target.Target.callee @ if real then target.fcallee else [] in
+  let code = if tuned && real then split_around_calls f code target else code in
   let fresh = Hashtbl.create 16 in
   let rec go code rounds spilled_all =
     let callee_move = function

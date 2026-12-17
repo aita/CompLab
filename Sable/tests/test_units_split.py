@@ -234,11 +234,12 @@ implementation
 const k: Integer = 1;
 procedure Setup; begin init := 5; inited := 6 end;
 procedure C;
+  { recursive (not in tail position), so -O keeps them as routines with labels }
   procedure Q;
     const k: Integer = 3;
-  begin WriteLn(k) end;
+  begin WriteLn(k); if k < 0 then begin Q; WriteLn end end;
   procedure k;
-  begin WriteLn('k') end;
+  begin WriteLn('k'); if init < 0 then begin k; WriteLn end end;
 begin Q; k end;
 procedure D;
   const k: Integer = 2;

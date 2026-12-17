@@ -130,12 +130,14 @@ class ModuleCompiler:
         if opt.optimize:            # in-place updates, tail recursion and inlining (doc/21-backopt.md §5, §6, §8)
             from .opt.inline import inline_module
             from .opt.inplace import inplace_module
+            from .opt.sincos import sincos_module
             self.places = inplace_module(m)
             for f in m.functions:
                 tidy(f)
-            self.calls = inline_module(m)
-            from .opt.sincos import sincos_module
+            # Sin and Cos are paired before inlining: a copied body splits the block
+            # between them (doc/23-real.md §6)
             sincos_module(m)
+            self.calls = inline_module(m)
         self.tune = Tuning(near=near_routines(m), saved=len(self.callee)) if opt.optimize else None
         if opt.optimize:            # module-wide facts, before any routine changes (doc/19-promote.md)
             from .opt.promote import Promotion

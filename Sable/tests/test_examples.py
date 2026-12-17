@@ -53,10 +53,10 @@ def test_each_pass_keeps_meaning(name: str) -> None:
     same("inplace")
     for f in m.functions:
         tidy(f)
-    inline_module(m)
-    same("inline")
     sincos_module(m)
     same("sincos")
+    inline_module(m)
+    same("inline")
     promote(m)
     same("promote")
     for f in m.functions:
