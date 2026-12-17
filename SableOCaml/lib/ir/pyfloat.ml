@@ -1,6 +1,9 @@
 (* Python's repr of a float: the shortest digits that read back as the same
    double, in fixed notation when the decimal exponent is from -4 to 15 and
-   in scientific notation otherwise (1e-05, 1e+16). *)
+   in scientific notation otherwise (1e-05, 1e+16).
+
+   Python counterpart: (Python's float repr).
+   Book: Sable/doc/23-real.md. *)
 
 let shortest x =
   (* the digits (no trailing zeros) and the decimal point position: x = 0.d1d2... * 10^decpt.

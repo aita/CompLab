@@ -1,5 +1,9 @@
 (* Loop optimisations on SSA: invariant code motion, range-check
-   elimination and strength reduction (port of Sable/sable/loop/opts.py). *)
+   elimination and strength reduction.
+
+   Python counterpart: Sable/sable/loop/opts.py.
+   Book: Sable/doc/06-loops.md §4-§7, Sable/doc/21-backopt.md §4.
+   Algorithm: Appel, ch. 18.2-18.4: hoisting, induction variables, strength reduction. *)
 
 open Sable_ir
 open Quad

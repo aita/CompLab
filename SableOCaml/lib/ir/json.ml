@@ -2,7 +2,10 @@
    Integers are read as [int64]; other numbers (beyond 64 bits, or with a
    fraction or an exponent) are kept as written.  The writer prints like
    Python's [json.dumps] with its default separators ", " and ": " and
-   [ensure_ascii], so that files can be compared with Python's. *)
+   [ensure_ascii], so that files can be compared with Python's.
+
+   Python counterpart: (Python's json module).
+   Book: Sable/doc/03-quad.md; Sable/lean/QUAD.md. *)
 
 type t =
   | Null

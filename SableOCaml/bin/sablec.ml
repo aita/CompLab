@@ -1,7 +1,9 @@
 (* sablec prog.pas [-o prog.s] [options] — the compiler's command line.
 
-   The same options and the same behaviour as Python's `python3 -m sable`
-   (Sable/sable/__main__.py): a program that uses units is compiled with
+   Python counterpart: Sable/sable/__main__.py.
+   Book: Sable/doc/00-pipeline.md, Sable/doc/17-sablec.md.
+
+   The same options and the same behaviour as Python's `python3 -m sable`: a program that uses units is compiled with
    every unit it uses, one .s per unit next to the program's, and linked
    statically by --exe and --run, or dynamically with --dynamic. -c compiles
    the file alone, a unit or a program, to one .s. *)

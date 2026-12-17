@@ -10,6 +10,7 @@
     passes do is supported: no removal (it would leave dummies, which the
     passes never make). *)
 
+(** A mutable set of non-negative ints. *)
 type t
 
 (** A new empty set. *)

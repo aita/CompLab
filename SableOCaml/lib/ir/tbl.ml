@@ -1,4 +1,6 @@
-(* Small helpers on [Hashtbl]s used as multimaps and counters (see tbl.mli). *)
+(* Small helpers on [Hashtbl]s used as multimaps and counters (see tbl.mli).
+
+   Python counterpart: (dict helpers used throughout sable/). *)
 
 let find_or tbl k ~default = Option.value (Hashtbl.find_opt tbl k) ~default
 let list tbl k = find_or tbl k ~default:[]

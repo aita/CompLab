@@ -1,5 +1,7 @@
-(* Register promotion of escaped scalars (port of Sable/sable/opt/promote.py;
-   Sable/doc/19-promote.md).
+(* Register promotion of escaped scalars (Sable/doc/19-promote.md).
+
+   Python counterpart: Sable/sable/opt/promote.py.
+   Book: Sable/doc/19-promote.md.
 
    A variable that a nested routine uses lives in a frame slot of its owner.
    At -O, before SSA, the owner gets a temp v for each promotable slot: its

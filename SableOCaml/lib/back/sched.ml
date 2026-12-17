@@ -1,10 +1,14 @@
-(* Instruction scheduling (-O; port of Sable/sable/sched.py,
-   doc/21-backopt.md §18): list scheduling of the straight-line runs of the
-   allocated code, with a dependence graph between registers (through the
-   colours) and memory, critical-path priority, and the latencies of a simple
-   in-order core. A run's new order is kept only if the model says it ends
-   sooner. Like Python, nothing checks the scheduled code (Lean's sablec
-   re-checks its colouring); the certificate is the allocator's (doc/21-backopt.md §19). *)
+(* Instruction scheduling (-O; doc/21-backopt.md §18): list scheduling of the
+   straight-line runs of the allocated code, with a dependence graph between
+   registers (through the colours) and memory, critical-path priority, and the
+   latencies of a simple in-order core. A run's new order is kept only if the
+   model says it ends sooner. Like Python, nothing checks the scheduled code
+   (Lean's sablec re-checks its colouring); the certificate is the allocator's
+   (doc/21-backopt.md §19).
+
+   Python counterpart: Sable/sable/sched.py.
+   Book: Sable/doc/21-backopt.md §18.
+   Algorithm: list scheduling (Muchnick, ch. 17; Cooper and Torczon, ch. 12). *)
 
 open Assem
 

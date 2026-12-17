@@ -1,4 +1,7 @@
-(* The targets by machine, and by name (Sable/sable/target/__init__.py: get). *)
+(* The targets by machine, and by name.
+
+   Python counterpart: Sable/sable/target/__init__.py (get).
+   Book: Sable/doc/18-targets.md. *)
 
 open Sable_ir
 

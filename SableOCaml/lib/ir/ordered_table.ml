@@ -2,7 +2,10 @@
    sequence numbers to the bindings, so iterating over it in increasing order
    is iterating in insertion order.  [tbl] finds a key's number and value in
    constant time.  The list of bindings is kept until the next change, since
-   the passes ask for it far more often than they change the table. *)
+   the passes ask for it far more often than they change the table.
+
+   Python counterpart: (Python's dict).
+   Book: Sable/doc/03-quad.md. *)
 
 module IntMap = Map.Make (Int)
 

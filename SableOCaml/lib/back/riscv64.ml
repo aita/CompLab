@@ -1,5 +1,8 @@
-(* RISC-V RV64IM, the first target (port of Sable/sable/target/riscv64.py):
-   the registers are Assem's, the selector Select's, the emitter Emit's. *)
+(* RISC-V RV64IM, the first target:
+   the registers are Assem's, the selector Select's, the emitter Emit's.
+
+   Python counterpart: Sable/sable/target/riscv64.py.
+   Book: Sable/doc/18-targets.md. *)
 
 open Sable_ir
 open Assem

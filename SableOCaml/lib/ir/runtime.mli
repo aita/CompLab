@@ -2,6 +2,7 @@
     (runtime/rt.s). A call in the Quad IR names one by its label,
     "__rt_<name>"; the passes match on this variant instead. *)
 
+(** One routine of the run-time library. *)
 type t =
   | Write_int | Write_char | Write_bool | Write_str | Writeln
   | Read_int | Read_char | Read_str | Readln

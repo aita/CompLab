@@ -4,6 +4,9 @@
    attached (-ofoo, -o=foo, --opt=value), single-dash flags run together
    (-cO), "--", negative numbers as values, int() for integer values.
 
+   Python counterpart: (Python's argparse, as sable/__main__.py and sable/asm/__main__.py use it).
+   Book: Sable/doc/17-sablec.md.
+
    The parser is described by its options, in the order argparse knows them
    (prefix matching and "ambiguous option" depend on every one of them), its
    mutually exclusive groups and one positional argument. *)

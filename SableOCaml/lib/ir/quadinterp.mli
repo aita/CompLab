@@ -11,6 +11,7 @@ type ending =
   | Fault of string  (** a bad address or a stack overflow: the machine code gets SIGSEGV *)
   | Out_of_fuel  (** stopped after [fuel] steps (Python's OutOfFuel) *)
 
+(** What a run gives. *)
 type outcome = {
   output : string;  (** what the program wrote, up to where it stopped *)
   steps : int;

@@ -1,7 +1,10 @@
-(* Machine instructions over temps, in the form of Appel's Assem module
-   (port of Sable/sable/assem.py).  Temps 0..31 are x0..x31; virtual temps
-   start at 32.  In the format, `d0 names the first destination and `s1 the
-   second source. *)
+(* Machine instructions over temps, in the form of Appel's Assem module.
+   Temps 0..31 are x0..x31; virtual temps start at 32.  In the format, `d0
+   names the first destination and `s1 the second source.
+
+   Python counterpart: Sable/sable/assem.py.
+   Book: Sable/doc/07-select.md.
+   Algorithm: Appel's Assem module (Modern Compiler Implementation, ch. 9). *)
 
 let names =
   [| "zero"; "ra"; "sp"; "gp"; "tp"; "t0"; "t1"; "t2"; "s0"; "s1"; "a0"; "a1"; "a2"; "a3"; "a4"; "a5"; "a6"; "a7";

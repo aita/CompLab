@@ -1,4 +1,7 @@
-(* The front end as a whole: source text to Quad IR (Sable/sable/driver.py).
+(* The front end as a whole: source text to Quad IR.
+
+   Python counterpart: Sable/sable/driver.py.
+   Book: Sable/doc/00-pipeline.md, Sable/doc/14-units.md.
 
    [compile_string] compiles one program held in a string. [compile_program]
    compiles a source file together with every unit it uses (appendix B §1):

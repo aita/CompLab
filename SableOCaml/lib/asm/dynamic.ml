@@ -1,6 +1,10 @@
 (* Dynamic linking: executables that ld-sable.so loads, and the shared
    libraries they need (Sable doc/B-units-dynlink.md §2).
 
+   Python counterpart: Sable/sable/asm/dynamic.py.
+   Book: Sable/doc/15-dynlink.md, Sable/doc/B-units-dynlink.md §2.
+   Algorithm: the System V ABI: GOT, PLT, .dynamic, SysV hash.
+
    The objects are the same as for a static link; what changes is what
    happens to a reference whose symbol is in another file:
 
@@ -18,7 +22,7 @@
                    .dynsym .dynstr .hash .rela.dyn .rela.plt .plt .text .rodata
      PT_LOAD RW    (next page) .dynamic .got .data .bss
 
-   The layout follows the Python linker (Sable/sable/asm/dynamic.py) choice
+   The layout follows the Python linker  choice
    for choice, so that the two write the same bytes. *)
 
 open Assembler

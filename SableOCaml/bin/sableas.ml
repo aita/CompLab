@@ -1,7 +1,10 @@
 (* sableas [--target T] a.s [b.s ...] [lib.so ...] [-o a.out] — the same as python3 -m sable.asm:
    assemble each .s, link them (statically, or with --dynamic / --shared
    against the .so files named). The command line is argparse's, as Python's
-   (Pyargparse): the same arguments accepted, the same messages and exit codes. *)
+   (Pyargparse): the same arguments accepted, the same messages and exit codes.
+
+   Python counterpart: Sable/sable/asm/__main__.py.
+   Book: Sable/doc/13-asm.md. *)
 
 open Sable_asm
 module Machine = Sable_ir.Machine

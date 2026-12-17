@@ -1,4 +1,8 @@
-(* Liveness over machine instructions (port of Sable/sable/liveness.py). *)
+(* Liveness over machine instructions.
+
+   Python counterpart: Sable/sable/liveness.py.
+   Book: Sable/doc/08-regalloc.md.
+   Algorithm: backward dataflow to a fixpoint (Appel, ch. 10). *)
 
 open Assem
 module IS = Set.Make (Int)

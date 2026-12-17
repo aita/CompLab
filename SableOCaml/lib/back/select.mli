@@ -5,8 +5,15 @@ open Sable_ir
 
 (** Whether n fits a signed 12-bit immediate (-2048..2047). *)
 val fits12 : int64 -> bool
+
+(** The prefix of the literal pool's labels (target/common.py). *)
 val pool_prefix : string
+
+(** The label of the real whose bits are [v] in the module's literal pool. *)
 val literal : int64 -> string
+
+(** Whether [li] of these 64 bits is at most two instructions: such a real
+    constant is built with li and fmv.d.x rather than read from the pool. *)
 val short_li : int64 -> bool
 
 (** Each argument's place by its class: [(on_stack, k)], the k-th register of

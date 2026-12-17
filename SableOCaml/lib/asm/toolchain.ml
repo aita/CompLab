@@ -2,7 +2,10 @@
    dynamic linking of a program with its units (dynamic: RISC-V only), and
    running under qemu.
    The same steps as Sable/sable/compiler.py (link_own, link_units,
-   shared_runtime, link_dynamic, run_exe). *)
+   shared_runtime, link_dynamic, run_exe).
+
+   Python counterpart: Sable/sable/compiler.py (link_own, link_units, shared_runtime, link_dynamic, run_exe).
+   Book: Sable/doc/13-asm.md, Sable/doc/14-units.md, Sable/doc/15-dynlink.md. *)
 
 module Machine = Sable_ir.Machine
 
