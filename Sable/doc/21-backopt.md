@@ -21,14 +21,15 @@
 | §10 H | 読み出しの値番号付け | `opt/loads.py` `loadvn` | SSA の上のスカラー最適化 |
 | §11 I | 2 の冪の乗除算、x86-64 の逆数の乗算 | `opt/arith.py` `divconst`・`magic`、`target/x86_64.py` `divide` | スカラー最適化、命令選択 |
 | §12 J | 0 除算検査の除去 | `opt/arith.py` `divchecks` | スカラー最適化 |
-| §13 | callee-saved の費用を見る割り付け | `regalloc.py` `weigh_callee_saved`・`loop_depth` | レジスタ割り付け |
+| §13 | callee-saved の費用を見る割り付け | `regalloc/irc.py` `weigh_callee_saved`・`regalloc/loopdepth.py` `loop_depth` | レジスタ割り付け |
 | §17 | 覗き穴の最適化 | `peephole.py` | 割り付けの後 |
 | §18 | 命令のスケジューリング（RISC-V と AArch64） | `sched.py` | 覗き穴の後 |
 
 どれも `-O` だけで、`-O0` の出力はバイト単位で変わりません。Lean だけのコンパイラ `sablec` の `-O`
-（[17 章 §9](17-sablec.md)）には、x86-64 の逆数の乗算（§11）を除く全てを写してあり、段ごとのダンプと `.s` が
-Python と同じです。OCaml 版（`SableOCaml`）にも同じものを入れ、全ての例とベンチマークで Python 版と同じ
-出力になることを確かめています（§15）。
+（[17 章 §9](17-sablec.md)）には、x86-64 の逆数の乗算（§11）を除く全てを写してあり、段ごとのダンプの段の
+並びと、プログラムの振る舞いが Python と同じです。OCaml 版（`SableOCaml`）にも同じものを入れ、全ての例と
+ベンチマークで Python 版と同じ振る舞いになることを確かめています（§15）。基準は Python で、移植は同じ
+命令の列を書かなくてかまいません。
 
 結果を先に書きます。10 本の実行命令（20 章と同じ小さい入力、起動を引いた数）の、gcc -O2 に対する比の
 幾何平均は、A〜E では次のとおりです（1 本ずつの数は §14）。
@@ -732,7 +733,7 @@ y が 0 でない定数との `or` のときです。
 [8 章 §9](08-regalloc.md) は、`hanoi` と `ackermann`（と `wrap`、`fwdhead`）で K = 9 の方が K = 25 より実行
 命令が少ないことを記録していました。callee-saved レジスタは、使えば入口と出口で保存と復元がかかるのに、
 割り付けはそれを色の順番（最後に試す）でしか考えていなかったためです。`-O` のときだけ、
-`regalloc.py` に 3 つを足しました（`allocate(..., tuned=True)`。`-O0` の割り付けは変えません）。
+割り付け（`regalloc/`）に 3 つを足しました（`allocate(..., tuned=True)`。`-O0` の割り付けは変えません）。
 
 1. **保存の重さを比べる（`weigh_callee_saved`）。** 塗った後、`s` レジスタ r の保存用の temp（8 章 §6）が
    実スピルになった、つまり r を保存することになったとき、r の色をもらった temp の費用の和が保存用の
@@ -862,12 +863,12 @@ RISC-V が 14,094,448 から 14,080,156 に（−0.1%）、AArch64 が 17,267,42
 - OCaml 版は `lib/back/layout.ml`（回転、定数の行き先、shrink-wrap、`peel_entry`）、`lib/back/loopopts.ml`
   （`ivpointers`）、`lib/back/inline.ml`（入れ子の展開を含む）、`lib/back/inplace.ml`、
   `lib/back/ssa_destruct.ml`（`merge_latch_copies`）に同じものを持ち、`test/back/compare.sh`（全ての例を全ての構成、
-  3 つの機械で、アセンブリとダンプを比べる）と `test/identity/compare.sh`（アセンブリ、実行形式、
-  `--stats` を含むダンプを比べる）で Python 版とバイト単位で同じです。
+  3 つの機械で、実行して振る舞いを比べる）と `test/identity/compare.sh`（実行形式の振る舞いのほか、
+  アセンブリ、実行形式、`--stats` を含むダンプのバイト列の違いを参考として数える）で確かめます。
 - H〜J（§10〜§12）には `examples/loadvn.pas`・`divconst.pas`・`divcheck.pas`（`.code` は 200）を足し、
   3 つのパスを `tests/props/oracle.py` の `each_pass` と `optimise` にも入れました。OCaml 版は
   `lib/back/loads.ml`・`lib/back/arith.ml` と、`lib/back/regalloc.ml`（§13）、`lib/back/x86_64.ml`（逆数）に
-  同じものを持ち、上の 2 つの比較で 0 件の違いです。`divconst.pas` の他に、400 個のでたらめな除数で
+  同じものを持ち、上の 2 つの比較で振る舞いの違いは 0 件です。`divconst.pas` の他に、400 個のでたらめな除数で
   x86-64 の逆数の出力が Python 版と同じで、結果が `idiv` と同じことも確かめました。
 - `-O0` は変わらないので（§13 の割り付けの変更も `-O` だけです）、Lean の `lean/tests/back.sh`
   （証明書の検査を含む）と `lean/tests/run.sh` もそのまま通ります。
@@ -1103,7 +1104,7 @@ x86-64 では並べ替えません（`schedule` が何もしません。`--dump 
   スケジューリングは証明書の**外**です。`-O` では証明書の `result` は出力するアセンブリと同じではなく、
   その 2 つを通す前の列です。この 2 つが意味を変えないことは、命令選択と同じく**信用する側**にあり、
   どの検査器も示しません（裏付けは試験だけです：全ての例を 3 つの機械で走らせて出力を比べること、
-  3 つの実装の出力がバイト単位で一致すること）。
+  OCaml 版と `sablec` のプログラムも同じ出力になること）。
 - ただし `sablec` だけは色の塗り方を別に確かめます。覗き穴とスケジューリングの後の命令列から、`remat`・
   `removed` がなく `input` がその命令列自身の証明書を手続きの中で作り、証明済みの `checkRegalloc`（生存が
   後不動点、干渉する temp の色が違う、`result` が色を塗った列）が受理しなければ内部の誤りとして止まります
@@ -1111,15 +1112,15 @@ x86-64 では並べ替えません（`schedule` が何もしません。`--dump 
   でも外しません（以前は `--verify` で外れ、そのとき最後の命令列は何にも確かめられませんでした）。外すのは、
   試験用に色を壊す `SABLEC_DEBUG_BAD_COLOUR` のときだけです（`--verify` の拒否の道を見るため）。これは
   「最後の命令列でも、生きている値どうしが同じレジスタを取り合わない」ことを言うだけで、書き換えの前後で
-  同じ値を計算することは言いません。Python 版と OCaml 版にはこの確かめがありません（出力は 3 つの実装で
-  バイト単位で同じなので、`sablec` の確かめは同じ命令列についてのものです）。
+  同じ値を計算することは言いません。Python 版と OCaml 版にはこの確かめがありません（`sablec` の確かめは
+  `sablec` 自身が書く命令列についてのもので、Python の命令列について何かを言うものではありません）。
 - ダンプの段に `peep`（覗き穴の後）と `sched`（並べ替えた後）を足しました（`-O` だけ。`-O0` の出力は
   1 バイトも変わりません）。`--stats` には手続きごとに `peephole=`（書き換えの数）と `scheduled=`（動いた
   命令の数）が出ます。`--viz` のページは「結果」のタブに、割り付けの直後と並べて最後の命令列を出します。
 - OCaml 版は `lib/back/peephole.ml`・`lib/back/sched.ml`、Lean の `sablec` は `lean/SableC/Opt/Post.lean`
   （RISC-V の規則だけ）に同じものを持ちます。`test/back/compare.sh`・`test/identity/compare.sh`、
-  `lean/tests/sablec_opt.sh`・`sablec_report.sh` が、ダンプ、`--stats`、証明書、`--viz`、`.s` を Python 版と
-  バイト単位で比べます。`lean/tests/pyopt.py` と `sablec --skip` には `peephole` と `sched` を足しました。
+  `lean/tests/sablec_opt.sh`・`sablec_report.sh` が、プログラムの振る舞いと、`sablec` の証明書が検査器に
+  通ることを確かめます（ダンプ、`--stats`、証明書、`--viz`、`.s` の Python 版とのバイト列の違いは参考として数えます）。`lean/tests/pyopt.py` と `sablec --skip` には `peephole` と `sched` を足しました。
 
 ---
 
@@ -1140,11 +1141,11 @@ x86-64 では並べ替えません（`schedule` が何もしません。`--dump 
 | `opt/arith.py` `Ranges` | 区間と、分岐の条件から分かる事実 |
 | `opt/arith.py` `divconst`・`divchecks`・`magic` | 2 の冪の乗除算、0 除算検査の除去、逆数 |
 | `target/x86_64.py` `divide` | x86-64 の逆数の乗算（`-O`） |
-| `regalloc.py` `weigh_callee_saved`・`loop_depth`・`calls_itself` | callee-saved の費用、自分を呼ぶループ |
-| `regalloc.py` `remat_values`・`dead_defs`・`rewrite`・`IRC.biased`・`IRC.assign_colors` | 再実体化と偏りのある彩色（[8 章 §12](08-regalloc.md)） |
+| `regalloc/irc.py` `weigh_callee_saved`、`regalloc/loopdepth.py` `loop_depth`・`calls_itself` | callee-saved の費用、自分を呼ぶループ |
+| `regalloc/remat.py` `remat_values`・`dead_defs`、`regalloc/spill.py` `rewrite`、`regalloc/irc.py` `IRC.biased`・`IRC.assign_colors` | 再実体化と偏りのある彩色（[8 章 §12](08-regalloc.md)） |
 | `peephole.py` `merge_moves`・`Rules`・`peephole` | 同じ色の move の除去と、覗き穴の規則の表（§17） |
 | `sched.py` `barrier`・`memory`・`latency`・`schedule_run` | 直線の部分ごとのリストスケジューリング（§18） |
-| `compiler.py` `compile_module` | 割り付けの後に 2 つを呼ぶ（`--dump peep,sched`。証明書は割り付けの出力のまま） |
+| `compiler.py` `ModuleCompiler.peephole_and_schedule` | 割り付けの後に 2 つを呼ぶ（`--dump peep,sched`。証明書は割り付けの出力のまま） |
 
 ---
 

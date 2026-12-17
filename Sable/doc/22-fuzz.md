@@ -34,10 +34,10 @@ Lean の `sablec`）が同じことを言うことです。
 | 120 秒の時間切れ | 止まらない、あるいは入力の大きさに対して指数の時間 |
 | 40 秒より遅い | 同じ。並列で回すので余裕を見た値 |
 
-**2. 3 つが一致する。** 終了コード、標準エラー（バイト単位）、書いたファイル（`.s` の SHA-256）が
-Python と同じ。3 つはもともとバイト単位で同じ出力を出す約束です（[17 章](17-sablec.md)、
-`SableOCaml/test/identity`）。受け付けたプログラムは後半も通るので、`.s` の比較は後半の差分試験にも
-なっています。
+**2. 3 つが一致する。** 終了コードと標準エラー（バイト単位）が Python と同じで、書いたファイル（`.s`）の
+名前の集まりも同じ。移植は Python と同じ診断を出す約束ですが、`.s` の中身までバイト単位で同じである
+必要はありません（[17 章](17-sablec.md)、`SableOCaml/test/identity`）。そのため `.s` は名前だけを比べます。
+受け付けたプログラムは後半も通るので、後半が落ちないことの試験にもなっています。
 
 Hypothesis の試験（`test_fuzz_front.py`）では、性質 1 を Python の中で直接確かめます。`front_file`
 （受け付けたら `compile_module` も）が `CompileError` か結果を返すこと、`UnicodeDecodeError` は
@@ -117,7 +117,7 @@ fuzz: 40 inputs (5 accepted, 35 rejected), seed 0, py, ml, lean: 0 failing, 4 s
 
 回帰の入力は 3 か所でも試します。`lean/tests/front.sh` は `tests/fuzz/cases` を Lean の前半と比べ
 （受け付けるものは実行の出力、誤りは診断）、`SableOCaml/test/identity/driver.sh` は OCaml の
-`sablec` と比べ（`.s` と `--interp`）、誤りになるものは `tests/test_front_errors.py`・`front.sh` の
+`sablec` と比べ（終了コード、診断、`--interp` の出力。`.s` の違いは参考として数えるだけ）、誤りになるものは `tests/test_front_errors.py`・`front.sh` の
 `check_error`・`SableOCaml/test/front/bad/b232.pas`・`b233.pas` にも入れました。
 
 ---

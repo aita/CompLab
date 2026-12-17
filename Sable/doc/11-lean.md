@@ -46,7 +46,7 @@ sh tests/run.sh                     # 手書きの証明書で、受理と拒否
 ```
 
 `python3 -m sable prog.pas --verify` は証明書を書いて `sable-check` にかけます。Lean だけのコンパイラ
-`sablec` は `--cert` で同じ証明書（バイト単位で同じ）を書き、`--verify` では同じ検査（`Sable.Check.run`）を
+`sablec` は `--cert` で同じ形の証明書を書き、`--verify` では同じ検査（`Sable.Check.run`）を
 その場で行います（[17 章](17-sablec.md) §10）。
 
 `sable-check` は関数ごと・検査ごとに 1 行を出します。

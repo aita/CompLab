@@ -3,8 +3,10 @@
 An independent OCaml implementation of [Sable](../Sable), a Turbo-Pascal-like
 language compiled to RISC-V (RV64IM, Linux user mode), and also to AArch64 and
 x86-64 (`--target`). The Python Sable is the
-reference: given the same source, SableOCaml is meant to write the same bytes —
-the same assembly, the same executables, the same shared libraries. It shares no
+reference: given the same source, SableOCaml's programs must behave the same
+(the same output, exit codes and run-time errors) and its diagnostics must be
+the same; it need not write the same bytes as Python (the tests count the
+files that differ, for information only). It shares no
 code with Sable or with the other OCaml compilers in this repository, and needs
 no Python to build or to run.
 

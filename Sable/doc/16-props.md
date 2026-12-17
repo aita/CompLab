@@ -19,7 +19,7 @@
 | `tests/test_props_asm.py` | `li` の列、GNU as との比較、復号して符号化し直す往復 |
 | `tests/test_props_regalloc.py` | でたらめな機械語の関数でのレジスタ割り付け |
 | `tests/test_props_units.py` | ユニットへの分割、静的リンクと動的リンク |
-| `tests/test_props_opt.py` | 3 つのターゲットでの `-O`・`-O0` と解釈実行器、3 つの実装の `.s` の同一性 |
+| `tests/test_props_opt.py` | 3 つのターゲットでの `-O`・`-O0` と解釈実行器。OCaml 版と Lean の `sablec` の振る舞い |
 
 ---
 
@@ -195,9 +195,10 @@ qemu で動かし、どれも解釈実行器と同じ出力になることを確
 | 性質 | 例の数 | 時間 | 基準 |
 |---|---|---|---|
 | `test_every_target_agrees_with_interpreter`（slow） | 8 | 10 s | 解釈実行器（`--interp` と同じもの） |
-| `test_three_implementations_agree` | 10 | 4 s | Python の `.s` |
+| `test_ocaml_agrees_with_interpreter` | 10 | 4 s | 解釈実行器 |
+| `test_lean_sablec_agrees_with_interpreter` | 10 | 5 s | 解釈実行器 |
 
-どちらも §2.1 と同じ生成器のプログラムを使います。生成器は §3 の「最適化器が触るもの」を作るように
+どれも §2.1 と同じ生成器のプログラムを使います。生成器は §3 の「最適化器が触るもの」を作るように
 広げてあり、§2.1 の各パスの性質と証明書の性質も、そのまま同じプログラムで最適化器を試します。
 
 **3 つのターゲットで端から端まで。** 道具のそろったターゲット（riscv64 は qemu と自前のリンカ、
@@ -211,16 +212,22 @@ K=9 で（`thorough` では 9〜27 からでたらめに選んだ K も、ター
 小さなプログラムでは SysReal がコードのほとんどで、例ごとに構成の数だけコンパイルしていた頃は、それだけで
 dev の 5 秒の期限を越えていました。
 
-**3 つの実装の同一性。** 同じプログラムを Python（プロセスの中で `compile_module`）、SableOCaml の
-`_build/default/bin/sablec.exe`、Lean の `lean/.lake/build/bin/sablec` で `-O` と `-O0` にコンパイルし、
-`.s` がバイト単位で同じことを確かめます。SableOCaml は 3 つのターゲット全て、Lean は riscv64 だけ
-（`sablec` のターゲットは riscv64 だけです）を比べます。ビルドされていない実装は飛ばし、両方とも
-なければ試験ごと飛ばします。例題の `.s` は `test_sablec.py` と `SableOCaml/test/identity/compare.sh` が
-比べていますが、例題は人が書いたものだけです。この性質がバグ 9（§5）を見つけました。
+**2 つの移植の振る舞い。** 同じプログラムを SableOCaml の `_build/default/bin/sablec.exe`（道具のそろった
+全てのターゲット）と、Lean の `lean/.lake/build/bin/sablec`（riscv64 だけ。`sablec` のターゲットは riscv64
+だけです）で `-O` と `-O0` にコンパイルして動かし、出力と終了コードが解釈実行器と同じことを確かめます
+（`test_ocaml_agrees_with_interpreter`、`test_lean_sablec_agrees_with_interpreter`）。基準は Python 版と
+同じ解釈実行器です。移植は Python と同じ命令の列を書かなくてよいので、`.s` そのものは比べません。
+ビルドされていない移植の試験は飛ばします。例題については `test_sablec.py` と
+`SableOCaml/test/identity/compare.sh` が同じ振る舞いを確かめ、Python の `.s` と違うファイルの数を
+参考として知らせますが、例題は人が書いたものだけです。
+
+以前は、この 2 つの代わりに `test_three_implementations_agree` が、3 つの実装の `.s` がバイト単位で
+同じことを確かめていました。その性質がバグ 9（§5）を見つけました。今は移植に Python と同じバイト列を
+求めないので（[17 章](17-sablec.md)）、振る舞いの比較に替えました。
 
 生成器を広げたときに、`thorough` で `test_props_programs.py`・`test_props_opt.py`・`test_props_units.py` と
 `test_targets.py` のでたらめなプログラムの性質を回しました（約 4400 本、18 分。各パスの性質が 600 本で
-8 分）。それとは別に、同じ生成器で各パスの性質を 2100 本、3 つの実装の同一性を 1300 本、3 つの
+8 分）。それとは別に、同じ生成器で各パスの性質を 2100 本、3 つの実装の同一性（当時の性質）を 1300 本、3 つの
 ターゲットの `-O`・`-O0` を最大の K、K=9、でたらめな K で 1200 本、試験の外の小さなスクリプトで
 回しました。見つかったのはバグ 9 だけで、ほかは全て解釈実行器と同じ結果でした。
 
@@ -530,7 +537,7 @@ end.
 すべての形を解釈実行器と機械語で比べます。
 
 **バグ 9 — Lean の `sablec -O0` でブロックのラベルが 1 つ消える**（`examples/whilefalse.pas`）。
-`test_three_implementations_agree` が最初の実行で見つけました。Hypothesis が縮めたもの（使われない
+当時の `test_three_implementations_agree`（3 つの実装の `.s` をバイト単位で比べた性質。§2.7）が最初の実行で見つけました。Hypothesis が縮めたもの（使われない
 型の宣言が 4 つ、このループ、最後の `WriteLn`）から、手で削ると次になります。
 
 ```
@@ -574,9 +581,9 @@ Python に合わせました）。
 - ユニットの分割は「型と大域変数」「手続きの組」「主プログラム」の形だけです。interface と
   implementation で公開する名前を絞る形、ユニットの初期化部、修飾名 `U.x` はまだ生成しません。
 - 入力（`Read`・`ReadLn`）を使うプログラムは生成しません。標準入力はいつも空です。
-- 3 つの実装の同一性は、1 本のプログラムの `.s` だけを比べます（Lean とは riscv64 だけ）。ユニットに
-  分けたもの、`--dump` と `--cert` の同一性は、例題についてだけ `SableOCaml/test/identity/compare.sh`
-  と `test_sablec.py` が確かめています。
+- 移植の振る舞いの性質は、1 本のプログラムを動かして比べるだけです（Lean とは riscv64 だけ）。ユニットに
+  分けたもの、診断、`--dump` の段の並び、証明書が検査器に通ることは、例題についてだけ
+  `SableOCaml/test/identity/compare.sh` と `test_sablec.py` が確かめています。
 
 ---
 
