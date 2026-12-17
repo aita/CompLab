@@ -335,7 +335,150 @@ private def quadAt (f : Fn) : Loc → Option Quad
   | .body b i => (f.blk b).body[i]?
   | _ => none
 
-/-- 帰納変数と不変量の和の番地を、それ自身の帰納変数に。ループの出口の検査をその 1 つに移す。
+/-- 帰納変数（基本のものと、作ったポインタ）の、ループの入口での値・歩幅・増分の temp とそのブロック。 -/
+private structure IvInfo where
+  start : Operand
+  step : Int
+  inc : Temp
+  incBlock : BlockId
+  deriving Inhabited
+
+/-- `ivpointers` の 1 つのループの間の状態。 -/
+private structure PtrSt where
+  f : Fn
+  /-- ループの中で定義される temp（作ったポインタも）。 -/
+  inside : HashSet Temp
+  /-- 帰納変数（φ の temp → その情報）。 -/
+  ivs : HashMap Temp IvInfo
+
+/-- `x := y` の写しの鎖を元へたどる。 -/
+private def copyRoot (copies : HashMap Temp Temp) (t0 : Temp) : Temp := Id.run do
+  let mut t := t0
+  let bound := copies.size + 1
+  for step in [0:bound + 1] do
+    if step == bound then return fuelOut "Loops.root"
+    match copies[t]? with
+    | some s => t := s
+    | none => return t
+  return t
+
+/-- ループ `l` の `x = p + inv`（p は帰納変数、inv は不変）を、それ自身の帰納変数にする（Python の
+    `_make_pointers`）。x を読むのが同じ 1 つのオフセットの load・store だけなら、オフセットも
+    ポインタの初期値に畳む。返すのは（ポインタ、x）の列。作ったポインタは `ivs` と `inside` に入る。 -/
+private def makePointers (st0 : PtrSt) (l : Loop) (d : DomInfo) (copies : HashMap Temp Temp)
+    (pre latch : BlockId) : PtrSt × Array (Temp × Temp) := Id.run do
+  let mut st := st0
+  let mut alias : HashMap Temp Temp := {}
+  let mut madeHere : Array (Temp × Temp) := #[]
+  for b in l.blocks.toArray.qsort (· < ·) do
+    if !d.dominates b latch then continue
+    let mut k := 0
+    -- 止まる：添字は 1 周ごとに 1 つ進む（書き換えで本体が伸びても、伸びるのは書き換えた分だけ）
+    while k < (st.f.blk b).body.size do
+      let q := (st.f.blk b).body[k]!
+      k := k + 1
+      let .bin dst .add (.temp qa) (.temp qb) := q | continue
+      let (a, c) := (copyRoot copies qa, copyRoot copies qb)
+      let (a, c) := (alias.getD a a, alias.getD c c)
+      let (p, inv) ← if st.ivs.contains a && !st.inside.contains c then pure (a, c)
+        else if st.ivs.contains c && !st.inside.contains a then pure (c, a)
+        else continue
+      let iv := st.ivs[p]!
+      let mut f := st.f
+      let us := readers f dst
+      let uqs := us.map (quadAt f)
+      let offs := uqs.foldl (init := (#[] : Array Int)) fun os u => match u with
+        | some (.load _ base o _) | some (.store base o _ _) => if base == dst && !os.contains o then os.push o else os
+        | _ => os
+      let fold := offs.size == 1 && !offs.contains 0 && uqs.all fun u => match u with
+        | some (.load _ base _ _) => base == dst
+        | some (.store base _ s _) => base == dst && s != .temp dst
+        | _ => false
+
+      -- ポインタの初期値：inv + init（+ 畳んだオフセット）を前ヘッダで
+      let mut start : Operand := .temp inv
+      if iv.start != .imm 0 then
+        let (s, f') := f.newTemp
+        f := f'.modify pre fun y => { y with body := y.body.push (.bin s .add (.temp inv) iv.start) }
+        start := .temp s
+      if fold then
+        let o := offs[0]!
+        let (mv, f') := f.newTemp
+        f := f'.modify pre fun y => { y with body := y.body.push (.bin mv .add start (.imm o)) }
+        start := .temp mv
+        for u in us do
+          if let .body ub ui := u then
+            f := f.modify ub fun y => { y with body := y.body.modify ui fun q => match q with
+              | .load d base _ w => .load d base 0 w
+              | .store base _ s w => .store base 0 s w
+              | q => q }
+
+      -- ptr = φ(start, nxt)、x := ptr、増分の直後に nxt = ptr + step
+      let (ptr, f1) := f.newTemp
+      let (nxt, f2) := f1.newTemp
+      f := f2.modify l.header fun y => { y with phis := y.phis.push { dst := ptr, args := #[(pre, start), (latch, .temp nxt)] } }
+      f := f.modify b fun y => { y with body := y.body.set! (k - 1) (.copy dst (.temp ptr)) }
+      let at_ := defIdx (f.blk iv.incBlock).body iv.inc
+      f := f.modify iv.incBlock fun y =>
+        { y with body := y.body.insertIdx! (at_ + 1) (.bin nxt .add (.temp ptr) (.imm (wrap iv.step))) }
+      if iv.incBlock == b && at_ + 1 < k then k := k + 1
+      st := { f, inside := st.inside.insert ptr |>.insert nxt,
+              ivs := st.ivs.insert ptr { start, step := iv.step, inc := nxt, incBlock := iv.incBlock } }
+      alias := alias.insert dst ptr
+      madeHere := madeHere.push (ptr, dst)
+  return (st, madeHere)
+
+/-- 出口の検査の付け替え（LFTR、Python の `_replace_tests`）：歩幅 ±1 の基本帰納変数 i を
+    ループの不変量 n と比べる `i = n`・`i ≠ n` を、ポインタ `ptr` と、前ヘッダで計算した
+    `start + (n − init) * (c * step)` との比較にする（i をほかで使わないときだけ）。付け替えた数。 -/
+private def replaceTests (st : PtrSt) (l : Loop) (basics : Array BasicIV) (pre : BlockId) (ptr : Temp) :
+    Fn × Nat := Id.run do
+  let mut f := st.f
+  let mut tests := 0
+  for iv in basics do
+    let i := iv.dst
+    if iv.step != 1 && iv.step != -1 then continue
+    let us := readers f i
+    let some br := us.find? (fun u => match u with | .term _ => true | _ => false) | continue
+    let other := us.filter (· != br)
+    if us.size != 2 then continue
+    let okInc := match quadAt f other[0]! with
+      | some (.bin d ..) => d == iv.inc
+      | _ => false
+    if !okInc then continue
+    let ri := readers f iv.inc
+    if ri.size != 1 || ri[0]! != Loc.phi l.header iv.phiIdx then continue
+    let .term bb := br | continue
+    if !l.blocks.contains bb then continue
+    let .branch rel ba bb' th el := (f.blk bb).term | continue
+    if rel != .eq && rel != .ne then continue
+    if (ba == .temp i) == (bb' == .temp i) then continue
+    let n := if ba == .temp i then bb' else ba
+    if let .temp nt := n then
+      if st.inside.contains nt then continue
+
+    let p := st.ivs[ptr]!
+    let mut delta := n
+    if iv.init != .imm 0 then
+      let (t, f') := f.newTemp
+      f := f'.modify pre fun y => { y with body := y.body.push (.bin t .sub n iv.init) }
+      delta := .temp t
+    let mut scaled := delta
+    if wrap (p.step * iv.step) != 1 then
+      let (t, f') := f.newTemp
+      f := f'.modify pre fun y => { y with body := y.body.push (.bin t .mul delta (.imm (wrap (p.step * iv.step)))) }
+      scaled := .temp t
+    let (e, f') := f.newTemp
+    f := f'.modify pre fun y => { y with body := y.body.push (.bin e .add p.start scaled) }
+    f := f.modify bb fun y => { y with term := .branch rel (.temp ptr) (.temp e) th el }
+    tests := tests + 1
+  return (f, tests)
+
+/-- 付け替えに使うポインタの歩幅の上限：これより大きい歩幅は掛け算があふれうる。 -/
+private def maxPointerStep : Nat := 2 ^ 20
+
+/-- 帰納変数と不変量の和の番地を、それ自身の帰納変数に。ループの出口の検査をその 1 つに移す
+    （Python の `ivpointers`。advanced：-O だけ、doc/21-backopt.md §4）。
     （作ったポインタの数、付け替えた検査の数）。 -/
 def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat := Id.run do
   let mut f := f0
@@ -345,121 +488,24 @@ def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat :
   for x in f.blockList do
     for q in x.body do
       if let .copy dst (.temp s) := q then copies := copies.insert dst s
-  let cp := copies
-  let root (t : Temp) : Temp := Id.run do
-    let mut t := t
-    let bound := cp.size + 1
-    for step in [0:bound + 1] do
-      if step == bound then return fuelOut "Loops.root"
-      match cp[t]? with
-      | some s => t := s
-      | none => return t
-    return t
   for l in loops do
     let basics := basicIvs f l d
     if basics.isEmpty then continue
     let some pre := l.preheader | continue
     let latch := l.latches[0]!
-    let mut inside := insideDefs f l
-    let mut ivs : HashMap Temp (Operand × Int × Temp × BlockId) := {}
-    for iv in basics do ivs := ivs.insert iv.dst (iv.init, iv.step, iv.inc, iv.incBlock)
-    let mut alias : HashMap Temp Temp := {}
-    let mut madeHere : Array (Temp × Temp) := #[]
-    for b in l.blocks.toArray.qsort (· < ·) do
-      if !d.dominates b latch then continue
-      let mut k := 0
-      -- 止まる：添字は 1 周ごとに 1 つ進む（書き換えで本体が伸びても、伸びるのは書き換えた分だけ）
-      while k < (f.blk b).body.size do
-        let q := (f.blk b).body[k]!
-        k := k + 1
-        let .bin dst .add (.temp qa) (.temp qb) := q | continue
-        let a := root qa
-        let c := root qb
-        let a := alias.getD a a
-        let c := alias.getD c c
-        let (p, inv) ← if ivs.contains a && !inside.contains c then pure (a, c)
-          else if ivs.contains c && !inside.contains a then pure (c, a)
-          else continue
-        let (init, step, inc, ib) := ivs[p]!
-        let us := readers f dst
-        let uqs := us.map (quadAt f)
-        let offs := uqs.foldl (init := (#[] : Array Int)) fun os u => match u with
-          | some (.load _ base o _) | some (.store base o _ _) => if base == dst && !os.contains o then os.push o else os
-          | _ => os
-        let fold := offs.size == 1 && !offs.contains 0 && uqs.all fun u => match u with
-          | some (.load _ base _ _) => base == dst
-          | some (.store base _ s _) => base == dst && s != .temp dst
-          | _ => false
-        let mut start : Operand := .temp inv
-        if init != .imm 0 then
-          let (s, f') := f.newTemp
-          f := f'.modify pre fun y => { y with body := y.body.push (.bin s .add (.temp inv) init) }
-          start := .temp s
-        if fold then
-          let o := offs[0]!
-          let (mv, f') := f.newTemp
-          f := f'.modify pre fun y => { y with body := y.body.push (.bin mv .add start (.imm o)) }
-          start := .temp mv
-          for u in us do
-            if let .body ub ui := u then
-              f := f.modify ub fun y => { y with body := y.body.modify ui fun q => match q with
-                | .load d base _ w => .load d base 0 w
-                | .store base _ s w => .store base 0 s w
-                | q => q }
-        let (ptr, f1) := f.newTemp
-        let (nxt, f2) := f1.newTemp
-        f := f2.modify l.header fun y => { y with phis := y.phis.push { dst := ptr, args := #[(pre, start), (latch, .temp nxt)] } }
-        f := f.modify b fun y => { y with body := y.body.set! (k - 1) (.copy dst (.temp ptr)) }
-        let at_ := defIdx (f.blk ib).body inc
-        f := f.modify ib fun y => { y with body := y.body.insertIdx! (at_ + 1) (.bin nxt .add (.temp ptr) (.imm (wrap step))) }
-        if ib == b && at_ + 1 < k then k := k + 1
-        inside := inside.insert ptr |>.insert nxt
-        ivs := ivs.insert ptr (start, step, nxt, ib)
-        alias := alias.insert dst ptr
-        madeHere := madeHere.push (ptr, dst)
-        made := made + 1
+    let ivs := basics.foldl (init := {}) fun m iv =>
+      m.insert iv.dst { start := iv.init, step := iv.step, inc := iv.inc, incBlock := iv.incBlock }
+    let (st, madeHere) := makePointers { f, inside := insideDefs f l, ivs } l d copies pre latch
+    f := st.f
+    made := made + madeHere.size
     -- 長い和の途中のほかに、まだ何かが読むポインタ
     let useful := madeHere.filterMap fun (p, x) =>
-      let st := (ivs[p]!).2.1
-      if !(readers f x).isEmpty && 0 < st.natAbs && st.natAbs < 2 ^ 20 then some p else none
+      let step := (st.ivs[p]!).step
+      if !(readers f x).isEmpty && 0 < step.natAbs && step.natAbs < maxPointerStep then some p else none
     if useful.isEmpty then continue
-    for iv in basics do
-      let i := iv.dst
-      if iv.step != 1 && iv.step != -1 then continue
-      let us := readers f i
-      let some br := us.find? (fun u => match u with | .term _ => true | _ => false) | continue
-      let other := us.filter (· != br)
-      if us.size != 2 then continue
-      let okInc := match quadAt f other[0]! with
-        | some (.bin d ..) => d == iv.inc
-        | _ => false
-      if !okInc then continue
-      let ri := readers f iv.inc
-      if ri.size != 1 || ri[0]! != Loc.phi l.header iv.phiIdx then continue
-      let .term bb := br | continue
-      if !l.blocks.contains bb then continue
-      let .branch rel ba bb' th el := (f.blk bb).term | continue
-      if rel != .eq && rel != .ne then continue
-      if (ba == .temp i) == (bb' == .temp i) then continue
-      let n := if ba == .temp i then bb' else ba
-      if let .temp nt := n then
-        if inside.contains nt then continue
-      let ptr := useful[0]!
-      let (start, c, _, _) := ivs[ptr]!
-      let mut delta := n
-      if iv.init != .imm 0 then
-        let (t, f') := f.newTemp
-        f := f'.modify pre fun y => { y with body := y.body.push (.bin t .sub n iv.init) }
-        delta := .temp t
-      let mut scaled := delta
-      if wrap (c * iv.step) != 1 then
-        let (t, f') := f.newTemp
-        f := f'.modify pre fun y => { y with body := y.body.push (.bin t .mul delta (.imm (wrap (c * iv.step)))) }
-        scaled := .temp t
-      let (e, f') := f.newTemp
-      f := f'.modify pre fun y => { y with body := y.body.push (.bin e .add start scaled) }
-      f := f.modify bb fun y => { y with term := .branch rel (.temp ptr) (.temp e) th el }
-      tests := tests + 1
+    let (f', n) := replaceTests st l basics pre useful[0]!
+    f := f'
+    tests := tests + n
   return (f, made, tests)
 
 end SableC.Opt
