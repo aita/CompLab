@@ -1,6 +1,6 @@
 (** Iterated register coalescing (George and Appel 1996; Appel, ch. 11).
 
-    Python counterpart: Sable/sable/regalloc.py.  Book: Sable/doc/08-regalloc.md.
+    Python counterpart: Sable/sable/regalloc/ (irc.py).  Book: Sable/doc/08-regalloc.md.
 
     Choices are deterministic and the same as Python's: Simplify takes the
     smallest node, Coalesce the smallest move, Freeze the smallest node, and

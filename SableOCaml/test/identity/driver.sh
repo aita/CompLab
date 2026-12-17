@@ -15,9 +15,15 @@
 #
 # The ports need not write the same assembly as Python, so what depends on
 # it is compared for information only, counted but never failing: the files
-# written (assembly, executables, Quad JSON), and with --dump or --stats the
-# dumps on standard output and, when the compiler succeeds, the stats on
-# standard error.
+# written (assembly, executables), and with --dump or --stats the dumps on
+# standard output and, when the compiler succeeds, the stats on standard
+# error. The Quad JSON of --emit-quad is the front end's output, not
+# assembly: it must be the same JSON value as Python's (a failure if not).
+# A case whose point is a value (an immediate, an offset, an encoding) has a
+# --run (or, for Quad JSON, --interp) twin, so a wrong value fails; the
+# accepted sableas reproducers are linked by both assemblers, wrapped so that
+# _start calls them, prints the registers they return with and exits with
+# rax / x0, and run (asmrun).
 #
 # Covered: the fuzzer's regression cases, a unit as the source (without
 # -c), -c, --emit-quad, --interp (output, exit code, faults, deep
@@ -82,6 +88,13 @@ check() {
     if [ $listing = 1 ] && [ "$(cat "$w/py.rc")" = 0 ]; then differs="$differs stats"; else why="$why stderr"; fi
   fi
   rm -rf "$w/py/__pycache__"
+  # --emit-quad FILE: the same JSON value
+  local a prev="" q=""
+  for a in "$@"; do [ "$prev" = --emit-quad ] && q=$a; prev=$a; done
+  if [ -n "$q" ] && [ -f "$w/py/$q" ]; then
+    python3 -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' \
+      "$w/py/$q" "$w/ml/$q" 2>/dev/null || why="$why quad-json"
+  fi
   diff -rq "$w/py" "$w/ml" >/dev/null 2>&1 || differs="$differs files"
   [ -n "$differs" ] && info=$((info+1))
   if [ -z "$why" ]; then ok=$((ok+1))
@@ -89,6 +102,50 @@ check() {
     bad=$((bad+1)); echo "DIFFER ($who${why}): $* [in $(basename "$dir")]"
     [ -n "${IDENTITY_VERBOSE:-}" ] && { diff "$w/py.out" "$w/ml.out" | head -5; diff "$w/py.err" "$w/ml.err" | head -5; }
   fi
+  rm -rf "$w"
+}
+
+# asmrun TARGET FILE...: the files (in $d) linked by sable.asm and by sableas
+# with a harness whose _start calls theirs (renamed body), writes the
+# registers it returns with (rax rbx rcx rdx rsi rdi; x0-x3) to stdout and
+# exits with the low byte of rax or x0 (the harness enters with rcx = the
+# address after the call, for x11's push rcx ... ret, and x1 = a byte 0x5a
+# on the stack, x2 = 0, for a8's ldrb); both executables run (stdin
+# /dev/null, 10 s): Python's link must succeed, and the link's exit code, the
+# program's stdout and exit code (or signal) must be the same.
+asmrun() {
+  local t=$1; shift
+  n=$((n+1))
+  local w="$tmp/r$n" f side
+  mkdir -p "$w/src"
+  for f in "$@"; do sed 's/\b_start\b/body/g' "$d/$f" > "$w/src/$f"; done
+  if [ "$t" = x86_64 ]; then
+    printf '    .text\n    .globl _start\n_start:\n    lea rcx, [rip+land]\n    call body\nland:\n%s\n    mov rsi, rsp\n    mov rdi, 1\n    mov rdx, 48\n    mov rax, 1\n    syscall\n    pop rdi\n    mov rax, 60\n    syscall\n' \
+      "$(printf '    push %s\n' rdi rsi rdx rcx rbx rax)" > "$w/src/h.s"
+  else
+    printf '    .text\n    .globl _start\n_start:\n    sub sp, sp, #16\n    mov x9, #0x5a\n    str x9, [sp]\n    mov x1, sp\n    mov x2, #0\n    bl body\n    sub sp, sp, #32\n    stp x0, x1, [sp]\n    stp x2, x3, [sp, #16]\n    mov x1, sp\n    mov x0, #1\n    mov x2, #32\n    mov x8, #64\n    svc #0\n    ldr x0, [sp]\n    mov x8, #93\n    svc #0\n' > "$w/src/h.s"
+  fi
+  for side in py ml; do
+    cp -r "$w/src" "$w/$side"
+    if [ $side = py ]; then
+      (cd "$w/$side" && PYTHONPATH="$sable" python3 -m sable.asm --target "$t" h.s "$@" -o out >/dev/null 2>&1; echo $? > ../$side.link)
+    else
+      (cd "$w/$side" && "$sableas" --target "$t" h.s "$@" -o out >/dev/null 2>&1; echo $? > ../$side.link)
+    fi
+    : > "$w/$side.out"; echo none > "$w/$side.rc"
+    if [ -x "$w/$side/out" ]; then
+      (cd "$w/$side" && timeout 10 "qemu-$t" ./out </dev/null >../$side.out 2>/dev/null; echo $? > ../$side.rc) 2>/dev/null
+    fi
+  done
+  # the cases are ones Python accepts: a link that fails is a broken harness
+  if [ "$(cat "$w/py.link")" = 0 ] && cmp -s "$w/py.link" "$w/ml.link" && cmp -s "$w/py.rc" "$w/ml.rc" &&
+     cmp -s "$w/py.out" "$w/ml.out"; then
+    ok=$((ok+1))
+  else
+    bad=$((bad+1))
+    echo "DIFFER (asmrun: link $(cat "$w/py.link")/$(cat "$w/ml.link"), run $(cat "$w/py.rc")/$(cat "$w/ml.rc")): --target $t $*"
+  fi
+  [ -n "${IDENTITY_VERBOSE:-}" ] && echo "asmrun --target $t $*: link $(cat "$w/py.link"), run $(cat "$w/py.rc")"
   rm -rf "$w"
 }
 
@@ -130,6 +187,7 @@ for cfg in -O0 -O; do
   check full "$cases" /dev/null sable hugeoffset.pas $cfg --run
   for t in aarch64 x86_64; do
     check full "$cases" /dev/null sable hugeoffset.pas $cfg --target "$t" -o h.s
+    check full "$cases" /dev/null sable hugeoffset.pas $cfg --target "$t" --run
   done
 done
 # rematerialisation at -O (Sable/doc/08-regalloc.md §12): constants of every width and
@@ -141,6 +199,8 @@ done
 for t in aarch64 x86_64; do
   check full "$cases" /dev/null sable remat.pas --target "$t" --dump alloc --stats -o r.s
   check full "$cases" /dev/null sable remat.pas --target "$t" --k 9 --dump alloc --stats -o r.s
+  check full "$cases" /dev/null sable remat.pas --target "$t" --run
+  check full "$cases" /dev/null sable remat.pas --target "$t" --k 9 --run
 done
 # out of fuel: the output so far, then the message, exit 124
 check full "$cases" /dev/null sable forever.pas --interp
@@ -156,13 +216,27 @@ check full "$d" /dev/null sable gcd.json --dump $all --stats
 # Quad JSON written by hand (cases/json): calls with more or fewer arguments
 # than parameters (Python's zip), immediates beyond 64 bits or with a
 # fraction (Python's int, wrapped), an address minus -2^63 folded into an
-# offset, a negative temp; then malformed files,
+# offset, a negative temp; each also interpreted and run at -O and -O0 (the
+# value printed: zip_none, which reads an argument that was not passed, a
+# register's leftover, is not run; addrfold_min's x is undefined, so
+# addrfold_run defines it); then malformed files,
 # where Python ends in a traceback (KeyError, ValueError) and we print the
 # exception: the exit code only
 for j in zip_extra zip_none zip_tail imm_2e70 imm_2e63 imm_below imm_fraction imm_1e30 imm_neg_fraction imm_neg_float addrfold_min; do
   check full "$cases/json" /dev/null sable "$j.json" --dump $all --stats
 done
+for j in zip_extra zip_tail imm_2e70 imm_2e63 imm_below imm_fraction imm_1e30 imm_neg_fraction imm_neg_float; do
+  check full "$cases/json" /dev/null sable "$j.json" --interp
+  check full "$cases/json" /dev/null sable "$j.json" --run
+  check full "$cases/json" /dev/null sable "$j.json" -O0 --run
+done
+check full "$cases/json" /dev/null sable addrfold_min.json --run
+for t in riscv64 aarch64; do
+  check full "$cases/json" /dev/null sable addrfold_run.json --target $t --run
+done
 check full "$cases/json" /dev/null sable negative_temp.json -O0
+check full "$cases/json" /dev/null sable negative_temp.json -O0 --run
+check full "$cases/json" /dev/null sable negative_temp.json --run
 for j in no_block no_entry bad_op bad_version; do
   check code "$cases/json" /dev/null sable "$j.json"
 done
@@ -175,6 +249,7 @@ done
 for f in "$sable"/tests/fuzz/cases/*.pas; do
   [ -e "$f" ] || continue
   check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" -o out.s
+  check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" --run
   check full "$sable/tests/fuzz/cases" /dev/null sable "$(basename "$f")" -O0 --interp
 done
 # --- RISC-V --dump with --stats
@@ -474,6 +549,10 @@ ok.s -o nodir/x
 --target aarch64 ab10.s -o out
 --target aarch64 ab11.s -o out
 EOF
+# the accepted ones, run (asmrun)
+for f in x7 x8 x9 x10 x11 xok; do asmrun x86_64 "$f.s"; done
+for f in aok a8; do asmrun aarch64 "$f.s"; done
+asmrun aarch64 a6.s a7.s
 
 echo "driver: $ok cases behave alike, $bad not"
 echo "information: $info cases wrote other files, dumps or stats than Python"

@@ -14,7 +14,13 @@ with standard input from /dev/null and a time limit. Then:
   timeout;
 * the three agree: the same exit code, the same standard error byte for
   byte, and the same files written (the .s files, by name: the ports need
-  not write Python's instructions byte for byte).
+  not write Python's instructions byte for byte);
+* when the run compiles a whole program (no ``-c``) and Python accepts it,
+  each compiler's .s files (out.s and the units' .s it wrote) are linked
+  with Sable's own assembler and linker (``sable.asm``) and run under
+  qemu-riscv64, standard input from /dev/null and a time limit; each
+  port's program prints and exits as Python's does. (Skipped if
+  qemu-riscv64 is not there.)
 
 The compilers: ``python3 -m sable``; SableOCaml's ``sablec.exe`` (or
 ``$SABLEC_OCAML``); the Lean ``sablec`` (or ``$SABLEC_LEAN``). One that is
@@ -39,9 +45,19 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests.fuzz.mutate import SABLE, RandomChooser, Tree, any_input, corpus, pick, write_tree
+from sable.asm import assemble, link
+from tests.fuzz.mutate import (
+    SABLE,
+    RandomChooser,
+    Tree,
+    any_input,
+    corpus,
+    pick,
+    write_tree,
+)
 
 TIMEOUT = 120.0
+RUN_TIMEOUT = 10.0
 SLOW = 40.0
 
 _DIAG = re.compile(r"^(sable: .*|[^:\n]+:\d+:\d+: .+)$")
@@ -66,6 +82,7 @@ class Run:
     err: str
     files: dict[str, str]   # the files written: name -> SHA-256 of the contents
     seconds: float
+    asm: dict[str, str]     # the .s files written: name -> text
 
 
 def run(cmd: list[str], src: Path, work: Path, args: list[str]) -> Run:
@@ -81,13 +98,35 @@ def run(cmd: list[str], src: Path, work: Path, args: list[str]) -> Run:
         code, err = 124, f"timeout after {TIMEOUT:g} s"
     dt = time.monotonic() - t0
     err = re.sub(r"(?m)^sablec: ", "sable: ", err)
-    files = {}
+    files, asm = {}, {}
     for f in sorted(work.rglob("*")):
         rel = str(f.relative_to(work))
         if f.is_file() and not (src / rel).exists() and "__pycache__" not in rel:
-            files[rel] = hashlib.sha256(f.read_bytes()).hexdigest()
+            data = f.read_bytes()
+            files[rel] = hashlib.sha256(data).hexdigest()
+            if rel.endswith(".s"):
+                asm[rel] = data.decode("utf-8", "replace")
     shutil.rmtree(work, ignore_errors=True)
-    return Run(code, err, files, dt)
+    return Run(code, err, files, dt, asm)
+
+
+def execute(r: Run, exe: Path) -> tuple[str, bytes, int]:
+    """Link the run's .s files with sable.asm and run the program under qemu, standard input
+    from /dev/null: ("ok", stdout, exit code), ("timeout", b"", 124), or ("link error: ...", b"", -1)."""
+    try:
+        exe.write_bytes(link([assemble(text) for _, text in sorted(r.asm.items())]))
+    except Exception as e:  # noqa: BLE001 -- any error of sable.asm on a port's .s is a result to compare
+        return f"link error: {type(e).__name__}: {e}", b"", -1
+    exe.chmod(0o755)
+    try:
+        with open(os.devnull, "rb") as null:
+            p = subprocess.run(["qemu-riscv64", str(exe)], stdin=null, capture_output=True, timeout=RUN_TIMEOUT,
+                               check=False)
+    except subprocess.TimeoutExpired:
+        return "timeout", b"", 124
+    finally:
+        exe.unlink(missing_ok=True)
+    return "ok", p.stdout, p.returncode
 
 
 def clean(r: Run) -> str | None:
@@ -145,6 +184,17 @@ def check(i: int, tree: Tree, args: list[str], cs: dict[str, list[str]],
             problems.append(f"{name}: stderr differs")
         elif sorted(r.files) != sorted(ref.files):
             problems.append(f"{name}: files differ")
+    if ref.code == 0 and "-c" not in args and shutil.which("qemu-riscv64") is not None:
+        want = execute(ref, d / "py.exe")
+        if want[0] != "timeout":
+            for name, r in runs.items():
+                if name == "py" or r.code != 0 or sorted(r.files) != sorted(ref.files):
+                    continue
+                got = execute(r, d / f"{name}.exe")
+                if got[0] != want[0] or got[2] != want[2]:
+                    problems.append(f"{name}: program: {got[0]}, exit {got[2]}; py {want[0]}, exit {want[2]}")
+                elif got[1] != want[1]:
+                    problems.append(f"{name}: program: stdout differs from py's")
     shutil.rmtree(d, ignore_errors=True)
     return ("; ".join(problems) if problems else None), runs
 
@@ -158,6 +208,9 @@ def save(where: Path, seed: int, i: int, tree: Tree, args: list[str], why: str, 
     for name, r in runs.items():
         (d / f"{name}.err").write_text(r.err)
         (d / f"{name}.code").write_text(f"{r.code}\n")
+        for rel, text in r.asm.items():
+            (d / name / rel).parent.mkdir(parents=True, exist_ok=True)
+            (d / name / rel).write_text(text)
     return d
 
 
@@ -178,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     texts = corpus()
     idx = [a.only] if a.only is not None else list(range(a.start, a.start + a.n))
     failures = 0
-    counts: dict[str, int] = {"accepted": 0, "rejected": 0}
+    counts: dict[str, int] = {"accepted": 0, "rejected": 0, "run": 0}
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="sable-fuzz-") as tmpdir:
         tmp = Path(tmpdir)
@@ -190,13 +243,15 @@ def main(argv: list[str] | None = None) -> int:
         with ThreadPoolExecutor(a.jobs) as ex:
             for i, tree, args, (why, runs) in ex.map(one, idx):
                 counts["accepted" if runs["py"].code == 0 else "rejected"] += 1
+                counts["run"] += runs["py"].code == 0 and "-c" not in args and shutil.which("qemu-riscv64") is not None
                 if why is None:
                     continue
                 failures += 1
                 d = save(Path(a.save), a.seed, i, tree, args, why, runs)
                 print(f"FAIL input {i} ({' '.join(args)}): {why}\n  saved in {d}", flush=True)
     dt = time.monotonic() - t0
-    print(f"fuzz: {len(idx)} inputs ({counts['accepted']} accepted, {counts['rejected']} rejected), "
+    print(f"fuzz: {len(idx)} inputs ({counts['accepted']} accepted, {counts['run']} of them run, "
+          f"{counts['rejected']} rejected), "
           f"seed {a.seed}, {', '.join(cs)}: {failures} failing, {dt:.0f} s")
     return 1 if failures else 0
 

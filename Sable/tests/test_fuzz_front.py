@@ -9,7 +9,8 @@ of units. ``SABLE_FUZZ_PROFILE=thorough`` runs fifty times as many.
 
 Then the same against the OCaml and Lean compilers, when built: a few
 inputs of each family through ``tests.fuzz.cross`` (exit code, standard
-error and files the same as Python's), and the regression cases of
+error and files the same as Python's, and an accepted whole program, run
+under qemu, prints and exits as Python's), and the regression cases of
 tests/fuzz/cases, the minimised inputs that the campaign found.
 """
 

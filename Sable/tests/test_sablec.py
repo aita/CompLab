@@ -125,15 +125,19 @@ def dump_stages(dumps: bytes) -> list[str]:
 @pytest.mark.parametrize("src", EXAMPLES, ids=lambda p: p.stem)
 def test_sablec_opt_stages(src: Path, k: int, tmp_path: Path) -> None:
     """sablec -O dumps the same stages as Python's -O, and its program does what the example expects."""
-    lean = tmp_path / "lean.s"
-    ld = subprocess.run([str(SABLEC), str(src), "-O", "--k", str(k), "--dump", OPT_DUMPS, "-o", str(lean)],
+    lean, py = tmp_path / "lean", tmp_path / "py"
+    lean.mkdir()
+    py.mkdir()
+    ld = subprocess.run([str(SABLEC), str(src), "-O", "--k", str(k), "--dump", OPT_DUMPS, "-o", str(lean / "a.s")],
                         check=True, capture_output=True, stdin=subprocess.DEVNULL).stdout
     pd = subprocess.run([sys.executable, "-m", "sable", str(src), "-O", "--k", str(k), "--dump", OPT_DUMPS,
-                         "-o", str(tmp_path / "py.s")], check=True, capture_output=True, cwd=ROOT,
+                         "-o", str(py / "a.s")], check=True, capture_output=True, cwd=ROOT,
                         stdin=subprocess.DEVNULL).stdout
     assert dump_stages(ld) == dump_stages(pd)
-    units = [tmp_path / "sysreal.s"] if (tmp_path / "sysreal.s").exists() else []
-    assert run_asm([lean, *units], stdin_of(src), tmp_path) == expected(src)
+    assert sorted(p.name for p in lean.iterdir()) == sorted(p.name for p in py.iterdir())
+    for d in (lean, py):
+        units = [d / "sysreal.s"] if (d / "sysreal.s").exists() else []
+        assert run_asm([d / "a.s", *units], stdin_of(src), tmp_path) == expected(src), d.name
 
 
 def test_sablec_opt_long_branches(tmp_path: Path) -> None:

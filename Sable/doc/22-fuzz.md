@@ -36,7 +36,10 @@ Lean の `sablec`）が同じことを言うことです。
 
 **2. 3 つが一致する。** 終了コードと標準エラー（バイト単位）が Python と同じで、書いたファイル（`.s`）の
 名前の集まりも同じ。移植は Python と同じ診断を出す約束ですが、`.s` の中身までバイト単位で同じである
-必要はありません（[17 章](17-sablec.md)、`SableOCaml/test/identity`）。そのため `.s` は名前だけを比べます。
+必要はありません（[17 章](17-sablec.md)、`SableOCaml/test/identity`）。そのため `.s` は名前だけを比べ、
+代わりにプログラムを動かして比べます。`-c` なしで Python が受け付けたものは、各コンパイラの `.s`
+（`out.s` と、書いたユニットの `.s`）を Sable の `sable.asm` でリンクして qemu-riscv64 で動かし
+（標準入力は /dev/null、10 秒まで）、標準出力と終了コードが Python のものと同じことを確かめます。
 受け付けたプログラムは後半も通るので、後半が落ちないことの試験にもなっています。
 
 Hypothesis の試験（`test_fuzz_front.py`）では、性質 1 を Python の中で直接確かめます。`front_file`
@@ -108,16 +111,16 @@ skip）。`tests/fuzz/cases/*.pas` の 1 つ 1 つと、キャンペーンの最
 `lean/.lake/build/bin/sablec` のうちあるものを使います（`SABLEC_OCAML`・`SABLEC_LEAN` で差し替え）。
 入力ごとにコンパイラごとの写しのディレクトリで動かし、失敗した入力は `--save`（既定は一時ディレクトリの
 `sable-fuzz/`）に `s<seed>-i<番号>/` として、入力（`src/`）、オプション（`args`）、理由（`why`）、
-各コンパイラの標準エラーと終了コードを残します。
+各コンパイラの標準エラーと終了コード、書いた `.s` を残します。
 
 ```
 $ python3 -m tests.fuzz.cross --n 40
-fuzz: 40 inputs (5 accepted, 35 rejected), seed 0, py, ml, lean: 0 failing, 4 s
+fuzz: 40 inputs (1 accepted, 1 of them run, 39 rejected), seed 0, py, ml, lean: 0 failing, 1 s
 ```
 
 回帰の入力は 3 か所でも試します。`lean/tests/front.sh` は `tests/fuzz/cases` を Lean の前半と比べ
 （受け付けるものは実行の出力、誤りは診断）、`SableOCaml/test/identity/driver.sh` は OCaml の
-`sablec` と比べ（終了コード、診断、`--interp` の出力。`.s` の違いは参考として数えるだけ）、誤りになるものは `tests/test_front_errors.py`・`front.sh` の
+`sablec` と比べ（終了コード、診断、`--interp` と `--run` の出力。`.s` の違いは参考として数えるだけ）、誤りになるものは `tests/test_front_errors.py`・`front.sh` の
 `check_error`・`SableOCaml/test/front/bad/b232.pas`・`b233.pas` にも入れました。
 
 ---

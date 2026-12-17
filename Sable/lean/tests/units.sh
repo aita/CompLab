@@ -8,8 +8,10 @@
 #   3. lean/tests/units/*/ の各 .pas（main.pas と、ユニットのファイルも根として）を、-c ありとなしで：
 #      終了コード、標準エラー（誤りのメッセージとその順序、ファイル名）、書かれた .s の名前が同じか。
 #      inc/ があれば -I inc、args があればその -I を足す。
-# .s の中身と --emit-quad の JSON が Python と違うものは、失敗にせず数だけ知らせる（sablec は Python と
-# バイト単位で同じでなくてよい。同じ振る舞いであればよい）。
+#   また 1. の各プログラムの --emit-quad の JSON（前半の出力。機械語ではない）が、JSON の値として
+#   Python と同じか（違えば失敗）。
+# .s の中身が Python と違うものは、失敗にせず数だけ知らせる（sablec の .s は Python とバイト単位で
+# 同じでなくてよい。同じ振る舞いであればよい）。
 # 使い方：bash lean/tests/units.sh   （Sable/ からでも、どこからでも。lake build sablec 済み）
 set -u
 here=$(cd "$(dirname "$0")/.." && pwd)        # lean/
@@ -50,7 +52,7 @@ compare() {
 is_unit() { grep -qi '^[[:space:]]*unit[[:space:]]' "$1"; }
 
 for OPT in -O0 -O; do
-# 1. 例題のプログラム：書いた .s の名前、実行（Quad の JSON の違いは数だけ）
+# 1. 例題のプログラム：書いた .s の名前、実行、Quad の JSON
 for p in examples/units/*.pas; do
   is_unit "$p" && continue
   n=$(basename "$p" .pas)
@@ -68,10 +70,15 @@ for p in examples/units/*.pas; do
       echo "FAIL $n (K=$k) $OPT: run: exit $code, want $want"; fail=$((fail+1))
     fi
   done
+  rm -f "$work/l.json" "$work/p.json"
   "$BIN" "$p" $OPT -o "$work/l.s" --emit-quad "$work/l.json" < /dev/null
   python3 -m sable "$p" $OPT -o "$work/p.s" --emit-quad "$work/p.json" < /dev/null
-  python3 -c "import json, sys; sys.exit(json.load(open('$work/l.json')) != json.load(open('$work/p.json')))" \
-    || differ=$((differ+1))
+  if python3 -c "import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))" \
+       "$work/l.json" "$work/p.json" 2> /dev/null; then
+    pass=$((pass+1))
+  else
+    echo "FAIL $n $OPT: --emit-quad JSON differs from Python's"; fail=$((fail+1))
+  fi
 done
 
 # 2. 例題の各ファイルを -c で。ユニットは -c なしでも（ユニットだけの .s）
@@ -100,5 +107,5 @@ compare "./ path" "./lean/tests/units/implerr//main.pas"
 compare "./ path -I" "lean/tests/units/include/./main.pas" -I "./lean/tests/units/include/inc/"
 done
 
-echo "units: $pass passed, $fail failed ($differ .s or Quad JSON files differ from Python's: information only)"
+echo "units: $pass passed, $fail failed ($differ .s files differ from Python's: information only)"
 [ "$fail" == 0 ]

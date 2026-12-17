@@ -218,8 +218,9 @@ dev の 5 秒の期限を越えていました。
 （`test_ocaml_agrees_with_interpreter`、`test_lean_sablec_agrees_with_interpreter`）。基準は Python 版と
 同じ解釈実行器です。移植は Python と同じ命令の列を書かなくてよいので、`.s` そのものは比べません。
 ビルドされていない移植の試験は飛ばします。例題については `test_sablec.py` と
-`SableOCaml/test/identity/compare.sh` が同じ振る舞いを確かめ、Python の `.s` と違うファイルの数を
-参考として知らせますが、例題は人が書いたものだけです。
+`SableOCaml/test/identity/compare.sh` が同じ振る舞いを確かめ（Python の `.s` と違うファイルの数を
+参考として知らせるのはシェルスクリプトの `compare.sh` と `lean/tests/units.sh` だけです）、
+例題は人が書いたものだけです。
 
 以前は、この 2 つの代わりに `test_three_implementations_agree` が、3 つの実装の `.s` がバイト単位で
 同じことを確かめていました。その性質がバグ 9（§5）を見つけました。今は移植に Python と同じバイト列を
@@ -570,7 +571,9 @@ Python に合わせました）。
 `[k]` の型（0..255）をもらうので正しく、向きで答えが変わっていました。
 
 直し方は、要素の型のない集合型を「求める型」として渡さないことです。`[k]` は自分の要素から
-0..255 の集合になり、左の `[]` はその型をもらい直します。
+0..255 の集合になり、左の `[]` はその型をもらい直します。その副作用として、`[] = [300]` と
+`[] <= [k, 300]` も、`[300] = []` が前からそうだったのと同じく「constant set element out of range」で
+拒まれるようになりました。
 
 ---
 
