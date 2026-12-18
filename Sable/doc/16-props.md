@@ -422,7 +422,7 @@ end.
 | 11 | 文字列の定数や引数のない文字列関数に添字を付けると下降が落ちる | （バグ探しで、コードを読んで） | `strconstidx.pas` | `lower.place`、Lean と OCaml も |
 | 12 | `with` を通すと `const` 引数を書き換えられる | （バグ探しで、コードを読んで） | `constwith.pas`、`test_front_errors.py` の `constwith` | `semant.const_root`、Lean と OCaml も |
 | 13 | `Str(i:w, s)` が整数の幅を無視する | （バグ探しで、コードを読んで） | `strwidth.pas` | `lower`（`Str`）、`__rt_int_str`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean と OCaml も |
-| 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
+| 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas`、`lftrtrap.pas`、`lftrne.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
 | 15 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
 | 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
 
@@ -625,7 +625,7 @@ begin s := s + a[j]; j := j + 1; if j = 7 then Break end
 （`examples/lftrtrap.pas` は範囲検査の誤り 201 の代わりに `10 4` を書いていました）。
 
 直し方は、置き換えてよいときを `_lftr_safe` で確かめることです。`c` が奇数のとき、`n` と `i₀` が
-定数で `(n − i₀)·|c| < 2⁶⁴` のとき、または判定が唯一の出口で、ループに呼び出しも検査も内側の
+定数で `(n − i₀)·|c| < 2⁶⁴` のとき、または判定が唯一の出口で `i = n` のとき抜ける向きで、ループに呼び出しも検査も内側の
 ループもなく、`q` を通る読み書きが毎周走るときです（理由は 21 章 §4）。Lean の `lftrSafe` と
 OCaml の `lftr_safe` も同じ規則です。
 

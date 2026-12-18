@@ -306,7 +306,14 @@ let lftr_safe (f : function_) (l : loop) (d : Dom.t) bb (n : operand) (init : op
       let k = Int64.mul (Int64.sub nv iv) s in
       Int64.unsigned_compare k (Int64.unsigned_div (-1L) (Int64.abs c)) <= 0
     | _ ->
-      l.children = []
+      (* the loop must leave exactly when i = n: the pointer test may then
+         hold early only in iterations the original loop never runs *)
+      (match (block f bb).term with
+       | Branch { rel; then_; else_; _ } ->
+         let on_eq, on_ne = if rel = EQ then (then_, else_) else (else_, then_) in
+         (not (Probe_set.mem l.blocks on_eq)) && Probe_set.mem l.blocks on_ne
+       | _ -> false)
+      && l.children = []
       && List.for_all
            (fun b ->
              let blk = block f b in

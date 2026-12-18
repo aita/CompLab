@@ -490,7 +490,10 @@ def _lftr_safe(f: Q.Function, l: Loop, d: DomInfo, br: Q.Branch, iv: BasicIV, n:
     if isinstance(n, Imm) and isinstance(iv.init, Imm):
         k = ((n.value - iv.init.value) * iv.step) & Q.MASK
         return k * abs(c) < 1 << 64
-    if l.children:
+    # The pointer test may hold before i = n only in iterations the original
+    # loop never runs: it must leave the loop exactly when i = n.
+    on_eq, on_ne = (br.then, br.else_) if br.rel == Op.EQ else (br.else_, br.then)
+    if on_eq in l.blocks or on_ne not in l.blocks or l.children:
         return False
     for b in l.blocks:
         blk = f.blocks[b]
