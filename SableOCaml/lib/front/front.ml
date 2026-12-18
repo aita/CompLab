@@ -13,43 +13,47 @@ module Q = Sable_ir.Quad
 (* The message for an exception the front end did not expect. *)
 let internal exn = "internal error: " ^ Printexc.to_string exn
 
+module OT = Sable_ir.Ordered_table
+
+(* A function with its slots numbered from [base] up (changed in place but
+   for its slot table). *)
+let move_slots base (f : Q.function_) =
+  if base = 0 then f
+  else begin
+    let slots = OT.create () in
+    OT.iter (fun s v -> OT.replace slots (s + base) v) f.slots;
+    let move_quad = function
+      | Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + base)
+      | _ -> ()
+    in
+    List.iter (fun (blk : Q.block) -> List.iter move_quad blk.body) (Q.blocks f);
+    { f with slots }
+  end
+
+(* fsig: Python's dict.update, module after module *)
+let merge_fsig (modules : Q.module_ list) =
+  let update acc (k, v) =
+    if List.mem_assoc k acc then List.map (fun (k', v') -> if k' = k then (k, v) else (k', v')) acc
+    else acc @ [ (k, v) ]
+  in
+  List.fold_left (fun acc (m : Q.module_) -> List.fold_left update acc m.fsig) [] modules
+
 (* One module from several, for the interpreter (Python's driver.merge).
    Labels are already distinct; frame slots are numbered per module, so each
    module's are moved past the previous ones'. The input modules are changed. *)
 let merge ?(main = "sable_main") (modules : Q.module_ list) : Q.module_ =
-  let module OT = Sable_ir.Ordered_table in
-
-  (* a function with its slots numbered from [b] up *)
-  let move b (f : Q.function_) =
-    if b = 0 then f
-    else begin
-      let slots = OT.create () in
-      OT.iter (fun s v -> OT.replace slots (s + b) v) f.slots;
-      let move_quad = function
-        | Q.FrameAddr ({ slot = Some s; _ } as r) -> r.slot <- Some (s + b)
-        | _ -> () in
-      List.iter (fun (blk : Q.block) -> List.iter move_quad blk.body) (Q.blocks f);
-      { f with slots }
-    end
-  in
-
   (* base: the slots of the modules before; top: the highest slot of this one *)
   let highest_slot top (f : Q.function_) = List.fold_left max top (OT.keys f.slots) in
   let _, parts =
     List.fold_left_map
       (fun base (m : Q.module_) ->
         let top = List.fold_left highest_slot 0 m.functions in
-        (base + top, (List.map (move base) m.functions, m.data)))
+        (base + top, (List.map (move_slots base) m.functions, m.data)))
       0 modules
   in
-
-  (* fsig: Python's dict.update, module after module *)
-  let update acc (k, v) =
-    if List.mem_assoc k acc then List.map (fun (k', v') -> if k' = k then (k, v) else (k', v')) acc
-    else acc @ [ (k, v) ] in
-  let fsig = List.fold_left (fun acc (m : Q.module_) -> List.fold_left update acc m.fsig) [] modules in
-
-  { Q.functions = List.concat_map fst parts; data = List.concat_map snd parts; main; exports = []; fsig }
+  let fsig = merge_fsig modules in
+  { Q.functions = List.concat_map fst parts; data = List.concat_map snd parts; main;
+    exports = []; fsig }
 
 (* Paths, spelled as Python's pathlib spells them. *)
 
@@ -74,7 +78,9 @@ let join d f = norm_path (if d = "/" then "/" ^ f else d ^ "/" ^ f)
 
 let read_file path =
   let ic = open_in_bin path in
-  Fun.protect ~finally:(fun () -> close_in ic) (fun () -> really_input_string ic (in_channel_length ic))
+  Fun.protect
+    ~finally:(fun () -> close_in ic)
+    (fun () -> really_input_string ic (in_channel_length ic))
 
 let is_file p = Sys.file_exists p && not (Sys.is_directory p)
 
@@ -122,13 +128,13 @@ type units = {
 
 (* The loader a checker calls for "uses": units are looked for in [where]
    (the directory of the file that uses them), then in the include path. *)
-let rec loader us where : Semant.loader = fun n -> load us n where
+let rec loader units where : Semant.loader = fun n -> load units n where
 
 (* The interface of the unit [n] names: read, parsed and checked the first
    time, remembered after that. *)
-and load us (n : Ast.name) where : Semant.unit_sym =
+and load units (n : Ast.name) where : Semant.unit_sym =
   (* a unit whose interface is being read cannot be used again: a cycle *)
-  let stack = List.rev us.stack in
+  let stack = List.rev units.stack in
   if List.exists (fun (u : Ast.name) -> u.id = n.id) stack then begin
     let rec drop = function (u : Ast.name) :: r when u.id <> n.id -> drop r | l -> l in
     let cycle = drop stack in
@@ -136,13 +142,13 @@ and load us (n : Ast.name) where : Semant.unit_sym =
     raise (error n.npos ("circular unit reference: " ^ String.concat " -> " names))
   end;
 
-  match Hashtbl.find_opt us.loaded n.id with
+  match Hashtbl.find_opt units.loaded n.id with
   | Some u -> u.sym
   | None ->
       (* <name>.pas, in the first directory that has it *)
       let fname = n.id ^ ".pas" in
       let path =
-        match List.find_opt (fun d -> is_file (join d fname)) (where :: us.include_) with
+        match List.find_opt (fun d -> is_file (join d fname)) (where :: units.include_) with
         | Some d -> join d fname
         | None -> raise (error n.npos (Printf.sprintf "unit '%s' not found" n.text))
       in
@@ -150,44 +156,52 @@ and load us (n : Ast.name) where : Semant.unit_sym =
       let text = read_file path in
       if not (String.is_valid_utf_8 text) then
         raise (error n.npos (Printf.sprintf "cannot read %s: not a UTF-8 text file" fname));
-      let ast = at path (fun () -> Parser.parse_comp_unit ~iface_only:(not us.full) text) in
+      let ast = at path (fun () -> Parser.parse_comp_unit ~iface_only:(not units.full) text) in
       match ast with
-      | Ast.Program _ -> raise (error n.npos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
+      | Ast.Program _ ->
+          raise (error n.npos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
       | Ast.Unit u ->
-          if u.uname.id <> n.id then
-            raise (error n.npos (Printf.sprintf "%s declares unit '%s', not '%s'" fname u.uname.text n.text));
-          (interface us u path).sym
+          if u.uname.id <> n.id then begin
+            let msg = Printf.sprintf "%s declares unit '%s', not '%s'" fname u.uname.text n.text in
+            raise (error n.npos msg)
+          end;
+          (interface units u path).sym
+
+(* A checker for the file at [path], whose units are looked for next to it. *)
+and new_checker units path =
+  Semant.new_checker ~info:(Semant.share units.tables) ~load:(loader units (parent path)) ()
 
 (* Check a unit's interface (with the units it uses, recursively). *)
-and interface us (ast : Ast.unit_) path : unit_state =
-  us.stack <- ast.uname :: us.stack;
-  let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
+and interface units (ast : Ast.unit_) path : unit_state =
+  units.stack <- ast.uname :: units.stack;
+  let checker = new_checker units path in
   let sym =
-    Fun.protect ~finally:(fun () -> us.stack <- List.tl us.stack)
-      (fun () -> at path (fun () -> Semant.unit_interface ch ast))
+    Fun.protect ~finally:(fun () -> units.stack <- List.tl units.stack)
+      (fun () -> at path (fun () -> Semant.unit_interface checker ast))
   in
-  let u = { ast; upath = path; checker = ch; sym } in
-  Hashtbl.replace us.loaded ast.uname.id u;
-  us.order <- u :: us.order;
+  let u = { ast; upath = path; checker = checker; sym } in
+  Hashtbl.replace units.loaded ast.uname.id u;
+  units.order <- u :: units.order;
   u
 
 (* The declared names of the units in a uses clause. *)
-let uses_of us (names : Ast.name list) =
+let uses_of units (names : Ast.name list) =
   List.filter_map
-    (fun (n : Ast.name) -> Option.map (fun u -> u.sym.Semant.uname) (Hashtbl.find_opt us.loaded n.id))
+    (fun (n : Ast.name) ->
+      Option.map (fun u -> u.sym.Semant.uname) (Hashtbl.find_opt units.loaded n.id))
     names
 
 (* Check a unit's implementation, after its interface. *)
-let implementation us (u : unit_state) : checked =
+let implementation units (u : unit_state) : checked =
   let info = at u.upath (fun () -> Semant.unit_implementation u.checker u.ast) in
-  checked ~name:u.ast.uname.text ~path:u.upath ~is_unit:true ~uses:(uses_of us u.ast.iuses) info
+  checked ~name:u.ast.uname.text ~path:u.upath ~is_unit:true ~uses:(uses_of units u.ast.iuses) info
 
 (* SysReal (runtime/sysreal.pas), checked and lowered as a unit of this
    compilation: the routines that every module using Real calls. *)
-let real_unit us : part =
+let real_unit units : part =
   match Parser.parse_comp_unit Sysreal_src.text with
   | Ast.Unit u ->
-      let c = implementation us (interface us u "sysreal.pas") in
+      let c = implementation units (interface units u "sysreal.pas") in
       c.finish (Lower.lower_ex c.cinfo)
   | Ast.Program _ -> assert false
 
@@ -207,19 +221,19 @@ let new_units ?(search = []) ?(full = true) () =
    is returned, as Python's front_file(full=False). *)
 let front_file ?(search = []) ?(full = true) (path : string) : part list =
   let path = norm_path path in
-  let us = new_units ~search ~full () in
+  let units = new_units ~search ~full () in
   let ast = at path (fun () -> Parser.parse_comp_unit (read_file path)) in
   let parts =
     match ast with
     | Ast.Unit u ->
-        let root = implementation us (interface us u path) in
-        let rest = if full then List.filter (fun x -> x.ast != u) (List.rev us.order) else [] in
-        root :: List.map (implementation us) rest
+        let root = implementation units (interface units u path) in
+        let rest = if full then List.filter (fun x -> x.ast != u) (List.rev units.order) else [] in
+        root :: List.map (implementation units) rest
     | Ast.Program p ->
-        let ch = Semant.new_checker ~info:(Semant.share us.tables) ~load:(loader us (parent path)) () in
-        let info = at path (fun () -> Semant.program_with ch p) in
-        let root = checked ~name:p.pname ~path ~is_unit:false ~uses:(uses_of us p.uses) info in
-        root :: List.map (implementation us) (if full then List.rev us.order else [])
+        let checker = new_checker units path in
+        let info = at path (fun () -> Semant.program_with checker p) in
+        let root = checked ~name:p.pname ~path ~is_unit:false ~uses:(uses_of units p.uses) info in
+        root :: List.map (implementation units) (if full then List.rev units.order else [])
   in
   let parts = List.map (fun c -> c.finish (Lower.lower_ex c.cinfo)) parts in
 
@@ -228,9 +242,11 @@ let front_file ?(search = []) ?(full = true) (path : string) : part list =
   let uses_real p = p.info.Semant.reals in
   let has_sysreal = List.exists (fun p -> p.name = Semant.real_unit) parts in
   if full && List.exists uses_real parts && not has_sysreal then begin
-    let add_sysreal p = if uses_real p then { p with uses = p.uses @ [ Semant.real_unit ] } else p in
+    let add_sysreal p =
+      if uses_real p then { p with uses = p.uses @ [ Semant.real_unit ] } else p
+    in
     match List.map add_sysreal parts with
-    | root :: rest -> root :: real_unit us :: rest
+    | root :: rest -> root :: real_unit units :: rest
     | [] -> []
   end
   else parts
@@ -242,7 +258,8 @@ let format_located path ds =
 (* Every module of a program, the program's first and then each unit after
    the units it uses (Python's order), or the diagnostics as Python prints
    them: "path:line:col: message", the path being the file they are in. *)
-let compile_program_ex ?(full = true) ~(search : string list) (path : string) : (part list, string) result =
+let compile_program_ex ?(full = true) ~(search : string list) (path : string) :
+    (part list, string) result =
   match front_file ~search ~full path with
   | parts -> Ok parts
   | exception Located (p, ds) -> Error (format_located p ds)
@@ -253,7 +270,8 @@ let compile_program_ex ?(full = true) ~(search : string list) (path : string) : 
 
 let lowered p = p.lowered
 
-let compile_program ~(search : string list) (path : string) : ((string * Q.module_) list, string) result =
+let compile_program ~(search : string list) (path : string) :
+    ((string * Q.module_) list, string) result =
   Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
 
 (* Compiling a program held in a string. *)
