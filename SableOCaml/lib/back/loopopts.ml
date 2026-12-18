@@ -289,6 +289,41 @@ let readers (f : function_) (t : temp) : reader list =
       @ if List.mem t (term_uses b.term) then [ RT (b.id, b.term) ] else [])
     (blocks f)
 
+(* Whether [if i = n] (a [Branch] in block [bb], on the induction variable
+   with start [init] and step [s]) may become a test on pointer [ptr] with
+   step [c] ([ptr] replaced [x]): the two tests first hold in the same
+   iteration.  The test on the pointer holds when k·c ≡ K·c (mod 2⁶⁴),
+   K = (n − i₀)·s; it agrees with k ≡ K when c is odd, when K·|c| < 2⁶⁴
+   for constant n and i₀, or when the loop must run all K iterations and
+   touch memory through [ptr] in each of them (then K·|c| ≥ 2⁶⁴ would sweep
+   the whole address space).  Python's _lftr_safe; doc/21-backopt.md §4. *)
+let lftr_safe (f : function_) (l : loop) (d : Dom.t) bb (n : operand) (init : operand) (s : int64)
+    (ptr : temp) (c : int64) (x : temp) : bool =
+  if Int64.logand c 1L <> 0L then true
+  else
+    match (n, init) with
+    | Imm nv, Imm iv ->
+      let k = Int64.mul (Int64.sub nv iv) s in
+      Int64.unsigned_compare k (Int64.unsigned_div (-1L) (Int64.abs c)) <= 0
+    | _ ->
+      l.children = []
+      && List.for_all
+           (fun b ->
+             let blk = block f b in
+             (match blk.term with Ret _ -> false | _ -> true)
+             && (not (List.exists (function Call _ | Check _ -> true | _ -> false) blk.body))
+             && (b = bb || List.for_all (fun t -> Probe_set.mem l.blocks t) (successors blk.term)))
+           (Probe_set.elements l.blocks)
+      &&
+      let latch = List.hd l.latches in
+      List.exists
+        (fun b ->
+          Dom.dominates d b latch
+          && List.exists
+               (function Load { base; _ } | Store { base; _ } -> base = x || base = ptr | _ -> false)
+               (block f b).body)
+        (Probe_set.elements l.blocks)
+
 let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
   let made = ref 0 and tests = ref 0 in
   let copies = Hashtbl.create 64 in
@@ -392,7 +427,7 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
         in
         match useful with
         | [] -> ()
-        | (ptr, _) :: _ ->
+        | (ptr, x) :: _ ->
           List.iter
             (fun iv ->
               let i = iv.phi.pdst in
@@ -412,6 +447,7 @@ let ivpointers (f : function_) (loops : loop list) (d : Dom.t) : int * int =
                   let n = if r.a = Temp i then r.b else r.a in
                   match n with
                   | Temp t when Hashtbl.mem inside t -> ()
+                  | _ when not (lftr_safe f l d bb n iv.init iv.step ptr (let _, c, _, _ = Hashtbl.find ivs ptr in c) x) -> ()
                   | _ ->
                     let start, c, _, _ = Hashtbl.find ivs ptr in
                     let delta =
