@@ -76,6 +76,8 @@ let split s =
 
 let is_word c = X64.is_word c
 
+let is_space c = X64.is_space c
+
 let rec operand s =
   let s = strip s in
   match xreg s with
@@ -107,8 +109,6 @@ let rec operand s =
           else match List.assoc_opt s cond with
             | Some c -> Cond c
             | None -> if X64.is_symbol s then Sym s else fail "bad operand: %s" s
-
-and is_space c = X64.is_space c
 
 (* \[\s*(\w+)\s*(?:,\s*([^\]]+?))?\s*\](!?) *)
 and memory s =
