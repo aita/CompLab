@@ -80,14 +80,14 @@ let runtime_same t =
     let mask at m =                       (* clear the bits of [m] in the word at [at], in both *)
       List.iter (fun b -> Elfbuf.put_u32 b at (Elfbuf.get_u32 b at land lnot m)) [ ours; gnu ] in
     Array.iter (fun (r : Assembler.reloc) ->
-        if r.rsec = Assembler.text then
+        if r.sec = Assembler.text then
           match r.kind with
-          | Pc8 -> Bytes.set ours r.roff '\000'; Bytes.set gnu r.roff '\000'
-          | Pc32 -> Bytes.fill ours r.roff 4 '\000'; Bytes.fill gnu r.roff 4 '\000'
-          | Jump26 -> mask r.roff 0x03FFFFFF
-          | Condbr19 -> mask r.roff (0x7FFFF lsl 5)
-          | Adr_page -> mask r.roff ((3 lsl 29) lor (0x7FFFF lsl 5))
-          | Add_lo12 -> mask r.roff (0xFFF lsl 10)
+          | Pc8 -> Bytes.set ours r.off '\000'; Bytes.set gnu r.off '\000'
+          | Pc32 -> Bytes.fill ours r.off 4 '\000'; Bytes.fill gnu r.off 4 '\000'
+          | Jump26 -> mask r.off 0x03FFFFFF
+          | Condbr19 -> mask r.off (0x7FFFF lsl 5)
+          | Adr_page -> mask r.off ((3 lsl 29) lor (0x7FFFF lsl 5))
+          | Add_lo12 -> mask r.off (0xFFF lsl 10)
           | _ -> ())
       o.relocs;
     Bytes.equal ours gnu

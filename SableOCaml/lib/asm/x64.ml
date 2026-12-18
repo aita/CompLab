@@ -84,13 +84,14 @@ let rec pad n after_data =
 (* Operands: registers, memory references, immediates and symbols, parsed
    from the text. *)
 
+(* A memory operand [sym + disp(base, index, scale)], made by the operand parser. *)
 type mem = {
-  base : int option;
-  index : int option;
-  scale : int;
+  base : int option;      (* register number *)
+  index : int option;     (* register number *)
+  scale : int;            (* 1, 2, 4 or 8 *)
   disp : int;
-  msym : string option;
-  width : int option;
+  sym : string option;    (* a symbol the displacement refers to (rip-relative) *)
+  width : int option;     (* the size written before it (byte ptr, ...), in bytes *)
 }
 
 type operand = Reg of int * int | Mem of mem | Imm of imm | Sym of string
@@ -174,14 +175,14 @@ let memory s width =
   let regs = List.rev !regs in
   if !rip then begin
     if regs <> [] || !sym = None then bad ();
-    Mem { base = None; index = None; scale = 1; disp = !disp; msym = !sym; width }
+    Mem { base = None; index = None; scale = 1; disp = !disp; sym = !sym; width }
   end else begin
     (* the register with a scale is the index *)
     let regs = match regs with [ (a, sa); b ] when sa <> 1 -> [ b; (a, sa) ] | r -> r in
     match regs with
-    | [ (b, 1) ] -> Mem { base = Some b; index = None; scale = 1; disp = !disp; msym = None; width }
+    | [ (b, 1) ] -> Mem { base = Some b; index = None; scale = 1; disp = !disp; sym = None; width }
     | [ (b, 1); (x, sc) ] when x <> 4 ->
-        Mem { base = Some b; index = Some x; scale = sc; disp = !disp; msym = None; width }
+        Mem { base = Some b; index = Some x; scale = sc; disp = !disp; sym = None; width }
     | _ -> bad ()
   end
 
@@ -239,10 +240,10 @@ let modrm reg rm =
   match rm with
   | Reg (n, _) ->
       ((r lsl 2) lor (n lsr 3), le (0xC0 lor ((reg land 7) lsl 3) lor (n land 7)) 1, None)
-  | Mem { base = None; disp; msym; _ } ->
+  | Mem { base = None; disp; sym; _ } ->
       (* the linker adds disp to the PC32 addend *)
       if not (fits disp 32) then fail "displacement %d does not fit in 32 bits" disp;
-      (r lsl 2, le (((reg land 7) lsl 3) lor 5) 1 ^ le 0 4, msym)
+      (r lsl 2, le (((reg land 7) lsl 3) lor 5) 1 ^ le 0 4, sym)
   | Mem { base = Some base; index; scale; disp; _ } ->
       let md, d =
         if disp = 0 && base land 7 <> 5 then (0, "")
@@ -284,7 +285,7 @@ let instruction ?rm ?opreg ?(regs = []) ?(prefix = "") opcode w reg imm =
   let fix = match !sym with
     | Some s ->
         let addend = disp - (4 + String.length imm) in
-        [ { foff = String.length head + 1; fkind = Assembler.Pc32; fsym = s; faddend = addend } ]
+        [ { off = String.length head + 1; kind = Assembler.Pc32; sym = s; addend = addend } ]
     | None -> [] in
   { data = head ^ !tail ^ imm; fixups = fix }
 
@@ -349,9 +350,9 @@ type form = {
   kinds : kind list;
   how : how;
   opcode : string;
-  w : bool;
-  digit : int;
-  isize : int;
+  w : bool;         (* REX.W *)
+  digit : int;      (* the ModRM reg field when it is an opcode extension *)
+  isize : int;      (* the immediate's size in bytes *)
   near : string;
   prefix : string;  (* SSE2: the mandatory prefix (66, F2) *)
   suffix : string;  (* cmpeqsd and the like: the predicate, an immediate byte *)
@@ -503,15 +504,15 @@ let encode form ops long =
       let s = match ops.(0) with Sym s -> s | _ -> assert false in
       if long then
         let fixup =
-          { foff = String.length form.near; fkind = Assembler.Pc32; fsym = s; faddend = -4 }
+          { off = String.length form.near; kind = Assembler.Pc32; sym = s; addend = -4 }
         in
         { data = form.near ^ le 0 4; fixups = [ fixup ] }
       else
-        let fixup = { foff = 1; fkind = Assembler.Pc8; fsym = s; faddend = -1 } in
+        let fixup = { off = 1; kind = Assembler.Pc8; sym = s; addend = -1 } in
         { data = form.opcode ^ "\000"; fixups = [ fixup ] }
   | C ->
       let s = match ops.(0) with Sym s -> s | _ -> assert false in
-      let fixup = { foff = 1; fkind = Assembler.Pc32; fsym = s; faddend = -4 } in
+      let fixup = { off = 1; kind = Assembler.Pc32; sym = s; addend = -4 } in
       { data = form.opcode ^ le 0 4; fixups = [ fixup ] }
 
 let parse op args =

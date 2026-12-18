@@ -18,7 +18,7 @@ type dynamic = {
   needed : shared_lib list;       (** DT_NEEDED, in this order *)
   interp : string;                (** PT_INTERP (executables) *)
   runpath : string list;          (** DT_RUNPATH, joined with ':' *)
-  dsoname : string option;        (** DT_SONAME (shared libraries) *)
+  soname : string option;        (** DT_SONAME (shared libraries) *)
 }
 
 (** An executable that needs these libraries (runpath: [$ORIGIN]). *)

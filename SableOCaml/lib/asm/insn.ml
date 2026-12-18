@@ -5,7 +5,7 @@
    Book: Sable/doc/18-targets.md. *)
 
 (* A reference to a symbol from inside an instruction: the linker fills it in. *)
-type fixup = { foff : int; fkind : Assembler.kind; fsym : string; faddend : int }
+type fixup = { off : int; kind : Assembler.kind; sym : string; addend : int }
 
 type code = { data : string; fixups : fixup list }
 

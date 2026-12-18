@@ -86,7 +86,12 @@ let negative_number s =
 exception Arg_error of string
 
 (* (action, option string, sep, explicit argument): _parse_optional's tuples *)
-type tuple = { act : int option; ostr : string; sep : string option; explicit : string option }
+type tuple = {
+  act : int option;          (* the option's index; None: unknown option *)
+  ostr : string;             (* the option string *)
+  sep : string option;       (* "=" or "" when an argument is attached *)
+  explicit : string option;  (* the attached argument *)
+}
 
 let partition s =
   match String.index_opt s '=' with
