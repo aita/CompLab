@@ -102,7 +102,7 @@ structure LState where
   info : Info
   -- モジュール全体
   data : Array Data := #[]
-  strings : HashMap String String := {}
+  strings : HashMap (String × Nat) String := {}   -- （文字列, バイト数）→ ラベル
   slots : HashMap SlotId Slot := {}
   slotOwner : Array (SlotId × RId) := #[]     -- 作った順
   varSlot : HashMap VId SlotId := {}
@@ -141,15 +141,16 @@ private def newSlot (owner : RId) (size align : Nat) (name : String := "") : Low
                 slotOwner := st.slotOwner.push (s, owner) }
   return s
 
-/-- 文字列定数のラベル（同じ文字列は一つにまとめる）。 -/
-private def string (s : String) : LowerM String := do
+/-- 文字列定数のラベル（同じ文字列は一つにまとめる）。size が要る大きさより大きければ 0 で埋める。 -/
+private def string (s : String) (size : Nat := 0) : LowerM String := do
   let st ← get
-  if let some l := st.strings[s]? then return l
-  let label := s!"{st.info.unit}{if st.info.unit != "" then "$" else ""}S.{st.strings.size}"
   let raw := latin1 s
+  let size := max size (raw.length + 1)
+  if let some l := st.strings[(s, size)]? then return l
+  let label := s!"{st.info.unit}{if st.info.unit != "" then "$" else ""}S.{st.strings.size}"
   let init := ByteArray.mk ((raw.length.toUInt8 :: raw).toArray)
-  let d : Data := { label, size := raw.length + 1, align := 1, init := some init, readonly := true }
-  set { st with strings := st.strings.insert s label, data := st.data.push d }
+  let d : Data := { label, size, align := 1, init := some init, readonly := true }
+  set { st with strings := st.strings.insert (s, size) label, data := st.data.push d }
   return label
 
 /-- 実数の引数か結果を持つ手続きを覚える（`Module.fsig`、Python の `ModuleState.sign`）。 -/
@@ -370,6 +371,11 @@ private def isReg (e : A.Expr) : LowerM (Option Temp) := do
     if let some (.var v) := (← info).refs[e.nid]? then
       if let .reg t ← varLoc v then return some t
   return none
+
+/-- 呼び出しの "(" で {$R+} だったか。 -/
+private def callRcheck : A.Expr → Bool
+  | .call _ _ _ _ rc => rc
+  | _ => false
 
 private def rangeCheck (v : Operand) (t : Ty) : LowerM Unit := do
   let ts ← tys
@@ -611,7 +617,7 @@ private partial def value (e : A.Expr) : LowerM Operand := do
     | some (.const _ _ (.set c)) => setCons c
     | _ => bug "unexpected name"
   | .field .. | .index .. | .deref .. => loadPlace e
-  | .call _ _ _ args => callExpr e args
+  | .call _ _ _ args _ => callExpr e args
   | .nilLit .. => return imm 0
   | .unary _ _ op x =>
     let xv ← value x
@@ -790,6 +796,31 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
       let P := I.var pv
       if P.mode == .var then
         argv := argv.push (.temp (← address a.expr))
+      else if ts.isString P.type && P.mode == .const then
+        -- const は値引数と同じ意味：呼ばれた側は最大長 n で切った n + 1 バイトを s[n] まで読める。
+        -- 定数は 0 で埋めて読み出し専用の領域に置き、最大長が n の文字列は番地で渡し、
+        -- 他は 0 にした作業領域に写す
+        let n := ts.maxlen P.type
+        match I.consts[a.expr.nid]? with
+        | some (.str s) =>
+          let t ← tmp
+          emit (.addr t (← string (s.take n) (n + 1)))
+          argv := argv.push (.temp t)
+        | some (.int c) =>
+          let t ← tmp
+          emit (.addr t (← string ((String.singleton (Char.ofNat c.toNat)).take n) (n + 1)))
+          argv := argv.push (.temp t)
+        | _ =>
+          let src ← stringAddr a.expr
+          let aty ← ty a.expr
+          let m := if ts.isString aty then ts.maxlen aty else 1
+          if m == n then
+            argv := argv.push (.temp src)
+          else
+            let d ← tempSlot (n + 1) 1 "const"
+            rtProc "memzero" [.temp d, imm (n + 1)]
+            rtProc "str_assign" [.temp d, imm n, .temp src]
+            argv := argv.push (.temp d)
       else if ts.isString P.type then
         argv := argv.push (.temp (← stringAddr a.expr))
       else if ts.isSet P.type then
@@ -799,13 +830,17 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
         argv := argv.push (.temp (← asTemp (← value a.expr)))
       else if ts.isReal P.type then
         argv := argv.push (← realValue a.expr)
-      else if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
-        -- 値引数を渡すのは代入：広い値はバイトに回す
-        match ← value a.expr with
-        | .imm n => argv := argv.push (imm (n % 256))
-        | v => argv := argv.push (.temp (← bin .and v (imm 255)))
       else
-        argv := argv.push (← value a.expr)
+        -- {$R+} なら部分範囲と列挙の値を代入と同じく検査する
+        let v ← value a.expr
+        if callRcheck e then rangeCheck v P.type
+        if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
+          -- 値引数を渡すのは代入：広い値はバイトに回す
+          match v with
+          | .imm n => argv := argv.push (imm (n % 256))
+          | v => argv := argv.push (.temp (← bin .and v (imm 255)))
+        else
+          argv := argv.push v
     let mut link : Option Operand := none
     if I.hasLink r then
       let some par := R.parent | bug "parent"
@@ -860,6 +895,8 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
         rtProc "read_str" [.temp (← address a.expr), imm (ts.maxlen t)]
       else
         let v ← rt (if ts.isChar (ts.baseOf t) then "read_char" else "read_int") []
+        -- {$R+} なら部分範囲に読む値を代入と同じく検査する
+        if callRcheck e then rangeCheck (.temp v) t
         store a.expr (.temp v) t
     if b == .readln then rtProc "readln" []
   | .inc, some x | .dec, some x =>

@@ -138,6 +138,10 @@ check_error bom $'\xef\xbb\xbfprogram p; begin end.'
 check_error nonascii "program p; var é: Integer; begin end."
 check_error trailing "program p; begin end. x"
 check_error trailing2 "program p; begin end. end."
+# バグ 18（16 章）：選択子の型に入らない case ラベル、関数の名前の引数・局所、2 度目の forward
+check_error caseconst $'program p; type E = (ea, eb, ec); TS = eb..ec; var b: Byte; s: 1..10; c: Char; x: TS;\nbegin case b of 1: ; 300: ; 255: end; case s of 0..5: ; 11: ; 7..12: end;\ncase c of #0..#255: end; case x of ea: ; ec: end; case b of -1: end end.'
+check_error funcname $'program p;\nfunction f(f: Integer): Integer; begin f := 1 end;\nfunction g: Integer; var g: Integer; begin g := 1 end;\nfunction h: Integer; const h = 3; procedure h; begin end; begin end;\nfunction k(a: Integer): Integer; procedure n; var k: Integer; begin k := 2 end; begin k := a end;\nprocedure q(q: Integer); begin end;\nprocedure d(a: Integer; var b, a: Char); begin end;\nbegin end.'
+check_error forward2 $'program p; procedure r; forward; procedure r; forward;\nfunction s(x: Integer): Integer; forward; function s(x: Integer): Integer; forward;\nprocedure r; begin end; function s(x: Integer): Integer; begin s := x end; begin end.'
 check_error casesemi "program p; var x: Integer; begin case x of 1: ; ; 2: end end."
 check_error deep "program p; var x: Integer; begin x := $(printf '(%.0s' $(seq 300))1$(printf ')%.0s' $(seq 300)) end."
 check_error deepstmt "program p; begin $(printf 'begin %.0s' $(seq 300))$(printf 'end %.0s' $(seq 300))end."

@@ -145,9 +145,13 @@ let read_int rt =
   let neg = peek rt = Char.code '-' in
   if neg || peek rt = Char.code '+' then advance rt;
   if not (is_digit (peek rt)) then fail rt invalid_numeric_format;
+  (* the largest magnitude, unsigned: 2^63 - 1, or 2^63 after a minus; more is error 106 *)
+  let limit = if neg then Int64.min_int else Int64.max_int in
   let rec digits v =
     if is_digit (peek rt) then begin
+      if Int64.unsigned_compare v (Int64.unsigned_div limit 10L) > 0 then fail rt invalid_numeric_format;
       let v = Int64.add (Int64.mul v 10L) (Int64.of_int (peek rt - Char.code '0')) in
+      if Int64.unsigned_compare v limit > 0 then fail rt invalid_numeric_format;
       advance rt;
       digits v
     end else v

@@ -74,7 +74,7 @@ inductive Expr where
   | field (n : Nat) (pos : Pos) (base : Expr) (name : String) (text : String)
   | index (n : Nat) (pos : Pos) (base : Expr) (index : Expr) (rcheck : Bool)  -- a[i, j] は Index(Index(a, i), j)
   | deref (n : Nat) (pos : Pos) (base : Expr) (rcheck : Bool)
-  | call (n : Nat) (pos : Pos) (fn : Expr) (args : List Arg)
+  | call (n : Nat) (pos : Pos) (fn : Expr) (args : List Arg) (rcheck : Bool)  -- rcheck は "(" での {$R+}（値引数と Read を検査する）
   | unary (n : Nat) (pos : Pos) (op : UnOp) (operand : Expr)
   | binary (n : Nat) (pos : Pos) (op : BinOp) (left right : Expr)
   | setCons (n : Nat) (pos : Pos) (elems : List (Expr × Option Expr))

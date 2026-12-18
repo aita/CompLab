@@ -1,6 +1,6 @@
 (* Random ASTs, well-formed by construction: printing one (Ast_print) and
    parsing the text gives it back, up to positions and node numbers.
-   Every Index, Deref and Assign of one statement records the same {$R±}. *)
+   Every Index, Deref, Call and Assign of one statement records the same {$R±}. *)
 
 open Sable_front
 open Ast
@@ -41,7 +41,7 @@ let rec designator st d rc : expr =
     | 0 -> let f = name st in mk (Field (b, f.id, f.text))
     | 1 -> mk (Index (b, expr st (d - 1) rc, rc))
     | 2 -> mk (Deref (b, rc))
-    | _ -> mk (Call (b, List.init (1 + rint st 3) (fun _ -> arg st (d - 1) rc)))
+    | _ -> mk (Call (b, List.init (1 + rint st 3) (fun _ -> arg st (d - 1) rc), rc))
 
 and arg st d rc = { apos = pos0; aexpr = expr st d rc; width = (if chance st 4 then Some (expr st d rc) else None); decimals = None }
 
@@ -184,7 +184,7 @@ let rec ne (e : expr) : expr =
     | Field (b, f, t) -> Field (ne b, f, t)
     | Index (b, i, rc) -> Index (ne b, ne i, rc)
     | Deref (b, rc) -> Deref (ne b, rc)
-    | Call (f, args) -> Call (ne f, List.map (fun a -> { apos = pos0; aexpr = ne a.aexpr; width = Option.map ne a.width; decimals = Option.map ne a.decimals }) args)
+    | Call (f, args, rc) -> Call (ne f, List.map (fun a -> { apos = pos0; aexpr = ne a.aexpr; width = Option.map ne a.width; decimals = Option.map ne a.decimals }) args, rc)
     | Unary (op, x) -> Unary (op, ne x)
     | Binary (op, l, r) -> Binary (op, ne l, ne r)
     | SetCons el -> SetCons (List.map (fun (a, b) -> (ne a, Option.map ne b)) el)

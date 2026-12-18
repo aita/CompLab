@@ -65,7 +65,7 @@ qemu で実行ファイルを動かす性質には `@pytest.mark.slow` を付け
 | `test_folding_agrees_with_run_time` | 60 | 4 s | 定数を変数に置き換えた同じプログラム |
 | `test_machine_code_agrees_with_interpreter`（slow） | 40 | 9 s | 解釈実行器 |
 | `test_reals_agree_on_every_machine`（slow） | 20 | | 解釈実行器（3 つの機械） |
-| `test_certificates_are_accepted` | 25 | 10 s | Python の検査と Lean の `sable-check` |
+| `test_certificates_are_accepted` | 23 | 10 s | Python の検査と Lean の `sable-check` |
 | `test_parser_round_trip` | 150 | 3 s | 印字して読み直した構文木 |
 | `test_parser_round_trip_examples` | 全例題 | 1 s | 同上 |
 
@@ -144,7 +144,7 @@ Kennedy の支配木と支配辺境を、定義から総当たりで計算した
 | 性質 | 例の数 | 時間 | 基準 |
 |---|---|---|---|
 | `test_li_loads_the_value` | 2000 | 0.6 s | `li` の列を小さな RV64 解釈器で実行 |
-| `test_same_words_as_gnu` | 25 | 0.2〜3 s | GNU `as`・`ld`・`objcopy` |
+| `test_same_words_as_gnu` | 23 | 0.2〜3 s | GNU `as`・`ld`・`objcopy` |
 | `test_li_near_maxint_as_gnu` | — | — | GNU `as`（バグ 2 の回帰試験） |
 | `test_li_zero_as_gnu`（xfail） | — | — | GNU `as`（`li zero` の違い、[13 章](13-asm.md#li-の展開)） |
 | `test_decode_then_encode` | 1500 | 0.7 s | 仕様書の表から起こした復号器 |
@@ -251,7 +251,8 @@ dev の 5 秒の期限を越えていました。
 **定数。** Sable は定数式を意味解析で畳み、定数の 0 割りや範囲外の定数の添字をコンパイルの誤りにします。
 モデルは同じ規則で畳み（`Expr.const`）、生成器は両方を避けます。0 になる定数の除数は 1 に、定数の
 添字は範囲の中から選びます。範囲外の定数を部分範囲の変数に入れるのも誤りなので、その場合は下限を
-入れます。
+入れます（部分範囲の値引数も同じ。`Gen.in_range`）。選択子の型に入らない `case` のラベルも誤りなので、
+`Byte` や部分範囲の変数をそのまま選択子にはせず、`e mod 9` のような Integer の式にします。
 
 **止まること。** `while` と `repeat` は、他の誰も代入しない数え上げの変数で回り、多くて 4 回で
 止まります。`for` は小さな範囲を、他の誰も代入せず内側のループも使わない制御変数で回ります。
@@ -399,7 +400,7 @@ end.
 
 ## 5. 見つけたコンパイラのバグ
 
-見つけたバグは 16 個で、**すべて直っています**。表の 11 以降は、後のバグ探しで見つけて直したものです。性質の試験を書いた作業ではコンパイラを直さず
+見つけたバグは 26 個で、**すべて直っています**。表の 11 以降は、後のバグ探しで見つけて直したものです。性質の試験を書いた作業ではコンパイラを直さず
 （意味解析、下降、リンカは他の作業と重なっていたため）、それぞれ最小のプログラムを `examples/` に
 回帰試験として置いて報告しました。直したのはその後の別の作業です。
 
@@ -425,12 +426,16 @@ end.
 | 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas`、`lftrtrap.pas`、`lftrne.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
 | 15 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
 | 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
-| 23 | `forward` の関数の本体が結果の型を省けない | （バグ探しで、コードを読んで） | `fwdresult.pas`、`test_front_errors.py` の `fwdresult` | `parser.heading`・`semant.check_heading_again`、Lean と OCaml も |
-| 24 | `Char` どうしの `+` が、片方がリテラルでないと誤り | （バグ探しで、コードを読んで） | `charconcat.pas` | `semant.binary`、Lean と OCaml も |
-| 25 | `SizeOf(String)`・`SizeOf(string[5])` が構文の誤り | （バグ探しで、コードを読んで） | `sizeofstr.pas`、`test_front_errors.py` の `stringtype` | `parser.designator`・`semant.type_or_expr`、Lean と OCaml も |
-| 26 | `^String` が構文の誤り | （バグ探しで、コードを読んで） | `ptrstring.pas` | `parser.type_`・`semant`（一番外の `string`）、Lean と OCaml も |
-| 27 | 集合とポインタの型付き定数が「constant expression expected」 | （バグ探しで、コードを読んで） | `typedsetconst.pas`、`test_front_errors.py` の `setconstexpr` | `semant.check_init`・`lower.encode_init`、Lean と OCaml も |
-| 28 | 集合の定数式（`L - ['q']`）が書けない | （バグ探しで、コードを読んで） | `setconstexpr.pas` | `semant.const_decl`・`set_value`、Lean と OCaml も |
+| 17 | `{$R+}` でも部分範囲の値引数と `Read` を検査しない | （バグ探し） | `rcheckarg.pas`、`rcheckread.pas` | `parser`（`Call` の `rcheck`）・`lower.argument`・`lower.read`、Lean と OCaml も |
+| 18 | 選択子の型に入らない `case` ラベル、関数と同じ名前の引数・局所、同じ名前の 2 つの引数、2 度目の `forward` を通す | （バグ探し） | `test_front_errors.py` の `caseconst`・`funcname`・`forward2` | `semant.case_label`・`declare`・`new_routine`・`routine_decl`、Lean と OCaml も |
+| 19 | 64 ビットに入らない整数の `Read` が黙って回る | （バグ探し） | `readbig.pas` | `__rt_read_int`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean の `Runtime.lean` |
+| 20 | `const` の文字列引数が仮引数の最大長で切られず、短い実引数では `s[High(s)]` が隣のデータを読む | （バグ探し） | `conststr.pas` | `lower.argument`、Lean と OCaml も |
+| 21 | `forward` の関数の本体が結果の型を省けない | （バグ探しで、コードを読んで） | `fwdresult.pas`、`test_front_errors.py` の `fwdresult` | `parser.heading`・`semant.check_heading_again`、Lean と OCaml も |
+| 22 | `Char` どうしの `+` が、片方がリテラルでないと誤り | （バグ探しで、コードを読んで） | `charconcat.pas` | `semant.binary`、Lean と OCaml も |
+| 23 | `SizeOf(String)`・`SizeOf(string[5])` が構文の誤り | （バグ探しで、コードを読んで） | `sizeofstr.pas`、`test_front_errors.py` の `stringtype` | `parser.designator`・`semant.type_or_expr`、Lean と OCaml も |
+| 24 | `^String` が構文の誤り | （バグ探しで、コードを読んで） | `ptrstring.pas` | `parser.type_`・`semant`（一番外の `string`）、Lean と OCaml も |
+| 25 | 集合とポインタの型付き定数が「constant expression expected」 | （バグ探しで、コードを読んで） | `typedsetconst.pas`、`test_front_errors.py` の `setconstexpr` | `semant.check_init`・`lower.encode_init`、Lean と OCaml も |
+| 26 | 集合の定数式（`L - ['q']`）が書けない | （バグ探しで、コードを読んで） | `setconstexpr.pas` | `semant.const_decl`・`set_value`、Lean と OCaml も |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -647,10 +652,45 @@ OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）に�
 2^62 以上の端が負に折り返り、`i := 0; j := MaxInt; b := [i..j]` が空の集合になりました。直し方：
 `Int64` のまま切ってから `int` にします。
 
-バグ 23 から 28 は、本（付録 A と 1・2 章）や Turbo Pascal が書けるとしているのに、フロントエンドが
+**バグ 17 — `{$R+}` でも値引数と `Read` を検査しない**（`examples/rcheckarg.pas`、`rcheckread.pas`）。
+`{$R+}` の下で、部分範囲型への代入と関数の結果（関数の名前への代入）は Runtime error 201 になるのに、
+`procedure P(x: Small)`（`Small = 1..10`）を `P(t * 3)`（t = 5）と呼ぶと 15 がそのまま渡り、`Read(v)`（`v: 1..10`）に
+11 を読むと 11 が入っていました。`rcheck` の印が代入・添字・`^` にしかなく、呼び出しにはなかったからです。
+**直し方：** 構文解析器が `Call` にも `(` の所の `rcheck` を付け、下降が値引数（`const` も）と `Read` の
+値に代入と同じ `range_check` を掛けます（[3 章 §10](03-quad.md)）。`{$R-}` の下では前と同じく検査しません。
+
+**バグ 18 — 通るべきでない宣言と `case` ラベル**（`test_front_errors.py` の `caseconst`・`funcname`・
+`forward2`、OCaml の `bad/b300`〜`b302`）。`Byte` の選択子に `case b of 300:` と書くと、決して当たらない
+腕が黙って通っていました。Turbo Pascal と同じく `constant out of range`（型付き定数の範囲外と同じ文言）に
+します。`function f(f: Integer): Integer` と `function f: Integer; var f: Integer;` も通っていました。
+関数の中では関数の名前が結果を表すので、Turbo Pascal は「Duplicate identifier」です。
+`'f' is already declared in this scope` にします。調べてみると `procedure q(a: Integer; var a: Char)`
+（同じ名前の 2 つの引数）も通っていたので、一緒に直しました（`new_routine`）。同じ手続きの `forward` を
+2 度書くのも通っていたので、同じ誤りにしました（`routine_decl`）。[2 章](02-semant.md)を見てください。
+OCaml の `bad/b137.pas`（8 つの引数の 1 つが関数と同じ名前 `f`）は、これで誤りになりました。
+
+**バグ 19 — 大きすぎる整数の `Read` が回る**（`examples/readbig.pas`）。`__rt_read_int` は数字ごとに
+`v * 10 + d` を 64 ビットで計算するだけだったので、`18446744073709551617`（2⁶⁴ + 1）は 1 と読めて
+いました。**直し方：** 数字のない入力と同じく Runtime error 106 にします。掛ける前に「v ≤ 上限 ÷ 10」、
+足した後に「v ≤ 上限」を符号なしで比べます。上限は 2⁶³ − 1、`-` の後なら 2⁶³ なので、ちょうど
+`-9223372036854775808` は読めます（[9 章](09-emit.md)）。3 つのターゲットの `rt.s`、Python の
+`runtime.py`、OCaml の解釈実行器を直し、Lean の `Runtime.lean` は `tests/gen-runtime.sh` で作り直しました。
+
+**バグ 20 — `const` の文字列引数が切られない**（`examples/conststr.pas`）。`procedure P(const s: S5)` に
+`string[10]` を渡すと、`s` は 10 文字のままで、`Length(s) = 10` なのに `High(s) = 5`、`{$R+}` では
+`s[7]` が Runtime error 201 でした。値引数なら呼ばれた側が 5 文字に切って写します。付録 A §4 は
+`const` を「値渡しと同じ意味」と定めているので、値引数に合わせます。逆に実引数が短いと、`{$R+}` が
+許す `s[High(s)]` が実引数の領域の外を読みました。`procedure P(const s: S7)` の `P('ab')` の `s[7]` は
+リテラルの隣の読み出し専用のデータで、解釈実行器では 0、機械語では 110 や 116 でした（機械語と解釈
+実行器を比べる性質の試験で見つかったもの）。**直し方：** 呼ばれた側がいつも、最大長で切られ `s[High(s)]`
+まで定まった自分の `High(s) + 1` バイトを見られるようにします。最大長が仮引数と同じ文字列は前と同じく
+番地で渡し、定数は 0 で埋めて読み出し専用の領域に置き、他は 0 にしたフレームの作業領域に写します
+（[3 章 §10](03-quad.md)）。下降で決まるので `-O` と `-O0` で同じです。
+
+バグ 21 から 26 は、本（付録 A と 1・2 章）や Turbo Pascal が書けるとしているのに、フロントエンドが
 拒んでいたものです。
 
-**バグ 23 — `forward` の関数の本体が結果の型を省けない**（`examples/fwdresult.pas`）。
+**バグ 21 — `forward` の関数の本体が結果の型を省けない**（`examples/fwdresult.pas`）。
 `function F(n: Integer): Integer; forward;` の後の `function F; begin ... end;` が
 「':' expected but ';' found」でした。付録 A は引数の並びと結果の型を省けると書き、1 章の文法は `":"`
 を必ず求めていて、本の中で食い違っていました。Turbo Pascal に合わせ、省けるほうに揃えました。
@@ -660,25 +700,25 @@ OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）に�
 「the function 'F' needs a result type」です。手続きの `forward` に `function P;` の本体を書くと、
 見出しが合わないことになります。
 
-**バグ 24 — `Char` どうしの `+`**（`examples/charconcat.pas`）。`c + c`、`c + Chr(66)`、
+**バグ 22 — `Char` どうしの `+`**（`examples/charconcat.pas`）。`c + c`、`c + Chr(66)`、
 `const A = 'a'; B = A + A` が「operator '+' on Char and Char」でした。`Checker.binary` は、片方が
 文字列の型かリテラルのときだけ連結にしていたからです（`A + #66` は `#66` がリテラルなので通って
 いました）。**直し方：** 両方が `Char` か文字列なら連結にします。両方が定数なら畳みます。
 
-**バグ 25 — `SizeOf(String)`**（`examples/sizeofstr.pas`）。`string` は予約語なので、式の中に書けません
+**バグ 23 — `SizeOf(String)`**（`examples/sizeofstr.pas`）。`string` は予約語なので、式の中に書けません
 でした。**直し方：** `factor` と `designator` が予約語 `string` を名前 `string` として読み、一番外の
 有効範囲に型 `string` を置きました。`SizeOf`・`Low`・`High` の引数が `string[n]` なら、その文字列型を
 使います（`type_or_expr`）。ほかの場所の `string` は「type 'string' used as a value」です。
 
-**バグ 26 — `^String`**（`examples/ptrstring.pas`）。`^` の後には名前しか読めませんでした。
+**バグ 24 — `^String`**（`examples/ptrstring.pas`）。`^` の後には名前しか読めませんでした。
 **直し方：** `^string` を、行き先が型 `string` の `TPointer` にします。
 
-**バグ 27 — 集合とポインタの型付き定数**（`examples/typedsetconst.pas`）。`check_init` が値を
+**バグ 25 — 集合とポインタの型付き定数**（`examples/typedsetconst.pas`）。`check_init` が値を
 `Info.consts` にだけ探し、集合の構築子と `nil` はそこにないので、「constant expression expected」でした。
-**直し方：** 集合の型なら集合の定数式（バグ 28）を、ポインタの型なら `nil` を受け付けます。
+**直し方：** 集合の型なら集合の定数式（バグ 26）を、ポインタの型なら `nil` を受け付けます。
 `encode_init` は集合の要素のビットと 8 バイトの 0 を `.data` に書きます。
 
-**バグ 28 — 集合の定数式**（`examples/setconstexpr.pas`）。集合の定数は構築子しか書けず、
+**バグ 26 — 集合の定数式**（`examples/setconstexpr.pas`）。集合の定数は構築子しか書けず、
 `const M = L - ['q']` も `N = L` も「constant expression expected」でした。**直し方：** `set_value` が、
 定数だけの構築子・集合の定数の名前・それらの `+`・`-`・`*` の要素を計算します（どの集合も 0..255 の
 外は持たないので、その中だけ）。定数の宣言では、その要素から構築子を作り直して `ConstSym` に持つので、
