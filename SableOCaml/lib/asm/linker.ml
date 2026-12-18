@@ -231,23 +231,29 @@ let shf_write = 1 and shf_alloc = 2 and shf_execinstr = 4
 
 let by_address table = List.stable_sort (fun (_, a) (_, b) -> compare a b) table
 
-let write_elf im =
-  let lay = im.lay and mach = im.mach in
-  let base = mach.mbase and page = mach.mpage in
-  let ad = addr_of lay in
-  let off s = ad s - base in
-  let text_b = lay.out.(text) and ro = lay.out.(rodata) and dat = lay.out.(data) in
-  let bss_total = size_of lay Bss in
-  let body = Bytes.make (max (off Data + Bytes.length dat) (off Rodata + Bytes.length ro)) '\000' in
-  List.iter (fun (s, b) -> Bytes.blit b 0 body (off s) (Bytes.length b)) [ Text, text_b; Rodata, ro; Data, dat ];
-  (* the section headers' order: 0 is the null header *)
-  let sections = Section.[ Text; Rodata; Data; Bss; Symtab; Strtab; Shstrtab ] in
-  let index s =
-    let rec go k = function x :: r -> if x = s then k else go (k + 1) r | [] -> raise Not_found in
-    go 1 sections
-  in
+(* The section headers' order: 0 is the null header. *)
+let static_sections = Section.[ Text; Rodata; Data; Bss; Symtab; Strtab; Shstrtab ]
+
+let section_index s =
+  let rec go k = function x :: r -> if x = s then k else go (k + 1) r | [] -> raise Not_found in
+  go 1 static_sections
+
+(* The loaded file image: text and rodata, then data on its own page. *)
+let file_body lay (off : Section.t -> int) =
+  let ro = lay.out.(rodata) and dat = lay.out.(data) in
+  let length = max (off Data + Bytes.length dat) (off Rodata + Bytes.length ro) in
+  let body = Bytes.make length '\000' in
+  List.iter (fun (s, b) -> Bytes.blit b 0 body (off s) (Bytes.length b))
+    [ Text, lay.out.(text); Rodata, ro; Data, dat ];
+  body
+
+(* Every symbol as a global entry in the section holding its address. *)
+let static_symtab im =
+  let ad = addr_of im.lay in
   let section_of a =
-    Section.(index (if a >= ad Bss then Bss else if a >= ad Data then Data else if a >= ad Rodata then Rodata else Text))
+    section_index
+      Section.(if a >= ad Bss then Bss else if a >= ad Data then Data
+               else if a >= ad Rodata then Rodata else Text)
   in
   let strtab = Elfbuf.strtab () in
   let symtab = Elfbuf.create () in
@@ -256,6 +262,57 @@ let write_elf im =
       let n = Elfbuf.add_str strtab name in
       Elfbuf.sym symtab ~name:n ~info:(1 lsl 4) ~other:0 ~shndx:(section_of a) ~value:a ~size:0)
     (by_address im.table);
+  (symtab, strtab)
+
+(* Where the non-loaded tables landed in the file. *)
+type table_offsets = { symtab_off : int; strtab_off : int; shstr_off : int }
+
+(* One header per section, in [static_sections] order after the null header. *)
+let static_section_headers blob im ~(names : (Section.t * int) list) ~symtab ~strtab ~shstr
+    offsets =
+  let lay = im.lay in
+  let ad = addr_of lay in
+  let off s = ad s - im.mach.mbase in
+  let size_out sec = Bytes.length lay.out.(sec) in
+  let shdr s = Elfbuf.shdr blob ~name:(List.assoc s names) in
+  let a_ = shf_alloc and w_ = shf_write and x_ = shf_execinstr in
+  shdr Text ~typ:sht_progbits ~flags:(a_ lor x_) ~addr:(ad Text) ~offset:(off Text)
+    ~size:(size_out text) ~align:im.mach.code_align ();
+  shdr Rodata ~typ:sht_progbits ~flags:a_ ~addr:(ad Rodata) ~offset:(off Rodata)
+    ~size:(size_out rodata) ~align:8 ();
+  shdr Data ~typ:sht_progbits ~flags:(a_ lor w_) ~addr:(ad Data) ~offset:(off Data)
+    ~size:(size_out data) ~align:8 ();
+  shdr Bss ~typ:sht_nobits ~flags:(a_ lor w_) ~addr:(ad Bss) ~offset:(off Data + size_out data)
+    ~size:(size_of lay Bss) ~align:8 ();
+  shdr Symtab ~typ:sht_symtab ~flags:0 ~addr:0 ~offset:offsets.symtab_off
+    ~size:(Elfbuf.length symtab) ~link:(section_index Strtab) ~info:1 ~align:8 ~entsize:24 ();
+  shdr Strtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:offsets.strtab_off
+    ~size:(String.length (Elfbuf.contents strtab)) ();
+  shdr Shstrtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:offsets.shstr_off
+    ~size:(String.length (Elfbuf.contents shstr)) ()
+
+(* The ELF header and two PT_LOAD segments: r-x for text+rodata, rw- for data+bss. *)
+let static_headers im ~shoff =
+  let lay = im.lay and mach = im.mach in
+  let ad = addr_of lay in
+  let off s = ad s - mach.mbase in
+  let ro_size = Bytes.length lay.out.(rodata) and data_size = Bytes.length lay.out.(data) in
+  let hdr = Elfbuf.create () in
+  Elfbuf.ehdr ~em:mach.em hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2
+    ~shnum:(List.length static_sections + 1) ~shstrndx:(section_index Shstrtab);
+  let rx_size = off Rodata + ro_size in
+  let rw_mem = ad Bss + size_of lay Bss - ad Data in
+  Elfbuf.phdr hdr ~typ:1 ~flags:5 ~offset:0 ~vaddr:mach.mbase ~filesz:rx_size ~memsz:rx_size
+    ~align:mach.mpage;
+  Elfbuf.phdr hdr ~typ:1 ~flags:6 ~offset:(off Data) ~vaddr:(ad Data) ~filesz:data_size
+    ~memsz:rw_mem ~align:mach.mpage;
+  hdr
+
+(* File layout: body, symtab, strtab, shstrtab, section headers; ELF headers go over the start. *)
+let write_elf im =
+  let off s = addr_of im.lay s - im.mach.mbase in
+  let body = file_body im.lay off in
+  let symtab, strtab = static_symtab im in
   let blob = Elfbuf.create () in
   Buffer.add_bytes blob body;
   Elfbuf.align blob 8;
@@ -264,32 +321,15 @@ let write_elf im =
   let strtab_off = Elfbuf.length blob in
   Elfbuf.bytes blob (Elfbuf.contents strtab);
   let shstr = Elfbuf.strtab () in
-  let names = List.map (fun s -> (s, Elfbuf.add_str shstr (Section.name s))) sections in
+  let names = List.map (fun s -> (s, Elfbuf.add_str shstr (Section.name s))) static_sections in
   let shstr_off = Elfbuf.length blob in
   Elfbuf.bytes blob (Elfbuf.contents shstr);
   Elfbuf.align blob 8;
   let shoff = Elfbuf.length blob in
   Elfbuf.zeros blob 64;
-  let shdr s = Elfbuf.shdr blob ~name:(List.assoc s names) in
-  let a_ = shf_alloc and w_ = shf_write and x_ = shf_execinstr in
-  shdr Text ~typ:sht_progbits ~flags:(a_ lor x_) ~addr:(ad Text) ~offset:(off Text)
-    ~size:(Bytes.length text_b) ~align:mach.code_align ();
-  shdr Rodata ~typ:sht_progbits ~flags:a_ ~addr:(ad Rodata) ~offset:(off Rodata) ~size:(Bytes.length ro) ~align:8 ();
-  shdr Data ~typ:sht_progbits ~flags:(a_ lor w_) ~addr:(ad Data) ~offset:(off Data) ~size:(Bytes.length dat) ~align:8 ();
-  shdr Bss ~typ:sht_nobits ~flags:(a_ lor w_) ~addr:(ad Bss) ~offset:(off Data + Bytes.length dat)
-    ~size:bss_total ~align:8 ();
-  shdr Symtab ~typ:sht_symtab ~flags:0 ~addr:0 ~offset:symtab_off ~size:(Elfbuf.length symtab)
-    ~link:(index Strtab) ~info:1 ~align:8 ~entsize:24 ();
-  shdr Strtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:strtab_off ~size:(String.length (Elfbuf.contents strtab)) ();
-  shdr Shstrtab ~typ:sht_strtab ~flags:0 ~addr:0 ~offset:shstr_off ~size:(String.length (Elfbuf.contents shstr)) ();
-  let hdr = Elfbuf.create () in
-  Elfbuf.ehdr ~em:mach.em hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2 ~shnum:(List.length sections + 1)
-    ~shstrndx:(index Shstrtab);
-  let rx_size = off Rodata + Bytes.length ro in
-  let rw_mem = ad Bss + bss_total - ad Data in
-  Elfbuf.phdr hdr ~typ:1 ~flags:5 ~offset:0 ~vaddr:base ~filesz:rx_size ~memsz:rx_size ~align:page;
-  Elfbuf.phdr hdr ~typ:1 ~flags:6 ~offset:(off Data) ~vaddr:(ad Data) ~filesz:(Bytes.length dat)
-    ~memsz:rw_mem ~align:page;
+  static_section_headers blob im ~names ~symtab ~strtab ~shstr
+    { symtab_off; strtab_off; shstr_off };
+  let hdr = static_headers im ~shoff in
   let res = Buffer.to_bytes blob in
   Elfbuf.blit_string res 0 (Buffer.contents hdr);
   Bytes.to_string res
