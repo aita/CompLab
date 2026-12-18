@@ -169,7 +169,7 @@ REAL_UNIT_BUILTINS = ("realbits", "bitsreal", "runerror")
 # The predefined type names.
 PREDEFINED_TYPES: tuple[tuple[str, PType], ...] = (
     ("integer", T.INTEGER), ("longint", T.INTEGER), ("byte", T.BYTE), ("char", T.CHAR),
-    ("boolean", T.BOOLEAN), ("real", T.REAL), ("double", T.REAL))
+    ("boolean", T.BOOLEAN), ("real", T.REAL), ("double", T.REAL), ("string", T.STRING))
 
 # The largest array or record: sizes and offsets stay far from 2^63.
 MAX_AGGREGATE_SIZE = 1 << 26
@@ -280,7 +280,8 @@ class Checker:
                 if r.iface is not None:
                     self.err(r.pos, f"'{r.iface.name.text}' is declared in the interface but not implemented")
                 else:
-                    self.err(r.pos, f"forward routine '{r.name}' is never defined")
+                    name = r.decl.name.text if r.decl is not None else r.name
+                    self.err(r.pos, f"forward routine '{name}' is never defined")
 
     def use_units(self, names: tuple[A.Name, ...]) -> None:
         """uses A, B: a scope for each unit's interface, in order, inside the
@@ -404,6 +405,14 @@ class Checker:
                     self.err(d.value.pos, "constant expression expected")
                 self.declare(d.name, ConstSym(d.name.id, t, d.value))
                 return
+            if isinstance(t, T.SetT):
+                # L - ['q'], or another set constant's name: folded into a constructor.
+                elems = set_value(d.value, self.info)
+                if elems is None:
+                    self.err(d.value.pos, "constant expression expected")
+                    elems = frozenset()
+                self.declare(d.name, ConstSym(d.name.id, t, self.set_constructor(d.value.pos, elems, t)))
+                return
             v = self.info.consts.get(d.value)
             if v is None:
                 self.err(d.value.pos, "constant expression expected")
@@ -429,7 +438,15 @@ class Checker:
             for it in init.items:
                 self.check_init(it, t.elem)
             return
-        et = self.expr(init)
+        et = self.expr(init, t if isinstance(t, T.SetT) else None)
+        if isinstance(t, T.SetT) and isinstance(et, T.SetT):
+            if set_value(init, self.info) is None:
+                self.err(init.pos, "constant expression expected")
+            elif not T.assignable(t, et):
+                self.err(init.pos, f"cannot initialise {T.show(t)} with {T.show(et)}")
+            return
+        if isinstance(init, A.NilLit) and isinstance(t, T.PointerT):
+            return                    # the only constant pointer
         v = self.info.consts.get(init)
         if v is None:
             self.err(init.pos, "constant expression expected")
@@ -437,6 +454,22 @@ class Checker:
             self.err(init.pos, f"cannot initialise {T.show(t)} with {T.show(et)}")
         elif T.is_ordinal(t) and not T.bounds(t)[0] <= ordinal_value(v) <= T.bounds(t)[1]:
             self.err(init.pos, "constant out of range")
+
+    def set_constructor(self, pos: Pos, elems: frozenset[int], t: T.SetT) -> A.SetCons:
+        """A constructor of a folded set constant: its elements as ranges of literals."""
+        ranges: list[tuple[A.Expr, A.Expr | None]] = []
+        for lo, hi in int_ranges(elems):
+            pair: list[A.Expr] = []
+            for v in (lo, hi) if hi > lo else (lo,):
+                x = A.IntLit(pos, v)
+                self.info.types[x] = t.base
+                self.const(x, v)
+                pair.append(x)
+            ranges.append((pair[0], pair[1] if len(pair) > 1 else None))
+        e = A.SetCons(pos, tuple(ranges))
+        self.info.set_ctx[e] = t
+        self.info.types[e] = t
+        return e
 
     def routine_decl(self, d: A.Routine, parent: RoutineSym) -> None:
         """A routine's heading, and its body if it has one."""
@@ -466,8 +499,10 @@ class Checker:
         if r.iface is not None and d.body is not None and not same_heading(r.iface, d):
             self.err(d.pos, f"'{d.name.text}' does not match its heading in the interface")
         elif r.iface is None and d.body is not None and r.decl is not None and not (
-                same_heading(r.decl, d) or not d.params and same_heading(replace(r.decl, params=()), d)):
-            # As in Turbo Pascal, the body may leave out the parameter list.
+                same_heading(r.decl, d) or not d.params and (
+                    same_heading(replace(r.decl, params=()), d)
+                    or d.function and d.result is None and same_heading(replace(r.decl, params=(), result=None), d))):
+            # As in Turbo Pascal, the body may leave out the parameter list and the result type.
             self.err(d.pos, f"'{d.name.text}' does not match its forward declaration")
 
     def new_routine(self, d: A.Routine, parent: RoutineSym) -> RoutineSym:
@@ -491,6 +526,8 @@ class Checker:
                 v.escapes = not v.is_ref and not T.is_scalar(t)   # copied into the frame
                 r.params.append(v)
 
+        if d.function and d.result is None:
+            self.err(d.name.pos, f"the function '{d.name.text}' needs a result type")
         if d.result is not None:
             rt = self.type_expr(d.result, "", [])
             if not (T.is_scalar(rt) or isinstance(rt, T.StringT)):
@@ -1110,9 +1147,7 @@ class Checker:
                 assert folded is not None
                 self.const(e, folded)
             return T.BOOLEAN
-        if op == "+" and is_stringish(lt) and is_stringish(rt) and (
-                isinstance(lt, T.StringT) or isinstance(rt, T.StringT)
-                or isinstance(e.left, A.StrLit) or isinstance(e.right, A.StrLit)):
+        if op == "+" and is_stringish(lt) and is_stringish(rt):
             return self.concatenation(e, lv, rv)
         if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
             # A set in memory on either side makes the result one: no element is lost.
@@ -1410,23 +1445,29 @@ class Checker:
 
     def builtin_sizeof(self, e: A.Expr, arg: A.Arg) -> None:
         """SizeOf(T) or SizeOf(x): a constant."""
-        a = self.unalias(arg.expr)
+        self.const(e, T.size_of(self.type_or_expr(arg.expr)))
+
+    def type_or_expr(self, x: A.Expr) -> PType:
+        """The argument of SizeOf, Low or High: a type's name, string[n], or an expression."""
+        a = self.unalias(x)
         sym = self.lookup_name(a) if isinstance(a, A.Name) else None
         if isinstance(sym, TypeSym):
-            self.const(e, T.size_of(sym.type))
-        else:
-            self.const(e, T.size_of(self.expr(a)))
+            return sym.type
+        if isinstance(a, A.Index) and isinstance(a.base, A.Name) and a.base.id == "string":
+            # string[n]: no identifier is spelt "string", so this is the keyword.
+            return self.type_expr(A.TString(a.pos, a.index), "", [])
+        return self.expr(a)
 
     def builtin_low_high(self, e: A.Expr, name: str, arg: A.Arg) -> PType:
         """Low and High of an ordinal type, an array's index type or a string: constants."""
-        a = self.unalias(arg.expr)
-        sym = self.lookup_name(a) if isinstance(a, A.Name) else None
-        t = sym.type if isinstance(sym, TypeSym) else self.expr(a)
+        t = self.type_or_expr(arg.expr)
         if isinstance(t, T.ArrayT):
             t = t.index
         if isinstance(t, T.StringT):
             self.const(e, 0 if name == "low" else t.maxlen)
             return T.INTEGER
+        if isinstance(t, T.ErrorT):
+            return T.ERROR                  # reported already
         if not T.is_ordinal(t):
             return self.err(e.pos, f"{name} of {T.show(t)}")
         lo, hi = T.bounds(t)
@@ -1615,7 +1656,8 @@ def same_heading(a: A.Routine, b: A.Routine) -> bool:
         return t
     def params(r: A.Routine) -> list[object]:
         return [(g.mode, [n.id for n in g.names], ref(g.type)) for g in r.params]
-    return params(a) == params(b) and ref(a.result) == ref(b.result) and (a.result is None) == (b.result is None)
+    return params(a) == params(b) and ref(a.result) == ref(b.result) and (a.result is None) == (b.result is None) \
+        and a.function == b.function
 
 
 def same_for_var(p: PType, a: PType) -> bool:
@@ -1627,6 +1669,45 @@ def same_for_var(p: PType, a: PType) -> bool:
         return a.maxlen >= p.maxlen
     return T.is_ordinal(p) and T.is_ordinal(a) and T.same_ordinal_family(p, a) \
         and T.bounds(p) == T.bounds(a) and T.size_of(p) == T.size_of(a)
+
+
+def set_value(e: A.Expr, info: Info) -> frozenset[int] | None:
+    """The elements of a constant set expression (checked already): a constructor
+    of constants, a set constant's name, or + - * of those; None if not constant.
+    No set holds an element outside 0..255, so only those are looked at."""
+    e = info.alias.get(e, e)
+    match e:
+        case A.SetCons(elems=elems):
+            out: set[int] = set()
+            for lo, hi in elems:
+                a = info.consts.get(lo)
+                b = a if hi is None else info.consts.get(hi)
+                if a is None or b is None:
+                    return None
+                out.update(range(max(ordinal_value(a), 0), min(ordinal_value(b), T.SET_MAX_ELEMENT) + 1))
+            return frozenset(out)
+        case A.Name():
+            sym = info.refs.get(e)
+            if isinstance(sym, ConstSym) and isinstance(sym.value, A.SetCons):
+                return set_value(sym.value, info)
+            return None
+        case A.Binary(op="+" | "-" | "*" as op, left=l, right=r):
+            a2, b2 = set_value(l, info), set_value(r, info)
+            if a2 is None or b2 is None:
+                return None
+            return a2 | b2 if op == "+" else a2 - b2 if op == "-" else a2 & b2
+    return None
+
+
+def int_ranges(xs: frozenset[int]) -> list[tuple[int, int]]:
+    """Sorted integers as runs lo..hi."""
+    out: list[tuple[int, int]] = []
+    for x in sorted(xs):
+        if out and out[-1][1] == x - 1:
+            out[-1] = (out[-1][0], x)
+        else:
+            out.append((x, x))
+    return out
 
 
 def is_stringish(t: PType) -> bool:

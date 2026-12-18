@@ -138,6 +138,43 @@ let new_info () = {
   inits = []; exports = []; reals = false;
 }
 
+(* The elements of a constant set expression (checked already): a constructor
+   of constants, a set constant's name, or + - * of those; None if not constant.
+   No set holds an element outside 0..255, so only those are looked at. *)
+module IntSet = Set.Make (Int)
+
+let rec set_value (info : info) (e : expr) : IntSet.t option =
+  let e = match Hashtbl.find_opt info.alias e.eid with Some n -> n | None -> e in
+  match e.e with
+  | SetCons elems ->
+      let const x =
+        Option.map (fun v -> Int64.to_int (max (-1L) (min 256L (ordinal_value v)))) (Hashtbl.find_opt info.consts x.eid)
+      in
+      List.fold_left
+        (fun acc (lo, hi) ->
+          match acc, const lo, (match hi with None -> const lo | Some h -> const h) with
+          | Some s, Some a, Some b ->
+              let a = max a 0 and b = min b 255 in
+              Some (IntSet.union s (IntSet.of_seq (Seq.init (max 0 (b - a + 1)) (fun k -> a + k))))
+          | _ -> None)
+        (Some IntSet.empty) elems
+  | Name _ -> (
+      match Hashtbl.find_opt info.refs e.eid with
+      | Some (SConst { cvalue = CSet cons; _ }) -> set_value info cons
+      | _ -> None)
+  | Binary ((Add | Sub | Mul) as op, l, r) -> (
+      match set_value info l, set_value info r with
+      | Some a, Some b -> Some ((match op with Add -> IntSet.union | Sub -> IntSet.diff | _ -> IntSet.inter) a b)
+      | _ -> None)
+  | _ -> None
+
+(* Sorted integers as runs lo..hi. *)
+let int_ranges (xs : IntSet.t) : (int * int) list =
+  List.rev
+    (IntSet.fold
+       (fun x acc -> match acc with (lo, hi) :: rest when hi = x - 1 -> (lo, x) :: rest | _ -> (x, x) :: acc)
+       xs [])
+
 let share i = { i with routines = []; main = None; globals = []; unit = ""; inits = []; exports = []; reals = false }
 
 type scope = { sparent : scope option; sroutine : routine_sym option; names : names }
@@ -249,7 +286,7 @@ let top_scope () =
   List.iter
     (fun (n, t) -> Ordered_table.replace top.names n (SType (n, t)))
     [ ("integer", TInt); ("longint", TInt); ("byte", byte); ("char", TChar); ("boolean", TBool); ("real", TReal);
-      ("double", TReal) ];
+      ("double", TReal); ("string", string255) ];
   add_const "false" TBool 0L;
   add_const "true" TBool 1L;
   add_const "maxint" TInt int_max;
@@ -620,7 +657,6 @@ and binary c e op l r want : ty =
   if is_error lt || is_error rt then TError
   else begin
     let lb = base_of lt and rb = base_of rt in
-    let is_str_lit (x : expr) = match x.e with StrLit _ -> true | _ -> false in
     if op = In then
       match rt with
       | TSet { sbase; _ } ->
@@ -637,8 +673,7 @@ and binary c e op l r want : ty =
        | _ -> ());
       TBool
     end
-    else if op = Add && is_stringish lt && is_stringish rt
-            && (is_string lt || is_string rt || is_str_lit l || is_str_lit r) then begin
+    else if op = Add && is_stringish lt && is_stringish rt then begin
       (match lv, rv with
        | Some (CStr a), Some (CStr b) ->
            let s = a ^ b in
@@ -967,26 +1002,36 @@ and builtin_bits c e (name : Builtin.t) args : ty =
   if name = Realbits then TInt else TReal
 
 (* SizeOf takes a type or a value; either way the result is a constant. *)
-and builtin_sizeof c e (x : expr) =
+and builtin_sizeof c e (x : expr) = set_const c e (CInt (Int64.of_int (size_of (type_or_expr c x))))
+
+(* The argument of SizeOf, Low or High: a type's name, string[n], or an expression. *)
+and type_or_expr c (x : expr) : ty =
   let a = unalias c x in
   match a.e with
   | Name nm when (match lookup_name c a nm with Some (SType _) -> true | _ -> false) -> (
-      match lookup_name c a nm with
-      | Some (SType (_, t)) -> set_const c e (CInt (Int64.of_int (size_of t)))
-      | _ -> ())
-  | _ -> set_const c e (CInt (Int64.of_int (size_of (expr c a))))
+      match lookup_name c a nm with Some (SType (_, t)) -> t | _ -> TError)
+  | Index ({ e = Name { id = "string"; _ }; _ }, n, _) ->
+      (* string[n]: no identifier is spelt "string", so this is the keyword. *)
+      string_type c a.epos n
+  | _ -> expr c a
+
+(* string[n] *)
+and string_type c pos (n : expr) : ty =
+  ignore (expr c n);
+  match get_const c n with
+  | Some (CInt k) when Int64.compare k 1L >= 0 && Int64.compare k 255L <= 0 -> TString { maxlen = Int64.to_int k }
+  | _ -> err c pos "string length must be a constant in 1..255"
 
 (* Low and High of a type, a value, or an array (its index type): always a constant. *)
 and builtin_low_high c e (name : Builtin.t) (x : expr) : ty =
   let text = Builtin.to_string name in
-  let a = unalias c x in
-  let sym = match a.e with Name nm -> lookup_name c a nm | _ -> None in
-  let t = match sym with Some (SType (_, t)) -> t | _ -> expr c a in
+  let t = type_or_expr c x in
   let t = match t with TArray { index; _ } -> index | _ -> t in
   match t with
   | TString { maxlen } ->
       set_const c e (CInt (if name = Low then 0L else Int64.of_int maxlen));
       TInt
+  | _ when is_error t -> TError                  (* reported already *)
   | _ ->
       if not (is_ordinal t) then err c e.epos (Printf.sprintf "%s of %s" text (show t))
       else begin
@@ -1315,12 +1360,7 @@ let rec type_expr c (te : type_expr) (tname : string) (pending : (ty * string * 
           err c te.tpos
             (Printf.sprintf "'%s' is not a type" (match u with None -> n | Some u -> u ^ "." ^ n)))
   | TString None -> string255
-  | TString (Some e) -> (
-      ignore (expr c e);
-      match get_const c e with
-      | Some (CInt n) when Int64.compare n 1L >= 0 && Int64.compare n 255L <= 0 ->
-          TString { maxlen = Int64.to_int n }
-      | _ -> err c te.tpos "string length must be a constant in 1..255")
+  | TString (Some e) -> string_type c te.tpos e
   | TEnum names ->
       let et = TEnum { ename = tname; members = List.map (fun n -> n.text) names } in
       List.iteri
@@ -1435,7 +1475,14 @@ let rec check_init c (init : expr) t =
           List.iter (fun it -> check_init c it elem) items
       | _ -> err_ c init.epos "a parenthesised list initialises only an array")
   | _ ->
-      let et = expr c init in
+      let et = expr ?want:(match t with TSet _ -> Some t | _ -> None) c init in
+      match t, et, init.e with
+      | TSet _, TSet _, _ ->
+          if set_value c.info init = None then err_ c init.epos "constant expression expected"
+          else if not (assignable t et) then
+            err_ c init.epos (Printf.sprintf "cannot initialise %s with %s" (show t) (show et))
+      | TPointer _, _, NilLit -> ()             (* the only constant pointer *)
+      | _ ->
       if not (has_const c init) then err_ c init.epos "constant expression expected"
       else if not (assignable t et) then
         err_ c init.epos (Printf.sprintf "cannot initialise %s with %s" (show t) (show et))
@@ -1444,6 +1491,21 @@ let rec check_init c (init : expr) t =
         let v = match get_const c init with Some v -> ordinal_value v | None -> 0L in
         if Int64.compare v lo < 0 || Int64.compare v hi > 0 then err_ c init.epos "constant out of range"
       end
+
+(* The constructor of a folded set constant: its elements as ranges of literals. *)
+let set_constructor c pos (elems : IntSet.t) (t : ty) : expr =
+  let base = match t with TSet { sbase; _ } -> sbase | _ -> TError in
+  let lit v =
+    let x = { eid = Parser.fresh (); epos = pos; e = IntLit (Some (Int64.of_int v)) } in
+    Hashtbl.replace c.info.types x.eid base;
+    set_const c x (CInt (Int64.of_int v));
+    x
+  in
+  let ranges = List.map (fun (lo, hi) -> (lit lo, if hi > lo then Some (lit hi) else None)) (int_ranges elems) in
+  let e = { eid = Parser.fresh (); epos = pos; e = SetCons ranges } in
+  Hashtbl.replace c.info.set_ctx e.eid t;
+  Hashtbl.replace c.info.types e.eid t;
+  e
 
 (* const x = v (a constant) or const x: T = v (a typed constant, which is
    an initialised global variable). *)
@@ -1463,6 +1525,14 @@ let const_decl c (cname : name) (ctype : type_expr option) (value : expr) (r : r
                         elems)
               then err_ c value.epos "constant expression expected";
               declare c cname (SConst { cname_ = cname.id; cty = t; cvalue = CSet value })
+          | _, TSet _ ->
+              (* L - ['q'], or another set constant's name: folded into a constructor. *)
+              let elems =
+                match set_value c.info value with
+                | Some s -> s
+                | None -> err_ c value.epos "constant expression expected"; IntSet.empty
+              in
+              declare c cname (SConst { cname_ = cname.id; cty = t; cvalue = CSet (set_constructor c value.epos elems t) })
           | _ ->
               let v =
                 match get_const c value with
@@ -1490,7 +1560,7 @@ let same_heading (a : routine) (b : routine) =
   let params (r : routine) =
     List.map (fun g -> (g.mode, List.map (fun n -> n.id) g.pnames, ref_ (Some g.ptype))) r.params
   in
-  params a = params b && ref_ a.result = ref_ b.result && (a.result = None) = (b.result = None)
+  params a = params b && ref_ a.result = ref_ b.result && (a.result = None) = (b.result = None) && a.is_fn = b.is_fn
 
 (* The declarations of a block, in order, owned by the routine [r]. *)
 let rec decls c (ds : decl list) (r : routine_sym) =
@@ -1544,6 +1614,8 @@ and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
           r.params <- r.params @ [ v ])
         g.pnames)
     d.params;
+  if d.is_fn && d.result = None then
+    err_ c d.rname.npos (Printf.sprintf "the function '%s' needs a result type" d.rname.text);
   (match d.result with
    | Some rte ->
        let rt = type_expr c rte "" (ref []) in
@@ -1569,8 +1641,12 @@ and routine_decl c (d : routine) (parent : routine_sym) =
              match prev.decl with
              | Some f
                when d.rbody <> None
-                    && not (same_heading f d || (d.params = [] && same_heading { f with params = [] } d)) ->
-                 (* As in Turbo Pascal, the body may leave out the parameter list. *)
+                    && not (same_heading f d
+                            || d.params = []
+                               && (same_heading { f with params = [] } d
+                                   || d.is_fn && d.result = None
+                                      && same_heading { f with params = []; result = None } d)) ->
+                 (* As in Turbo Pascal, the body may leave out the parameter list and the result type. *)
                  err_ c d.rpos (Printf.sprintf "'%s' does not match its forward declaration" d.rname.text)
              | _ -> ())
          | _ -> ());
@@ -1605,7 +1681,9 @@ let check_defined c (main : routine_sym) =
         match r.iface with
         | Some h ->
             err_ c r.rpos_ (Printf.sprintf "'%s' is declared in the interface but not implemented" h.rname.text)
-        | None -> err_ c r.rpos_ (Printf.sprintf "forward routine '%s' is never defined" r.rname_))
+        | None ->
+            let name = match r.decl with Some d -> d.rname.text | None -> r.rname_ in
+            err_ c r.rpos_ (Printf.sprintf "forward routine '%s' is never defined" name))
     c.info.routines
 
 (* Programs and units: the entry points of the analysis. *)

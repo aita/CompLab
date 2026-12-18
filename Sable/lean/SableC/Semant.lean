@@ -75,7 +75,7 @@ structure RoutineSym where
   defined : Bool := false
   pos : Pos := ⟨0, 0⟩
   /-- 宣言したときの見出し（引数と結果）：forward の後の本体と比べる。 -/
-  head : List A.Param × Option A.TypeExpr := ([], none)
+  head : List A.Param × Option A.TypeExpr × Bool := ([], none, false)   -- 引数、結果、関数か
   /-- 書いたとおりの名前（`name` は小文字）。 -/
   text : String := ""
   /-- 属するユニットの名前（宣言の綴り）。主プログラムでは ""。 -/
@@ -225,7 +225,38 @@ def returnsString (I : Info) (r : RId) : Bool :=
   match (I.rt r).result with
   | some t => I.tys.isString t
   | none => false
+
+/-- 定数の集合式の要素（調べ終えた式）：定数だけの構成子、集合の定数の名前、それらの + - *。
+    定数でなければ none。どの集合も 0..255 の外の要素は持たないので、そこだけを見る。 -/
+partial def setValue (I : Info) (e : A.Expr) : Option (Array Bool) :=
+  match I.unalias e with
+  | .setCons _ _ elems =>
+    elems.foldlM (init := Array.mkArray 256 false) fun acc (lo, hi) => do
+      let a ← I.consts[lo.nid]?
+      let b ← match hi with | some h => I.consts[h.nid]? | none => some a
+      let mut acc := acc
+      for k in [(max a.ord 0).toNat : (min b.ord 255 + 1).toNat] do acc := acc.set! k true
+      return acc
+  | .name n .. =>
+    match I.refs[n]? with
+    | some (.const _ _ (.set cons)) => I.setValue cons
+    | _ => none
+  | .binary _ _ op l r => do
+    let f : Bool → Bool → Bool ← match op with
+      | .add => some (· || ·) | .sub => some (fun x y => x && !y) | .mul => some (· && ·) | _ => none
+    let a ← I.setValue l
+    let b ← I.setValue r
+    return (a.zip b).map fun (x, y) => f x y
+  | _ => none
 end Info
+
+/-- 要素の並びを lo..hi の連なりに。 -/
+def intRanges (bits : Array Bool) : List (Nat × Nat) :=
+  (List.range bits.size).foldl (init := []) (fun acc k =>
+    if !bits[k]! then acc
+    else match acc with
+      | (lo, hi) :: rest => if hi + 1 == k then (lo, k) :: rest else (k, k) :: acc
+      | [] => [(k, k)]) |>.reverse
 
 -- ------------------------------------------------------------------ 定数の計算
 
@@ -374,7 +405,7 @@ private def declare (name : Name) (sym : Sym) : CheckM Unit := do
 private def topScope : HashMap String Sym := Id.run do
   let mut m : HashMap String Sym := {}
   for (n, t) in [("integer", INTEGER), ("longint", INTEGER), ("byte", BYTE), ("char", CHAR),
-                 ("boolean", BOOLEAN), ("real", REAL), ("double", REAL)] do
+                 ("boolean", BOOLEAN), ("real", REAL), ("double", REAL), ("string", STRING)] do
     m := m.insert n (.type_ n t)
   m := m.insert "false" (.const "false" BOOLEAN (.val (.int 0)))
   m := m.insert "true" (.const "true" BOOLEAN (.val (.int 1)))
@@ -714,9 +745,7 @@ private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr)
     if let (some a, some b) := (lv, rv) then
       if let some v := fold op a.ord b.ord then setConst e (.int v)
     return BOOLEAN
-  let isStrLit (x : Expr) : Bool := match x with | .strLit .. => true | _ => false
-  if op == .add && isStringish ts lt && isStringish ts rt &&
-      (ts.isString lt || ts.isString rt || isStrLit left || isStrLit right) then
+  if op == .add && isStringish ts lt && isStringish ts rt then
     if let (some (.str a), some (.str b)) := (lv, rv) then
       if a.length + b.length > 255 then err_ p "string constant longer than 255 characters"
       setConst e (.str ((a ++ b).take 255))
@@ -942,23 +971,18 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     return ERROR
   | .sizeof =>
     if ← arity 1 1 then
-      let a := args[0]!.expr
-      let t ← match ← typeSymOf a with
-        | some t => pure t
-        | none => expr a
+      let t ← typeOrExpr args[0]!.expr        -- string[n] は新しい型を作るので、表はその後で読む
       setConst e (.int ((← tys).sizeOf t))
     return INTEGER
   | .low | .high =>
     unless ← arity 1 1 do return ERROR
-    let a := args[0]!.expr
-    let t0 ← match ← typeSymOf a with
-      | some x => pure x
-      | none => expr a
+    let t0 ← typeOrExpr args[0]!.expr
     let ts ← tys
     let t := if ts.isArray t0 then ts.arrayIndex t0 else t0
     if ts.isString t then
       setConst e (.int (if b == .low then 0 else ts.maxlen t))
       return INTEGER
+    if ts.isError t then return ERROR         -- 誤りはもう報告した
     if !ts.isOrdinal t then return ← err e.pos s!"{name} of {ts.showTy t}"
     let (lo, hi) := ts.bounds t
     setConst e (.int (if b == .low then lo else hi))
@@ -1023,6 +1047,22 @@ private partial def builtin (e : Expr) (b : Builtin) (args : List Arg) (stmt : B
     if !isStringish ts t || !isStringish ts st then err_ e.pos "Pos needs strings"
     return INTEGER
 
+/-- SizeOf・Low・High の引数：型の名前か string[n] か式。 -/
+private partial def typeOrExpr (a : Expr) : CheckM Ty := do
+  if let some t ← typeSymOf a then return t
+  if let .index _ p (.name _ _ nm) n _ := ← unalias a then
+    -- string[n]："string" と綴る名前はないので、これは予約語
+    if nm.id == "string" then return ← stringType p n
+  expr a
+
+/-- string[n] -/
+private partial def stringType (p : Pos) (n : Expr) : CheckM Ty := do
+  discard <| expr n
+  match ← constOf n with
+  | some (.int k) => if 1 ≤ k && k ≤ 255 then newTy (.string k.toNat)
+                     else err p "string length must be a constant in 1..255"
+  | _ => err p "string length must be a constant in 1..255"
+
 end
 
 -- ------------------------------------------------------------------ 型の式
@@ -1037,12 +1077,7 @@ private def typeExpr (te : TypeExpr) (name : String) : CheckM Ty := do
       return t
     | _ => err p s!"'{match u with | some u => u ++ "." ++ n | none => n}' is not a type"
   | .tstring _ none => return STRING
-  | .tstring p (some e) =>
-    discard <| expr e
-    match ← constOf e with
-    | some (.int n) => if 1 ≤ n && n ≤ 255 then newTy (.string n.toNat)
-                       else err p "string length must be a constant in 1..255"
-    | _ => err p "string length must be a constant in 1..255"
+  | .tstring p (some e) => stringType p e
   | .tenum _ names =>
     let et ← newTy (.enum name (names.map (·.text)).toArray)
     for (n, k) in names.zip (List.range names.length) do
@@ -1284,8 +1319,14 @@ private def checkInit (init : Expr) (t : Ty) : CheckM Unit := do
       err_ p s!"{hi - lo + 1} values expected, {items.length} given"
     for ⟨it, _⟩ in items.attach do checkInit it (ts.arrayElem t)
     return
-  let et ← expr init
+  let et ← expr init (if (← tys).isSet t then some t else none)
   let ts ← tys
+  if ts.isSet t && ts.isSet et then
+    if ((← get).info.setValue init).isNone then err_ init.pos "constant expression expected"
+    else if !ts.assignable t et then err_ init.pos s!"cannot initialise {ts.showTy t} with {ts.showTy et}"
+    return
+  if let .nilLit .. := init then
+    if ts.isPointer t then return             -- ポインタの定数は nil だけ
   match ← constOf init with
   | none => err_ init.pos "constant expression expected"
   | some v =>
@@ -1293,6 +1334,29 @@ private def checkInit (init : Expr) (t : Ty) : CheckM Unit := do
       err_ init.pos s!"cannot initialise {ts.showTy t} with {ts.showTy et}"
     else if ts.isOrdinal t && !((ts.bounds t).1 ≤ v.ord && v.ord ≤ (ts.bounds t).2) then
       err_ init.pos "constant out of range"
+
+/-- 畳み込んだ集合の定数の構成子：要素の連なりを定数の節で。節の番号は `of`（宣言の値の節）から
+    作る：構文解析の番号（2^40 未満）とも、ほかの宣言のものとも重ならない。 -/
+private def setConstructor (of : Expr) (bits : Array Bool) (t : Ty) : CheckM Expr := do
+  let base := (← tys).setBase t
+  let p := of.pos
+  let mut k := 0
+  let mut ranges : Array (Expr × Option Expr) := #[]
+  let mkLit (k : Nat) (v : Nat) : CheckM Expr := do
+    let x : Expr := .intLit ((1 <<< 40) + of.nid * 1024 + k) p v
+    modInfo fun I => { I with types := I.types.insert x.nid base }
+    setConst x (.int v)
+    return x
+  for (lo, hi) in intRanges bits do
+    let a ← mkLit k lo
+    k := k + 1
+    if hi > lo then
+      ranges := ranges.push (a, some (← mkLit k hi))
+      k := k + 1
+    else ranges := ranges.push (a, none)
+  let e : Expr := .setCons ((1 <<< 40) + of.nid * 1024 + k) p ranges.toList
+  modInfo fun I => { I with setCtx := I.setCtx.insert e.nid t, types := I.types.insert e.nid t }
+  return e
 
 private def constDecl (d : Decl) (r : RId) : CheckM Unit := do
   let .const _ nm ty value := d | return
@@ -1310,6 +1374,13 @@ private def constDecl (d : Decl) (r : RId) : CheckM Unit := do
         if !allConst then err_ value.pos "constant expression expected"
         declare nm (.const nm.id t (.set value))
         return
+    if (← tys).isSet t then
+      -- L - ['q'] や集合の定数の名前：畳み込んで構成子にする
+      let bits ← match (← get).info.setValue value with
+        | some b => pure b
+        | none => do err_ value.pos "constant expression expected"; pure (Array.mkArray 256 false)
+      declare nm (.const nm.id t (.set (← setConstructor value bits t)))
+      return
     let v ← match ← constOf value with
       | some v => pure v
       | none => do err_ value.pos "constant expression expected"; pure (.int 0)
@@ -1330,24 +1401,26 @@ private def tyKey : Option TypeExpr → String
   | some (.tstring _ none) => "s"
   | some t => s!"?{t.pos}"
 
-/-- 二つの見出しが同じか：引数の名前・渡し方・型の名前と、結果の型。 -/
-private def sameHeading (a b : List Param × Option TypeExpr) : Bool :=
-  let ps (h : List Param × Option TypeExpr) : List (ParamMode × List String × String) :=
+/-- 二つの見出しが同じか：引数の名前・渡し方・型の名前と、結果の型と、関数か手続きか。 -/
+private def sameHeading (a b : List Param × Option TypeExpr × Bool) : Bool :=
+  let ps (h : List Param × Option TypeExpr × Bool) : List (ParamMode × List String × String) :=
     h.1.map fun g => (g.mode, g.names.map (·.id), tyKey (some g.type))
-  ps a == ps b && tyKey a.2 == tyKey b.2
+  ps a == ps b && tyKey a.2.1 == tyKey b.2.1 && a.2.2 == b.2.2
 
 /-- 新しい手続きの記号を作り、引数と結果の変数を宣言する。 -/
 private def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) (params : List Param)
-    (result : Option TypeExpr) : CheckM RId := do
+    (result : Option TypeExpr) (isFn : Bool) : CheckM RId := do
   -- ラベル：主プログラムは P.R、ユニット U は U$R、入れ子は親のラベル + .Q（付録 B §1.5）
   let label := if P.level > 0 then s!"{P.label}.{nm.text}"
     else if P.unit != "" then s!"{P.unit}${nm.text}"
     else "P." ++ nm.text
   let r ← newR { name := nm.id, label, level := P.level + 1, parent := some parent, pos := dpos,
-                 head := (params, result), text := nm.text, unit := P.unit }
+                 head := (params, result, isFn), text := nm.text, unit := P.unit }
   declare nm (.routine r)
   modR parent fun R => { R with nested := R.nested.push r }
   modInfo fun I => { I with routines := I.routines.push r }
+  if isFn && result.isNone then
+    err_ nm.pos s!"the function '{nm.text}' needs a result type"
   let lvl := P.level + 1
   for g in params do
     let t ← typeExprFresh g.type ""
@@ -1406,7 +1479,8 @@ private partial def block (b : Block) (r : RId) : CheckM Unit := do
   for s in body do stmt s
 
 private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
-  let .routine dpos nm params result body := d | return
+  let .routine dpos nm params result body isFn := d | return
+  let h := (params, result, isFn)
   let P ← getR parent
   let prev ← headHas nm.id
   let r ← match prev with
@@ -1415,15 +1489,16 @@ private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
       if !PR.defined && PR.level == P.level + 1 then   -- forward 宣言か interface の見出しの本体
         if body.isSome && PR.iface then
           -- interface の見出しは字句まで同じに繰り返す（付録 B §1.1）
-          if !sameHeading PR.head (params, result) then
+          if !sameHeading PR.head h then
             err_ dpos s!"'{nm.text}' does not match its heading in the interface"
-        -- Turbo Pascal と同じく、本体は引数の並びを省いてよい
-        else if body.isSome && !(sameHeading PR.head (params, result) ||
-            params.isEmpty && sameHeading ([], PR.head.2) (params, result)) then
+        -- Turbo Pascal と同じく、本体は引数の並びと関数の結果の型を省いてよい
+        else if body.isSome && !(sameHeading PR.head h ||
+            params.isEmpty && (sameHeading ([], PR.head.2) h ||
+              isFn && result.isNone && sameHeading ([], none, PR.head.2.2) h)) then
           err_ dpos s!"'{nm.text}' does not match its forward declaration"
         pure pr
-      else newRoutine parent P dpos nm params result
-    | _ => newRoutine parent P dpos nm params result
+      else newRoutine parent P dpos nm params result isFn
+    | _ => newRoutine parent P dpos nm params result isFn
   let some bd := body | return
   modR r fun R => { R with defined := true }
   let outerScope := (← get).scope
@@ -1445,7 +1520,7 @@ private def checkDefined (main : RId) : CheckM Unit := do
     let R ← getR r
     if !R.defined && r != main then
       if R.iface then err_ R.pos s!"'{R.text}' is declared in the interface but not implemented"
-      else err_ R.pos s!"forward routine '{R.name}' is never defined"
+      else err_ R.pos s!"forward routine '{R.text}' is never defined"
 
 /-- `uses A, B`：ユニットごとに 1 層、書いた順に、組み込みの内側・自分の宣言の外側に積む
     （後のユニットが前のものを隠す）。層にはユニット自身の名前も入る（修飾子として）。

@@ -216,7 +216,7 @@ and compound p ind ss =
   nl p ind; add p "end"
 
 let heading p (r : routine) =
-  add p (if r.result = None then "procedure " else "function ");
+  add p (if r.is_fn then "function " else "procedure ");
   add p r.rname.text;
   if r.params <> [] then begin
     add p "(";

@@ -121,6 +121,14 @@ CASES = {
      "4:55: cannot modify the const parameter 'r'\n4:74: cannot modify the const parameter 'r'\n"
      "4:95: cannot modify the const parameter 'r'\n5:13: cannot assign to the const parameter 'r'\n"
      "5:34: cannot assign to the const parameter 'r'\n5:62: cannot assign to the const parameter 'r'"),
+ 'fwdresult': ('program p;\nfunction F; begin end;\nfunction G(n: Integer): Integer; forward;\nprocedure P; forward;\nfunction P; begin end;\nfunction K; forward;\nfunction G; begin G := n end;\nbegin end.',
+     "2:10: the function 'F' needs a result type\n5:10: 'P' does not match its forward declaration\n6:10: the function 'K' needs a result type\n6:10: forward routine 'K' is never defined"),
+ 'charconcat': ("program p; var c: Char; i: Integer; const A = 'a'; B = A + 1; begin i := c + c; i := c - c end.",
+     "1:58: operator '+' on Char and Integer\n1:58: constant expression expected\n1:69: cannot assign string to Integer\n1:88: operator '-' on Char and Char"),
+ 'stringtype': ('program p; var i: Integer; s: string;\nbegin i := string; s := String(65); i := SizeOf(string[300]); i := High(string[0]); s := string[3] end.',
+     "2:12: type 'string' used as a value\n2:31: 'String' is not a routine\n2:55: string length must be a constant in 1..255\n2:79: string length must be a constant in 1..255\n2:90: type 'string' used as a value"),
+ 'setconstexpr': ("program p; type CS = set of Char; Small = set of 0..63; PI = ^Integer;\nvar c: Char; g: CS; i: Integer;\nconst L = ['a'..'z']; M = L - [c]; K = g + L; x: CS = [c]; y: Small = L;\n  z: CS = g; p: PI = @i; q: Integer = nil; r: PI = 0; t: Small = [1, 70];\nbegin end.",
+     '3:29: constant expression expected\n3:42: constant expression expected\n3:55: constant expression expected\n3:71: cannot initialise Small with set of 0..255\n4:11: constant expression expected\n4:22: constant expression expected\n4:39: constant expression expected\n4:52: cannot initialise PI with Integer\n4:70: constant set element out of range'),
 }
 
 

@@ -68,22 +68,34 @@ def le64 (n : Int) : List UInt8 :=
   let u := toU64 n
   (List.range 8).map fun k => ((u >>> (8 * k)) % 256).toUInt8
 
+/-- 型つき定数のスカラーか文字列の初期値のバイト列。 -/
+def encodeScalar (I : Info) (init : A.Expr) (t : Ty) : List UInt8 :=
+  let ts := I.tys
+  let v := I.consts[init.nid]?.getD (.int 0)
+  if ts.isReal t then le64 (v.toReal?.getD 0)
+  else if ts.isString t then
+    let s := match v with | .str s => s | .int n => String.singleton (Char.ofNat n.toNat) | .real _ => ""
+    let raw := (latin1 s).take (ts.maxlen t)
+    let out := raw.length.toUInt8 :: raw
+    out ++ List.replicate (ts.maxlen t + 1 - out.length) 0
+  else
+    let n := v.ord
+    if ts.sizeOf t == 1 then [(toU64 n % 256).toUInt8] else le64 n
+
 /-- 型つき定数の初期値のバイト列。 -/
 def encodeInit (I : Info) (init : A.Expr) (t : Ty) : List UInt8 :=
   let ts := I.tys
   match init with
   | .initList _ _ items => items.attach.flatMap fun ⟨x, _⟩ => encodeInit I x (ts.arrayElem t)
   | _ =>
-    let v := I.consts[init.nid]?.getD (.int 0)
-    if ts.isReal t then le64 (v.toReal?.getD 0)
-    else if ts.isString t then
-      let s := match v with | .str s => s | .int n => String.singleton (Char.ofNat n.toNat) | .real _ => ""
-      let raw := (latin1 s).take (ts.maxlen t)
-      let out := raw.length.toUInt8 :: raw
-      out ++ List.replicate (ts.maxlen t + 1 - out.length) 0
-    else
-      let n := v.ord
-      if ts.sizeOf t == 1 then [(toU64 n % 256).toUInt8] else le64 n
+    if ts.isSet t then
+      -- この大きさの集合が持つ要素のビット（代入と同じ）
+      let bits := (I.setValue init).getD (Array.mkArray 256 false)
+      let n := (ts.sizeOf t).toNat
+      (List.range n).map fun b => ((List.range 8).foldl (fun acc k =>
+        if bits[8 * b + k]! then acc ||| (1 <<< k) else acc) (0 : Nat)).toUInt8
+    else if ts.isPointer t then List.replicate 8 0           -- nil
+    else encodeScalar I init t
 
 /-- 下降の状態：モジュール全体の表と、いま下ろしている関数の表。 -/
 structure LState where

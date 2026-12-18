@@ -161,6 +161,10 @@ check_error qualparam "program p; procedure q(a: Integer.Foo); begin end; begin 
 check_error qualvar "program p; var x: Integer.Foo; begin end."
 check_error qualptr "program p; type P = ^Integer.Foo; begin end."
 check_error qualmore $'program p; type R = record a: x.y; b: array[1..2] of q.r end; var s: set of z.w;\nfunction f(a: x.t): y.u; forward; function f(a: x.t): y.u; begin end; begin end.'
+check_error fwdresult $'program p;\nfunction F; begin end;\nfunction G(n: Integer): Integer; forward;\nprocedure P; forward;\nfunction P; begin end;\nfunction K; forward;\nfunction G; begin G := n end;\nbegin end.'
+check_error charconcat $'program p; var c: Char; i: Integer; const A = \'a\'; B = A + 1; begin i := c + c; i := c - c end.'
+check_error stringtype $'program p; var i: Integer; s: string;\nbegin i := string; s := String(65); i := SizeOf(string[300]); i := High(string[0]); s := string[3] end.'
+check_error setconstexpr $'program p; type CS = set of Char; Small = set of 0..63; PI = ^Integer;\nvar c: Char; g: CS; i: Integer;\nconst L = [\'a\'..\'z\']; M = L - [c]; K = g + L; x: CS = [c]; y: Small = L;\n  z: CS = g; p: PI = @i; q: Integer = nil; r: PI = 0; t: Small = [1, 70];\nbegin end.'
 
 # tests/fuzz/cases（ファジングの回帰。doc/22-fuzz.md）：Python が受け付けるものは出力と終了コードを、
 # 誤りになるものは診断を Python の前半と比べる
