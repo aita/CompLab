@@ -54,8 +54,10 @@ type sel = {
   fsig : (string * fsig) list;
   fpu : bool;  (** the routine touches the floating-point registers *)
   fconsts : (block_id * int64, int) Hashtbl.t;  (** the same as consts, for real constants *)
-  fconst_asm : int64 -> string * int list;  (** the real whose bits are v into `d0, and the sources *)
-  cross : bool -> string;  (** the move of 64 bits into the other register file (true: into a real one) *)
+  fconst_asm : int64 -> string * int list;
+      (** the real whose bits are v into `d0, and the sources *)
+  cross : bool -> string;
+      (** the move of 64 bits into the other register file (true: into a real one) *)
   fbinop : sel -> int -> op -> operand -> operand -> unit;
   fload : sel -> int -> int -> int64 -> unit;
   fstore : sel -> int -> int -> int64 -> unit;
@@ -71,21 +73,26 @@ let prepare (f : function_) callee_saved fsig =
   (fpu, if fpu then callee_saved else List.filter (fun r -> r < 32) callee_saved)
 
 (** A selector for [f] with the machine's parts given; its own state fresh. *)
-let make (t : Target.t) (f : function_) ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm ~jump_asm ~quad
-    ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block =
+let make (t : Target.t) (f : function_) ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm
+    ~jump_asm ~quad ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block =
   { t; f; out = []; count = 0; callee_saved; saves = []; tune; flip = Layout.IS.empty;
     homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1;
     framed = (match tune with Some tn -> tn.Target.wrap = None | None -> true);
-    consts = Hashtbl.create 8; pending = Hashtbl.create 8; li; store_arg; call_asm; jump_asm; quad; branch;
-    fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload; fstore; start_block }
+    consts = Hashtbl.create 8; pending = Hashtbl.create 8; li; store_arg; call_asm; jump_asm;
+    quad; branch; fsig; fpu; fconsts = Hashtbl.create 8; fconst_asm; cross; fbinop; fload;
+    fstore; start_block }
 
 (** How often each temp of [f] is read, into [counts] (common.py use_counts). *)
 let use_counts (f : function_) (counts : (int, int) Hashtbl.t) =
   Hashtbl.reset counts;
-  let count t = Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0) in
+  let count t =
+    Hashtbl.replace counts t (1 + Option.value (Hashtbl.find_opt counts t) ~default:0)
+  in
   List.iter
     (fun (blk : block) ->
-      List.iter (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs) blk.phis;
+      List.iter
+        (fun (p : phi) -> List.iter (function _, Temp t -> count t | _ -> ()) p.pargs)
+        blk.phis;
       List.iter (fun q -> List.iter count (Quad.uses q)) blk.body;
       List.iter count (Quad.term_uses blk.term))
     (blocks f)
@@ -262,7 +269,8 @@ let term s tm nxt here =
   | Branch { rel; a; b; then_; else_ } ->
     let rel, th, el =
       (* fall into then, or (-O) jump to the colder then: branch on the negation *)
-      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then (negate rel, else_, then_)
+      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then
+        (negate rel, else_, then_)
       else (rel, then_, else_)
     in
     let lt = block_label f th and le = block_label f el in
@@ -273,7 +281,9 @@ let term s tm nxt here =
       op s ~jumps:[ le ] (s.jump_asm le) [] []
     end
   | Ret { value } ->
-    let ret = match List.assoc_opt f.name s.fsig with Some (_, true) -> Target.fret t | _ -> t.ret in
+    let ret =
+      match List.assoc_opt f.name s.fsig with Some (_, true) -> Target.fret t | _ -> t.ret
+    in
     Option.iter (fun v -> move_to s ret v) value;
     if s.framed then List.iter (fun (r, x) -> mv s r x) s.saves;
     let src = (if value <> None then [ ret ] else []) @ List.map fst s.saves in
@@ -302,7 +312,11 @@ let block_order s =
   match shrink_wrap s with
   | None -> order
   | Some w ->
-    let x = match (block f f.entry).term with Branch r -> if r.else_ = w then r.then_ else r.else_ | _ -> assert false in
+    let x =
+      match (block f f.entry).term with
+      | Branch r -> if r.else_ = w then r.then_ else r.else_
+      | _ -> assert false
+    in
     f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
 
 (* The entry: each callee-saved register into a temp of its class (not
@@ -393,30 +407,38 @@ let run s =
     when the routine needs a frame, [epilogue size] before each ret inside
     the frame; [frame_offset] fills in a slot's offset.  [calls] are the
     prefixes of the instructions that call. *)
-let emit_code ~fp ~(format : int -> Target.colour -> instr -> string) ~header ~calls ~prologue ~epilogue ~frame_offset
-    (f : function_) (code : instr list) (colour : Target.colour) (offsets : (int, int) Hashtbl.t) =
+let emit_code ~fp ~(format : int -> Target.colour -> instr -> string) ~header ~calls ~prologue
+    ~epilogue ~frame_offset (f : function_) (code : instr list) (colour : Target.colour)
+    (offsets : (int, int) Hashtbl.t) =
   let _, size = Quadinterp.frame_layout f in
   let format = format (Quad.phys f) in
   let framed = Target.needs_frame f code fp calls in
   let wrap = Layout.frame_label f in
-  let start = if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap else f.name in
+  let start =
+    if List.exists (function Label { label; _ } -> label = wrap | _ -> false) code then wrap
+    else f.name
+  in
   let col r = Option.value ~default:r (Hashtbl.find_opt colour r) in
   let line (inside, acc) i =
     match i with
     | Label { label; _ } ->
       let acc = (label ^ ":") :: acc in
-      if label = start then (true, if framed then List.rev_append (prologue size) acc else acc) else (inside, acc)
+      if label = start then (true, if framed then List.rev_append (prologue size) acc else acc)
+      else (inside, acc)
     | Move { dst; src; _ } -> (inside, if col dst <> col src then format colour i :: acc else acc)
     | Oper { asm = "ret"; _ } ->
       (inside, "    ret" :: (if framed && inside then List.rev_append (epilogue size) acc else acc))
     | Oper { asm; dst; src; slot; _ } ->
-      let text = match slot with None -> asm | Some sl -> frame_offset asm (Hashtbl.find offsets sl) in
+      let text =
+        match slot with None -> asm | Some sl -> frame_offset asm (Hashtbl.find offsets sl)
+      in
       (inside, format colour (oper text dst src) :: acc)
   in
   List.rev (snd (List.fold_left line (false, List.rev header) code))
 
 (** [emit_function] for AArch64 and x86-64. *)
-let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offset globl f code colour offsets =
+let emit_function (t : Target.t) ~p2align ~call ~prologue ~epilogue ~frame_offset globl f code
+    colour offsets =
   emit_code ~fp:t.fp ~format:(fun phys colour i -> Target.format_instr ~colour ~phys t i)
     ~header:[ Target.globl_line f globl; "    .p2align " ^ string_of_int p2align ]
     ~calls:[ call ] ~prologue ~epilogue:(fun _ -> epilogue) ~frame_offset f code colour offsets
@@ -435,7 +457,8 @@ let pool (lines : string list) : string list =
       let len = String.length l in
       let rec go i =
         if i + n + 16 <= len then
-          if String.sub l i n = pool_prefix && String.for_all is_hex (String.sub l (i + n) 16) then begin
+          if String.sub l i n = pool_prefix && String.for_all is_hex (String.sub l (i + n) 16)
+          then begin
             Hashtbl.replace seen (String.sub l (i + n) 16) ();
             go (i + n + 16)
           end

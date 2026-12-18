@@ -25,25 +25,30 @@ let code_points s =
     if i >= n then Some (List.rev acc)
     else
       let d = String.get_utf_8_uchar s i in
-      if Uchar.utf_decode_is_valid d then go (i + Uchar.utf_decode_length d) (Uchar.to_int (Uchar.utf_decode_uchar d) :: acc)
+      if Uchar.utf_decode_is_valid d then
+        go (i + Uchar.utf_decode_length d) (Uchar.to_int (Uchar.utf_decode_uchar d) :: acc)
       else None in
   go 0 []
 
-(* the zeros of Unicode's decimal digits (Nd), as Python 3.13 knows them: each is followed by 1..9 *)
+(* the zeros of Unicode's decimal digits (Nd), as Python 3.13 knows them: each is followed by
+   1..9 *)
 let digit_zeros =
-  [ 0x30; 0x660; 0x6F0; 0x7C0; 0x966; 0x9E6; 0xA66; 0xAE6; 0xB66; 0xBE6; 0xC66; 0xCE6; 0xD66; 0xDE6; 0xE50; 0xED0;
-    0xF20; 0x1040; 0x1090; 0x17E0; 0x1810; 0x1946; 0x19D0; 0x1A80; 0x1A90; 0x1B50; 0x1BB0; 0x1C40; 0x1C50; 0xA620;
-    0xA8D0; 0xA900; 0xA9D0; 0xA9F0; 0xAA50; 0xABF0; 0xFF10; 0x104A0; 0x10D30; 0x11066; 0x110F0; 0x11136; 0x111D0;
-    0x112F0; 0x11450; 0x114D0; 0x11650; 0x116C0; 0x11730; 0x118E0; 0x11950; 0x11C50; 0x11D50; 0x11DA0; 0x11F50;
-    0x16A60; 0x16AC0; 0x16B50; 0x1D7CE; 0x1D7D8; 0x1D7E2; 0x1D7EC; 0x1D7F6; 0x1E140; 0x1E2F0; 0x1E4F0; 0x1E950;
-    0x1FBF0 ]
+  [ 0x30; 0x660; 0x6F0; 0x7C0; 0x966; 0x9E6; 0xA66; 0xAE6; 0xB66; 0xBE6; 0xC66; 0xCE6; 0xD66;
+    0xDE6; 0xE50; 0xED0; 0xF20; 0x1040; 0x1090; 0x17E0; 0x1810; 0x1946; 0x19D0; 0x1A80; 0x1A90;
+    0x1B50; 0x1BB0; 0x1C40; 0x1C50; 0xA620; 0xA8D0; 0xA900; 0xA9D0; 0xA9F0; 0xAA50; 0xABF0;
+    0xFF10; 0x104A0; 0x10D30; 0x11066; 0x110F0; 0x11136; 0x111D0; 0x112F0; 0x11450; 0x114D0;
+    0x11650; 0x116C0; 0x11730; 0x118E0; 0x11950; 0x11C50; 0x11D50; 0x11DA0; 0x11F50; 0x16A60;
+    0x16AC0; 0x16B50; 0x1D7CE; 0x1D7D8; 0x1D7E2; 0x1D7EC; 0x1D7F6; 0x1E140; 0x1E2F0; 0x1E4F0;
+    0x1E950; 0x1FBF0 ]
 
-let digit_value c = List.find_map (fun z -> if c >= z && c <= z + 9 then Some (c - z) else None) digit_zeros
+let digit_value c =
+  List.find_map (fun z -> if c >= z && c <= z + 9 then Some (c - z) else None) digit_zeros
 
 (* str.strip()'s white space *)
 let is_space c =
-  (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c = 0x85 || c = 0xa0 || c = 0x1680 || (c >= 0x2000 && c <= 0x200a)
-  || c = 0x2028 || c = 0x2029 || c = 0x202f || c = 0x205f || c = 0x3000
+  (c >= 9 && c <= 13) || (c >= 0x1c && c <= 0x20) || c = 0x85 || c = 0xa0 || c = 0x1680
+  || (c >= 0x2000 && c <= 0x200a) || c = 0x2028 || c = 0x2029 || c = 0x202f || c = 0x205f
+  || c = 0x3000
 
 (* Python's int(s): white space around, a sign, Unicode digits with single
    underscores between them. A value past OCaml's int is clamped (it is out
@@ -54,7 +59,9 @@ let python_int s =
   | Some cs ->
       let rec strip = function c :: r when is_space c -> strip r | l -> l in
       let cs = List.rev (strip (List.rev (strip cs))) in
-      let neg, cs = match cs with 0x2d :: r -> (true, r) | 0x2b :: r -> (false, r) | l -> (false, l) in
+      let neg, cs =
+        match cs with 0x2d :: r -> (true, r) | 0x2b :: r -> (false, r) | l -> (false, l)
+      in
       let rec go acc prev_digit = function
         | [] -> if prev_digit then Some acc else None
         | 0x5f :: r -> if prev_digit then go acc false r else None
@@ -89,7 +96,9 @@ let partition s =
 let get_option_tuples option_strings s =
   if String.length s >= 2 && s.[1] = '-' then
     let prefix, sep, explicit = partition s in
-    List.filter_map (fun (o, i) -> if starts_with o prefix then Some { act = Some i; ostr = o; sep; explicit } else None)
+    List.filter_map
+      (fun (o, i) ->
+        if starts_with o prefix then Some { act = Some i; ostr = o; sep; explicit } else None)
       option_strings
   else
     let prefix, sep, explicit = partition s in
@@ -137,8 +146,10 @@ type parser = {
 
 let action_name p i = String.concat "/" p.options.(i).names
 let takes_arg p i = p.options.(i).takes_arg
-let arg_error p i msg = raise (Arg_error (Printf.sprintf "argument %s: %s" (action_name p i) msg))
-let ignored p i e = arg_error p i (Printf.sprintf "ignored explicit argument %s" (Toolchain.py_repr e))
+let arg_error p i msg =
+  raise (Arg_error (Printf.sprintf "argument %s: %s" (action_name p i) msg))
+let ignored p i e =
+  arg_error p i (Printf.sprintf "ignored explicit argument %s" (Toolchain.py_repr e))
 let slice p a b = Array.to_list (Array.sub p.args a (b - a))
 let is_option p i = Option.is_some p.optionals.(i)
 
@@ -167,14 +178,16 @@ let take_action p i v =
     if List.mem i g then
       List.iter
         (fun j ->
-          if j <> i && Iset.mem j p.seen then arg_error p i ("not allowed with argument " ^ action_name p j))
+          if j <> i && Iset.mem j p.seen then
+            arg_error p i ("not allowed with argument " ^ action_name p j))
         g
   in
   List.iter check p.groups;
   p.seen <- Iset.add i p.seen;
   p.take i v
 
-let rec skip p pred k = if k < Array.length p.args && pred p.pattern.[k] then skip p pred (k + 1) else k
+let rec skip p pred k =
+  if k < Array.length p.args && pred p.pattern.[k] then skip p pred (k + 1) else k
 
 (* The positional argument from [start], if the pattern there matches it:
    dashes, then at most one A (Optional) or an A and more As and dashes
@@ -216,10 +229,12 @@ let rec option_actions p start actions act ostr sep explicit =
       let e = String.sub e 1 (String.length e - 1) in
       if e = "" then option_actions p start actions (Some j) o None None
       else if e.[0] = '=' then
-        option_actions p start actions (Some j) o (Some "=") (Some (String.sub e 1 (String.length e - 1)))
+        let value = String.sub e 1 (String.length e - 1) in
+        option_actions p start actions (Some j) o (Some "=") (Some value)
       else option_actions p start actions (Some j) o (Some "") (Some e)
     | None -> (actions, start + 1, Some ("-" ^ e)))
-  | Some i, Some e -> if takes_arg p i then ((i, Some e) :: actions, start + 1, None) else ignored p i e
+  | Some i, Some e ->
+    if takes_arg p i then ((i, Some e) :: actions, start + 1, None) else ignored p i e
   | Some i, None ->
     if not (takes_arg p i) then ((i, None) :: actions, start + 1, None)
     else if start + 1 < n && p.pattern.[start + 1] = 'A' then
@@ -254,7 +269,9 @@ let consume_options p =
     if start > max_option then (start, positionals_left, extras)
     else
       let next = next_option start in
-      let consumed = if positionals_left && start <> next then consume_positionals p start else None in
+      let consumed =
+        if positionals_left && start <> next then consume_positionals p start else None
+      in
       match consumed with
       | Some stop when stop > start -> go stop false extras
       | _ ->

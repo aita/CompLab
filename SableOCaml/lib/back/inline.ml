@@ -75,7 +75,9 @@ let tailrec (f : function_) : int =
   in
   if framed then 0
   else
-    let sites = List.filter_map (fun b -> Option.map (fun k -> (b.id, k)) (tail_target f b)) (blocks f) in
+    let sites =
+      List.filter_map (fun b -> Option.map (fun k -> (b.id, k)) (tail_target f b)) (blocks f)
+    in
     if sites = [] then 0
     else begin
       let entry = block f f.entry in
@@ -119,7 +121,9 @@ let all_quads (f : function_) = List.concat_map (fun b -> b.body) (blocks f)
 (* every quad's uses, and the terminators' *)
 let uses_everywhere (f : function_) =
   List.fold_left
-    (fun s b -> List.fold_left (fun s q -> IS.add_seq (List.to_seq (Quad.uses q)) s) (IS.add_seq (List.to_seq (term_uses b.term)) s) b.body)
+    (fun s b ->
+      let s = IS.add_seq (List.to_seq (term_uses b.term)) s in
+      List.fold_left (fun s q -> IS.add_seq (List.to_seq (Quad.uses q)) s) s b.body)
     IS.empty (blocks f)
 
 let ndefs (g : function_) t = List.length (List.filter (fun q -> List.mem t (defs q)) (all_quads g))
@@ -133,7 +137,8 @@ let link_only_as_base (g : function_) =
       (fun b ->
         List.for_all
           (fun q ->
-            (not (List.mem l (Quad.uses q)) || (match q with FrameAddr { slot = Some _; _ } -> true | _ -> false))
+            (not (List.mem l (Quad.uses q))
+             || (match q with FrameAddr { slot = Some _; _ } -> true | _ -> false))
             && not (List.mem l (defs q)))
           b.body
         && not (List.mem l (term_uses b.term)))
@@ -142,7 +147,8 @@ let link_only_as_base (g : function_) =
 
 (** The routines that [g] calls. *)
 let callees (g : function_) =
-  List.sort_uniq compare (List.filter_map (function Call { fn; _ } -> Some fn | _ -> None) (all_quads g))
+  List.sort_uniq compare
+    (List.filter_map (function Call { fn; _ } -> Some fn | _ -> None) (all_quads g))
 
 (** The routines of [m] that can call themselves, directly or through others
     of [m]: those on a cycle of the call graph. *)
@@ -167,7 +173,8 @@ let recursive (m : module_) : (string, unit) Hashtbl.t =
 
 (** The most instructions [g] may have to be inlined: [once_limit] for a nested
     routine called from one place, else [small_limit]. *)
-let bound (g : function_) sites = if g.link <> None && Tbl.count sites g.name = 1 then once_limit else small_limit
+let bound (g : function_) sites =
+  if g.link <> None && Tbl.count sites g.name = 1 then once_limit else small_limit
 
 (** The routines that may be inlined, by name, each with its [bound]. *)
 let inlinable (m : module_) : (string, function_ * int) Hashtbl.t =
@@ -178,7 +185,8 @@ let inlinable (m : module_) : (string, function_ * int) Hashtbl.t =
     (fun g ->
       let limit = bound g sites in
       let qs = all_quads g in
-      if not (List.mem g.name m.exports || g.name = m.main || Ordered_table.length g.slots > 0 || size g > limit
+      if not (List.mem g.name m.exports || g.name = m.main || Ordered_table.length g.slots > 0
+              || size g > limit
               || Hashtbl.mem cycles g.name
               || List.exists (function FrameAddr { base = None; _ } -> true | _ -> false) qs
               || (g.link <> None && not (link_only_as_base g))
@@ -207,7 +215,9 @@ let link_slot (m : module_) (f : function_) : int option =
     let rec find = function
       | [] -> None
       | Store { base; src = Temp s; off = 0L; width = 8 } :: rest when s = l -> (
-        match List.find_opt (function FrameAddr { dst; _ } -> dst = base | _ -> false) entry.body with
+        match
+          List.find_opt (function FrameAddr { dst; _ } -> dst = base | _ -> false) entry.body
+        with
         | Some (FrameAddr { base = None; slot = Some sl; _ }) -> Some sl
         | _ -> find rest)
       | _ :: rest -> find rest
@@ -216,24 +226,31 @@ let link_slot (m : module_) (f : function_) : int option =
      | None -> None
      | Some slot ->
        let addrs g =
-         List.filter_map (function FrameAddr { dst; slot = Some s; _ } when s = slot -> Some dst | _ -> None) (all_quads g)
+         List.filter_map
+           (function FrameAddr { dst; slot = Some s; _ } when s = slot -> Some dst | _ -> None)
+           (all_quads g)
        in
        let ok g =
          let addrs = addrs g in
          let check = function
-           | Store { base; src; off; width } when List.mem base addrs -> src = Temp l && g == f && off = 0L && width = 8
+           | Store { base; src; off; width } when List.mem base addrs ->
+             src = Temp l && g == f && off = 0L && width = 8
            | Load { base; off; width; _ } when List.mem base addrs -> off = 0L && width = 8
            | q -> not (List.exists (fun t -> List.mem t addrs) (Quad.uses q))
          in
          List.for_all
-           (fun b -> List.for_all check b.body && not (List.exists (fun t -> List.mem t addrs) (term_uses b.term)))
+           (fun b ->
+             List.for_all check b.body
+             && not (List.exists (fun t -> List.mem t addrs) (term_uses b.term)))
            (blocks g)
        in
        let stores g =
          let addrs = addrs g in
-         List.length (List.filter (function Store { base; _ } -> List.mem base addrs | _ -> false) (all_quads g))
+         let is_store = function Store { base; _ } -> List.mem base addrs | _ -> false in
+         List.length (List.filter is_store (all_quads g))
        in
-       if List.for_all ok m.functions && List.fold_left (fun n g -> n + stores g) 0 m.functions = 1 then Some slot
+       if List.for_all ok m.functions && List.fold_left (fun n g -> n + stores g) 0 m.functions = 1
+       then Some slot
        else None)
 
 (* Section: inlining one call. *)
@@ -440,8 +457,12 @@ let drop_uncalled_nested (m : module_) =
   let uncalled g =
     g.link <> None && (not (List.mem g.name m.exports)) && not (Hashtbl.mem sites g.name)
   in
-  let roots = List.filter_map (fun g -> if uncalled g then Some (g.name ^ ".") else None) m.functions in
-  let dead g = List.exists (fun r -> g.name ^ "." = r || String.starts_with ~prefix:r g.name) roots in
+  let roots =
+    List.filter_map (fun g -> if uncalled g then Some (g.name ^ ".") else None) m.functions
+  in
+  let dead g =
+    List.exists (fun r -> g.name ^ "." = r || String.starts_with ~prefix:r g.name) roots
+  in
   if roots <> [] then begin
     m.functions <- List.filter (fun g -> not (dead g)) m.functions;
     List.iter (fun f -> if drop_written_only m f > 0 then Cfg.tidy f) m.functions
@@ -452,7 +473,8 @@ let inline_round (m : module_) inlined =
   let small = inlinable m in
   let changed =
     List.fold_left
-      (fun changed f -> if size f < big_limit then inline_into m small inlined f || changed else changed)
+      (fun changed f ->
+        if size f < big_limit then inline_into m small inlined f || changed else changed)
       false m.functions
   in
   if changed then drop_uncalled_nested m;
