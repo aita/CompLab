@@ -101,7 +101,10 @@ let store_arg (s : C.sel) off a =
   let r = C.reg s a in
   if off < 32768 then C.op s (Printf.sprintf "str `s0, [sp, #%d]" off) [] [ r ]
   else
-    C.op s (String.concat "\n    " (mov_imm ~d:"x16" (Int64.of_int off)) ^ "\n    add x16, sp, x16\n    str `s0, [x16]") [] [ r ]
+    C.op s
+      (String.concat "\n    " (mov_imm ~d:"x16" (Int64.of_int off))
+       ^ "\n    add x16, sp, x16\n    str `s0, [x16]")
+      [] [ r ]
 
 (** The load and store mnemonics that take offset [o] as an immediate. *)
 let address o w =
@@ -111,7 +114,8 @@ let address o w =
 
 (* a quad's offset, which may be past 63 bits *)
 let address_l o w =
-  if Int64.compare (-256L) o <= 0 && Int64.compare o (Int64.of_int (4096 * w)) < 0 then address (Int64.to_int o) w
+  if Int64.compare (-256L) o <= 0 && Int64.compare o (Int64.of_int (4096 * w)) < 0 then
+    address (Int64.to_int o) w
   else None
 
 (** cmp a, b, with an immediate on the right when there is one. *)
@@ -131,8 +135,10 @@ let cmp s r a b =
 
 (* The conditions of the real comparisons on fcmp's flags, and their
    negations, true when the operands are unordered: not (a < b) is pl. *)
-let fcond = function FEQ -> "eq" | FLT -> "mi" | FLE -> "ls" | o -> invalid_arg ("fcond " ^ spelling o)
-let not_fcond = function FEQ -> "ne" | FLT -> "pl" | FLE -> "hi" | o -> invalid_arg ("not_fcond " ^ spelling o)
+let fcond = function
+  | FEQ -> "eq" | FLT -> "mi" | FLE -> "ls" | o -> invalid_arg ("fcond " ^ spelling o)
+let not_fcond = function
+  | FEQ -> "ne" | FLT -> "pl" | FLE -> "hi" | o -> invalid_arg ("not_fcond " ^ spelling o)
 
 (* How often each temp of the routine is read, the real comparisons of the
    block that are selected with their test, and those of them seen so far
@@ -148,7 +154,8 @@ let fused : (int, op * operand * operand) Hashtbl.t = Hashtbl.create 8
 let fused_compares (s : C.sel) (blk : block) =
   Hashtbl.reset fusable;
   let tests d = function
-    | `Q (Check { rel = EQ | NE; a = Temp t; b = Imm 0L; _ }) | `T (Branch { rel = EQ | NE; a = Temp t; b = Imm 0L; _ }) -> t = d
+    | `Q (Check { rel = EQ | NE; a = Temp t; b = Imm 0L; _ })
+    | `T (Branch { rel = EQ | NE; a = Temp t; b = Imm 0L; _ }) -> t = d
     | _ -> false
   in
   let rec go = function
@@ -222,18 +229,27 @@ let binop s d op_ a b =
   else if op_ = DIV then div s d a b
   else if op_ = REM then rem s d a b
   else
-    let generic () = let ra = C.reg s a in let rb = C.reg s b in C.op s (alu op_ ^ " `d0, `s0, `s1") [ d ] [ ra; rb ] in
+    let generic () =
+      let ra = C.reg s a in
+      let rb = C.reg s b in
+      C.op s (alu op_ ^ " `d0, `s0, `s1") [ d ] [ ra; rb ]
+    in
     match b with
     | Imm v ->
       let arith () =
         let v = if op_ = SUB then Int64.neg v else v in
         if fits_arith v then (C.op s (Printf.sprintf "add `d0, `s0, #%Ld" v) [ d ] [ rn s a ]; true)
-        else if fits_arith (Int64.neg v) then (C.op s (Printf.sprintf "sub `d0, `s0, #%Ld" (Int64.neg v)) [ d ] [ rn s a ]; true)
+        else if fits_arith (Int64.neg v) then begin
+          C.op s (Printf.sprintf "sub `d0, `s0, #%Ld" (Int64.neg v)) [ d ] [ rn s a ];
+          true
+        end
         else false
       in
       if (op_ = ADD || op_ = SUB) && arith () then ()
-      else if is_shift op_ then C.op s (Printf.sprintf "%s `d0, `s0, #%Ld" (alu op_) (v &&& 63L)) [ d ] [ C.reg s a ]
-      else if is_logical op_ && logical_imm v then C.op s (Printf.sprintf "%s `d0, `s0, #0x%Lx" (alu op_) v) [ d ] [ C.reg s a ]
+      else if is_shift op_ then
+        C.op s (Printf.sprintf "%s `d0, `s0, #%Ld" (alu op_) (v &&& 63L)) [ d ] [ C.reg s a ]
+      else if is_logical op_ && logical_imm v then
+        C.op s (Printf.sprintf "%s `d0, `s0, #0x%Lx" (alu op_) v) [ d ] [ C.reg s a ]
       else generic ()
     | Temp _ -> generic ()
 
@@ -307,7 +323,9 @@ let quad (s : C.sel) q =
   | Load { dst; base; off; width } -> (
     let ins, r = if width = 1 then ("ldrb", "`d0.w") else ("ldr", "`d0") in
     match address_l off width with
-    | Some (l, _) -> C.op s (Printf.sprintf "%s %s, [`s0, #%Ld]" (Target.replace_all ins "ldr" l) r off) [ dst ] [ base ]
+    | Some (l, _) ->
+      let asm = Printf.sprintf "%s %s, [`s0, #%Ld]" (Target.replace_all ins "ldr" l) r off in
+      C.op s asm [ dst ] [ base ]
     | None ->
       let t = C.reg s (Imm off) in
       C.op s (Printf.sprintf "%s %s, [`s0, `s1]" ins r) [ dst ] [ base; t ])
@@ -315,7 +333,9 @@ let quad (s : C.sel) q =
     let ins, r = if width = 1 then ("strb", "`s0.w") else ("str", "`s0") in
     let sr = C.reg s src in
     match address_l off width with
-    | Some (_, st) -> C.op s (Printf.sprintf "%s %s, [`s1, #%Ld]" (Target.replace_all ins "str" st) r off) [] [ sr; base ]
+    | Some (_, st) ->
+      let asm = Printf.sprintf "%s %s, [`s1, #%Ld]" (Target.replace_all ins "str" st) r off in
+      C.op s asm [] [ sr; base ]
     | None ->
       let t = C.reg s (Imm off) in
       C.op s (Printf.sprintf "%s %s, [`s1, `s2]" ins r) [] [ sr; base; t ])
@@ -324,7 +344,8 @@ let quad (s : C.sel) q =
     match slot with
     | None -> C.op s "add `d0, `s0, #0" [ dst ] [ base ]
     | Some sl -> C.op s ~slot:sl "add `d0, `s0, {off}" [ dst ] [ base ])
-  | Addr { dst; sym } -> C.op s (Printf.sprintf "adrp `d0, %s\n    add `d0, `d0, :lo12:%s" sym sym) [ dst ] []
+  | Addr { dst; sym } ->
+    C.op s (Printf.sprintf "adrp `d0, %s\n    add `d0, `d0, :lo12:%s" sym sym) [ dst ] []
   | Call { dst; fn; args; link } -> C.call s dst fn args link
   | Check { code; rel; a; b } ->
     (* the check holds: over the [b]; it fails: to the runtime, never to return.
@@ -347,7 +368,8 @@ let frame_offset text off =
   end
   else
     let ins = match String.index_opt text ' ' with Some i -> String.sub text 0 i | None -> text in
-    if 0 <= off && (if ins = "ldrb" || ins = "strb" then off < 4096 else off < 32768 && off mod 8 = 0) then
+    let fits = if ins = "ldrb" || ins = "strb" then off < 4096 else off < 32768 && off mod 8 = 0 in
+    if 0 <= off && fits then
       Target.replace_all text "{off}" ("#" ^ string_of_int off)
     else if -256 <= off && off < 256 then
       let ins' = Target.replace_all (Target.replace_all ins "ldr" "ldur") "str" "stur" in
@@ -371,7 +393,9 @@ let prologue size =
   @
   if size > 16 then
     if fits_arith_i (size - 16) then [ Printf.sprintf "    sub sp, sp, #%d" (size - 16) ]
-    else List.map (fun l -> "    " ^ l) (mov_imm ~d:"x16" (Int64.of_int (size - 16))) @ [ "    sub sp, sp, x16" ]
+    else
+      List.map (fun l -> "    " ^ l) (mov_imm ~d:"x16" (Int64.of_int (size - 16)))
+      @ [ "    sub sp, sp, x16" ]
   else []
 
 let epilogue = [ "    sub sp, x29, #16"; "    ldp x29, x30, [sp], #16" ]
@@ -401,11 +425,12 @@ let rec target : Target.t =
     format = (fun phys colour i -> Target.generic_format target phys colour i);
     select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);
     out_of_reach = (fun _ _ _ -> false);
-    remat = Target.remat_with ~fp:fp ~remat_ops:[ "mov"; "movz"; "movn"; "adrp" ] ~frame_ops:[ "add" ];
+    remat =
+      Target.remat_with ~fp:fp ~remat_ops:[ "mov"; "movz"; "movn"; "adrp" ] ~frame_ops:[ "add" ];
     remat_size = Target.lines_size;
     spill_load = (fun r slot _ -> oper ~slot "ldr `d0, [`s0, {off}]" [ r ] [ fp ]);
     spill_store = (fun r slot _ -> oper ~slot "str `s0, [`s1, {off}]" [] [ r; fp ]);
     emit_function =
       (fun globl _light f code colour offsets ->
-        Common.emit_function target ~p2align:2 ~call:"bl " ~prologue ~epilogue ~frame_offset globl f code colour
-          offsets) }
+        Common.emit_function target ~p2align:2 ~call:"bl " ~prologue ~epilogue ~frame_offset globl
+          f code colour offsets) }

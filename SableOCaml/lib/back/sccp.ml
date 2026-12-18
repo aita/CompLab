@@ -72,7 +72,9 @@ let visit s b item =
   match item with
   | IPhi p ->
     let v =
-      List.fold_left (fun v (pr, a) -> if Hashtbl.mem s.exec_edges (pr, b) then meet v (get s a) else v) Top p.pargs
+      List.fold_left
+        (fun v (pr, a) -> if Hashtbl.mem s.exec_edges (pr, b) then meet v (get s a) else v)
+        Top p.pargs
     in
     set s p.pdst v
   | IQuad q -> (
@@ -171,7 +173,8 @@ let rewrite s =
           (fun p ->
             p.pargs <-
               List.filter_map
-                (fun (k, a) -> if Hashtbl.mem s.exec_edges (k, b.id) then Some (k, sub s a) else None)
+                (fun (k, a) ->
+                  if Hashtbl.mem s.exec_edges (k, b.id) then Some (k, sub s a) else None)
                 p.pargs)
           b.phis;
         b.body <- rewrite_body s b changed;

@@ -119,18 +119,21 @@ let r_ops = [
   "add", (0x33, 0, 0x00); "sub", (0x33, 0, 0x20); "sll", (0x33, 1, 0x00); "slt", (0x33, 2, 0x00);
   "sltu", (0x33, 3, 0x00); "xor", (0x33, 4, 0x00); "srl", (0x33, 5, 0x00); "sra", (0x33, 5, 0x20);
   "or", (0x33, 6, 0x00); "and", (0x33, 7, 0x00);
-  "mul", (0x33, 0, 0x01); "mulh", (0x33, 1, 0x01); "mulhsu", (0x33, 2, 0x01); "mulhu", (0x33, 3, 0x01);
+  "mul", (0x33, 0, 0x01); "mulh", (0x33, 1, 0x01); "mulhsu", (0x33, 2, 0x01);
+  "mulhu", (0x33, 3, 0x01);
   "div", (0x33, 4, 0x01); "divu", (0x33, 5, 0x01); "rem", (0x33, 6, 0x01); "remu", (0x33, 7, 0x01);
-  "addw", (0x3B, 0, 0x00); "subw", (0x3B, 0, 0x20); "sllw", (0x3B, 1, 0x00); "srlw", (0x3B, 5, 0x00);
-  "sraw", (0x3B, 5, 0x20); "mulw", (0x3B, 0, 0x01); "divw", (0x3B, 4, 0x01); "divuw", (0x3B, 5, 0x01);
+  "addw", (0x3B, 0, 0x00); "subw", (0x3B, 0, 0x20); "sllw", (0x3B, 1, 0x00);
+  "srlw", (0x3B, 5, 0x00); "sraw", (0x3B, 5, 0x20); "mulw", (0x3B, 0, 0x01);
+  "divw", (0x3B, 4, 0x01); "divuw", (0x3B, 5, 0x01);
   "remw", (0x3B, 6, 0x01); "remuw", (0x3B, 7, 0x01);
 ]
 
 let i_ops = [ "addi", (0x13, 0); "slti", (0x13, 2); "sltiu", (0x13, 3); "xori", (0x13, 4);
               "ori", (0x13, 6); "andi", (0x13, 7); "addiw", (0x1B, 0) ]
 
-let shifts = [ "slli", (0x13, 1, 0x00, 6); "srli", (0x13, 5, 0x00, 6); "srai", (0x13, 5, 0x10, 6);
-               "slliw", (0x1B, 1, 0x00, 5); "srliw", (0x1B, 5, 0x00, 5); "sraiw", (0x1B, 5, 0x20, 5) ]
+let shifts =
+  [ "slli", (0x13, 1, 0x00, 6); "srli", (0x13, 5, 0x00, 6); "srai", (0x13, 5, 0x10, 6);
+    "slliw", (0x1B, 1, 0x00, 5); "srliw", (0x1B, 5, 0x00, 5); "sraiw", (0x1B, 5, 0x20, 5) ]
 
 let loads = [ "lb", 0; "lh", 1; "lw", 2; "ld", 3; "lbu", 4; "lhu", 5; "lwu", 6 ]
 let stores = [ "sb", 0; "sh", 1; "sw", 2; "sd", 3 ]
@@ -161,12 +164,15 @@ let rec li_sequence ?(top = true) rd (v : int64) =
     let vi = to_int v in
     let hi = ((vi + 0x800) asr 12) land 0xFFFFF in
     let lo = sext vi 12 in
-    u_type ~op:op_lui ~rd hi :: (if lo <> 0 then [ i_type ~op:op_imm32 ~f3:0 ~rd ~rs1:rd lo ] else [])
+    u_type ~op:op_lui ~rd hi
+    :: (if lo <> 0 then [ i_type ~op:op_imm32 ~f3:0 ~rd ~rs1:rd lo ] else [])
   end else begin
     let lo = sext (to_int (logand v 0xFFFL)) 12 in
     (* (v - lo) wrapped to 64 bits, then >> 12: GNU as's value near 2^63;
        then the trailing zeros go into the shift *)
-    let rec strip_zeros hi s = if logand hi 1L = 0L then strip_zeros (shift_right hi 1) (s + 1) else (hi, s) in
+    let rec strip_zeros hi s =
+      if logand hi 1L = 0L then strip_zeros (shift_right hi 1) (s + 1) else (hi, s)
+    in
     let hi, s = strip_zeros (shift_right (sub v (of_int lo)) 12) 0 in
     li_sequence ~top:false rd hi
     @ [ shift "slli" ~rd ~rs1:rd (12 + s) ]

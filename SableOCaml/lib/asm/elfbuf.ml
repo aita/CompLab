@@ -26,13 +26,15 @@ let em_riscv = 243
 let sym b ~name ~info ~other ~shndx ~value ~size =
   u32 b name; u8 b info; u8 b other; u16 b shndx; u64 b value; u64 b size
 
-let shdr b ~name ~typ ~flags ~addr ~offset ~size ?(link = 0) ?(info = 0) ?(align = 1) ?(entsize = 0) () =
+let shdr b ~name ~typ ~flags ~addr ~offset ~size ?(link = 0) ?(info = 0) ?(align = 1)
+    ?(entsize = 0) () =
   u32 b name; u32 b typ; u64 b flags; u64 b addr; u64 b offset; u64 b size;
   u32 b link; u32 b info; u64 b align; u64 b entsize
 
 (* p_paddr is p_vaddr *)
 let phdr b ~typ ~flags ~offset ~vaddr ~filesz ~memsz ~align =
-  u32 b typ; u32 b flags; u64 b offset; u64 b vaddr; u64 b vaddr; u64 b filesz; u64 b memsz; u64 b align
+  u32 b typ; u32 b flags; u64 b offset; u64 b vaddr; u64 b vaddr; u64 b filesz; u64 b memsz;
+  u64 b align
 
 let ehdr ?(em = em_riscv) b ~typ ~entry ~phoff ~shoff ~phnum ~shnum ~shstrndx =
   bytes b "\x7fELF\x02\x01\x01\x00"; zeros b 8;

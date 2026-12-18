@@ -14,17 +14,22 @@ open Quad
 open Assem
 module C = Common
 
-let hw = [ "rax"; "rcx"; "rdx"; "rbx"; "rsp"; "rbp"; "rsi"; "rdi" ] @ List.init 8 (fun n -> Printf.sprintf "r%d" (n + 8))
+let hw =
+  [ "rax"; "rcx"; "rdx"; "rbx"; "rsp"; "rbp"; "rsi"; "rdi" ]
+  @ List.init 8 (fun n -> Printf.sprintf "r%d" (n + 8))
 let spare = List.init 15 (fun n -> Printf.sprintf "-%d" (n + 17))
 let regs = Array.of_list (("-" :: hw) @ spare)
 
 let byte =
   Array.of_list
-    (([ "-"; "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil" ] @ List.init 8 (fun n -> Printf.sprintf "r%db" (n + 8))) @ spare)
+    (([ "-"; "al"; "cl"; "dl"; "bl"; "spl"; "bpl"; "sil"; "dil" ]
+      @ List.init 8 (fun n -> Printf.sprintf "r%db" (n + 8)))
+     @ spare)
 
 let dword =
   Array.of_list
-    (([ "-"; "eax"; "ecx"; "edx"; "ebx"; "esp"; "ebp"; "esi"; "edi" ] @ List.init 8 (fun n -> Printf.sprintf "r%dd" (n + 8)))
+    (([ "-"; "eax"; "ecx"; "edx"; "ebx"; "esp"; "ebp"; "esi"; "edi" ]
+      @ List.init 8 (fun n -> Printf.sprintf "r%dd" (n + 8)))
      @ spare)
 
 let num n =
@@ -49,10 +54,12 @@ let is_shift o = o = SHL || o = SHR || o = SAR
 (* A divisor in a register, after mov rax, a ; cqo. Every path reads `s2
    before it writes rax or rdx, so `s2 may share a register with neither. *)
 let div_text =
-  "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n1:  neg rax\n    jmp 3f\n2:  mov rax, -1\n3:"
+  "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n"
+  ^ "1:  neg rax\n    jmp 3f\n2:  mov rax, -1\n3:"
 
 let rem_text =
-  "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n1:  xor edx, edx\n    jmp 3f\n2:  mov rdx, rax\n3:"
+  "cmp `s2, -1\n    je 1f\n    test `s2, `s2\n    je 2f\n    idiv `s2\n    jmp 3f\n"
+  ^ "1:  xor edx, edx\n    jmp 3f\n2:  mov rdx, rax\n3:"
 
 let fits32 v = Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0
 let fits32l v = Int64.compare (-2147483648L) v <= 0 && Int64.compare v 2147483648L < 0
@@ -62,7 +69,8 @@ let li (s : C.sel) d v =
   if v = 0L then C.op s "xor `d0.d, `d0.d" [ d ] []
   else if fits32 v then C.op s (Printf.sprintf "mov `d0, %Ld" v) [ d ] []
   else if Int64.compare v 0L >= 0 && Int64.compare v 4294967296L < 0 then
-    C.op s (Printf.sprintf "mov `d0.d, %Ld" v) [ d ] []  (* writing the low half clears the high half *)
+    (* writing the low half clears the high half *)
+    C.op s (Printf.sprintf "mov `d0.d, %Ld" v) [ d ] []
   else C.op s (Printf.sprintf "movabs `d0, %Ld" v) [ d ] []
 
 let cmp s r a b =
@@ -177,7 +185,9 @@ let binop s d op_ a b =
 (* Reals (doc/23-real.md): SSE2 scalar doubles in xmm0..xmm15. *)
 
 (* The names of the floating-point registers, 32..63; only 16 exist. *)
-let xmm = Array.of_list (List.init 16 (Printf.sprintf "xmm%d") @ List.init 16 (fun n -> Printf.sprintf "-x%d" (n + 16)))
+let xmm =
+  Array.of_list
+    (List.init 16 (Printf.sprintf "xmm%d") @ List.init 16 (fun n -> Printf.sprintf "-x%d" (n + 16)))
 
 (* A real constant into `d0: zero by xorpd, the others from the literal pool. *)
 let fconst_asm v =
@@ -213,8 +223,15 @@ let truth_temps (f : function_) =
   in
   List.iter
     (fun (blk : block) ->
-      List.iter (fun (p : phi) -> note (List.filter_map (function _, Temp t -> Some t | _ -> None) p.pargs)) blk.phis;
-      List.iter (fun q -> match q with Check { rel; a; b; _ } -> test rel a b (Quad.uses q) | _ -> note (Quad.uses q)) blk.body;
+      List.iter
+        (fun (p : phi) -> note (List.filter_map (function _, Temp t -> Some t | _ -> None) p.pargs))
+        blk.phis;
+      List.iter
+        (fun q ->
+          match q with
+          | Check { rel; a; b; _ } -> test rel a b (Quad.uses q)
+          | _ -> note (Quad.uses q))
+        blk.body;
       match blk.term with
       | Branch { rel; a; b; _ } -> test rel a b (Quad.term_uses blk.term)
       | t -> note (Quad.term_uses t))
@@ -232,14 +249,18 @@ let foldable (s : C.sel) (blk : block) =
   List.iter
     (fun q ->
       (match q with
-       | Bin { op; a; b = Temp x; _ } when (is_falu op || is_fcmp op) && List.mem_assoc x !pending && a <> Temp x ->
+       | Bin { op; a; b = Temp x; _ }
+         when (is_falu op || is_fcmp op) && List.mem_assoc x !pending && a <> Temp x ->
          Hashtbl.replace folded x (List.assoc x !pending)
        | _ -> ());
       (match q with Store _ | Call _ -> pending := [] | _ -> ());
-      List.iter (fun t -> pending := List.filter (fun (x, (b, _)) -> b <> t && x <> t) !pending) (Quad.defs q);
+      List.iter
+        (fun t -> pending := List.filter (fun (x, (b, _)) -> b <> t && x <> t) !pending)
+        (Quad.defs q);
       match q with
       | Load { dst; base; off; width = 8 }
-        when C.isf s dst && Option.value (Hashtbl.find_opt counts dst) ~default:0 = 1 && fits32l off && base <> dst ->
+        when C.isf s dst && Option.value (Hashtbl.find_opt counts dst) ~default:0 = 1
+             && fits32l off && base <> dst ->
         pending := (dst, (base, off)) :: List.remove_assoc dst !pending
       | _ -> ())
     blk.body
@@ -247,13 +268,16 @@ let foldable (s : C.sel) (blk : block) =
 (* Is o a constant NaN? *)
 let is_nan = function
   | Imm v ->
-    Int64.logand (Int64.shift_right_logical v 52) 0x7FFL = 0x7FFL && Int64.logand v 0xFFFFFFFFFFFFFL <> 0L
+    Int64.logand (Int64.shift_right_logical v 52) 0x7FFL = 0x7FFL
+    && Int64.logand v 0xFFFFFFFFFFFFFL <> 0L
   | Temp _ -> false
 
 (* Is o a real constant that an SSE2 instruction reads from the literal pool
    as its memory operand: not 0.0 (xorpd), and not one that -O builds in a
    register before the loop? *)
-let pooled (s : C.sel) = function Imm v -> v <> 0L && C.hoist_to s s.fconsts v = None | Temp _ -> false
+let pooled (s : C.sel) = function
+  | Imm v -> v <> 0L && C.hoist_to s s.fconsts v = None
+  | Temp _ -> false
 
 (* The second operand of an SSE2 instruction, as `s1 and what follows it: a
    register, a constant in the literal pool, or a folded load. *)
@@ -274,12 +298,15 @@ let fbinop (s : C.sel) d op_ a b =
     (* c + x is x + c, to the bit (doc/23-real.md §6) *)
     let a, b =
       match b with
-      | Temp x when (op_ = FADD || op_ = FMUL) && pooled s a && not (Hashtbl.mem folded x) && not (is_nan a) -> (b, a)
+      | Temp x
+        when (op_ = FADD || op_ = FMUL) && pooled s a && not (Hashtbl.mem folded x)
+             && not (is_nan a) -> (b, a)
       | _ -> (a, b)
     in
     C.into s d true (fun r ->
         let text, src = operand s b in
-        let t = match src with x :: _ when x = r -> C.ftmp s | _ -> r in  (* movapd t, a must not overwrite b *)
+        (* movapd t, a must not overwrite b *)
+        let t = match src with x :: _ when x = r -> C.ftmp s | _ -> r in
         C.move_to s t a;
         C.op s (ins ^ " `d0, " ^ text) [ t ] (t :: src);
         C.mv s r t)
@@ -316,7 +343,8 @@ let fbinop (s : C.sel) d op_ a b =
    memory itself. *)
 let fload (s : C.sel) d b o =
   if Hashtbl.mem folded d then ()
-  else if fits32l o then C.op s (Printf.sprintf "movsd `d0, qword ptr [`s0%s]" (disp (Int64.to_int o))) [ d ] [ b ]
+  else if fits32l o then
+    C.op s (Printf.sprintf "movsd `d0, qword ptr [`s0%s]" (disp (Int64.to_int o))) [ d ] [ b ]
   else begin
     let t = C.reg s (Imm o) in
     C.op s "movsd `d0, qword ptr [`s0 + `s1]" [ d ] [ b; t ]
@@ -341,7 +369,8 @@ let quad (s : C.sel) q =
   | Copy { dst; src } -> C.to_ s dst src
   | Load { dst; base; off; width } ->
     let ins = if width = 1 then "movzx `d0.d, byte ptr" else "mov `d0, qword ptr" in
-    if fits32l off then C.op s (Printf.sprintf "%s [`s0%s]" ins (disp (Int64.to_int off))) [ dst ] [ base ]
+    if fits32l off then
+      C.op s (Printf.sprintf "%s [`s0%s]" ins (disp (Int64.to_int off))) [ dst ] [ base ]
     else
       let t = C.reg s (Imm off) in
       C.op s (ins ^ " [`s0 + `s1]") [ dst ] [ base; t ]
@@ -379,7 +408,8 @@ let quad (s : C.sel) q =
 (** An argument past the eighth into the outgoing area: rsp is a temp here, so an
     ordinary store. Through [C.quad], not this file's [quad], so that a real temp
     takes [C.real_quad] (movsd) as in Python's [Selector.store_arg]. *)
-let store_arg (s : C.sel) off a = C.quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 })
+let store_arg (s : C.sel) off a =
+  C.quad s (Store { base = rsp; off = Int64.of_int off; src = a; width = 8 })
 
 (* The routine's instructions (Common.run with this machine's parts). *)
 let select (target : Target.t) fsig f callee_saved tune =
@@ -388,15 +418,28 @@ let select (target : Target.t) fsig f callee_saved tune =
   C.use_counts f counts;
   Hashtbl.reset folded;
   C.run
-    (C.make target f ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm:(fun fn -> "call " ^ fn)
-       ~jump_asm:(fun l -> "jmp " ^ l) ~quad ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block:foldable)
+    (C.make target f ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg
+       ~call_asm:(fun fn -> "call " ^ fn) ~jump_asm:(fun l -> "jmp " ^ l) ~quad ~branch
+       ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block:foldable)
 
 (* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the return
    address at fp-8, the caller's rbp at fp-16, the slots below. *)
 let prologue size =
-  [ "    push rbp"; "    lea rbp, [rsp+16]" ] @ if size > 16 then [ Printf.sprintf "    sub rsp, %d" (size - 16) ] else []
+  [ "    push rbp"; "    lea rbp, [rsp+16]" ]
+  @ if size > 16 then [ Printf.sprintf "    sub rsp, %d" (size - 16) ] else []
 
 let epilogue = [ "    lea rsp, [rbp-16]"; "    pop rbp" ]
+
+(* -O's rematerialisation: a real constant loaded from the pool, or what [Target.remat_with]
+   takes.  xor r32, r32 (a zero) writes the flags: safe while every flags reader is in the
+   same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py). *)
+let remat phys i =
+  (match i with
+   | Oper { asm; dst = [ d ]; src = []; jumps = None; _ } ->
+     d >= phys && String.starts_with ~prefix:("movsd `d0, qword ptr [rip + " ^ C.pool_prefix) asm
+   | _ -> false)
+  || Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea"; "xorpd" ]
+       ~frame_ops:[ "lea" ] phys i
 
 let rec target : Target.t =
   { machine = X86_64;
@@ -410,7 +453,8 @@ let rec target : Target.t =
     temps = [ rax ];
     callee = List.map num [ "rbx"; "r12"; "r13"; "r14"; "r15" ];
     kmin = 9;
-    k_reason = "the eight argument registers and rax are needed for every call, and there are 14 in all";
+    k_reason =
+      "the eight argument registers and rax are needed for every call, and there are 14 in all";
     (* callee-saved: the naive allocator saves them itself *)
     naive_scratch = [ rbx; num "r12"; num "r13" ];
     move_asm = "mov `d0, `s0";
@@ -424,20 +468,16 @@ let rec target : Target.t =
     format = (fun phys colour i -> Target.generic_format target phys colour i);
     select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);
     out_of_reach = (fun _ _ _ -> false);
-    (* xor r32, r32 (a zero) writes the flags: safe while every flags reader is in
-       the same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py) *)
-    remat =
-      (fun phys i ->
-        (match i with
-         | Oper { asm; dst = [ d ]; src = []; jumps = None; _ } ->
-           d >= phys && String.starts_with ~prefix:("movsd `d0, qword ptr [rip + " ^ C.pool_prefix) asm
-         | _ -> false)
-        || Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea"; "xorpd" ] ~frame_ops:[ "lea" ] phys i);
+    remat;
     remat_size = Target.lines_size;
     spill_load =
-      (fun r slot real -> oper ~slot ((if real then "movsd" else "mov") ^ " `d0, qword ptr [`s0{off}]") [ r ] [ rbp ]);
+      (fun r slot real ->
+        let mov = if real then "movsd" else "mov" in
+        oper ~slot (mov ^ " `d0, qword ptr [`s0{off}]") [ r ] [ rbp ]);
     spill_store =
-      (fun r slot real -> oper ~slot ((if real then "movsd" else "mov") ^ " qword ptr [`s1{off}], `s0") [] [ r; rbp ]);
+      (fun r slot real ->
+        let mov = if real then "movsd" else "mov" in
+        oper ~slot (mov ^ " qword ptr [`s1{off}], `s0") [] [ r; rbp ]);
     emit_function =
       (fun globl _light f code colour offsets ->
         Common.emit_function target ~p2align:4 ~call:"call " ~prologue ~epilogue

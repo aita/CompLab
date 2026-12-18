@@ -68,7 +68,8 @@ let number_tree entry children =
     | [] -> ()
     | `Enter n :: rest ->
       Hashtbl.replace pre n counter;
-      walk (counter + 1) (List.map (fun c -> `Enter c) (Hashtbl.find children n) @ (`Leave n :: rest))
+      let enter = List.map (fun c -> `Enter c) (Hashtbl.find children n) in
+      walk (counter + 1) (enter @ (`Leave n :: rest))
     | `Leave n :: rest ->
       Hashtbl.replace size n (counter - Hashtbl.find pre n);
       walk counter rest
@@ -109,7 +110,8 @@ let dominators (f : function_) : t =
           | [] -> assert false
           | first :: others ->
             let nw = List.fold_left (fun acc p -> intersect p acc) first others in
-            if Hashtbl.find_opt idom b <> Some nw then (Hashtbl.replace idom b nw; true) else changed)
+            if Hashtbl.find_opt idom b <> Some nw then (Hashtbl.replace idom b nw; true)
+            else changed)
         false rest
     in
     if changed then fixpoint ()

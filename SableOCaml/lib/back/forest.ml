@@ -22,47 +22,55 @@ let depth l =
   let rec go d = function None -> d | Some p -> go (d + 1) p.parent in
   go 1 l.parent
 
+(* The loop of header [h] in [by_header], made the first time. *)
+let loop_of by_header h =
+  match Ordered_table.find_opt by_header h with
+  | Some l -> l
+  | None ->
+    let l =
+      { header = h; blocks = Probe_set.of_list [ h ]; latches = []; parent = None; children = [];
+        preheader = None }
+    in
+    Ordered_table.replace by_header h l;
+    l
+
+(* Add the back edge [latch -> header] to its loop: the latch, and the blocks
+   that reach it without passing the header. *)
+let add_back_edge by_header (d : Dom.t) latch header =
+  let lp = loop_of by_header header in
+  lp.latches <- latch :: lp.latches;  (* newest first until the end *)
+  let rec grow = function
+    | [] -> ()
+    | x :: rest when Probe_set.mem lp.blocks x -> grow rest
+    | x :: rest ->
+      Probe_set.add lp.blocks x;
+      (* work.extend(preds): the last pred is popped first *)
+      grow (List.rev_append (Dom.preds d x) rest)
+  in
+  grow [ latch ]
+
+(* Each loop's parent: the smallest loop after it that holds its header. *)
+let rec nest = function
+  | [] -> ()
+  | l :: outers ->
+    (match List.find_opt (fun o -> Probe_set.mem o.blocks l.header && o != l) outers with
+     | Some o ->
+       l.parent <- Some o;
+       o.children <- l :: o.children  (* newest first until the end *)
+     | None -> ());
+    nest outers
+
 (** All natural loops, innermost first. *)
 let find_loops (f : function_) (d : Dom.t) : loop list =
   let by_header : (block_id, loop) Ordered_table.t = Ordered_table.create () in
   List.iter
     (fun b ->
       List.iter
-        (fun s ->
-          if Dom.dominates d s b then begin
-            let lp =
-              match Ordered_table.find_opt by_header s with
-              | Some l -> l
-              | None ->
-                let l = { header = s; blocks = Probe_set.of_list [ s ]; latches = []; parent = None; children = [];
-                          preheader = None } in
-                Ordered_table.replace by_header s l;
-                l
-            in
-            lp.latches <- b :: lp.latches;  (* newest first until the end *)
-            let rec grow = function
-              | [] -> ()
-              | x :: rest when Probe_set.mem lp.blocks x -> grow rest
-              | x :: rest ->
-                Probe_set.add lp.blocks x;
-                (* work.extend(preds): the last pred is popped first *)
-                grow (List.rev_append (Dom.preds d x) rest)
-            in
-            grow [ b ]
-          end)
+        (fun s -> if Dom.dominates d s b then add_back_edge by_header d b s)
         (successors (block f b).term))
     d.rpo;
-  let loops = List.stable_sort (fun a b -> compare (Probe_set.length a.blocks) (Probe_set.length b.blocks)) (Ordered_table.values by_header) in
-  let rec nest = function
-    | [] -> ()
-    | l :: outers ->
-      (match List.find_opt (fun o -> Probe_set.mem o.blocks l.header && o != l) outers with
-       | Some o ->
-         l.parent <- Some o;
-         o.children <- l :: o.children  (* newest first until the end *)
-       | None -> ());
-      nest outers
-  in
+  let by_size a b = compare (Probe_set.length a.blocks) (Probe_set.length b.blocks) in
+  let loops = List.stable_sort by_size (Ordered_table.values by_header) in
   nest loops;
   List.iter
     (fun l ->
@@ -70,9 +78,8 @@ let find_loops (f : function_) (d : Dom.t) : loop list =
       l.children <- List.rev l.children)
     loops;
   List.iter (fun b -> Hashtbl.replace f.loop_depth b 0) (Ordered_table.keys f.blocks);
-  List.iter
-    (fun l -> Probe_set.iter (fun b -> Hashtbl.replace f.loop_depth b (max (Hashtbl.find f.loop_depth b) (depth l))) l.blocks)
-    loops;
+  let deepen l b = Hashtbl.replace f.loop_depth b (max (Hashtbl.find f.loop_depth b) (depth l)) in
+  List.iter (fun l -> Probe_set.iter (deepen l) l.blocks) loops;
   loops
 
 let insert_preheader (f : function_) (l : loop) (d : Dom.t) : block_id =

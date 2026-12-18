@@ -41,12 +41,16 @@ let parse_imm s =
   let i = if s.[0] = '+' || s.[0] = '-' then 1 else 0 in
   let hex = n - i > 2 && s.[i + 1] = 'x' in
   let digits = String.sub s (if hex then i + 2 else i) (n - (if hex then i + 2 else i)) in
-  if (not hex) && String.length digits > 1 && digits.[0] = '0' && String.exists (fun c -> c <> '0') digits then
+  if (not hex) && String.length digits > 1 && digits.[0] = '0'
+     && String.exists (fun c -> c <> '0') digits then
     fail "invalid literal for int() with base 0: '%s'" s;
   let base = if hex then 16L else 10L in
   let mag, huge =
     String.fold_left (fun (v, huge) c ->
-        let d = Int64.of_int (if is_digit c then Char.code c - 48 else Char.code (Char.lowercase_ascii c) - 87) in
+        let d =
+          Int64.of_int
+            (if is_digit c then Char.code c - 48 else Char.code (Char.lowercase_ascii c) - 87)
+        in
         (* v * base + d overflows 64 bits (unsigned)? *)
         let over = Int64.unsigned_compare v (Int64.unsigned_div (Int64.sub (-1L) d) base) > 0 in
         (Int64.add (Int64.mul v base) d, huge || over))
@@ -62,7 +66,8 @@ let is_zero i = (not i.huge) && i.mag = 0L
 (* -(2**(n-1)) <= v < 2**n, for n <= 63 *)
 let between i n =
   (not i.huge)
-  && (if i.neg && not (is_zero i) then Int64.unsigned_compare i.mag (Int64.shift_left 1L (n - 1)) <= 0
+  && (if i.neg && not (is_zero i) then
+        Int64.unsigned_compare i.mag (Int64.shift_left 1L (n - 1)) <= 0
       else Int64.unsigned_compare i.mag (Int64.shift_left 1L n) < 0)
 
 (* -(2**63) <= v < 2**64 *)
@@ -77,8 +82,14 @@ let to_int i =
 (* The digits of a literal in another base, most significant first: Python's
    str() (base 10) and format(v, "#x") (base 16) of a number of any size. *)
 let digits_in base i =
-  let src = if i.lit.[0] = '+' || i.lit.[0] = '-' then String.sub i.lit 1 (String.length i.lit - 1) else i.lit in
-  let from, ds = if String.length src > 2 && src.[1] = 'x' then (16, String.sub src 2 (String.length src - 2)) else (10, src) in
+  let src =
+    if i.lit.[0] = '+' || i.lit.[0] = '-' then String.sub i.lit 1 (String.length i.lit - 1)
+    else i.lit
+  in
+  let from, ds =
+    if String.length src > 2 && src.[1] = 'x' then (16, String.sub src 2 (String.length src - 2))
+    else (10, src)
+  in
   (* little-endian digits in [base]: limbs * from + d *)
   let mul_add limbs d =
     let rec go carry = function

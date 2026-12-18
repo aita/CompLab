@@ -7,14 +7,16 @@
    Algorithm: Appel's Assem module (Modern Compiler Implementation, ch. 9). *)
 
 let names =
-  [| "zero"; "ra"; "sp"; "gp"; "tp"; "t0"; "t1"; "t2"; "s0"; "s1"; "a0"; "a1"; "a2"; "a3"; "a4"; "a5"; "a6"; "a7";
-     "s2"; "s3"; "s4"; "s5"; "s6"; "s7"; "s8"; "s9"; "s10"; "s11"; "t3"; "t4"; "t5"; "t6" |]
+  [| "zero"; "ra"; "sp"; "gp"; "tp"; "t0"; "t1"; "t2"; "s0"; "s1"; "a0"; "a1"; "a2"; "a3"; "a4";
+     "a5"; "a6"; "a7"; "s2"; "s3"; "s4"; "s5"; "s6"; "s7"; "s8"; "s9"; "s10"; "s11"; "t3"; "t4";
+     "t5"; "t6" |]
 
 (* The D extension's registers are temps 32..63 in a routine of a module that
    uses reals (Function.fregs): f0..f31, by their ABI names. *)
 let fnames =
-  [| "ft0"; "ft1"; "ft2"; "ft3"; "ft4"; "ft5"; "ft6"; "ft7"; "fs0"; "fs1"; "fa0"; "fa1"; "fa2"; "fa3"; "fa4"; "fa5";
-     "fa6"; "fa7"; "fs2"; "fs3"; "fs4"; "fs5"; "fs6"; "fs7"; "fs8"; "fs9"; "fs10"; "fs11"; "ft8"; "ft9"; "ft10"; "ft11" |]
+  [| "ft0"; "ft1"; "ft2"; "ft3"; "ft4"; "ft5"; "ft6"; "ft7"; "fs0"; "fs1"; "fa0"; "fa1"; "fa2";
+     "fa3"; "fa4"; "fa5"; "fa6"; "fa7"; "fs2"; "fs3"; "fs4"; "fs5"; "fs6"; "fs7"; "fs8"; "fs9";
+     "fs10"; "fs11"; "ft8"; "ft9"; "ft10"; "ft11" |]
 
 let fnum n =
   let rec go i = if fnames.(i) = n then 32 + i else go (i + 1) in
@@ -44,7 +46,13 @@ let colours k =
     List.filter (fun r -> List.mem r args || List.mem r rest) allocatable
 
 type instr =
-  | Oper of { asm : string; dst : int list; src : int list; jumps : string list option; slot : int option }
+  | Oper of {
+      asm : string;
+      dst : int list;
+      src : int list;
+      jumps : string list option;
+      slot : int option;
+    }
       (** [jumps] None: falls through.  A conditional branch lists both targets. *)
   | Move of { asm : string; dst : int; src : int }
   | Label of { asm : string; label : string }
@@ -58,8 +66,11 @@ let asm_text = function Oper { asm; _ } | Move { asm; _ } | Label { asm; _ } -> 
 
 (* Temps below [phys] are registers (64: the routine has the D extension's too). *)
 let reg_name ?colour ?(phys = 32) t =
-  let name r = if r < 32 then names.(if r < 0 then Array.length names + r else r) else fnames.(r - 32) in
-  (* a negative temp (only from hand-written Quad JSON) indexes from the end, as Python's list does *)
+  let name r =
+    if r < 32 then names.(if r < 0 then Array.length names + r else r) else fnames.(r - 32)
+  in
+  (* a negative temp (only from hand-written Quad JSON) indexes from the end, as Python's list
+     does *)
   if t < phys then name t
   else
     match Option.bind colour (fun c -> Hashtbl.find_opt c t) with
@@ -69,18 +80,22 @@ let reg_name ?colour ?(phys = 32) t =
 (** Replace `dN and `sN by [reg width t] for the Nth destination or source
     [t]; with [~widths], a suffix .x names another width of the register
     (the regex `([sd])(\d+)(?:\.([a-z]))?). *)
-let substitute ?(widths = false) (reg : char option -> int -> string) asm (d : int list) (s : int list) =
+let substitute ?(widths = false) (reg : char option -> int -> string) asm (d : int list)
+    (s : int list) =
   let n = String.length asm in
   let b = Buffer.create (n + 16) in
   let digit c = '0' <= c && c <= '9' in
   let rec digits j = if j < n && digit asm.[j] then digits (j + 1) else j in
   let rec go i =
     if i < n then
-      if asm.[i] = '`' && i + 2 < n && (asm.[i + 1] = 'd' || asm.[i + 1] = 's') && digit asm.[i + 2] then begin
+      if asm.[i] = '`' && i + 2 < n && (asm.[i + 1] = 'd' || asm.[i + 1] = 's') && digit asm.[i + 2]
+      then begin
         let j = digits (i + 2) in
-        let t = List.nth (if asm.[i + 1] = 'd' then d else s) (int_of_string (String.sub asm (i + 2) (j - i - 2))) in
+        let k = int_of_string (String.sub asm (i + 2) (j - i - 2)) in
+        let t = List.nth (if asm.[i + 1] = 'd' then d else s) k in
         let width, j =
-          if widths && j + 1 < n && asm.[j] = '.' && 'a' <= asm.[j + 1] && asm.[j + 1] <= 'z' then (Some asm.[j + 1], j + 2)
+          if widths && j + 1 < n && asm.[j] = '.' && 'a' <= asm.[j + 1] && asm.[j + 1] <= 'z' then
+            (Some asm.[j + 1], j + 2)
           else (None, j)
         in
         Buffer.add_string b (reg width t);
