@@ -96,7 +96,9 @@ let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list)
   let rewrite i =
     match i with
     | Label { label; _ } ->
-      let saves = if label = f.name then List.map (fun (r, s) -> tg.spill_store r s false) keep else [] in
+      let saves =
+        if label = f.name then List.map (fun (r, s) -> tg.spill_store r s false) keep else []
+      in
       i :: saves
     | Oper _ | Move _ ->
       let restore =

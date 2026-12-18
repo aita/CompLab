@@ -14,12 +14,14 @@ let branch = function
   | o -> invalid_arg ("branch " ^ spelling o)
 
 let alu = function
-  | ADD -> "add" | SUB -> "sub" | MUL -> "mul" | DIV -> "div" | REM -> "rem" | AND -> "and" | OR -> "or"
+  | ADD -> "add" | SUB -> "sub" | MUL -> "mul" | DIV -> "div" | REM -> "rem" | AND -> "and"
+  | OR -> "or"
   | XOR -> "xor" | SHL -> "sll" | SHR -> "srl" | SAR -> "sra"
   | o -> invalid_arg ("alu " ^ spelling o)
 
 let alu_imm = function
-  | ADD -> Some "addi" | AND -> Some "andi" | OR -> Some "ori" | XOR -> Some "xori" | SHL -> Some "slli"
+  | ADD -> Some "addi" | AND -> Some "andi" | OR -> Some "ori" | XOR -> Some "xori"
+  | SHL -> Some "slli"
   | SHR -> Some "srli" | SAR -> Some "srai" | _ -> None
 
 (* The D extension's mnemonics: arithmetic, comparisons, one-operand operators. *)
@@ -137,7 +139,9 @@ let literal (v : int64) = Printf.sprintf "%s%016Lx" pool_prefix v
 let short_li v =
   if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then true
   else
-    let rec tz v n = if Int64.logand v 1L = 1L then n else tz (Int64.shift_right_logical v 1) (n + 1) in
+    let rec tz v n =
+      if Int64.logand v 1L = 1L then n else tz (Int64.shift_right_logical v 1) (n + 1)
+    in
     let s = tz v 0 in
     let c = Int64.shift_right v s in
     s >= 12 && Int64.compare c (-2048L) >= 0 && Int64.compare c 2048L < 0
@@ -235,7 +239,8 @@ let move_to s d o =
     | Imm v ->
       let asm, src = fconst_asm v in
       op s asm [ d ] src
-    | Temp t when isf s t -> if d <> t then emit s (Move { asm = "fmv.d `d0, `s0"; dst = d; src = t })
+    | Temp t when isf s t ->
+      if d <> t then emit s (Move { asm = "fmv.d `d0, `s0"; dst = d; src = t })
     | Temp t -> op s "fmv.d.x `d0, `s0" [ d ] [ t ])
   else
     match o with
@@ -371,11 +376,13 @@ let rec quad s q =
   match q with
   | Bin { dst; op = op_; a; b } when real_result op_ || real_operands op_ -> fbinop s dst op_ a b
   | Bin { dst; op = op_; a; b } ->
-    if s.f.fregs && isf s dst then into s dst false (fun r -> quad s (Bin { dst = r; op = op_; a; b }))
+    if s.f.fregs && isf s dst then
+      into s dst false (fun r -> quad s (Bin { dst = r; op = op_; a; b }))
     else binop s dst op_ a b
   | Copy { dst; src } -> move_to s dst src
   | Load { dst; base; off; width = 8 } when s.f.fregs && isf s dst -> load s "fld" dst base off
-  | Store { base; off; src = Temp t; width = _ } when s.f.fregs && isf s t -> store s "fsd" t base off
+  | Store { base; off; src = Temp t; width = _ } when s.f.fregs && isf s t ->
+    store s "fsd" t base off
   | Load { dst; base; off; width } when s.f.fregs && isf s dst ->
     into s dst false (fun r -> quad s (Load { dst = r; base; off; width }))
   | Load { dst; base; off; width } -> load s (if width = 1 then "lbu" else "ld") dst base off
@@ -394,7 +401,8 @@ let rec quad s q =
     let rb = reg s b in
     (* [call], not [j]: the runtime is after all the text, maybe past the ±1 MiB of [j];
        [__rt_error] never returns, so [ra] may go *)
-    op s (Printf.sprintf "%s `s0, `s1, 1f\n    call __rt_error%d\n1:" (branch rel) code) [] [ ra; rb ]
+    op s (Printf.sprintf "%s `s0, `s1, 1f\n    call __rt_error%d\n1:" (branch rel) code)
+      [] [ ra; rb ]
   | Phi _ -> failwith "φ reached instruction selection"
 
 (* d := fn(args), with the static link [link] for a nested routine.  A call
@@ -422,7 +430,8 @@ and call s dst fn xs link =
   let used = regs @ (match link with Some lk -> to_ s t2 lk; [ t2 ] | None -> []) in
   (* -O: jal (±1 MiB) to a routine of this module that is not exported *)
   let near = match s.tune with Some t -> List.mem fn t.near | None -> false in
-  op s ((if near then "jal " else "call ") ^ fn) (caller @ (if s.fpu then ftemps @ fargs else [])) used;
+  let clobbered = caller @ (if s.fpu then ftemps @ fargs else []) in
+  op s ((if near then "jal " else "call ") ^ fn) clobbered used;
   let ret = if List.mem_assoc fn s.fsig && real_res then List.hd fargs else List.hd args in
   Option.iter (fun d -> move_to s d (Temp ret)) dst
 
@@ -436,7 +445,8 @@ let term s t nxt here =
   | Branch { rel; a; b; then_; else_ } ->
     let rel, th, el =
       (* fall into then, or (-O) jump to the colder then: branch on the negation *)
-      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then (negate rel, else_, then_)
+      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then
+        (negate rel, else_, then_)
       else (rel, then_, else_)
     in
     let ra = reg s a in
@@ -444,14 +454,17 @@ let term s t nxt here =
     let lt = block_label f th and le = block_label f el in
     let fall = if Some el = nxt then le else lt ^ ".f" ^ string_of_int s.count in
     if s.long then
-      op s ~jumps:[ lt; fall ] (Printf.sprintf "%s `s0, `s1, 1f\n    j %s\n1:" (branch (negate rel)) lt) [] [ ra; rb ]
+      op s ~jumps:[ lt; fall ]
+        (Printf.sprintf "%s `s0, `s1, 1f\n    j %s\n1:" (branch (negate rel)) lt) [] [ ra; rb ]
     else op s ~jumps:[ lt; fall ] (Printf.sprintf "%s `s0, `s1, %s" (branch rel) lt) [] [ ra; rb ];
     if Some el <> nxt then begin
       emit s (Label { asm = fall ^ ":"; label = fall });
       op s ~jumps:[ le ] ("j " ^ le) [] []
     end
   | Ret { value } ->
-    let ret = match List.assoc_opt f.name s.fsig with Some (_, true) -> List.hd fargs | _ -> List.hd args in
+    let ret =
+      match List.assoc_opt f.name s.fsig with Some (_, true) -> List.hd fargs | _ -> List.hd args
+    in
     Option.iter (fun v -> move_to s ret v) value;
     if s.framed then List.iter (fun (r, t) -> mv s r t) s.saves;
     let src = (if value <> None then [ ret ] else []) @ List.map fst s.saves in
@@ -478,7 +491,11 @@ let block_order s =
   match shrink_wrap s with
   | None -> order
   | Some w ->
-    let x = match (block f f.entry).term with Branch r -> if r.else_ = w then r.then_ else r.else_ | _ -> assert false in
+    let x =
+      match (block f f.entry).term with
+      | Branch r -> if r.else_ = w then r.then_ else r.else_
+      | _ -> assert false
+    in
     f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
 
 (* The entry: callee-saved registers into temps (not before a shrink-wrapped
@@ -572,6 +589,7 @@ let select ?(fsig = []) (f : function_) (callee_saved : int list) tune : instr l
   let out = run (selector ~long:false f callee_saved tune fsig) in
   if List.length out > 900 then run (selector ~long:true f callee_saved tune fsig) else out
 
-(** With every conditional branch long (target/riscv64.py: [Selector(f, callee_saved, True).run()]). *)
+(** With every conditional branch long (target/riscv64.py:
+    [Selector(f, callee_saved, True).run()]). *)
 let select_long ?(fsig = []) (f : function_) (callee_saved : int list) tune : instr list =
   run (selector ~long:true f callee_saved tune fsig)

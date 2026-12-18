@@ -30,8 +30,8 @@ let loops (f : Quad.function_) : (string * int) list =
   let checks = Loopopts.checkelim f ls d in
   let strength = Loopopts.strength_reduce f ls d in
   let pointers, lftr = Loopopts.ivpointers f ls d in
-  [ ("loops", n); ("licm", licm); ("checks", checks); ("strength", strength); ("pointers", pointers);
-    ("lftr", lftr) ]
+  [ ("loops", n); ("licm", licm); ("checks", checks); ("strength", strength);
+    ("pointers", pointers); ("lftr", lftr) ]
 
 let optimize (f : Quad.function_) : (string * int) list =
   scalar f;

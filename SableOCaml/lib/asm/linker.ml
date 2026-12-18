@@ -39,7 +39,8 @@ type machine = {
   mpage : int;
   code_align : int;            (* .text's least alignment *)
   mfill : int -> string;       (* n bytes of padding in .text *)
-  insn_align : int;            (* each object's .text's least alignment: where an instruction can start *)
+  insn_align : int;
+      (* each object's .text's least alignment: where an instruction can start *)
 }
 
 let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
@@ -47,14 +48,21 @@ let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xF
 let machines = [
   { mname = Riscv64; em = 243; mbase = base; mpage = page; code_align = 4; insn_align = 4;
     (* zeros up to the next word, then no-ops, as GNU as pads *)
-    mfill = (fun n -> String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> nop_bytes))) };
-  { mname = Aarch64; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4; mfill = A64.fill };
+    mfill =
+      (fun n ->
+        String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> nop_bytes)))
+  };
+  { mname = Aarch64; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4;
+    mfill = A64.fill };
   { mname = X86_64; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; insn_align = 1;
     mfill = X64.link_fill };
 ]
 
 let machine_of (objs : obj array) =
-  let names = List.sort_uniq compare (Array.to_list (Array.map (fun (o : obj) -> Machine.name o.machine) objs)) in
+  let names =
+    List.sort_uniq compare
+      (Array.to_list (Array.map (fun (o : obj) -> Machine.name o.machine) objs))
+  in
   match names with
   | [] -> List.hd machines
   | [ n ] -> List.find (fun m -> Machine.name m.mname = n) machines
@@ -103,7 +111,8 @@ let place (objs : obj array) ~start ?(synth = []) order =
   let out = Array.init 4 (fun _ -> Buffer.create 1024) in
   (* object i's part of [sec], after [size] bytes of it, from [start] *)
   let add_part sec start size (i, o) =
-    let size' = round_up size (if sec = text then max o.align.(sec) mach.insn_align else o.align.(sec)) in
+    let align = if sec = text then max o.align.(sec) mach.insn_align else o.align.(sec) in
+    let size' = round_up size align in
     let pad = size' - size in
     if sec <> bss then begin
       (* .text is padded with no-ops *)
@@ -122,7 +131,8 @@ let place (objs : obj array) ~start ?(synth = []) order =
           | Some (sz, al) -> (round_up cur al, sz)
           | None ->
               let sec = Option.get (Section.obj_index s) in
-              let al = Array.fold_left (fun m o -> max m o.align.(sec)) (if sec <> text then 8 else mach.code_align) objs in
+              let least = if sec <> text then 8 else mach.code_align in
+              let al = Array.fold_left (fun m o -> max m o.align.(sec)) least objs in
               let start = round_up cur al in
               (start, Seq.fold_left (add_part sec start) 0 (Array.to_seqi objs))
         in
@@ -160,10 +170,14 @@ let symbols (objs : obj array) (part : int array array) =
             Hashtbl.replace exported s.sname a;
             Ordered.replace table s.sname a
           end else if not (is_local_label s.sname) then
-            let name = if Ordered.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname in
+            let name =
+              if Ordered.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname
+            in
             Ordered.replace table name a)
         o.symbols;
-      List.iter (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g) (List.sort compare o.globals))
+      List.iter
+        (fun g -> if find_symbol o g = None then fail ".globl %s is not defined" g)
+        (List.sort compare o.globals))
     objs;
   (exported, Ordered.to_list table)
 
@@ -208,7 +222,10 @@ let layout_and_relocate ?(entry = "_start") objs =
   let objs = Array.of_list objs in
   let text_off = (64 + (2 * 56) + 15) land lnot 15 in
   let mach = machine_of objs in
-  let lay = place objs ~start:(mach.mbase + text_off) [ Place Text; Place Rodata; New_page; Place Data; Place Bss ] in
+  let lay =
+    place objs ~start:(mach.mbase + text_off)
+      [ Place Text; Place Rodata; New_page; Place Data; Place Bss ]
+  in
   let exported, table = symbols objs lay.part in
   Array.iteri (fun i o ->
       Array.iter (fun r ->

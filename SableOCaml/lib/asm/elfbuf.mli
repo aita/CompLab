@@ -55,11 +55,13 @@ val shdr :
 
 (** A program header (56 bytes); its physical address is [vaddr]. *)
 val phdr :
-  t -> typ:int -> flags:int -> offset:int -> vaddr:int -> filesz:int -> memsz:int -> align:int -> unit
+  t -> typ:int -> flags:int -> offset:int -> vaddr:int -> filesz:int -> memsz:int -> align:int ->
+  unit
 
 (** The ELF header (64 bytes) of a file for [em] (default EM_RISCV). *)
 val ehdr :
-  ?em:int -> t -> typ:int -> entry:int -> phoff:int -> shoff:int -> phnum:int -> shnum:int -> shstrndx:int -> unit
+  ?em:int -> t -> typ:int -> entry:int -> phoff:int -> shoff:int -> phnum:int -> shnum:int ->
+  shstrndx:int -> unit
 
 (** {1 String tables} *)
 

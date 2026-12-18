@@ -22,7 +22,8 @@ let stops = [ "call"; "jal"; "jalr"; "bl"; "blr"; "ret"; "ecall"; "syscall" ]
 
 (** Python's [str.split()]: the words, split at blanks. *)
 let words s =
-  List.filter (fun w -> w <> "") (String.split_on_char ' ' (String.map (fun c -> if c = '\t' || c = '\r' then ' ' else c) s))
+  let spaced = String.map (fun c -> if c = '\t' || c = '\r' then ' ' else c) s in
+  List.filter (fun w -> w <> "") (String.split_on_char ' ' spaced)
 
 let lines asm = List.filter (fun w -> w <> []) (List.map words (String.split_on_char '\n' asm))
 
@@ -32,14 +33,17 @@ let contains s sub =
   go 0
 
 let starts s p = String.length s >= String.length p && String.sub s 0 (String.length p) = p
-let ends s p = String.length s >= String.length p && String.sub s (String.length s - String.length p) (String.length p) = p
+let ends s p =
+  String.length s >= String.length p
+  && String.sub s (String.length s - String.length p) (String.length p) = p
 
 (* An instruction no other moves across: a label, a jump, a call. *)
 let barrier = function
   | Label _ -> true
   | Move _ -> false
   | Oper { asm; jumps; _ } ->
-    jumps <> None || contains asm "__rt_" || List.exists (fun w -> List.mem (List.hd w) stops || ends (List.hd w) ":") (lines asm)
+    jumps <> None || contains asm "__rt_"
+    || List.exists (fun w -> List.mem (List.hd w) stops || ends (List.hd w) ":") (lines asm)
 
 (* How an instruction touches memory. *)
 type access = No_memory | Load | Store
@@ -164,7 +168,9 @@ let schedule_run (run : instr array) (tg : Target.t) colour : instr array * int 
     let succ, pred = dependences run tg colour lat in
     let order = list_schedule succ pred lat in
     if finish_time order pred lat < finish_time (List.init n Fun.id) pred lat then begin
-      let moved = List.length (List.filter (fun (p, j) -> p <> j) (List.mapi (fun p j -> (p, j)) order)) in
+      let moved =
+        List.length (List.filter (fun (p, j) -> p <> j) (List.mapi (fun p j -> (p, j)) order))
+      in
       (Array.of_list (List.map (fun j -> run.(j)) order), moved)
     end
     else (run, 0)

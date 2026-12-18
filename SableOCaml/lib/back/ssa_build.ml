@@ -31,7 +31,8 @@ let block_liveness (f : function_) : (block_id, IS.t) Hashtbl.t =
     (fun b ->
       (* upward-exposed uses and definitions, instruction by instruction *)
       let step (u, d) (uses, defs) =
-        (List.fold_left (fun u t -> if IS.mem t d then u else IS.add t u) u uses, IS.union d (IS.of_list defs))
+        ( List.fold_left (fun u t -> if IS.mem t d then u else IS.add t u) u uses,
+          IS.union d (IS.of_list defs) )
       in
       let u, d =
         List.fold_left step
@@ -56,12 +57,14 @@ let block_liveness (f : function_) : (block_id, IS.t) Hashtbl.t =
                 let phidst = IS.of_list (List.map (fun p -> p.pdst) sb.phis) in
                 let out = IS.union out (IS.diff (Hashtbl.find live_in s) phidst) in
                 List.fold_left
-                  (fun out p -> match List.assoc_opt b p.pargs with Some (Temp a) -> IS.add a out | _ -> out)
+                  (fun out p ->
+                    match List.assoc_opt b p.pargs with Some (Temp a) -> IS.add a out | _ -> out)
                   out sb.phis)
               IS.empty (successors blk.term)
           in
           let nw = IS.union (Hashtbl.find use b) (IS.diff out (Hashtbl.find dfn b)) in
-          if IS.equal nw (Hashtbl.find live_in b) then changed else (Hashtbl.replace live_in b nw; true))
+          if IS.equal nw (Hashtbl.find live_in b) then changed
+          else (Hashtbl.replace live_in b nw; true))
         false order
     in
     if changed then fixpoint ()
@@ -85,7 +88,8 @@ let place_phis (f : function_) (d : Dom.t) live params =
     | Some s -> Probe_set.add s b
     | None -> Ordered_table.replace defsites t (Probe_set.of_list [ b ])
   in
-  List.iter (fun b -> List.iter (fun q -> List.iter (fun t -> site t b.id) (defs q)) b.body) (blocks f);
+  List.iter (fun b -> List.iter (fun q -> List.iter (fun t -> site t b.id) (defs q)) b.body)
+    (blocks f);
   Probe_set.iter (fun t -> site t f.entry) params;
   let placed = Hashtbl.create 64 in  (* block -> its new φs, newest first *)
   Ordered_table.iter
@@ -142,7 +146,8 @@ let rename (f : function_) (d : Dom.t) params =
   let rec walk = function
     | [] -> ()
     | `Leave pushed :: rest ->
-      List.iter (fun t -> Hashtbl.replace stacks t (List.tl (Hashtbl.find stacks t))) (List.rev pushed);
+      List.iter (fun t -> Hashtbl.replace stacks t (List.tl (Hashtbl.find stacks t)))
+        (List.rev pushed);
       walk rest
     | `Enter b :: rest ->
       let pushed = ref [] in
@@ -174,10 +179,14 @@ let build (f : function_) : Dom.t =
   ensure_entry_has_no_preds f;
   let d = Dom.dominators f in
   let live = block_liveness f in
-  let params = Probe_set.union (Probe_set.of_list f.params) (Probe_set.of_list (Option.to_list f.link)) in
+  let params =
+    Probe_set.union (Probe_set.of_list f.params) (Probe_set.of_list (Option.to_list f.link))
+  in
 
   (* Strictness: what is live on entry and is not a parameter starts at 0. *)
-  let undefined = IS.elements (IS.filter (fun t -> not (Probe_set.mem params t)) (Hashtbl.find live f.entry)) in
+  let undefined =
+    IS.elements (IS.filter (fun t -> not (Probe_set.mem params t)) (Hashtbl.find live f.entry))
+  in
   let eb = block f f.entry in
   eb.body <- List.map (fun t -> Copy { dst = t; src = Imm 0L }) undefined @ eb.body;
 
@@ -231,6 +240,8 @@ let check_ssa (f : function_) =
         blk.phis;
       let items = List.map uses blk.body @ [ term_uses blk.term ] in
       List.iteri
-        (fun k us -> List.iter (fun t -> if not (avail t b k) then fail "%%%d used in B%d not dominated" t b) us)
+        (fun k us ->
+          let check t = if not (avail t b k) then fail "%%%d used in B%d not dominated" t b in
+          List.iter check us)
         items)
     d.rpo

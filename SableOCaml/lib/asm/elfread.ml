@@ -61,7 +61,8 @@ let map_result f l =
 let table s ~off ~n ~size f =
   init_result n (fun i ->
       let o = off + size * i in
-      if o >= 0 && o <= String.length s - size then Ok (f o) else Error "a table is outside the file")
+      if o >= 0 && o <= String.length s - size then Ok (f o)
+      else Error "a table is outside the file")
 
 let of_string s =
   let len = String.length s in
@@ -71,8 +72,9 @@ let of_string s =
   let e_phnum = u16 s 56 and e_shnum = u16 s 60 and e_shstrndx = u16 s 62 in
   let* phdrs =
     table s ~off:e_phoff ~n:e_phnum ~size:56 (fun o ->
-        { p_type = u32 s o; p_flags = u32 s (o + 4); p_offset = u64 s (o + 8); p_vaddr = u64 s (o + 16);
-          p_filesz = u64 s (o + 32); p_memsz = u64 s (o + 40); p_align = u64 s (o + 48) })
+        { p_type = u32 s o; p_flags = u32 s (o + 4); p_offset = u64 s (o + 8);
+          p_vaddr = u64 s (o + 16); p_filesz = u64 s (o + 32); p_memsz = u64 s (o + 40);
+          p_align = u64 s (o + 48) })
   in
   let* raw =
     table s ~off:e_shoff ~n:e_shnum ~size:64 (fun o ->
@@ -101,7 +103,8 @@ let symbols_of t sh =
   List.init (sh.sh_size / 24) (fun i ->
       let o = sh.sh_offset + 24 * i in
       { st_name = cstring t.file (strs.sh_offset + u32 t.file o); st_info = u8 t.file (o + 4);
-        st_shndx = u16 t.file (o + 6); st_value = u64 t.file (o + 8); st_size = u64 t.file (o + 16) })
+        st_shndx = u16 t.file (o + 6); st_value = u64 t.file (o + 8);
+        st_size = u64 t.file (o + 16) })
 
 let symbols t name = Option.fold ~none:[] ~some:(symbols_of t) (section t name)
 let symtab t = symbols t ".symtab"
@@ -118,8 +121,11 @@ let relas t name = Option.fold ~none:[] ~some:(relas_of t) (section t name)
 
 let offset_of_addr t a =
   List.find_map (fun p ->
-      if p.p_type = 1 && a >= p.p_vaddr && a < p.p_vaddr + p.p_filesz then Some (a - p.p_vaddr + p.p_offset)
+      if p.p_type = 1 && a >= p.p_vaddr && a < p.p_vaddr + p.p_filesz then
+        Some (a - p.p_vaddr + p.p_offset)
       else None) t.phdrs
 
 let read_word t a =
-  match offset_of_addr t a with Some o -> u32 t.file o | None -> raise (Bad_elf "address not in the file")
+  match offset_of_addr t a with
+  | Some o -> u32 t.file o
+  | None -> raise (Bad_elf "address not in the file")

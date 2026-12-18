@@ -111,7 +111,81 @@ let is_symbol s = s <> "" && (not (is_digit s.[0])) && String.for_all is_word s
 
 let fits v bits = v >= - (1 lsl (bits - 1)) && v < 1 lsl (bits - 1)
 
-let rec operand s =
+(* The signed terms inside a memory operand's brackets: ([+-]?)\s*([^+-]+), repeatedly. *)
+let memory_terms inner =
+  let terms = ref [] and i = ref 0 and m = String.length inner in
+  while !i < m do
+    let sign =
+      if inner.[!i] = '+' || inner.[!i] = '-' then (let c = inner.[!i] in incr i; Some c)
+      else None
+    in
+    while !i < m && is_space inner.[!i] do incr i done;
+    let st = !i in
+    while !i < m && inner.[!i] <> '+' && inner.[!i] <> '-' do incr i done;
+    if !i > st then terms := (sign, strip (String.sub inner st (!i - st))) :: !terms
+  done;
+  List.rev !terms
+
+(* A number term, with its sign. *)
+let displacement sign t =
+  let v =
+    match to_int (parse_imm t) with
+    | Some v -> v
+    | None ->
+        fail "displacement %s%s does not fit in 32 bits" (if sign = Some '-' then "-" else "")
+          (show (parse_imm t))
+  in
+  if sign = Some '-' then - v else v
+
+(* The scale of an index register: reg*1, *2, *4 or *8. *)
+let scale_of = function
+  | None -> 1
+  | Some x ->
+      (match int_of_string_opt (strip x) with
+       | Some v when List.mem v [ 1; 2; 4; 8 ] -> v
+       | _ -> fail "bad scale: %s" x)
+
+(* [base + index*scale + disp] or [rip + sym + disp], of [width] if stated. *)
+let memory s width =
+  let bad () = fail "bad memory operand: %s" s in
+  let n = String.length s in
+  if n < 2 || s.[n - 1] <> ']' then bad ();
+  let regs = ref [] and disp = ref 0 and sym = ref None and rip = ref false in
+  let register_term t =
+    let r, sc =
+      match String.index_opt t '*' with
+      | Some p -> (strip (String.sub t 0 p), Some (String.sub t (p + 1) (String.length t - p - 1)))
+      | None -> (t, None)
+    in
+    if r = "rip" && sc = None && !regs = [] && not !rip then rip := true
+    else
+      match reg_of r with
+      | Some (num, 64) -> regs := (num, scale_of sc) :: !regs
+      | _ -> if !rip && !sym = None && is_symbol t then sym := Some t else bad ()
+  in
+  List.iter
+    (fun (sign, t) ->
+      if is_number t then disp := !disp + displacement sign t
+      else begin
+        if sign = Some '-' then bad ();
+        register_term t
+      end)
+    (memory_terms (String.sub s 1 (n - 2)));
+  let regs = List.rev !regs in
+  if !rip then begin
+    if regs <> [] || !sym = None then bad ();
+    Mem { base = None; index = None; scale = 1; disp = !disp; msym = !sym; width }
+  end else begin
+    (* the register with a scale is the index *)
+    let regs = match regs with [ (a, sa); b ] when sa <> 1 -> [ b; (a, sa) ] | r -> r in
+    match regs with
+    | [ (b, 1) ] -> Mem { base = Some b; index = None; scale = 1; disp = !disp; msym = None; width }
+    | [ (b, 1); (x, sc) ] when x <> 4 ->
+        Mem { base = Some b; index = Some x; scale = sc; disp = !disp; msym = None; width }
+    | _ -> bad ()
+  end
+
+let operand s =
   let s = strip s in
   let width_of = function
     | "byte" -> Some 8
@@ -148,63 +222,6 @@ let rec operand s =
             if is_number s then Imm (parse_imm s)
             else if is_symbol s then Sym s
             else fail "bad operand: %s" s
-
-and memory s width =
-  let bad () = fail "bad memory operand: %s" s in
-  let n = String.length s in
-  if n < 2 || s.[n - 1] <> ']' then bad ();
-  (* ([+-]?)\s*([^+-]+), repeatedly *)
-  let inner = String.sub s 1 (n - 2) in
-  let terms = ref [] and i = ref 0 and m = String.length inner in
-  while !i < m do
-    let sign =
-      if inner.[!i] = '+' || inner.[!i] = '-' then (let c = inner.[!i] in incr i; Some c)
-      else None
-    in
-    while !i < m && is_space inner.[!i] do incr i done;
-    let st = !i in
-    while !i < m && inner.[!i] <> '+' && inner.[!i] <> '-' do incr i done;
-    if !i > st then terms := (sign, strip (String.sub inner st (!i - st))) :: !terms
-  done;
-  let regs = ref [] and disp = ref 0 and sym = ref None and rip = ref false in
-  List.iter (fun (sign, t) ->
-      if is_number t then begin
-        let v = match to_int (parse_imm t) with
-          | Some v -> v
-          | None ->
-              fail "displacement %s%s does not fit in 32 bits" (if sign = Some '-' then "-" else "")
-                (show (parse_imm t)) in
-        disp := if sign = Some '-' then !disp - v else !disp + v
-      end else begin
-        if sign = Some '-' then bad ();
-        let r, sc = match String.index_opt t '*' with
-          | Some p ->
-              (strip (String.sub t 0 p), Some (String.sub t (p + 1) (String.length t - p - 1)))
-          | None -> (t, None) in
-        if r = "rip" && sc = None && !regs = [] && not !rip then rip := true
-        else match reg_of r with
-          | Some (num, 64) ->
-              let scale = match sc with
-                | None -> 1
-                | Some x -> (match int_of_string_opt (strip x) with
-                    | Some v when List.mem v [ 1; 2; 4; 8 ] -> v
-                    | _ -> fail "bad scale: %s" x) in
-              regs := (num, scale) :: !regs
-          | _ -> if !rip && !sym = None && is_symbol t then sym := Some t else bad ()
-      end)
-    (List.rev !terms);
-  let regs = List.rev !regs in
-  if !rip then begin
-    if regs <> [] || !sym = None then bad ();
-    Mem { base = None; index = None; scale = 1; disp = !disp; msym = !sym; width }
-  end else begin
-    let regs = match regs with [ (a, sa); b ] when sa <> 1 -> [ b; (a, sa) ] | r -> r in
-    match regs with
-    | [ (b, 1) ] -> Mem { base = Some b; index = None; scale = 1; disp = !disp; msym = None; width }
-    | [ (b, 1); (x, sc) ] when x <> 4 ->
-        Mem { base = Some b; index = Some x; scale = sc; disp = !disp; msym = None; width }
-    | _ -> bad ()
-  end
 
 (* Encoding: REX prefix, opcode, ModRM, SIB, displacement and immediate. *)
 

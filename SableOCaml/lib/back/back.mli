@@ -27,7 +27,8 @@ type stat = Int of int | Pair of int * int
 (** What compiling one module gives. *)
 type output = {
   program : string;  (** the module's assembly, without the runtime *)
-  dumps : (Stage.t * string) list;  (** stage -> text, for the stages that ran, in [Stage.all] order *)
+  dumps : (Stage.t * string) list;
+      (** stage -> text, for the stages that ran, in [Stage.all] order *)
   stats : (string * (string * stat) list) list;  (** per function, in Python's order *)
 }
 
@@ -35,7 +36,8 @@ type output = {
     temp in memory). *)
 type regalloc = Irc | Naive
 
-val compile : ?target:Target.t -> optimize:bool -> regalloc:regalloc -> k:int -> Quad.module_ -> output
+val compile :
+  ?target:Target.t -> optimize:bool -> regalloc:regalloc -> k:int -> Quad.module_ -> output
 (** For [target] (default RISC-V, see [Targets.get]); [k] is the number of
     colours, from the target's [kmin] to its [kmax] ([Invalid_argument] below).
     A function whose allocated code has a short branch that may not reach

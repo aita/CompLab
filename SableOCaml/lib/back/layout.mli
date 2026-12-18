@@ -20,7 +20,8 @@ val liveness : Quad.function_ -> (Quad.block_id, IS.t) Hashtbl.t * (Quad.block_i
     may build ([None]: any number) when [saved] callee-saved registers may
     hold them. *)
 val hoist_homes :
-  Quad.function_ -> int -> (Quad.block_id, Quad.block_id) Hashtbl.t * (Quad.block_id, int option) Hashtbl.t
+  Quad.function_ -> int ->
+  (Quad.block_id, Quad.block_id) Hashtbl.t * (Quad.block_id, int option) Hashtbl.t
 
 (** The label where a shrink-wrapped routine sets up its frame. *)
 val frame_label : Quad.function_ -> string

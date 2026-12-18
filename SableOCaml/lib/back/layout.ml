@@ -25,19 +25,25 @@ let natural_loops (f : function_) : (block_id * IS.t) list =
     if not (Dom.dominates d s b) then headers
     else
       let set, headers =
-        match Hashtbl.find_opt body s with Some set -> (set, headers) | None -> (IS.singleton s, s :: headers)
+        match Hashtbl.find_opt body s with
+        | Some set -> (set, headers)
+        | None -> (IS.singleton s, s :: headers)
       in
       Hashtbl.replace body s (grow set [ b ]);
       headers
   in
   let headers =
-    List.fold_left (fun headers b -> List.fold_left (fun hs s -> back_edge hs b s) headers (successors (block f b).term))
+    List.fold_left
+      (fun headers b ->
+        List.fold_left (fun hs s -> back_edge hs b s) headers (successors (block f b).term))
       [] d.rpo
   in
   let loops = List.rev_map (fun h -> (h, Hashtbl.find body h)) headers in
   List.stable_sort (fun (_, a) (_, b) -> compare (IS.cardinal a) (IS.cardinal b)) loops
 
-let rec index_of x = function [] -> raise Not_found | y :: r -> if y = x then 0 else 1 + index_of x r
+let rec index_of x = function
+  | [] -> raise Not_found
+  | y :: r -> if y = x then 0 else 1 + index_of x r
 
 (* [a.(i) .. a.(j - 1)] *)
 let sub a i j = Array.to_list (Array.sub a i (j - i))
@@ -112,7 +118,9 @@ let last_exit_test (f : function_) ~inner h body top =
       match term_of f top.(e) with
       | Branch { then_; else_; _ } when Hashtbl.find inner top.(e) = h -> (
         let next = top.(e + 1) in
-        let other = if else_ = next then Some then_ else if then_ = next then Some else_ else None in
+        let other =
+          if else_ = next then Some then_ else if then_ = next then Some else_ else None
+        in
         match other with Some o when not (IS.mem o body) -> Some e | _ -> scan (e - 1))
       | _ -> scan (e - 1)
   in

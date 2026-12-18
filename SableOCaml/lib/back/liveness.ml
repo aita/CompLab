@@ -9,7 +9,9 @@ module IS = Set.Make (Int)
 
 let successors (code : instr array) : int list array =
   let where = Hashtbl.create 64 in
-  Array.iteri (fun k i -> match i with Label { label; _ } -> Hashtbl.replace where label k | _ -> ()) code;
+  Array.iteri
+    (fun k i -> match i with Label { label; _ } -> Hashtbl.replace where label k | _ -> ())
+    code;
   let n = Array.length code in
   Array.mapi
     (fun k i ->
