@@ -63,7 +63,8 @@ let merge_pair f (body : quad array) slot i j later =
       Load { dst = c; base = a; off = 0L; width = 8 } ]
   in
   let without_later = List.filteri (fun k _ -> k <> j) (Array.to_list body) in
-  Array.of_list (List.concat (List.mapi (fun k q -> if k = i then at_first else [ q ]) without_later))
+  Array.of_list
+    (List.concat (List.mapi (fun k q -> if k = i then at_first else [ q ]) without_later))
 
 (* The open calls after a pair merged at [i]: the pair's key goes, and the
    removed call defined [d], so calls whose argument it is are no longer
@@ -109,7 +110,9 @@ let pair_block f (b : block) slot =
 (* Pair the Sin and Cos calls of every routine of m; returns how many pairs each had. *)
 let sincos_module (m : module_) : (string * int) list =
   let slot =
-    1 + List.fold_left (fun acc f -> List.fold_left max acc (Ordered_table.keys f.slots)) (-1) m.functions
+    1
+    + List.fold_left (fun acc f -> List.fold_left max acc (Ordered_table.keys f.slots)) (-1)
+        m.functions
   in
   let slot = ref slot in
   List.map

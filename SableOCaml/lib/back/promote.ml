@@ -27,7 +27,8 @@ type item =
   | Plain of quad
   | Save of { slot : int; mutable needed : bool }  (** [store [s] := v], if needed *)
   | Reload of int  (** [v := load [s]] after a call that may write [s] *)
-  | Fill of { slot : int; mutable needed : bool }  (** [v := load [s]] where v may not hold the value *)
+  | Fill of { slot : int; mutable needed : bool }
+      (** [v := load [s]] where v may not hold the value *)
   | Kill of int  (** after a call that may write [s] (in a nested routine) *)
 
 (* The items of every block, by block id. *)
@@ -257,7 +258,8 @@ let close_over_calls (m : module_) ~may_read ~may_write =
   List.iter (fun (f : function_) -> Hashtbl.replace routines f.name ()) m.functions;
   let call (r, w, changed) = function
     | Call { fn; _ } when Hashtbl.mem routines fn ->
-      let r' = IS.union r (Hashtbl.find may_read fn) and w' = IS.union w (Hashtbl.find may_write fn) in
+      let r' = IS.union r (Hashtbl.find may_read fn) in
+      let w' = IS.union w (Hashtbl.find may_write fn) in
       if IS.equal r' r && IS.equal w' w then (r, w, changed) else (r', w', true)
     | _ -> (r, w, changed)
   in
@@ -486,7 +488,8 @@ let rewrite_own (p : t) (f : function_) : int =
       let named = own_items_to_quads p f items pr in
       Ssa_build.ensure_entry_has_no_preds f;
       let entry = block f f.entry in
-      entry.body <- List.map (fun s -> Copy { dst = temp_of pr s; src = Imm 0L }) slots @ entry.body;
+      entry.body <-
+        List.map (fun s -> Copy { dst = temp_of pr s; src = Imm 0L }) slots @ entry.body;
       let unused s = not (Hashtbl.mem named s || Hashtbl.mem p.foreign s) in
       List.iter (fun s -> if unused s then Ordered_table.remove f.slots s) slots;
       List.length slots
@@ -662,9 +665,12 @@ let fill_on_loop_entry (f : function_) (items : items) slots pr order preds =
 let save_where_lost (f : function_) (items : items) order ~in_valid ~out_valid =
   List.iter
     (fun b ->
-      let lost_to acc h = IS.union acc (IS.diff (Hashtbl.find out_valid b) (Hashtbl.find in_valid h)) in
+      let lost_to acc h =
+        IS.union acc (IS.diff (Hashtbl.find out_valid b) (Hashtbl.find in_valid h))
+      in
       let lost = List.fold_left lost_to IS.empty (successors (block f b).term) in
-      append_items items b (List.map (fun s -> Save { slot = s; needed = true }) (IS.elements lost)))
+      let saves = List.map (fun s -> Save { slot = s; needed = true }) (IS.elements lost) in
+      append_items items b saves)
     order
 
 (* The items become quads again: the saves and fills that are needed, as

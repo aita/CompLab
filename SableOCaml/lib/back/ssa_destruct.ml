@@ -2,18 +2,24 @@
 
    Python counterpart: Sable/sable/ssa/destruct.py.
    Book: Sable/doc/04-ssa.md §7, §8; Sable/doc/21-backopt.md §7.
-   Algorithm: Briggs et al. (1998) and Boissinot et al. (2009): φs as parallel copies on split edges. *)
+   Algorithm: Briggs et al. (1998) and Boissinot et al. (2009): φs as parallel copies on split
+   edges. *)
 
 open Sable_ir
 open Quad
 
 (** Put a parallel copy [(d, s)] in sequence; [fresh] breaks the cycles. *)
 let sequentialize (par : (temp * operand) list) (fresh : temp) : (temp * operand) list =
-  let rec remove_first x = function [] -> [] | y :: r -> if y = x then r else y :: remove_first x r in
+  let rec remove_first x = function
+    | [] -> []
+    | y :: r -> if y = x then r else y :: remove_first x r
+  in
   let rec go out = function
     | [] -> List.rev out
     | (d0, s0) :: rest as pending ->
-      let reads = List.filter_map (fun (_, s) -> match s with Temp t -> Some t | Imm _ -> None) pending in
+      let reads =
+        List.filter_map (fun (_, s) -> match s with Temp t -> Some t | Imm _ -> None) pending
+      in
       (match List.find_opt (fun (d, _) -> not (List.mem d reads)) pending with
        | Some c -> go (c :: out) (remove_first c pending)
        (* a cycle: the first copy's source goes to [fresh], and the copy reads it from there *)
@@ -62,7 +68,9 @@ let latch_facts (f : function_) =
   let def_sites = Hashtbl.create 64 in
   List.iter
     (fun b ->
-      List.iteri (fun k q -> List.iter (fun t -> Tbl.push def_sites t (b.id, k)) (Quad.defs q)) b.body)
+      List.iteri
+        (fun k q -> List.iter (fun t -> Tbl.push def_sites t (b.id, k)) (Quad.defs q))
+        b.body)
     (blocks f);
   { dinfo; live_out; def_sites }
 

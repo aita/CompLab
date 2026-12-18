@@ -430,6 +430,17 @@ let prologue size =
 
 let epilogue = [ "    lea rsp, [rbp-16]"; "    pop rbp" ]
 
+(* -O's rematerialisation: a real constant loaded from the pool, or what [Target.remat_with]
+   takes.  xor r32, r32 (a zero) writes the flags: safe while every flags reader is in the
+   same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py). *)
+let remat phys i =
+  (match i with
+   | Oper { asm; dst = [ d ]; src = []; jumps = None; _ } ->
+     d >= phys && String.starts_with ~prefix:("movsd `d0, qword ptr [rip + " ^ C.pool_prefix) asm
+   | _ -> false)
+  || Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea"; "xorpd" ]
+       ~frame_ops:[ "lea" ] phys i
+
 let rec target : Target.t =
   { machine = X86_64;
     regs;
@@ -457,17 +468,7 @@ let rec target : Target.t =
     format = (fun phys colour i -> Target.generic_format target phys colour i);
     select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);
     out_of_reach = (fun _ _ _ -> false);
-    (* xor r32, r32 (a zero) writes the flags: safe while every flags reader is in
-       the same Oper as its cmp or test (x86_64.py remat_ops, test_targets.py) *)
-    remat =
-      (fun phys i ->
-        (match i with
-         | Oper { asm; dst = [ d ]; src = []; jumps = None; _ } ->
-           d >= phys
-           && String.starts_with ~prefix:("movsd `d0, qword ptr [rip + " ^ C.pool_prefix) asm
-         | _ -> false)
-        || Target.remat_with ~fp:rbp ~remat_ops:[ "mov"; "xor"; "movabs"; "lea"; "xorpd" ]
-             ~frame_ops:[ "lea" ] phys i);
+    remat;
     remat_size = Target.lines_size;
     spill_load =
       (fun r slot real ->

@@ -92,7 +92,8 @@ let licm (f : function_) (loops : loop list) : int =
     let pre = block f (Option.get l.preheader) in
     let inside = defined_inside f l in
     let rec fixpoint total =
-      let round = List.fold_left (fun n b -> n + hoist_invariants f pre inside b) 0 (sorted_blocks l) in
+      let hoisted b = hoist_invariants f pre inside b in
+      let round = List.fold_left (fun n b -> n + hoisted b) 0 (sorted_blocks l) in
       if round = 0 then total else fixpoint (total + round)
     in
     fixpoint 0
@@ -162,7 +163,8 @@ let bound_iv (f : function_) (iv : basic_iv) (d : Dom.t) =
         List.find_map
           (fun (rel, stay) ->
             if not (stays stay) then None
-            else Option.map (fun (whole, after) -> (whole, after, stay)) (test_ranges iv start n rel))
+            else
+              Option.map (fun (whole, after) -> (whole, after, stay)) (test_ranges iv start n rel))
           [ (rel, then_); (negate rel, else_) ]
       | _ -> None
     in
@@ -316,7 +318,8 @@ type reader = RQ of quad | RP of phi | RT of block_id * term
 let readers (f : function_) (t : temp) : reader list =
   List.concat_map
     (fun b ->
-      List.filter_map (fun phi -> if List.mem t (uses (Phi phi)) then Some (RP phi) else None) b.phis
+      List.filter_map (fun phi -> if List.mem t (uses (Phi phi)) then Some (RP phi) else None)
+        b.phis
       @ List.filter_map (fun q -> if List.mem t (uses q) then Some (RQ q) else None) b.body
       @ if List.mem t (term_uses b.term) then [ RT (b.id, b.term) ] else [])
     (blocks f)
@@ -426,7 +429,8 @@ let make_pointer (f : function_) (l : loop) st (blk : block) b k x p inv =
   let ptr = new_temp f in
   let next = new_temp f in
   let header = block f l.header in
-  header.phis <- header.phis @ [ { pdst = ptr; pargs = [ (preid, Temp start); (latch, Temp next) ] } ];
+  let phi = { pdst = ptr; pargs = [ (preid, Temp start); (latch, Temp next) ] } in
+  header.phis <- header.phis @ [ phi ];
   blk.body <- replace_at (k - 1) (Copy { dst = x; src = Temp ptr }) blk.body;
   let inc_blk = block f iv.increment_block in
   let at = index_of_def "ivpointers" iv.increment inc_blk.body in
@@ -453,7 +457,8 @@ let make_pointers (f : function_) (l : loop) d ~root st =
     match q with
     | Bin { dst; op = ADD; a = Temp a; b = Temp c } ->
       let a = resolve a and c = resolve c in
-      if Hashtbl.mem st.ivs a && not (Hashtbl.mem st.inside c) then make_pointer f l st blk b next dst a c
+      if Hashtbl.mem st.ivs a && not (Hashtbl.mem st.inside c) then
+        make_pointer f l st blk b next dst a c
       else if Hashtbl.mem st.ivs c && not (Hashtbl.mem st.inside a) then
         make_pointer f l st blk b next dst c a
       else next

@@ -207,16 +207,18 @@ let dvnt (f : function_) : bool =
 (** Pure, or a load: neither has an effect if its result is unused. *)
 let removable q = is_pure q || (match q with Load _ -> true | _ -> false)
 
-(* Mark the temps that quads with an effect and terminators use, then
-   those their definitions use; remove the removable quads and φs that
-   define nothing live. *)
-let dce (f : function_) : bool =
+(* The quad or φ that defines each temp. *)
+let definitions (f : function_) =
   let defq : (temp, quad) Hashtbl.t = Hashtbl.create 64 in
   List.iter
     (fun b ->
       List.iter (fun p -> Hashtbl.replace defq p.pdst (Phi p)) b.phis;
       List.iter (fun q -> List.iter (fun t -> Hashtbl.replace defq t q) (defs q)) b.body)
     (blocks f);
+  defq
+
+(* The temps that quads with an effect and terminators use, then those their definitions use. *)
+let live_temps (f : function_) defq =
   let live = Hashtbl.create 64 in
   (* mark the temps not yet live; the new ones, to propagate from *)
   let mark work us =
@@ -232,7 +234,10 @@ let dce (f : function_) : bool =
   let roots =
     List.fold_left
       (fun work b ->
-        let work = List.fold_left (fun work q -> if removable q then work else mark work (uses q)) work b.body in
+        let work =
+          List.fold_left (fun work q -> if removable q then work else mark work (uses q)) work
+            b.body
+        in
         mark work (term_uses b.term))
       [] (blocks f)
   in
@@ -242,24 +247,41 @@ let dce (f : function_) : bool =
       propagate (match Hashtbl.find_opt defq t with Some q -> mark rest (uses q) | None -> rest)
   in
   propagate roots;
+  live
+
+(* Remove the removable quads and φs that define nothing live; a branch with both targets
+   the same becomes a jump.  Whether anything was removed. *)
+let remove_dead (f : function_) live =
   let changed = ref false in
   List.iter
     (fun b ->
       let n = List.length b.phis + List.length b.body in
       b.phis <- List.filter (fun p -> Hashtbl.mem live p.pdst) b.phis;
-      b.body <- List.filter (fun q -> (not (removable q)) || List.exists (Hashtbl.mem live) (defs q)) b.body;
+      b.body <-
+        List.filter (fun q -> (not (removable q)) || List.exists (Hashtbl.mem live) (defs q))
+          b.body;
       (match b.term with
        | Branch { then_; else_; _ } when then_ = else_ -> b.term <- Jump { target = then_ }
        | _ -> ());
       if n <> List.length b.phis + List.length b.body then changed := true)
     (blocks f);
+  !changed
+
+(* Mark the temps that quads with an effect and terminators use, then
+   those their definitions use; remove the removable quads and φs that
+   define nothing live, and the results of calls no one reads. *)
+let dce (f : function_) : bool =
+  let live = live_temps f (definitions f) in
+  let changed = remove_dead f live in
   List.iter
     (fun b ->
       List.iter
-        (function Call ({ dst = Some d; _ } as r) when not (Hashtbl.mem live d) -> r.dst <- None | _ -> ())
+        (function
+          | Call ({ dst = Some d; _ } as r) when not (Hashtbl.mem live d) -> r.dst <- None
+          | _ -> ())
         b.body)
     (blocks f);
-  !changed
+  changed
 
 (* Address folding: base + constant folded into the offset of a load or store. *)
 
@@ -277,7 +299,8 @@ let sums_of (f : function_) =
           | Bin { dst; op = ADD; a = Temp a; b = Imm v } ->
             Hashtbl.replace sums dst { addend = a; constant = v; huge = false }
           | Bin { dst; op = SUB; a = Temp a; b = Imm v } ->
-            Hashtbl.replace sums dst { addend = a; constant = Int64.neg v; huge = v = Int64.min_int }
+            Hashtbl.replace sums dst
+              { addend = a; constant = Int64.neg v; huge = v = Int64.min_int }
           | _ -> ())
         b.body)
     (blocks f);

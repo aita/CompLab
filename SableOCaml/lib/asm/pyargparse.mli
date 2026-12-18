@@ -22,7 +22,8 @@ exception Arg_error of string
     "unrecognized arguments"). Raises [Arg_error]. *)
 val parse :
   options:option_spec array -> ?groups:int list list -> positional:positional * string ->
-  take:(int -> string option -> unit) -> take_positional:(string list -> unit) -> string list -> string list
+  take:(int -> string option -> unit) -> take_positional:(string list -> unit) -> string list ->
+  string list
 
 (** Python's int() as an argparse type for option i: [Arg_error] "invalid int value". *)
 val int_value : options:option_spec array -> int -> string -> int

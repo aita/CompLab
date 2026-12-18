@@ -39,7 +39,8 @@ type kind =
   | Condbr19  (** AArch64 b.cond, cbz, cbnz: 19-bit word offset *)
   | Adr_page  (** AArch64 adrp: the 4 KiB page, 21 bits *)
   | Add_lo12  (** AArch64 add :lo12:: the low 12 bits of the address *)
-  | Ldst64_lo12  (** AArch64 ldr, str of 8 bytes at [base, :lo12:sym]: the low 12 bits, scaled by 8 *)
+  | Ldst64_lo12
+      (** AArch64 ldr, str of 8 bytes at [base, :lo12:sym]: the low 12 bits, scaled by 8 *)
 
 (** A reference to [sym] + [addend] at offset [roff] of section [rsec]. *)
 type reloc = {

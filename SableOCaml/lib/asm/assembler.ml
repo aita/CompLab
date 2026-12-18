@@ -592,6 +592,39 @@ let define_label st no name =
   Hashtbl.replace st.symtab name sy;
   st.symbols <- sy :: st.symbols
 
+(* .p2align n and .align n (2^n bytes), .balign n (n bytes): padded with nops in .text. *)
+let align_directive st unit arg0 =
+  let buf = st.bufs.(st.sec) in
+  let a = number arg0 in
+  let ok =
+    match unit with
+    | `Bytes -> a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
+    | `Power -> a >= 0 && a <= max_p2align
+  in
+  if not ok then fail "bad alignment: %s (a power of two up to %d)" arg0 (1 lsl max_p2align);
+  let n = if unit = `Bytes then a else 1 lsl a in
+  st.align.(st.sec) <- max st.align.(st.sec) n;
+  let pad = (((- here st) mod n) + n) mod n in
+  if st.sec = bss then st.bss_size <- st.bss_size + pad
+  else if st.sec = text && pad mod 4 = 0 then
+    for _ = 1 to pad / 4 do Buffer.add_int32_le buf (Int32.of_int Isa.nop) done
+  else Buffer.add_string buf (String.make pad '\000')
+
+(* .byte, .half, .word, .dword: numbers, or a symbol's address (8 bytes) for the linker. *)
+let data_directive st width args =
+  let buf = st.bufs.(st.sec) in
+  if st.sec = bss then fail "data in .bss";
+  let le = Bytes.create 8 in
+  List.iter (fun a ->
+      if is_num a then begin
+        Bytes.set_int64_le le 0 (fst (number64 a));
+        Buffer.add_subbytes buf le 0 width
+      end else if width = 8 then begin
+        let r = { rsec = st.sec; roff = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } in
+        st.relocs <- r :: st.relocs;
+        Buffer.add_string buf (String.make 8 '\000')
+      end else fail "a symbol needs 8 bytes: %s" a) args
+
 let directive st d args =
   let arg = operand (Array.of_list args) in
   let buf = st.bufs.(st.sec) in
@@ -606,39 +639,14 @@ let directive st d args =
             st.global_set <- Sset.add g st.global_set;
             st.globals <- g :: st.globals
           end) args
-  | Align unit ->
-      let a = number (arg 0) in
-      let ok =
-        match unit with
-        | `Bytes -> a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
-        | `Power -> a >= 0 && a <= max_p2align
-      in
-      if not ok then fail "bad alignment: %s (a power of two up to %d)" (arg 0) (1 lsl max_p2align);
-      let n = if unit = `Bytes then a else 1 lsl a in
-      st.align.(st.sec) <- max st.align.(st.sec) n;
-      let pad = (((- here st) mod n) + n) mod n in
-      if st.sec = bss then st.bss_size <- st.bss_size + pad
-      else if st.sec = text && pad mod 4 = 0 then
-        for _ = 1 to pad / 4 do Buffer.add_int32_le buf (Int32.of_int Isa.nop) done
-      else Buffer.add_string buf (String.make pad '\000')
+  | Align unit -> align_directive st unit (arg 0)
   | Zero ->
       let n = number (arg 0) in
       if n < 0 || n > (if st.sec = bss then max_bss else max_zero) then
         fail "bad size: %s (0 to %d in .bss, to %d elsewhere)" (arg 0) max_bss max_zero;
       if st.sec = bss then st.bss_size <- st.bss_size + n
       else Buffer.add_string buf (String.make n '\000')
-  | Int width ->
-      if st.sec = bss then fail "data in .bss";
-      let le = Bytes.create 8 in
-      List.iter (fun a ->
-          if is_num a then begin
-            Bytes.set_int64_le le 0 (fst (number64 a));
-            Buffer.add_subbytes buf le 0 width
-          end else if width = 8 then begin
-            let r = { rsec = st.sec; roff = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } in
-            st.relocs <- r :: st.relocs;
-            Buffer.add_string buf (String.make 8 '\000')
-          end else fail "a symbol needs 8 bytes: %s" a) args
+  | Int width -> data_directive st width args
   | Ascii { nul } ->
       List.iter (fun a ->
           Buffer.add_string buf (parse_string a);

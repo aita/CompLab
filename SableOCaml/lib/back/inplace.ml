@@ -1,5 +1,5 @@
-(* Strings and sets in memory updated in place at -O (doc/21-backopt.md §6, F): a character appended
-   to a string, a set operation written to its destination, a set constructor
+(* Strings and sets in memory updated in place at -O (doc/21-backopt.md §6, F): a character
+   appended to a string, a set operation written to its destination, a set constructor
    built in its destination, elements added to or removed from a set in
    memory, and single-element set_range, set_in and small aligned memzero
    calls as quads.
@@ -143,7 +143,8 @@ let quiet ?allow body i j dest =
     k >= j
     ||
     match body.(k) with
-    | Call { fn; args = a0 :: _; _ } when calls Set_range fn && allow <> None && Some a0 = allow -> go (k + 1)
+     | Call { fn; args = a0 :: _; _ } when calls Set_range fn && allow <> None && Some a0 = allow ->
+       go (k + 1)
     | Call _ | Store _ -> false
     | Load { base; _ } -> (
       match dest, place body base k with
@@ -224,11 +225,13 @@ let known_aligned p body t i =
   | Temp t -> (
     match place body t i with
     | Some (PAddr s) -> List.mem s p.aligned
-    | Some (PSlot s) -> (match Ordered_table.find_opt p.f.slots s with Some sl -> sl.align >= 8 | None -> false)
+     | Some (PSlot s) ->
+       (match Ordered_table.find_opt p.f.slots s with Some sl -> sl.align >= 8 | None -> false)
     | None -> false)
 
 let splice (body : quad array) i n (qs : quad list) =
-  Array.concat [ Array.sub body 0 i; Array.of_list qs; Array.sub body (i + n) (Array.length body - i - n) ]
+  Array.concat
+    [ Array.sub body 0 i; Array.of_list qs; Array.sub body (i + n) (Array.length body - i - n) ]
 
 (** [body] with [body.(j)] replaced by [qs], the counts kept up to date. *)
 let replace p body j qs =
@@ -236,7 +239,9 @@ let replace p body j qs =
   count_quads p qs;
   splice body j 1 qs
 
-let zero_stores b n = List.init (n / 8) (fun k -> Store { base = b; off = Int64.of_int (8 * k); src = Imm 0L; width = 8 })
+let zero_stores b n =
+  List.init (n / 8) (fun k ->
+      Store { base = b; off = Int64.of_int (8 * k); src = Imm 0L; width = 8 })
 
 (* The rewrites of whole statements: an append, a set operation written to
    its destination, a constructor built in place, elements added. *)
@@ -485,7 +490,10 @@ let local p body j = function
       (* x in s: load the byte, shift and mask *)
       let e = bit p s x (byte body x j) in
       let v = tmp p in
-      let qs = e.quads @ [ bin v SHR (Temp e.byte_value) (Temp e.bit_index); bin d AND (Temp v) e.in_range ] in
+      let qs =
+        e.quads
+        @ [ bin v SHR (Temp e.byte_value) (Temp e.bit_index); bin d AND (Temp v) e.in_range ]
+      in
       Some (replace p body j qs, List.length qs)
     | Some Memzero, _, [ (Temp t as a); Imm n ] ->
       (* up to 32 aligned bytes: stores of zero *)

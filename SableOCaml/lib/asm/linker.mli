@@ -38,7 +38,8 @@ type machine = {
   mpage : int;                 (** the page size *)
   code_align : int;            (** .text's least alignment *)
   mfill : int -> string;       (** n bytes of padding in .text *)
-  insn_align : int;            (** each object's .text's least alignment: where an instruction can start *)
+  insn_align : int;
+      (** each object's .text's least alignment: where an instruction can start *)
 }
 
 (** RISC-V, AArch64 and x86-64. *)
@@ -102,7 +103,8 @@ end
 
 (** The exported symbols, and every symbol for the symbol table (locals made
     unique), in the order the Python linker's dict has them. *)
-val symbols : Assembler.obj array -> int array array -> (string, int) Hashtbl.t * (string * int) list
+val symbols :
+  Assembler.obj array -> int array array -> (string, int) Hashtbl.t * (string * int) list
 
 (** Sorts a symbol table by address, stably. *)
 val by_address : (string * int) list -> (string * int) list

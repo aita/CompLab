@@ -51,8 +51,9 @@ let isa : Machine.t -> isa = function
         split = A64.split;
         parse = A64.parse;
         fill = (fun n _ -> A64.fill n);
-        widths = [ ".byte", 1; ".hword", 2; ".short", 2; ".half", 2; ".2byte", 2; ".word", 4; ".long", 4;
-                   ".4byte", 4; ".dword", 8; ".xword", 8; ".quad", 8; ".8byte", 8 ];
+        widths =
+          [ ".byte", 1; ".hword", 2; ".short", 2; ".half", 2; ".2byte", 2; ".word", 4; ".long", 4;
+            ".4byte", 4; ".dword", 8; ".xword", 8; ".quad", 8; ".8byte", 8 ];
         align_is_p2 = true;
         ignored = [];
         short = 127 }
@@ -62,8 +63,9 @@ let isa : Machine.t -> isa = function
         split = split_plain;
         parse = X64.parse;
         fill = X64.pad;
-        widths = [ ".byte", 1; ".word", 2; ".short", 2; ".value", 2; ".2byte", 2; ".long", 4; ".int", 4;
-                   ".4byte", 4; ".quad", 8; ".8byte", 8 ];
+        widths =
+          [ ".byte", 1; ".word", 2; ".short", 2; ".value", 2; ".2byte", 2; ".long", 4; ".int", 4;
+            ".4byte", 4; ".quad", 8; ".8byte", 8 ];
         align_is_p2 = false;
         ignored = [ ".intel_syntax" ];
         short = 127 }
@@ -122,7 +124,10 @@ let substitute vals s =
       let j = ref (!i + 1) in
       while !j < n && w s.[!j] do incr j done;
       let name = String.sub s (!i + 1) (!j - !i - 1) in
-      Buffer.add_string b (match List.assoc_opt name vals with Some v -> v | None -> String.sub s !i (!j - !i));
+       let value =
+         match List.assoc_opt name vals with Some v -> v | None -> String.sub s !i (!j - !i)
+       in
+       Buffer.add_string b value;
       i := !j
     end else (Buffer.add_char b s.[!i]; incr i)
   done;
@@ -130,7 +135,8 @@ let substitute vals s =
 
 let is_numeric_ref a =
   let n = String.length a in
-  n >= 2 && (a.[n - 1] = 'f' || a.[n - 1] = 'b') && String.for_all Insn.is_digit (String.sub a 0 (n - 1))
+  n >= 2 && (a.[n - 1] = 'f' || a.[n - 1] = 'b')
+  && String.for_all Insn.is_digit (String.sub a 0 (n - 1))
 
 let layout items long =
   let n = Array.length items in
@@ -171,7 +177,9 @@ let relax items where sec short =
   if Array.for_all (( = ) None) near then long
   else begin
     let label_at = Hashtbl.create 64 in
-    Array.iteri (fun k it -> match it with Lbl name -> Hashtbl.replace label_at name k | _ -> ()) items;
+    Array.iteri
+      (fun k it -> match it with Lbl name -> Hashtbl.replace label_at name k | _ -> ())
+      items;
     let region = Array.make n 0 and r = ref 0 in           (* alignments before each item *)
     Array.iteri (fun k it -> region.(k) <- !r; match it with Align _ -> incr r | _ -> ()) items;
     let modp a m = ((a mod m) + m) mod m in
@@ -187,8 +195,10 @@ let relax items where sec short =
                 let address = next.(k) + 1 in                (* after the opcode *)
                 let target =
                   if j <= k then Some next.(j)
-                  else if !stretch < 0 || (!stretch > 0 && region.(j) = region.(k)) then Some (old.(j) + !stretch)
-                  else if !stretch > 0 && old.(j) < address then None    (* unknown yet: keep the size *)
+                  else if !stretch < 0 || (!stretch > 0 && region.(j) = region.(k)) then
+                    Some (old.(j) + !stretch)
+                  (* unknown yet: keep the size *)
+                  else if !stretch > 0 && old.(j) < address then None
                   else Some old.(j) in
                 (match target with
                  | Some t when t - address < - short || t - address > short + 1 ->
@@ -341,7 +351,8 @@ let instruction r no op args =
   if r.sec <> text then err no "instruction outside .text";
   List.iteri
     (fun k a ->
-      if is_numeric_ref a then r.refs <- { line_index = r.nlines; operand = k; ref_name = a } :: r.refs)
+      if is_numeric_ref a then
+        r.refs <- { line_index = r.nlines; operand = k; ref_name = a } :: r.refs)
     args;
   let ln = { no; op; args = Array.of_list args; insn = None } in
   r.lines <- ln :: r.lines;
@@ -417,7 +428,9 @@ let resolve_numeric_labels r (lines : line array) =
         List.fold_left (fun acc (at, u) -> if at > li then Some u else acc) None defs
       else List.find_map (fun (at, u) -> if at <= li then Some u else None) defs
     in
-    match found with Some u -> lines.(li).args.(k) <- u | None -> err lines.(li).no ("no label " ^ a)
+    match found with
+    | Some u -> lines.(li).args.(k) <- u
+    | None -> err lines.(li).no ("no label " ^ a)
   in
   List.iter resolve (List.rev r.refs)
 

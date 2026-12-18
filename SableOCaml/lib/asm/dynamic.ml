@@ -95,7 +95,9 @@ let fold_range lo hi f acc =
 (* Reading the symbols a shared object exports. *)
 
 let basename f =
-  match String.rindex_opt f '/' with Some i -> String.sub f (i + 1) (String.length f - i - 1) | None -> f
+  match String.rindex_opt f '/' with
+  | Some i -> String.sub f (i + 1) (String.length f - i - 1)
+  | None -> f
 
 (* The SONAME (or else the file's name) and the defined dynamic symbols of a
    shared library. A file whose headers cannot be read is a Link_error; what
@@ -103,7 +105,8 @@ let basename f =
 let read_shared data filename =
   let bad () = fail "%s: not a RISC-V shared object" filename in
   if String.length data < 64 || String.sub data 0 4 <> "\x7fELF" || data.[4] <> '\002' then bad ();
-  if String.get_uint16_le data 16 <> et_dyn || String.get_uint16_le data 18 <> Elfbuf.em_riscv then bad ();
+  if String.get_uint16_le data 16 <> et_dyn || String.get_uint16_le data 18 <> Elfbuf.em_riscv then
+    bad ();
   let e = match Elfread.of_string data with Ok e -> e | Error _ -> bad () in
   let shdrs = Array.of_list e.shdrs in
   let cstr sec off = Elfread.cstring data (shdrs.(sec).sh_offset + off) in
@@ -133,7 +136,8 @@ type dyn_reloc = { dplace : int; dkind : int; dsym : string; daddend : int }
 
 let writable r place =
   if r.rsec <> data then
-    fail "%s: a dynamic relocation at 0x%x would be in %s, which is not writable (put the .dword in .data)"
+    fail "%s: a dynamic relocation at 0x%x would be in %s, which is not writable \
+          (put the .dword in .data)"
       r.sym place section_names.(r.rsec)
 
 (* the sections in the file's order, from 1 (0 is the null header) *)
@@ -150,7 +154,14 @@ let section_at lay a =
   Section.(if a >= addr_of lay Bss then Bss else if a >= addr_of lay Data then Data
            else if a >= addr_of lay Rodata then Rodata else Text)
 
-type header = { typ : int; flags : int; link : Section.t option; info : int; align : int; entsize : int }
+type header = {
+  typ : int;
+  flags : int;
+  link : Section.t option;
+  info : int;
+  align : int;
+  entsize : int;
+}
 
 (* .symtab and .strtab: a section symbol for .plt, then the labels by
    address; the symbols, the strings, and the number of local symbols. *)
@@ -161,7 +172,8 @@ let dynamic_symtab ix lay table =
   (* first, a section symbol for .plt (STB_LOCAL, STT_SECTION), so that objdump
      calls the unused header <.plt> *)
   if sz Plt > 0 then
-    Elfbuf.sym symtab ~name:0 ~info:stt_section ~other:0 ~shndx:(ix Section.Plt) ~value:(ad Plt) ~size:0;
+    Elfbuf.sym symtab ~name:0 ~info:stt_section ~other:0 ~shndx:(ix Section.Plt) ~value:(ad Plt)
+      ~size:0;
   let nlocal = Elfbuf.length symtab / 24 in
   List.iter
     (fun (name, a) ->
@@ -315,7 +327,8 @@ let file_tags dyn dynstr =
     else [ (dt_runpath, Elfbuf.intern dynstr (String.concat ":" dyn.runpath)) ]
   in
   let soname =
-    if dyn.shared then [ (dt_soname, Elfbuf.intern dynstr (Option.value dyn.dsoname ~default:"a.so")) ]
+    if dyn.shared then
+      [ (dt_soname, Elfbuf.intern dynstr (Option.value dyn.dsoname ~default:"a.so")) ]
     else []
   in
   needed @ runpath @ soname
@@ -413,7 +426,8 @@ let dynsym_section objs dynsyms dynstr exported sec_index =
       Elfbuf.sym dsb ~name ~info:((stb_global lsl 4) lor typ) ~other:0
         ~shndx:(List.assoc (Section.of_obj sec) sec_index) ~value:a ~size:0
     | None ->
-      Elfbuf.sym dsb ~name ~info:((stb_global lsl 4) lor stt_notype) ~other:0 ~shndx:0 ~value:0 ~size:0
+      Elfbuf.sym dsb ~name ~info:((stb_global lsl 4) lor stt_notype) ~other:0 ~shndx:0 ~value:0
+        ~size:0
   in
   List.iter add dynsyms;
   Buffer.contents dsb
@@ -467,7 +481,8 @@ let synthetic_sizes ~interp ~nchain ~dynstr_size ~nbucket ~n_rela ~nplt ~n_dynam
    then on a new page the writable ones. *)
 let section_order shared =
   (if shared then [] else [ Place Section.Interp ])
-  @ List.map (fun s -> Place s) Section.[ Dynsym; Dynstr; Hash; Rela_dyn; Rela_plt; Plt; Text; Rodata ]
+  @ List.map (fun s -> Place s)
+      Section.[ Dynsym; Dynstr; Hash; Rela_dyn; Rela_plt; Plt; Text; Rodata ]
   @ New_page :: List.map (fun s -> Place s) Section.[ Dynamic; Got; Data; Bss ]
 
 (* A shared object exports every symbol it defines, ordered by address and then name. *)

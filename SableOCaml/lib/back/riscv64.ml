@@ -7,6 +7,12 @@
 open Sable_ir
 open Assem
 
+(* How many instructions li takes for [v]: one addi, lui and addi, or at most eight. *)
+let li_size v =
+  if Select.fits12 v then 1
+  else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2
+  else 8
+
 (** At most how many instructions [Emit.emit_function] writes for [code]
     (4 bytes each: RV64IM, no compressed instructions). *)
 let max_size (f : Quad.function_) (code : instr list) (colour : Target.colour) =
@@ -14,13 +20,13 @@ let max_size (f : Quad.function_) (code : instr list) (colour : Target.colour) =
   List.iter (fun (s, o) -> Hashtbl.replace offsets s o) (fst (Quadinterp.frame_layout f));
   let col t = Option.value ~default:t (Hashtbl.find_opt colour t) in
   let line_size line =
-    let words = List.filter (( <> ) "") (String.split_on_char ' ' (String.map (fun c -> if c = '\t' then ' ' else c) line)) in
+    let spaced = String.map (fun c -> if c = '\t' then ' ' else c) line in
+    let words = List.filter (( <> ) "") (String.split_on_char ' ' spaced) in
     match words with
     | [] -> 0
     | w0 :: _ when w0.[String.length w0 - 1] = ':' -> 0
     | "li" :: _ ->
-      let v = Int64.of_string (List.nth words (List.length words - 1)) in
-      if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8
+      li_size (Int64.of_string (List.nth words (List.length words - 1)))
     | ("call" | "la") :: _ -> 2  (* auipc and jalr, auipc and addi *)
     | _ -> 1
   in
@@ -30,7 +36,9 @@ let max_size (f : Quad.function_) (code : instr list) (colour : Target.colour) =
     | Oper { asm; slot; _ } ->
       let far =
         match slot with
-        | Some s when not (Emit.fits12 (Option.value ~default:(-(1 lsl 20)) (Hashtbl.find_opt offsets s))) ->
+        | Some s
+          when not (Emit.fits12 (Option.value ~default:(-(1 lsl 20)) (Hashtbl.find_opt offsets s)))
+          ->
           3  (* li t6 (2) and add *)
         | _ -> 0
       in
@@ -45,7 +53,8 @@ let out_of_reach f code colour =
   let short =
     List.exists
       (function
-        | Oper { jumps = Some (_ :: _); asm; _ } -> String.length asm > 0 && asm.[0] = 'b' && not (String.contains asm '\n')
+        | Oper { jumps = Some (_ :: _); asm; _ } ->
+          String.length asm > 0 && asm.[0] = 'b' && not (String.contains asm '\n')
         | _ -> false)
       code
   in
@@ -60,8 +69,7 @@ let remat_size i =
   | "li" :: rest ->
     (* a real constant is li t6 and fmv.d.x *)
     let v = Int64.of_string (List.nth rest (List.length rest - 1)) in
-    (if Select.fits12 v then 1 else if Int64.compare v (-2147483648L) >= 0 && Int64.compare v 2147483648L < 0 then 2 else 8)
-    + List.length lines - 1
+    li_size v + List.length lines - 1
   | _ -> 1
 
 let target : Target.t =
@@ -87,11 +95,19 @@ let target : Target.t =
     fnaive_scratch = [ fnum "ft0"; fnum "ft1"; fnum "ft2" ];
     prelude = [ "    .text" ];
     format = (fun phys colour i -> format_instr ?colour ~phys i);
-    select = (fun fsig f callee_saved long tune ->
-      if long then Select.select_long ~fsig f callee_saved tune else Select.select ~fsig f callee_saved tune);
+    select =
+      (fun fsig f callee_saved long tune ->
+        if long then Select.select_long ~fsig f callee_saved tune
+        else Select.select ~fsig f callee_saved tune);
     out_of_reach;
     remat = Target.remat_with ~fp ~remat_ops:[ "li"; "la" ] ~frame_ops:[ "addi" ];
     remat_size;
-    spill_load = (fun r slot real -> oper ~slot ((if real then "fld" else "ld") ^ " `d0, {off}(`s0)") [ r ] [ fp ]);
-    spill_store = (fun r slot real -> oper ~slot ((if real then "fsd" else "sd") ^ " `s0, {off}(`s1)") [] [ r; fp ]);
-    emit_function = (fun globl light f code colour offsets -> Emit.emit_function ~globl ~light f code colour offsets) }
+    spill_load =
+      (fun r slot real ->
+        oper ~slot ((if real then "fld" else "ld") ^ " `d0, {off}(`s0)") [ r ] [ fp ]);
+    spill_store =
+      (fun r slot real ->
+        oper ~slot ((if real then "fsd" else "sd") ^ " `s0, {off}(`s1)") [] [ r; fp ]);
+    emit_function =
+      (fun globl light f code colour offsets ->
+        Emit.emit_function ~globl ~light f code colour offsets) }

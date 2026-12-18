@@ -33,15 +33,18 @@ let inside x = Int64.compare (Int64.neg offset_max) x < 0 && Int64.compare x off
 
 (* Whether the bytes [x, x + w) and [y, y + v) overlap. *)
 let overlap x w y v =
-  Int64.compare x (Int64.add y (Int64.of_int v)) < 0 && Int64.compare y (Int64.add x (Int64.of_int w)) < 0
+  Int64.compare x (Int64.add y (Int64.of_int v)) < 0
+  && Int64.compare y (Int64.add x (Int64.of_int w)) < 0
 
 let may_alias a b =
-  if not (inside a.offset && inside b.offset) then true  (* an offset as large as a whole address: anything *)
+  (* an offset as large as a whole address: anything *)
+  if not (inside a.offset && inside b.offset) then true
   else if a.obj = b.obj then overlap a.offset a.width b.offset b.width
   else
     match (a.obj, b.obj) with
     | OTemp _, _ | _, OTemp _ -> true
-    | OFrame (_, ba), OFrame (_, bb) -> ba <> bb  (* two slots: apart in one frame; two frames may be one *)
+    (* two slots: apart in one frame; two frames may be one *)
+    | OFrame (_, ba), OFrame (_, bb) -> ba <> bb
     | _ -> false  (* two globals, or a global and a slot *)
 
 (* Section: the table of known values. *)
@@ -57,7 +60,8 @@ let group_of = function OTemp _ -> GTemp | OAddr _ -> GAddr | OFrame (_, b) -> G
 
 type table = {
   vals : (loc, operand) Hashtbl.t;
-  objs : (obj, (int64, (loc, unit) Hashtbl.t) Hashtbl.t) Hashtbl.t;  (* object -> offset -> locations *)
+  objs : (obj, (int64, (loc, unit) Hashtbl.t) Hashtbl.t) Hashtbl.t;
+      (* object -> offset -> locations *)
   groups : (group, (obj, unit) Hashtbl.t) Hashtbl.t;
   wild : (loc, unit) Hashtbl.t;  (* offsets outside ±offset_max: alias anything *)
 }
@@ -98,7 +102,8 @@ let put t (k : loc) v =
   Hashtbl.replace t.vals k v
 
 let drop_obj t o =
-  Hashtbl.iter (fun _ ks -> Hashtbl.iter (fun k () -> Hashtbl.remove t.vals k) ks) (Hashtbl.find t.objs o);
+  Hashtbl.iter (fun _ ks -> Hashtbl.iter (fun k () -> Hashtbl.remove t.vals k) ks)
+    (Hashtbl.find t.objs o);
   Hashtbl.remove t.objs o
 
 (* Drop every object other than [w]'s in the groups a store to [w] may reach:
@@ -110,7 +115,9 @@ let forget_other_objects t (w : loc) =
     | GFrame a, GFrame b -> a <> b
     | _ -> false
   in
-  let reached = Hashtbl.fold (fun g os acc -> if reaches g then (g, os) :: acc else acc) t.groups [] in
+  let reached =
+    Hashtbl.fold (fun g os acc -> if reaches g then (g, os) :: acc else acc) t.groups []
+  in
   List.iter
     (fun (g, os) ->
       let gone = Hashtbl.fold (fun o () acc -> if o <> w.obj then o :: acc else acc) os [] in
@@ -316,7 +323,9 @@ let read_slots (f : function_) named =
   let owner = Hashtbl.create 16 in
   Ordered_table.iter (fun s ts -> List.iter (fun t -> Hashtbl.replace owner t s) ts) named;
   let bad = Hashtbl.create 16 in
-  let mark t = match Hashtbl.find_opt owner t with Some s -> Hashtbl.replace bad s () | None -> () in
+  let mark t =
+    match Hashtbl.find_opt owner t with Some s -> Hashtbl.replace bad s () | None -> ()
+  in
   let not_an_address = function Temp t -> not (Hashtbl.mem owner t) | Imm _ -> true in
   let visit q =
     match q with
