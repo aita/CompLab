@@ -27,7 +27,11 @@ let offset_max = Int64.shift_left 1L 31
 type obj = OTemp of temp | OAddr of string | OFrame of slot_id * temp
 
 (* A location: bytes [offset, offset + width) of an object. *)
-type loc = { obj : obj; offset : int64; width : int }
+type loc = {
+  obj : obj;
+  offset : int64;  (** bytes from the start of the object *)
+  width : int;  (** bytes: 1 or 8 *)
+}
 
 let inside x = Int64.compare (Int64.neg offset_max) x < 0 && Int64.compare x offset_max < 0
 
@@ -58,8 +62,10 @@ type group = GTemp | GAddr | GFrame of temp
 
 let group_of = function OTemp _ -> GTemp | OAddr _ -> GAddr | OFrame (_, b) -> GFrame b
 
+(* What is known in memory at one point of a block: made empty at each block's start (or
+   inherited from its only predecessor) and updated by each load and store. *)
 type table = {
-  vals : (loc, operand) Hashtbl.t;
+  vals : (loc, operand) Hashtbl.t;  (** the operand known to hold the location's bytes *)
   objs : (obj, (int64, (loc, unit) Hashtbl.t) Hashtbl.t) Hashtbl.t;
       (* object -> offset -> locations *)
   groups : (group, (obj, unit) Hashtbl.t) Hashtbl.t;
@@ -190,7 +196,7 @@ let preorder (d : Dom.t) =
     | [] -> List.rev acc
     | b :: rest -> go (b :: acc) (Dom.children d b @ rest)
   in
-  go [] [ d.Dom.entry ]
+  go [] [ d.entry ]
 
 (* The instruction that defines each temp. *)
 let defining_quads (f : function_) =
@@ -232,16 +238,16 @@ let store_effects (f : function_) (d : Dom.t) defs_of =
         | _ :: rest -> go acc rest
       in
       Hashtbl.replace effects b (go [] (block f b).body))
-    d.Dom.rpo;
+    d.rpo;
   effects
 
 (* The table block [y] starts with: its immediate dominator's at its end,
    less what the stores of the region between them may overwrite; empty if
    the region is too large or calls. *)
 let entry_table (d : Dom.t) effects exit_tables y =
-  if y = d.Dom.entry then empty ()
+  if y = d.entry then empty ()
   else
-    let x = Hashtbl.find d.Dom.idom y in
+    let x = Hashtbl.find d.idom y in
     match region d x y with
     | None -> empty ()
     | Some r -> (
@@ -339,8 +345,8 @@ let read_slots (f : function_) named =
     (fun b ->
       List.iter
         (fun (phi : phi) ->
-          mark phi.pdst;
-          List.iter (function _, Temp t -> mark t | _, Imm _ -> ()) phi.pargs)
+          mark phi.dst;
+          List.iter (function _, Temp t -> mark t | _, Imm _ -> ()) phi.args)
         b.phis;
       List.iter visit b.body;
       List.iter mark (term_uses b.term))

@@ -37,8 +37,8 @@ let destruct (f : function_) =
           List.iter
             (fun (pred, a) ->
               let l = Option.value ~default:[] (Ordered_table.find_opt copies pred) in
-              Ordered_table.replace copies pred (l @ [ (p.pdst, a) ]))
-            p.pargs)
+              Ordered_table.replace copies pred (l @ [ (p.dst, a) ]))
+            p.args)
         b.phis;
       b.phis <- [])
     (blocks f);
@@ -57,8 +57,8 @@ module IS = Layout.IS
 
 (* The facts [merge_latch_copies] asks about, for one round. *)
 type latch_facts = {
-  dinfo : Dom.t;
-  live_out : (block_id, IS.t) Hashtbl.t;
+  dinfo : Dom.t;  (** the dominators *)
+  live_out : (block_id, IS.t) Hashtbl.t;  (** the temps live at the end of each block *)
   def_sites : (temp, (block_id * int) list) Hashtbl.t;  (** (block, index), last first *)
 }
 

@@ -8,11 +8,11 @@ open Sable_ir
 (** A natural loop: its header, its blocks, and its place in the forest. *)
 type loop = {
   header : Quad.block_id;
-  blocks : Probe_set.t;
-  mutable latches : Quad.block_id list;
-  mutable parent : loop option;
-  mutable children : loop list;
-  mutable preheader : Quad.block_id option;
+  blocks : Probe_set.t;  (** every block of the loop, the header included *)
+  mutable latches : Quad.block_id list;  (** the sources of its back edges *)
+  mutable parent : loop option;  (** the loop that contains it *)
+  mutable children : loop list;  (** the loops directly inside it *)
+  mutable preheader : Quad.block_id option;  (** the block that alone enters the header *)
 }
 
 (** All natural loops, innermost first, each with a preheader (a new block

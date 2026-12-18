@@ -257,7 +257,10 @@ let link_slot (m : module_) (f : function_) : int option =
 
 (* The temps of an inlined routine, renamed to new temps of the caller as
    they are met. *)
-type renaming = { caller : function_; renamed : (temp, temp) Hashtbl.t }
+type renaming = {
+  caller : function_;  (** the routine the call is inlined into *)
+  renamed : (temp, temp) Hashtbl.t;  (** the callee's temp -> its copy in the caller *)
+}
 
 let rename_temp r t =
   match Hashtbl.find_opt r.renamed t with

@@ -16,7 +16,7 @@ let defsite (f : function_) : (temp, block_id * quad) Hashtbl.t =
   let out = Hashtbl.create 64 in
   List.iter
     (fun b ->
-      List.iter (fun phi -> Hashtbl.replace out phi.pdst (b.id, Phi phi)) b.phis;
+      List.iter (fun phi -> Hashtbl.replace out phi.dst (b.id, Phi phi)) b.phis;
       List.iter (fun q -> List.iter (fun t -> Hashtbl.replace out t (b.id, q)) (defs q)) b.body)
     (blocks f);
   out
@@ -29,7 +29,7 @@ let defined_inside (f : function_) l =
   Probe_set.iter
     (fun b ->
       let blk = block f b in
-      List.iter (fun phi -> Hashtbl.replace inside phi.pdst ()) blk.phis;
+      List.iter (fun phi -> Hashtbl.replace inside phi.dst ()) blk.phis;
       List.iter (fun q -> List.iter (fun t -> Hashtbl.replace inside t ()) (defs q)) blk.body)
     l.blocks;
   inside
@@ -125,16 +125,18 @@ module Wide = struct
     match Int64.compare a.hi b.hi with 0 -> Int64.unsigned_compare a.lo b.lo <= 0 | c -> c < 0
 end
 
+(* A basic induction variable of a loop (Python's BasicIV): found by [basic_ivs]; the ranges
+   are filled in later. *)
 type basic_iv = {
-  phi : phi;
-  init : operand;
-  step : int64;
-  inc : temp;
-  inc_block : block_id;
+  phi : phi;  (** the header's φ that defines it *)
+  init : operand;  (** its value on entry, from the preheader *)
+  step : int64;  (** what each iteration adds (±1 here) *)
+  inc : temp;  (** the temp the increment defines: the φ's value from the latch *)
+  inc_block : block_id;  (** the block of the increment *)
   loop : loop;
   mutable whole : (Wide.t * Wide.t) option;  (* the range everywhere in the loop *)
   mutable after : (Wide.t * Wide.t) option;  (* where the test was passed *)
-  mutable test_ok : block_id option;
+  mutable test_ok : block_id option;  (** the block the test's passing leads to *)
 }
 
 (* The ranges of a ±1 variable from [start] in the loop and after an exit
@@ -150,7 +152,7 @@ let test_ranges (iv : basic_iv) start n rel =
 let bound_iv (f : function_) (iv : basic_iv) (d : Dom.t) =
   match iv.init with
   | Imm start when iv.step = 1L || iv.step = -1L -> (
-    let i = iv.phi.pdst in
+    let i = iv.phi.dst in
     let stays stay =
       Probe_set.mem iv.loop.blocks stay
       && List.length (Dom.preds d stay) = 1
@@ -192,14 +194,14 @@ let basic_ivs (f : function_) (l : loop) (d : Dom.t) : basic_iv list =
   | [ latch ], Some pre ->
     let where = defsite f in
     let of_phi phi =
-      let keys = List.sort_uniq compare (List.map fst phi.pargs) in
+      let keys = List.sort_uniq compare (List.map fst phi.args) in
       if keys <> List.sort_uniq compare [ pre; latch ] then None
       else
         match phi_get phi latch with
         | Temp inc when Hashtbl.mem where inc -> (
           match Hashtbl.find where inc with
           | inc_block, Bin { op; a; b; _ } when Probe_set.mem l.blocks inc_block ->
-            increment_step (Temp phi.pdst) op a b
+            increment_step (Temp phi.dst) op a b
             |> Option.map (fun step ->
                    let iv =
                      { phi; init = phi_get phi pre; step; inc; inc_block; loop = l;
@@ -236,7 +238,7 @@ let rec range_of ivs where d o at =
 let checkelim_loop (f : function_) d l =
   let ivs = Hashtbl.create 8 in
   List.iter
-    (fun iv -> if iv.whole <> None then Hashtbl.replace ivs iv.phi.pdst iv)
+    (fun iv -> if iv.whole <> None then Hashtbl.replace ivs iv.phi.dst iv)
     (basic_ivs f l d);
   if Hashtbl.length ivs = 0 then 0
   else begin
@@ -279,7 +281,7 @@ let reduce_product (f : function_) (l : loop) (blk : block) k dst (iv : basic_iv
   let p = new_temp f in
   let next = new_temp f in
   let header = block f l.header in
-  header.phis <- header.phis @ [ { pdst = p; pargs = [ (preid, start); (latch, Temp next) ] } ];
+  header.phis <- header.phis @ [ { dst = p; args = [ (preid, start); (latch, Temp next) ] } ];
   (* replace q first: an earlier increment in the same block would shift it *)
   blk.body <- replace_at k (Copy { dst; src = Temp p }) blk.body;
   let inc_blk = block f iv.inc_block in
@@ -291,7 +293,7 @@ let strength_reduce (f : function_) (loops : loop list) (d : Dom.t) : int =
   let count = ref 0 in
   let reduce_loop l =
     let ivs = Hashtbl.create 8 in
-    List.iter (fun iv -> Hashtbl.replace ivs iv.phi.pdst iv) (basic_ivs f l d);
+    List.iter (fun iv -> Hashtbl.replace ivs iv.phi.dst iv) (basic_ivs f l d);
     let visit blk k q =
       (match q with
        | Bin { dst; op = (MUL | SHL) as op; a = Temp a; b = Imm v } when Hashtbl.mem ivs a ->
@@ -429,7 +431,7 @@ let make_pointer (f : function_) (l : loop) st (blk : block) b k x p inv =
   let ptr = new_temp f in
   let next = new_temp f in
   let header = block f l.header in
-  let phi = { pdst = ptr; pargs = [ (preid, Temp start); (latch, Temp next) ] } in
+  let phi = { dst = ptr; args = [ (preid, Temp start); (latch, Temp next) ] } in
   header.phis <- header.phis @ [ phi ];
   blk.body <- replace_at (k - 1) (Copy { dst = x; src = Temp ptr }) blk.body;
   let inc_blk = block f iv.increment_block in
@@ -478,7 +480,7 @@ let exit_branch (f : function_) (iv : basic_iv) =
   let inc_ok = function RQ (Bin { dst; _ }) -> dst = iv.inc | _ -> false in
   let phi_only = match readers f iv.inc with [ RP phi ] -> phi == iv.phi | _ -> false in
   let branch_and_other =
-    match readers f iv.phi.pdst with
+    match readers f iv.phi.dst with
     | [ RT (bb, (Branch _ as br)); other ] | [ other; RT (bb, (Branch _ as br)) ] ->
       Some (bb, br, other)
     | _ -> None
@@ -490,7 +492,7 @@ let exit_branch (f : function_) (iv : basic_iv) =
 (* The test [i = n] of [iv] becomes [ptr = start + (n - init) × c × step],
    when that is safe; whether it did. *)
 let replace_test (f : function_) (l : loop) d st ~ptr ~x (iv : basic_iv) =
-  let i = iv.phi.pdst in
+  let i = iv.phi.dst in
   let pre = block f (Option.get l.preheader) in
   match exit_branch f iv with
   | Some (bb, Branch r)
@@ -536,7 +538,7 @@ let ivpointers_loop (f : function_) d ~root l =
     let ivs = Hashtbl.create 8 in
     List.iter
       (fun iv ->
-        Hashtbl.replace ivs iv.phi.pdst
+        Hashtbl.replace ivs iv.phi.dst
           { start = iv.init; stride = iv.step; increment = iv.inc; increment_block = iv.inc_block })
       basics;
     let st = { ivs; inside = defined_inside f l; alias = Hashtbl.create 8; made_here = [] } in

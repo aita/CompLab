@@ -55,15 +55,16 @@ let frame_layout (f : function_) : (slot_id * int) list * int =
 
 (* The guest's memory and the state of the run-time library. *)
 
-(* [mem] holds the bytes below [mapped] (and maybe more: it grows by
-   doubling); the memory grows with the heap ([grow]). *)
+(* One per run: made by [load_module], mutated by every load, store and run-time call.
+   [mem] holds the bytes below [mapped] (and maybe more: it grows by doubling); the memory
+   grows with the heap ([grow]). *)
 type guest = {
   mutable mem : Bytes.t;
-  mutable mapped : int;
-  mutable heap : int;
-  out : Buffer.t;
-  input : string;
-  mutable input_pos : int;
+  mutable mapped : int;  (** the addresses below this are valid *)
+  mutable heap : int;  (** the program break: the next heap block starts here *)
+  out : Buffer.t;  (** what the program wrote to standard output *)
+  input : string;  (** standard input, whole *)
+  mutable input_pos : int;  (** how much of [input] the program has read *)
 }
 
 (* Python's f"{a:#x}": a negative address as -0x... *)
@@ -373,25 +374,30 @@ let rt_call guest name (args : int64 list) : int64 =
    Python's interpreter, not by OCaml's own stack. *)
 type frame = {
   fn : function_;
-  env : (temp, int64) Hashtbl.t;
-  fp : int;
-  mutable current : block;
-  mutable rest : quad list;          (* what is left of the block's body *)
-  ret_dst : temp option;             (* the caller's destination for the result *)
+  env : (temp, int64) Hashtbl.t;  (** the value of every temp defined so far *)
+  fp : int;  (** the frame pointer: the stack pointer at the call *)
+  mutable current : block;  (** the block being run *)
+  mutable rest : quad list;  (** what is left of the block's body *)
+  ret_dst : temp option;  (** the caller's destination for the result *)
 }
 
-(* The machine: memory and the run-time library's state, the module's
+(* What [load_module] lays out once for a module; read-only afterwards. *)
+type tables = {
+  funcs : (string, function_) Hashtbl.t;  (** the routines by name *)
+  labels : (string, int) Hashtbl.t;  (** the address of every data label *)
+  frame_size : (string, int) Hashtbl.t;  (** the size of every routine's frame *)
+  slot_offset : (slot_id, int) Hashtbl.t;  (** the offset of every slot from its frame pointer *)
+}
+
+(* The machine of one run: memory and the run-time library's state, the module's
    tables, the stack pointer and the steps taken. *)
 type machine = {
   guest : guest;
-  funcs : (string, function_) Hashtbl.t;
-  labels : (string, int) Hashtbl.t;
-  frame_size : (string, int) Hashtbl.t;
-  slot_offset : (slot_id, int) Hashtbl.t;
-  mutable sp : int;
-  stack_top : int;
-  mutable steps : int;
-  fuel : int;
+  tables : tables;
+  mutable sp : int;  (** the stack pointer *)
+  stack_top : int;  (** where the stack starts (it grows down, for [stack_size]) *)
+  mutable steps : int;  (** the instructions run so far *)
+  fuel : int;  (** the most steps allowed *)
 }
 
 let load_module ~stdin ~fuel (m : module_) : machine =
@@ -402,9 +408,9 @@ let load_module ~stdin ~fuel (m : module_) : machine =
   let data_end =
     List.fold_left
       (fun a d ->
-        let a = align a d.dalign in
+        let a = align a d.align in
         Hashtbl.replace labels d.label a;
-        a + d.dsize)
+        a + d.size)
       data_base m.data
   in
   let stack_top = align data_end page_size + stack_size in
@@ -423,7 +429,8 @@ let load_module ~stdin ~fuel (m : module_) : machine =
       List.iter (fun (s, o) -> Hashtbl.replace slot_offset s o) offs)
     m.functions;
   let guest = { mem; mapped = heap; heap; out = Buffer.create 256; input = stdin; input_pos = 0 } in
-  { guest; funcs; labels; frame_size; slot_offset; sp = stack_top; stack_top; steps = 0; fuel }
+  let tables = { funcs; labels; frame_size; slot_offset } in
+  { guest; tables; sp = stack_top; stack_top; steps = 0; fuel }
 
 let tick machine =
   machine.steps <- machine.steps + 1;
@@ -447,7 +454,7 @@ let addr frame t off =
 let enter frame prev b =
   if b.phis <> [] then begin
     let prev = match prev with Some p -> p | None -> failwith "φ in the entry block" in
-    let nw = List.map (fun p -> (p.pdst, value frame (phi_get p prev))) b.phis in
+    let nw = List.map (fun p -> (p.dst, value frame (phi_get p prev))) b.phis in
     List.iter (fun (d, v) -> Hashtbl.replace frame.env d v) nw
   end;
   frame.current <- b;
@@ -455,7 +462,7 @@ let enter frame prev b =
 
 let push machine f (args : int64 list) (link : int64 option) ret_dst =
   let fp = machine.sp in
-  machine.sp <- machine.sp - Hashtbl.find machine.frame_size f.name;
+  machine.sp <- machine.sp - Hashtbl.find machine.tables.frame_size f.name;
   if machine.sp < machine.stack_top - stack_size then raise (Memory_error "stack overflow");
   let env : (temp, int64) Hashtbl.t = Hashtbl.create 64 in
   (* Python's dict(zip(params, args)): the shorter list decides (a call with
@@ -495,16 +502,17 @@ let exec machine frame stack quad =
       stack
   | FrameAddr { dst; slot; base } ->
       let frame_base = match base with None -> frame.fp | Some b -> Int64.to_int (get frame b) in
-      let offset = match slot with None -> 0 | Some s -> Hashtbl.find machine.slot_offset s in
+      let offsets = machine.tables.slot_offset in
+      let offset = match slot with None -> 0 | Some s -> Hashtbl.find offsets s in
       set dst (Int64.of_int (frame_base + offset));
       stack
   | Addr { dst; sym } ->
-      set dst (Int64.of_int (Hashtbl.find machine.labels sym));
+      set dst (Int64.of_int (Hashtbl.find machine.tables.labels sym));
       stack
   | Call { dst; fn; args; link } -> (
       (* a routine of the module gets a new frame; anything else is the runtime's *)
       let vs = List.map (value frame) args in
-      match Hashtbl.find_opt machine.funcs fn with
+      match Hashtbl.find_opt machine.tables.funcs fn with
       | Some g -> push machine g vs (Option.map (value frame) link) dst :: stack
       | None ->
           let r = rt_call machine.guest fn vs in
@@ -547,7 +555,7 @@ let rec loop machine = function
 let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : outcome =
   let machine = load_module ~stdin ~fuel m in
   let ending =
-    match loop machine [ push machine (Hashtbl.find machine.funcs m.main) [] None None ] with
+    match loop machine [ push machine (Hashtbl.find machine.tables.funcs m.main) [] None None ] with
     | () -> Exited 0
     | exception Exit c -> Exited c
     (* a bad address or a stack overflow: what the machine code does, SIGSEGV *)

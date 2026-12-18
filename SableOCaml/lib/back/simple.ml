@@ -21,8 +21,8 @@ let bases_of_quad = function
 let round_aliases (f : function_) kept : (temp, operand) Hashtbl.t =
   let alias = Hashtbl.create 64 in
   let of_phi phi =
-    let others = List.filter (fun a -> a <> Temp phi.pdst) (List.map snd phi.pargs) in
-    match List.sort_uniq compare others with [ v ] -> Hashtbl.replace alias phi.pdst v | _ -> ()
+    let others = List.filter (fun a -> a <> Temp phi.dst) (List.map snd phi.args) in
+    match List.sort_uniq compare others with [ v ] -> Hashtbl.replace alias phi.dst v | _ -> ()
   in
   let of_quad = function
     | Copy { dst; src } when not (Hashtbl.mem kept dst) -> Hashtbl.replace alias dst src
@@ -74,7 +74,7 @@ let rebase_and_pin (f : function_) alias kept =
 let drop_aliases (f : function_) alias kept =
   let find = resolve alias in
   let pinned_copy phi =
-    if Hashtbl.mem kept phi.pdst then Some (Copy { dst = phi.pdst; src = find (Temp phi.pdst) })
+    if Hashtbl.mem kept phi.dst then Some (Copy { dst = phi.dst; src = find (Temp phi.dst) })
     else None
   in
   let kept_quad = function
@@ -84,7 +84,7 @@ let drop_aliases (f : function_) alias kept =
   List.iter
     (fun b ->
       let pinned = List.filter_map pinned_copy b.phis in
-      b.phis <- List.filter (fun phi -> not (Hashtbl.mem alias phi.pdst)) b.phis;
+      b.phis <- List.filter (fun phi -> not (Hashtbl.mem alias phi.dst)) b.phis;
       b.body <- List.filter kept_quad (pinned @ b.body);
       List.iter (fun phi -> map_operands find (Phi phi)) b.phis;
       List.iter (map_operands find) b.body;
@@ -136,13 +136,14 @@ let vn_key = function
   | FrameAddr { slot; base; _ } -> Some (KFrame (slot, base))
   | _ -> None
 
-(* The tables of value numbering, with what the current block added. *)
+(* The tables of value numbering, with what the current block added; made once per routine,
+   mutated while its blocks are numbered. *)
 type tables = {
   table : (key, temp) Hashtbl.t;  (** the temp that holds each key's value *)
   checks : (key, unit) Hashtbl.t;  (** the checks made *)
-  mutable added : key list;
-  mutable added_checks : key list;
-  mutable changed : bool;
+  mutable added : key list;  (** the keys the current block put in [table] (removed at its end) *)
+  mutable added_checks : key list;  (** the same for [checks] *)
+  mutable changed : bool;  (** some quad was replaced *)
 }
 
 (* A quad of the block being numbered: a copy of the earlier result, nothing
@@ -212,7 +213,7 @@ let definitions (f : function_) =
   let defq : (temp, quad) Hashtbl.t = Hashtbl.create 64 in
   List.iter
     (fun b ->
-      List.iter (fun p -> Hashtbl.replace defq p.pdst (Phi p)) b.phis;
+      List.iter (fun p -> Hashtbl.replace defq p.dst (Phi p)) b.phis;
       List.iter (fun q -> List.iter (fun t -> Hashtbl.replace defq t q) (defs q)) b.body)
     (blocks f);
   defq
@@ -256,7 +257,7 @@ let remove_dead (f : function_) live =
   List.iter
     (fun b ->
       let n = List.length b.phis + List.length b.body in
-      b.phis <- List.filter (fun p -> Hashtbl.mem live p.pdst) b.phis;
+      b.phis <- List.filter (fun p -> Hashtbl.mem live p.dst) b.phis;
       b.body <-
         List.filter (fun q -> (not (removable q)) || List.exists (Hashtbl.mem live) (defs q))
           b.body;
