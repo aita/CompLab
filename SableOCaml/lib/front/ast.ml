@@ -15,6 +15,10 @@
 
 open Source
 
+(* A node and the nodes it holds are defined together, so the labels they share
+   ([pos], [body]) draw the compiler's warning 30; it is off for the file. *)
+[@@@warning "-30"]
+
 type name = { pos : pos; id : string (* lower case *); text : string (* as written *) }
 
 (* Operators, by precedence: relational, adding, multiplying. *)
