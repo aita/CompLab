@@ -377,103 +377,194 @@ let branch_to w kind = function
   | Sym s -> { data = word_bytes w; fixups = [ { foff = 0; fkind = kind; fsym = s; faddend = 0 } ] }
   | _ -> fail "label expected"
 
-let encode op ops =
-  let n = List.length ops in
-  let nth k = List.nth ops k in
-  let drop k = List.filteri (fun i _ -> i >= k) ops in
+(* The operands from the k-th on. *)
+let drop k ops = List.filteri (fun i _ -> i >= k) ops
+
+let is_imm = function Imm _ -> true | _ -> false
+let is_cond = function Cond _ -> true | _ -> false
+
+(* [lsl], [lsr] or [asr] by a constant, as the bitfield moves they alias. *)
+let shift_imm op d s i =
+  x_only [ d; s ];
+  let sh = field (small "shift" 6 i) 6 false "shift" in
+  let immr, imms = if op = "lsl" then ((((-sh) mod 64) + 64) mod 64, 63 - sh) else (sh, 63) in
+  let base = if op = "asr" then 0x93400000 else 0xD3400000 in
+  code (base lor (immr lsl 16) lor (imms lsl 10) lor (rd s lsl 5) lor rd d)
+
+(* Additions, subtractions, logical operations, moves and shifts. *)
+let encode_data_processing op ops =
+  let n = List.length ops and nth k = List.nth ops k in
+  let two_regs () = match regs ops 2 with [ d; s ] -> (d, s) | _ -> assert false in
+  let one_reg () = match regs ops 1 with [ d ] -> d | _ -> assert false in
   if List.mem_assoc op addsub && n >= 3 then
-    (match regs ops 2 with [ d; s ] -> add_sub op d s (nth 2) (drop 3) | _ -> assert false)
+    let d, s = two_regs () in
+    Some (add_sub op d s (nth 2) (drop 3 ops))
   else if (op = "cmp" || op = "cmn") && n >= 2 then
-    (match regs ops 1 with [ s ] -> add_sub (if op = "cmp" then "subs" else "adds") (xr zr) s (nth 1) (drop 2) | _ -> assert false)
+    let s = one_reg () in
+    Some (add_sub (if op = "cmp" then "subs" else "adds") (xr zr) s (nth 1) (drop 2 ops))
   else if (List.mem_assoc op logic || List.mem_assoc op negated) && n >= 3 then
-    (match regs ops 2 with [ d; s ] -> code (logical op d s (nth 2) (drop 3)) | _ -> assert false)
+    let d, s = two_regs () in
+    Some (code (logical op d s (nth 2) (drop 3 ops)))
   else if op = "tst" && n >= 2 then
-    (match regs ops 1 with [ s ] -> code (logical "ands" (xr zr) s (nth 1) (drop 2)) | _ -> assert false)
+    let s = one_reg () in
+    Some (code (logical "ands" (xr zr) s (nth 1) (drop 2 ops)))
   else if (op = "neg" || op = "negs" || op = "mvn") && n = 2 then
-    (match regs ops 2 with
-     | [ d; m ] -> if op = "mvn" then code (logical "orn" d (xr zr) (Reg m) [])
-       else add_sub (if op = "neg" then "sub" else "subs") d (xr zr) (Reg m) []
-     | _ -> assert false)
-  else if op = "mov" && n = 2 then (match regs ops 1 with [ d ] -> code (mov d (nth 1)) | _ -> assert false)
-  else if List.mem_assoc op move_wide && n >= 2 && (match nth 1 with Imm _ -> true | _ -> false) then
-    (match regs ops 1, nth 1 with [ d ], Imm i -> code (move_wide_ op d i (drop 2)) | _ -> assert false)
-  else if (op = "lsl" || op = "lsr" || op = "asr") && n = 3 && (match nth 2 with Imm _ -> true | _ -> false) then
-    (match regs ops 2, nth 2 with
-     | [ d; s ], Imm i ->
-         x_only [ d; s ];
-         let sh = field (small "shift" 6 i) 6 false "shift" in
-         let immr, imms = if op = "lsl" then (((- sh) mod 64 + 64) mod 64, 63 - sh) else (sh, 63) in
-         let base = if op = "asr" then 0x93400000 else 0xD3400000 in
-         code (base lor (immr lsl 16) lor (imms lsl 10) lor (rd s lsl 5) lor rd d)
-     | _ -> assert false)
-  else if List.mem_assoc op dp2 && n = 3 then
-    (match regs ops 3 with [ d; s; m ] -> x_only [ d; s; m ]; code (List.assoc op dp2 lor (rd m lsl 16) lor (rd s lsl 5) lor rd d)
-                         | _ -> assert false)
+    let d, m = two_regs () in
+    if op = "mvn" then Some (code (logical "orn" d (xr zr) (Reg m) []))
+    else Some (add_sub (if op = "neg" then "sub" else "subs") d (xr zr) (Reg m) [])
+  else if op = "mov" && n = 2 then
+    let d = one_reg () in
+    Some (code (mov d (nth 1)))
+  else if List.mem_assoc op move_wide && n >= 2 && is_imm (nth 1) then
+    match (regs ops 1, nth 1) with
+    | [ d ], Imm i -> Some (code (move_wide_ op d i (drop 2 ops)))
+    | _ -> assert false
+  else if (op = "lsl" || op = "lsr" || op = "asr") && n = 3 && is_imm (nth 2) then
+    match (regs ops 2, nth 2) with [ d; s ], Imm i -> Some (shift_imm op d s i) | _ -> assert false
+  else None
+
+(* Divisions, multiplications and conditional selects. *)
+let encode_multiply_select op ops =
+  let n = List.length ops and nth k = List.nth ops k in
+  let three_regs () = match regs ops 3 with [ d; s; m ] -> (d, s, m) | _ -> assert false in
+  if List.mem_assoc op dp2 && n = 3 then begin
+    let d, s, m = three_regs () in
+    x_only [ d; s; m ];
+    Some (code (List.assoc op dp2 lor (rd m lsl 16) lor (rd s lsl 5) lor rd d))
+  end
   else if List.mem_assoc op dp3 && n = 4 then
-    (match regs ops 4 with
-     | [ d; s; m; a ] -> x_only [ d; s; m; a ]; code (List.assoc op dp3 lor (rd m lsl 16) lor (rd a lsl 10) lor (rd s lsl 5) lor rd d)
-     | _ -> assert false)
-  else if op = "mul" && n = 3 then
-    (match regs ops 3 with
-     | [ d; s; m ] -> x_only [ d; s; m ]; code (List.assoc "madd" dp3 lor (rd m lsl 16) lor (zr lsl 10) lor (rd s lsl 5) lor rd d)
-     | _ -> assert false)
-  else if List.mem_assoc op csel && n = 4 && (match nth 3 with Cond _ -> true | _ -> false) then
-    (match regs ops 3, nth 3 with
-     | [ d; s; m ], Cond c -> x_only [ d; s; m ]; code (List.assoc op csel lor (rd m lsl 16) lor (c lsl 12) lor (rd s lsl 5) lor rd d)
-     | _ -> assert false)
-  else if (op = "cset" || op = "csetm") && n = 2 && (match nth 1 with Cond _ -> true | _ -> false) then
-    (match regs ops 1, nth 1 with
-     | [ d ], Cond c ->
-         x_only [ d ];
-         if c >= 14 then fail "%s takes a condition other than al and nv" op;     (* no inverse *)
-         code (List.assoc (if op = "cset" then "csinc" else "csinv") csel lor (zr lsl 16) lor ((c lxor 1) lsl 12)
-               lor (zr lsl 5) lor rd d)
-     | _ -> assert false)
-  else if List.mem_assoc op ldst && (n = 2 || n = 3) then
-    (match regs ops 1, nth 1 with
-     | [ t ], Mem (base, `Lo12 sym, _) ->
-         if n <> 2 || (op <> "ldr" && op <> "str") || t.w || t.num = sp then
-           fail ":lo12: in a load or store is for 8 bytes, as ldr and str";
-         let w = ldst_uimm lor (if t.d then ldst_fp else 0) lor (3 lsl 30) lor (snd (List.assoc op ldst) lsl 22)
-                 lor (rd ~sp_ok:true (xr base) lsl 5) lor (if t.d then t.num else rd t) in
-         { data = word_bytes w; fixups = [ { foff = 0; fkind = Assembler.Ldst64_lo12; fsym = sym; faddend = 0 } ] }
-     | [ t ], _ -> code (load_store op t (drop 1))
-     | _ -> assert false)
-  else if List.mem_assoc op fp2 && n = 3 then
-    (match regs ops 3 with [ d; s; m ] -> code (List.assoc op fp2 lor (fd m lsl 16) lor (fd s lsl 5) lor fd d) | _ -> assert false)
-  else if List.mem_assoc op fp1 && n = 2 then
-    (match regs ops 2 with [ d; s ] -> code (List.assoc op fp1 lor (fd s lsl 5) lor fd d) | _ -> assert false)
-  else if op = "fcmp" && n = 2 then
-    (match regs ops 2 with [ s; m ] -> code (fcmp lor (fd m lsl 16) lor (fd s lsl 5)) | _ -> assert false)
-  else if op = "fmov" && n = 2 then  (* d <- d, d <- x (xzr too), x <- d *)
-    (match regs ops 2 with
-     | [ d; s ] when d.d && s.d -> code (fmov_d lor (fd s lsl 5) lor fd d)
-     | [ d; s ] when d.d -> x_only [ s ]; code (fmov_to_d lor (rd s lsl 5) lor fd d)
-     | [ d; s ] -> x_only [ d ]; code (fmov_to_x lor (fd s lsl 5) lor rd d)
-     | _ -> assert false)
-  else if op = "scvtf" && n = 2 then
-    (match regs ops 2 with [ d; s ] -> x_only [ s ]; code (scvtf lor (rd s lsl 5) lor fd d) | _ -> assert false)
-  else if op = "fcvtzs" && n = 2 then
-    (match regs ops 2 with [ d; s ] -> x_only [ d ]; code (fcvtzs lor (fd s lsl 5) lor rd d) | _ -> assert false)
+    match regs ops 4 with
+    | [ d; s; m; a ] ->
+      x_only [ d; s; m; a ];
+      Some (code (List.assoc op dp3 lor (rd m lsl 16) lor (rd a lsl 10) lor (rd s lsl 5) lor rd d))
+    | _ -> assert false
+  else if op = "mul" && n = 3 then begin
+    let d, s, m = three_regs () in
+    x_only [ d; s; m ];
+    Some (code (List.assoc "madd" dp3 lor (rd m lsl 16) lor (zr lsl 10) lor (rd s lsl 5) lor rd d))
+  end
+  else if List.mem_assoc op csel && n = 4 && is_cond (nth 3) then
+    match (regs ops 3, nth 3) with
+    | [ d; s; m ], Cond c ->
+      x_only [ d; s; m ];
+      Some (code (List.assoc op csel lor (rd m lsl 16) lor (c lsl 12) lor (rd s lsl 5) lor rd d))
+    | _ -> assert false
+  else if (op = "cset" || op = "csetm") && n = 2 && is_cond (nth 1) then
+    match (regs ops 1, nth 1) with
+    | [ d ], Cond c ->
+      x_only [ d ];
+      (* no inverse *)
+      if c >= 14 then fail "%s takes a condition other than al and nv" op;
+      let base = List.assoc (if op = "cset" then "csinc" else "csinv") csel in
+      Some (code (base lor (zr lsl 16) lor ((c lxor 1) lsl 12) lor (zr lsl 5) lor rd d))
+    | _ -> assert false
+  else None
+
+(* [ldr t, [base, :lo12:sym]]: 8 bytes, the offset left to the linker. *)
+let load_store_lo12 op (t : reg) base sym n =
+  if n <> 2 || (op <> "ldr" && op <> "str") || t.w || t.num = sp then
+    fail ":lo12: in a load or store is for 8 bytes, as ldr and str";
+  let w =
+    ldst_uimm lor (if t.d then ldst_fp else 0) lor (3 lsl 30) lor (snd (List.assoc op ldst) lsl 22)
+    lor (rd ~sp_ok:true (xr base) lsl 5)
+    lor if t.d then t.num else rd t
+  in
+  { data = word_bytes w; fixups = [ { foff = 0; fkind = Assembler.Ldst64_lo12; fsym = sym; faddend = 0 } ] }
+
+(* Loads, stores, pairs and [adrp]. *)
+let encode_memory op ops =
+  let n = List.length ops and nth k = List.nth ops k in
+  if List.mem_assoc op ldst && (n = 2 || n = 3) then
+    match (regs ops 1, nth 1) with
+    | [ t ], Mem (base, `Lo12 sym, _) -> Some (load_store_lo12 op t base sym n)
+    | [ t ], _ -> Some (code (load_store op t (drop 1 ops)))
+    | _ -> assert false
   else if List.mem_assoc op pair_ops && (n = 3 || n = 4) then
-    (match regs ops 2 with [ t1; t2 ] -> code (pair op t1 t2 (drop 2)) | _ -> assert false)
+    match regs ops 2 with [ t1; t2 ] -> Some (code (pair op t1 t2 (drop 2 ops))) | _ -> assert false
   else if op = "adrp" && n = 2 && (match nth 1 with Sym _ -> true | _ -> false) then
-    (match regs ops 1, nth 1 with
-     | [ d ], Sym s -> x_only [ d ];
-         { data = word_bytes (0x90000000 lor rd d); fixups = [ { foff = 0; fkind = Assembler.Adr_page; fsym = s; faddend = 0 } ] }
-     | _ -> assert false)
-  else if List.mem_assoc op branch && n = 1 then branch_to (List.assoc op branch) Assembler.Jump26 (nth 0)
-  else if String.length op > 2 && String.sub op 0 2 = "b." && List.mem_assoc (String.sub op 2 (String.length op - 2)) cond && n = 1 then
-    branch_to (bcond lor List.assoc (String.sub op 2 (String.length op - 2)) cond) Assembler.Condbr19 (nth 0)
+    match (regs ops 1, nth 1) with
+    | [ d ], Sym s ->
+      x_only [ d ];
+      Some
+        { data = word_bytes (0x90000000 lor rd d);
+          fixups = [ { foff = 0; fkind = Assembler.Adr_page; fsym = s; faddend = 0 } ] }
+    | _ -> assert false
+  else None
+
+(* The floating-point instructions. *)
+let encode_fp op ops =
+  let n = List.length ops in
+  let two_regs () = match regs ops 2 with [ d; s ] -> (d, s) | _ -> assert false in
+  if List.mem_assoc op fp2 && n = 3 then
+    match regs ops 3 with
+    | [ d; s; m ] -> Some (code (List.assoc op fp2 lor (fd m lsl 16) lor (fd s lsl 5) lor fd d))
+    | _ -> assert false
+  else if List.mem_assoc op fp1 && n = 2 then
+    let d, s = two_regs () in
+    Some (code (List.assoc op fp1 lor (fd s lsl 5) lor fd d))
+  else if op = "fcmp" && n = 2 then
+    let s, m = two_regs () in
+    Some (code (fcmp lor (fd m lsl 16) lor (fd s lsl 5)))
+  else if op = "fmov" && n = 2 then
+    (* d <- d, d <- x (xzr too), x <- d *)
+    let d, s = two_regs () in
+    if d.d && s.d then Some (code (fmov_d lor (fd s lsl 5) lor fd d))
+    else if d.d then begin
+      x_only [ s ];
+      Some (code (fmov_to_d lor (rd s lsl 5) lor fd d))
+    end
+    else begin
+      x_only [ d ];
+      Some (code (fmov_to_x lor (fd s lsl 5) lor rd d))
+    end
+  else if op = "scvtf" && n = 2 then begin
+    let d, s = two_regs () in
+    x_only [ s ];
+    Some (code (scvtf lor (rd s lsl 5) lor fd d))
+  end
+  else if op = "fcvtzs" && n = 2 then begin
+    let d, s = two_regs () in
+    x_only [ d ];
+    Some (code (fcvtzs lor (fd s lsl 5) lor rd d))
+  end
+  else None
+
+(* Branches, [svc] and [nop]. *)
+let encode_control op ops =
+  let n = List.length ops and nth k = List.nth ops k in
+  let condition =
+    if String.length op > 2 && String.sub op 0 2 = "b." then
+      List.assoc_opt (String.sub op 2 (String.length op - 2)) cond
+    else None
+  in
+  if List.mem_assoc op branch && n = 1 then
+    Some (branch_to (List.assoc op branch) Assembler.Jump26 (nth 0))
+  else if condition <> None && n = 1 then
+    Some (branch_to (bcond lor Option.get condition) Assembler.Condbr19 (nth 0))
   else if List.mem_assoc op cbz && n = 2 then
-    (match regs ops 1 with [ t ] -> x_only [ t ]; branch_to (List.assoc op cbz lor rd t) Assembler.Condbr19 (nth 1) | _ -> assert false)
+    match regs ops 1 with
+    | [ t ] ->
+      x_only [ t ];
+      Some (branch_to (List.assoc op cbz lor rd t) Assembler.Condbr19 (nth 1))
+    | _ -> assert false
   else if List.mem_assoc op br && (n = 1 || (op = "ret" && n = 0)) then
     let r = if n = 1 then List.hd (regs ops 1) else xr 30 in
-    code (List.assoc op br lor (rd r lsl 5))
-  else if op = "svc" && n = 1 && (match nth 0 with Imm _ -> true | _ -> false) then
-    (match nth 0 with Imm i -> code (0xD4000001 lor (field (small "immediate" 16 i) 16 false "immediate" lsl 5)) | _ -> assert false)
-  else if op = "nop" && n = 0 then code nop
-  else fail "unknown instruction or operands: %s" op
+    Some (code (List.assoc op br lor (rd r lsl 5)))
+  else if op = "svc" && n = 1 && is_imm (nth 0) then
+    match nth 0 with
+    | Imm i -> Some (code (0xD4000001 lor (field (small "immediate" 16 i) 16 false "immediate" lsl 5)))
+    | _ -> assert false
+  else if op = "nop" && n = 0 then Some (code nop)
+  else None
+
+(* One instruction: the first group that knows the mnemonic and operands. *)
+let encode op ops =
+  let groups =
+    [ encode_data_processing; encode_multiply_select; encode_memory; encode_fp; encode_control ]
+  in
+  match List.find_map (fun group -> group op ops) groups with
+  | Some c -> c
+  | None -> fail "unknown instruction or operands: %s" op
 
 let parse op args =
   let c = encode op (List.map operand args) in
