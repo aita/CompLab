@@ -61,14 +61,14 @@ type dynamic = {
   needed : shared_lib list;       (* DT_NEEDED, in this order *)
   interp : string;                (* PT_INTERP (executables) *)
   runpath : string list;          (* DT_RUNPATH, joined with ':' *)
-  dsoname : string option;        (* DT_SONAME (shared libraries) *)
+  soname : string option;        (* DT_SONAME (shared libraries) *)
 }
 
 let executable ?(interp = default_interp) ?(runpath = [ "$ORIGIN" ]) needed =
-  { shared = false; needed; interp; runpath; dsoname = None }
+  { shared = false; needed; interp; runpath; soname = None }
 
 let shared_library ?(runpath = [ "$ORIGIN" ]) ?(needed = []) soname =
-  { shared = true; needed; interp = default_interp; runpath; dsoname = Some soname }
+  { shared = true; needed; interp = default_interp; runpath; soname = Some soname }
 
 (* The SysV ELF hash (the same function is in ldsable.s), in 32-bit arithmetic. *)
 let elf_hash name =
@@ -132,13 +132,13 @@ let read_shared data filename =
 
 (* Linking dynamically: PLT stubs, GOT slots, dynamic relocations and sections. *)
 
-type dyn_reloc = { dplace : int; dkind : int; dsym : string; daddend : int }
+type dyn_reloc = { place : int; r_type : int; sym : string; addend : int }
 
-let writable r place =
-  if r.rsec <> data then
+let writable (r : reloc) place =
+  if r.sec <> data then
     fail "%s: a dynamic relocation at 0x%x would be in %s, which is not writable \
           (put the .dword in .data)"
-      r.sym place section_names.(r.rsec)
+      r.sym place section_names.(r.sec)
 
 (* the sections in the file's order, from 1 (0 is the null header) *)
 let section_indices shared =
@@ -283,7 +283,7 @@ let write_dynamic_elf ~shared ~base ~lay ~content ~table ~entry ~phnum =
   Bytes.to_string res
 
 (* every relocation of every object, with the object's number *)
-let iter_relocs f objs = Array.iteri (fun i o -> Array.iter (f i o) o.relocs) objs
+let iter_relocs f (objs : obj array) = Array.iteri (fun i o -> Array.iter (f i o) o.relocs) objs
 
 (* The references of the objects to symbols in another file, in the order of
    their first reference; the values are their indices. *)
@@ -298,12 +298,12 @@ let external_references objs dyn ~elsewhere =
   let provided s = List.exists (fun l -> Sset.mem s l.defines) dyn.needed in
   let ext = { plt = Ordered.create (); got = Ordered.create (); undefined = Ordered.create () } in
   let add t s = if not (Ordered.mem t s) then Ordered.replace t s (Ordered.length t) in
-  let reference i o r =
+  let reference i (o : obj) (r : reloc) =
     if elsewhere i r then begin
       if (not dyn.shared) && not (provided r.sym) then fail "undefined symbol %s" r.sym;
       if r.kind = Branch then fail "branch to symbol in another object: %s" r.sym;
       if r.kind = Pcrel then begin
-        let w2 = Elfbuf.get_u32 o.sections.(r.rsec) (r.roff + 4) in
+        let w2 = Elfbuf.get_u32 o.sections.(r.sec) (r.off + 4) in
         if w2 land 0x707F <> 0x0013 then
           fail "%s is in another object: only la (auipc+addi) can refer to it" r.sym
       end;
@@ -321,14 +321,16 @@ let external_references objs dyn ~elsewhere =
 
 (* The tags of .dynamic that depend on the file: DT_NEEDED, DT_RUNPATH, DT_SONAME. *)
 let file_tags dyn dynstr =
-  let needed = List.map (fun l -> (dt_needed, Elfbuf.intern dynstr l.soname)) dyn.needed in
+  let needed =
+    List.map (fun (l : shared_lib) -> (dt_needed, Elfbuf.intern dynstr l.soname)) dyn.needed
+  in
   let runpath =
     if dyn.runpath = [] then []
     else [ (dt_runpath, Elfbuf.intern dynstr (String.concat ":" dyn.runpath)) ]
   in
   let soname =
     if dyn.shared then
-      [ (dt_soname, Elfbuf.intern dynstr (Option.value dyn.dsoname ~default:"a.so")) ]
+      [ (dt_soname, Elfbuf.intern dynstr (Option.value dyn.soname ~default:"a.so")) ]
     else []
   in
   needed @ runpath @ soname
@@ -347,16 +349,16 @@ type indirect = {
    then the R_RISCV_RELATIVEs, by place. *)
 let relocate objs lay exported ~shared ext ind =
   let rela = ref [] in
-  let relocate_one i _ r =
-    if r.rsec = bss then fail "relocation in .bss";
+  let relocate_one i _ (r : reloc) =
+    if r.sec = bss then fail "relocation in .bss";
     let place, at = place_of lay i r in
-    let buf = out lay r.rsec in
+    let buf = out lay r.sec in
     match lookup objs (part lay) exported i r.sym with
     | Some target ->
       let target = target + r.addend in
       patch buf ~at r.kind ~place ~target r.sym;
       if r.kind = Abs64 && shared then begin
-        rela := { dplace = place; dkind = r_riscv_relative; dsym = ""; daddend = target } :: !rela;
+        rela := { place; r_type = r_riscv_relative; sym = ""; addend = target } :: !rela;
         writable r place
       end
     | None -> (
@@ -369,17 +371,17 @@ let relocate objs lay exported ~shared ext ind =
         patch buf ~at r.kind ~place ~target:(ind.gslot r.sym) r.sym
       | Branch | Abs64 ->
         writable r place;
-        rela := { dplace = place; dkind = r_riscv_64; dsym = r.sym; daddend = r.addend } :: !rela
+        rela := { place; r_type = r_riscv_64; sym = r.sym; addend = r.addend } :: !rela
       | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12 ->
         assert false (* RISC-V only *))
   in
   iter_relocs relocate_one objs;
   let got_relocs =
     List.map
-      (fun s -> { dplace = ind.gslot s; dkind = r_riscv_64; dsym = s; daddend = 0 })
+      (fun s -> { place = ind.gslot s; r_type = r_riscv_64; sym = s; addend = 0 })
       (Ordered.keys ext.got)
   in
-  let relative_first d = (d.dkind <> r_riscv_relative, d.dplace) in
+  let relative_first d = (d.r_type <> r_riscv_relative, d.place) in
   got_relocs @ List.rev !rela
   |> List.stable_sort (fun a b -> compare (relative_first a) (relative_first b))
 
@@ -388,9 +390,9 @@ let rela_section rs symidx =
   let b = Elfbuf.create () in
   List.iter
     (fun d ->
-      Elfbuf.u64 b d.dplace;
-      Elfbuf.u64 b ((if d.dsym <> "" then Hashtbl.find symidx d.dsym lsl 32 else 0) lor d.dkind);
-      Elfbuf.u64 b d.daddend)
+      Elfbuf.u64 b d.place;
+      Elfbuf.u64 b ((if d.sym <> "" then Hashtbl.find symidx d.sym lsl 32 else 0) lor d.r_type);
+      Elfbuf.u64 b d.addend)
     rs;
   Buffer.contents b
 
@@ -421,7 +423,7 @@ let dynsym_section objs dynsyms dynstr exported sec_index =
     match Hashtbl.find_opt exported s with
     | Some a ->
       let o = Option.get (Array.find_opt (fun o -> is_global o s) objs) in
-      let sec = (Option.get (find_symbol o s)).ssec in
+      let sec = (Option.get (find_symbol o s)).sec in
       let typ = if sec = text then stt_func else stt_object in
       Elfbuf.sym dsb ~name ~info:((stb_global lsl 4) lor typ) ~other:0
         ~shndx:(List.assoc (Section.of_obj sec) sec_index) ~value:a ~size:0
@@ -509,7 +511,9 @@ let dynamic_strings dyn ext ~defined =
 (* The ABS64 relocations the loader must fill: all of them in a shared object. *)
 let loader_abs64_count objs dyn ~elsewhere =
   let n = ref 0 in
-  iter_relocs (fun i _ r -> if r.kind = Abs64 && (dyn.shared || elsewhere i r) then incr n) objs;
+  iter_relocs
+    (fun i _ (r : reloc) -> if r.kind = Abs64 && (dyn.shared || elsewhere i r) then incr n)
+    objs;
   !n
 
 (* Step 4: the bytes of every loaded section, the linker's own ones included. *)
@@ -518,7 +522,7 @@ let section_contents objs dyn lay strings exported ext ind ~interp ~nbucket ~rel
   let nplt = List.length plt_l and ngot = List.length (Ordered.keys ext.got) in
   let jmprel =
     List.map
-      (fun s -> { dplace = ind.slot s; dkind = r_riscv_jump_slot; dsym = s; daddend = 0 }) plt_l
+      (fun s -> { place = ind.slot s; r_type = r_riscv_jump_slot; sym = s; addend = 0 }) plt_l
   in
   let symidx = Hashtbl.create 64 in
   List.iteri (fun k s -> Hashtbl.replace symidx s (k + 1)) strings.dynsyms;
@@ -550,7 +554,7 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
   (* addresses do not matter yet *)
   let probe = place objs ~start:0 [ Place Text; Place Rodata; Place Data; Place Bss ] in
   let exported, _ = symbols objs (part probe) in
-  let elsewhere i r = lookup objs (part probe) exported i r.sym = None in
+  let elsewhere i (r : reloc) = lookup objs (part probe) exported i r.sym = None in
   let ext = external_references objs dyn ~elsewhere in
   let nplt = List.length (Ordered.keys ext.plt) and ngot = List.length (Ordered.keys ext.got) in
   let defined = if dyn.shared then exported_names exported else [] in
@@ -593,6 +597,6 @@ let link ?entry ?dyn objs =
   match dyn with
   | None -> Linker.link_static ?entry objs
   | Some d ->
-      if (Linker.machine_of (Array.of_list objs)).mname <> Sable_ir.Machine.Riscv64 then
+      if (Linker.machine_of (Array.of_list objs)).arch <> Sable_ir.Machine.Riscv64 then
         fail "dynamic linking is RISC-V only (ld-sable.so is RISC-V code)";
       link_dynamic ?entry objs d

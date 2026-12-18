@@ -32,12 +32,12 @@ end
 
 (** What the linker needs to know of a machine. *)
 type machine = {
-  mname : Sable_ir.Machine.t;
-  em : int;                    (** e_machine *)
-  mbase : int;                 (** the address of the image *)
-  mpage : int;                 (** the page size *)
+  arch : Sable_ir.Machine.t;
+  elf_machine : int;                    (** e_machine *)
+  base : int;                 (** the address of the image *)
+  page : int;                 (** the page size *)
   code_align : int;            (** .text's least alignment *)
-  mfill : int -> string;       (** n bytes of padding in .text *)
+  fill : int -> string;       (** n bytes of padding in .text *)
   insn_align : int;
       (** each object's .text's least alignment: where an instruction can start *)
 }

@@ -12,6 +12,7 @@
 open Assembler
 module Machine = Sable_ir.Machine
 
+(* What differs between the two assembly languages: one value per machine, built by [isa]. *)
 type isa = {
   comment : string;                       (* what starts a comment *)
   line_comment : string;                  (* starts a comment at the start of a line only *)
@@ -85,7 +86,14 @@ let starts_with s p = String.length s >= String.length p && String.sub s 0 (Stri
 
 (* The lines of a program: what each holds and where it goes. *)
 
-type line = { no : int; op : string; args : string array; mutable insn : Insn.t option }
+(* An instruction line, made by pass 1 ([instruction]); [insn] is filled in once, when [read]
+   parses the lines, after the numeric labels are resolved in [args]. *)
+type line = {
+  no : int;                      (** the line number in the source *)
+  op : string;                   (** the mnemonic *)
+  args : string array;           (** the operands, as written (numeric references resolved) *)
+  mutable insn : Insn.t option;  (** the parsed instruction *)
+}
 
 type item =
   | Lbl of string
@@ -94,7 +102,11 @@ type item =
   | Align of int
   | Line of line
 
-type macro = { params : string list; mutable body : string list (* newest first *) }
+(* A macro: made by .macro, its body grows line by line until .endm. *)
+type macro = {
+  params : string list;
+  mutable body : string list;  (** the lines, newest first *)
+}
 
 let max_expansions = 10000
 
@@ -219,31 +231,43 @@ let relax items where sec short =
    [1b] are known (Python's Reader). *)
 
 (* An operand [1f] or [1b] of an instruction, to resolve once every label is known. *)
-type numeric_ref = { line_index : int; operand : int; ref_name : string }
-
-type reader = {
-  m : isa;
-  items : item list array;  (** per section, newest first *)
-  where : (string, int) Hashtbl.t;  (** label -> its section *)
-  mutable sec : int;
-  numeric : (string, (int * string) list) Hashtbl.t;
-      (** "1" -> (instruction index, unique name), newest first *)
-  mutable counter : int;
-  mutable lines : line list;  (** newest first *)
-  mutable nlines : int;
-  mutable refs : numeric_ref list;  (** newest first *)
-  macros : (string, macro) Hashtbl.t;
-  mutable recording : (string * macro) option;
-  mutable globals : string list;  (** newest first *)
-  align : int array;
-  mutable work : (int * string) list;  (** the lines still to read, the next first *)
-  mutable expansions : int;
+type numeric_ref = {
+  line_index : int;  (** the instruction's index among the lines *)
+  operand : int;     (** which operand of it *)
+  text : string;     (** as written: "1f" or "1b" *)
 }
 
-let new_reader m =
-  { m; items = Array.make 4 []; where = Hashtbl.create 64; sec = text; numeric = Hashtbl.create 16;
-    counter = 0; lines = []; nlines = 0; refs = []; macros = Hashtbl.create 4; recording = None;
-    globals = []; align = Array.make 4 1; work = []; expansions = 0 }
+(* The macros: those defined so far, and the one being recorded. *)
+type macros = {
+  defs : (string, macro) Hashtbl.t;
+  mutable recording : (string * macro) option;  (** between .macro and .endm *)
+  mutable expansions : int;                     (** how many calls so far (a loop would not end) *)
+}
+
+(* The state of pass 1, made by [new_reader] for one source and mutated by every line read;
+   the passes after it read [items], [where], [align], [globals]. *)
+type reader = {
+  isa : isa;
+  items : item list array;  (** per section, newest first *)
+  where : (string, int) Hashtbl.t;  (** label -> its section *)
+  mutable sec : int;        (** the current section *)
+  numeric : (string, (int * string) list) Hashtbl.t;
+      (** "1" -> (instruction index, unique name), newest first *)
+  mutable counter : int;    (** makes the numeric labels' names unique *)
+  mutable lines : line list;  (** the instructions, newest first *)
+  mutable nlines : int;       (** their number *)
+  mutable refs : numeric_ref list;  (** newest first *)
+  macros : macros;
+  mutable globals : string list;  (** newest first *)
+  align : int array;        (** per section: its least alignment *)
+  mutable work : (int * string) list;  (** the lines still to read, the next first *)
+}
+
+let new_reader isa =
+  { isa; items = Array.make 4 []; where = Hashtbl.create 64; sec = text;
+    numeric = Hashtbl.create 16; counter = 0; lines = []; nlines = 0; refs = [];
+    macros = { defs = Hashtbl.create 4; recording = None; expansions = 0 };
+    globals = []; align = Array.make 4 1; work = [] }
 
 let add r it = r.items.(r.sec) <- it :: r.items.(r.sec)
 let err no msg = raise (Asm_error (no, msg))
@@ -280,9 +304,9 @@ let rec define_labels r no s =
 
 (* A macro's body, its parameters replaced, goes before the next line. *)
 let expand r no op args =
-  r.expansions <- r.expansions + 1;
-  if r.expansions > max_expansions then raise (Bad_line "too many macro expansions");
-  let mac = Hashtbl.find r.macros op in
+  r.macros.expansions <- r.macros.expansions + 1;
+  if r.macros.expansions > max_expansions then raise (Bad_line "too many macro expansions");
+  let mac = Hashtbl.find r.macros.defs op in
   if List.length args <> List.length mac.params then
     raise (Bad_line (Printf.sprintf "macro %s takes %d arguments" op (List.length mac.params)));
   let vals = List.combine mac.params args in
@@ -297,13 +321,13 @@ let start_macro r rest =
       name <> "" && starts_ok name.[0] && String.for_all (fun c -> X64.is_word c && c <> '$') name
     in
     if not ok then raise (Bad_line ("bad macro name " ^ name));
-    r.recording <- Some (name, { params = List.filter (( <> ) "") params; body = [] })
+    r.macros.recording <- Some (name, { params = List.filter (( <> ) "") params; body = [] })
   | [] -> raise (Bad_line "bad macro name ")
 
 (* [.p2align], [.align] or [.balign]. *)
 let align_directive r op arg0 =
   let a = number arg0 in
-  let p2 = op = ".p2align" || (op = ".align" && r.m.align_is_p2) in
+  let p2 = op = ".p2align" || (op = ".align" && r.isa.align_is_p2) in
   let ok =
     if p2 then a >= 0 && a <= max_p2align
     else a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
@@ -328,7 +352,7 @@ let zero_directive r arg0 =
 (* A data directive of the machine's widths: numbers, or symbols' addresses in 8 bytes. *)
 let data_directive r no op args =
   if r.sec = bss then err no "data in .bss";
-  let width = List.assoc op r.m.widths in
+  let width = List.assoc op r.isa.widths in
   let buf = Buffer.create 16 and drefs = ref [] in
   let add_value a =
     if is_num (strip a) then begin
@@ -352,7 +376,7 @@ let instruction r no op args =
   List.iteri
     (fun k a ->
       if is_numeric_ref a then
-        r.refs <- { line_index = r.nlines; operand = k; ref_name = a } :: r.refs)
+        r.refs <- { line_index = r.nlines; operand = k; text = a } :: r.refs)
     args;
   let ln = { no; op; args = Array.of_list args; insn = None } in
   r.lines <- ln :: r.lines;
@@ -364,7 +388,7 @@ let statement r no op rest args =
   let arg k =
     match List.nth_opt args k with Some a -> a | None -> raise (Bad_line "list index out of range")
   in
-  if Hashtbl.mem r.macros op then expand r no op args
+  if Hashtbl.mem r.macros.defs op then expand r no op args
   else if op = ".macro" then start_macro r rest
   else if op = ".text" then r.sec <- text
   else if op = ".data" then r.sec <- data
@@ -377,27 +401,27 @@ let statement r no op rest args =
     List.iter (fun g -> if not (List.mem g r.globals) then r.globals <- g :: r.globals) args
   else if op = ".p2align" || op = ".align" || op = ".balign" then align_directive r op (arg 0)
   else if op = ".zero" || op = ".space" then zero_directive r (arg 0)
-  else if List.mem_assoc op r.m.widths then data_directive r no op args
+  else if List.mem_assoc op r.isa.widths then data_directive r no op args
   else if op = ".ascii" || op = ".asciz" || op = ".string" then begin
     if r.sec = bss then err no "data in .bss";
     let terminator = if op <> ".ascii" then "\000" else "" in
     List.iter (fun a -> add r (Data (parse_string a ^ terminator, []))) args
   end
-  else if List.mem op r.m.ignored then ()
+  else if List.mem op r.isa.ignored then ()
   else if op <> "" && op.[0] = '.' then err no ("unknown directive " ^ op)
   else instruction r no op args
 
 (* One line: its labels, then its directive or instruction; inside a macro
    definition, a line of its body. *)
 let read_line r no raw =
-  let s = strip (strip_comment raw r.m.comment) in
-  if r.m.line_comment <> "" && starts_with s r.m.line_comment then ()
+  let s = strip (strip_comment raw r.isa.comment) in
+  if r.isa.line_comment <> "" && starts_with s r.isa.line_comment then ()
   else
-    match r.recording with
+    match r.macros.recording with
     | Some (name, mac) ->
       if first_word s = ".endm" then begin
-        Hashtbl.replace r.macros name mac;
-        r.recording <- None
+        Hashtbl.replace r.macros.defs name mac;
+        r.macros.recording <- None
       end
       else mac.body <- s :: mac.body
     | None ->
@@ -409,7 +433,7 @@ let read_line r no raw =
           | None -> (s, "")
         in
         let op = strip op and rest = strip rest in
-        let args = if op <> "" && op.[0] = '.' then split_plain rest else r.m.split rest in
+        let args = if op <> "" && op.[0] = '.' then split_plain rest else r.isa.split rest in
         (* "a,,b" or "a," (GNU as: missing operand) *)
         if List.mem "" args then err no ("missing operand: " ^ s);
         try statement r no op rest args
@@ -419,7 +443,7 @@ let read_line r no raw =
 (* Each [1f] or [1b] operand becomes the unique name of the nearest label
    [1] after or before its instruction. *)
 let resolve_numeric_labels r (lines : line array) =
-  let resolve { line_index = li; operand = k; ref_name = a } =
+  let resolve { line_index = li; operand = k; text = a } =
     let n = String.length a in
     let name = String.sub a 0 (n - 1) in
     let defs = Option.value ~default:[] (Hashtbl.find_opt r.numeric name) in  (* newest first *)
@@ -443,13 +467,13 @@ let read r src =
     r.work <- List.tl r.work;
     read_line r no raw
   done;
-  (match r.recording with
+  (match r.macros.recording with
    | Some (name, _) -> err (List.length all) (Printf.sprintf ".macro %s without .endm" name)
    | None -> ());
   let lines = Array.of_list (List.rev r.lines) in
   resolve_numeric_labels r lines;
   let parse ln =
-    try ln.insn <- Some (r.m.parse ln.op (Array.to_list ln.args))
+    try ln.insn <- Some (r.isa.parse ln.op (Array.to_list ln.args))
     with Insn.Bad msg | Bad_line msg | Isa.Encode_error msg ->
       err ln.no (Printf.sprintf "%s %s: %s" ln.op (String.concat ", " (Array.to_list ln.args)) msg)
   in
@@ -457,12 +481,13 @@ let read r src =
 
 (* Section: passes 2 and 3, layout and encoding. *)
 
-(* What the encoding of the sections collects. *)
+(* What the encoding of the sections collects: made in [assemble], filled by [encode_section]
+   once per section, and then copied into the object. *)
 type encoded = {
   mutable symbols : symbol list;  (** newest first *)
   symtab : (string, symbol) Hashtbl.t;
   mutable relocs : reloc list;  (** newest first *)
-  sections : bytes array;
+  sections : bytes array;       (** by section; each is set when that section is encoded *)
   mutable bss_size : int;
 }
 
@@ -471,14 +496,14 @@ let encode_section (enc : encoded) m (its : item array) where s =
   let long = relax its where s m.short in
   let pos, size, _ = layout its long in
   let out = Buffer.create (if s = bss then 0 else size) in
-  let add_reloc roff kind sym addend =
-    enc.relocs <- { rsec = s; roff; kind; sym; addend; rd = 0 } :: enc.relocs
+  let add_reloc off kind sym addend =
+    enc.relocs <- { sec = s; off; kind; sym; addend; rd = 0 } :: enc.relocs
   in
   (* the last item that took room was data, not an instruction *)
   let after_data = ref false in
   let encode k = function
     | Lbl name ->
-      let sy = { sname = name; ssec = s; soff = pos.(k) } in
+      let sy = { name; sec = s; off = pos.(k) } in
       enc.symbols <- sy :: enc.symbols;
       Hashtbl.replace enc.symtab name sy
     | Data (d, drefs) ->
@@ -497,7 +522,7 @@ let encode_section (enc : encoded) m (its : item array) where s =
       Buffer.add_string out c.data;
       after_data := false;
       List.iter
-        (fun (f : Insn.fixup) -> add_reloc (pos.(k) + f.foff) f.fkind f.fsym f.faddend)
+        (fun (f : Insn.fixup) -> add_reloc (pos.(k) + f.off) f.kind f.sym f.addend)
         c.fixups
     | Line _ -> assert false
   in

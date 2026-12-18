@@ -42,10 +42,10 @@ type kind =
   | Ldst64_lo12
       (** AArch64 ldr, str of 8 bytes at [base, :lo12:sym]: the low 12 bits, scaled by 8 *)
 
-(** A reference to [sym] + [addend] at offset [roff] of section [rsec]. *)
+(** A reference to [sym] + [addend] at offset [off] of section [sec]. *)
 type reloc = {
-  rsec : int;
-  roff : int;
+  sec : int;
+  off : int;
   kind : kind;
   sym : string;
   addend : int;
@@ -53,7 +53,7 @@ type reloc = {
 }
 
 (** A label: its name, section and offset in that section. *)
-type symbol = { sname : string; ssec : int; soff : int }
+type symbol = { name : string; sec : int; off : int }
 
 (** A relocatable object. *)
 type obj = {

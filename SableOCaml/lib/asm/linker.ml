@@ -32,13 +32,14 @@ let page = 0x1000
 
 let fail fmt = Printf.ksprintf (fun s -> raise (Link_error s)) fmt
 
+(* One per target machine: a constant of [machines]. *)
 type machine = {
-  mname : Machine.t;
-  em : int;                    (* e_machine *)
-  mbase : int;                 (* the address of the image *)
-  mpage : int;
+  arch : Machine.t;
+  elf_machine : int;           (* e_machine *)
+  base : int;                  (* the address of the image *)
+  page : int;                  (* the page size *)
   code_align : int;            (* .text's least alignment *)
-  mfill : int -> string;       (* n bytes of padding in .text *)
+  fill : int -> string;        (* n bytes of padding in .text *)
   insn_align : int;
       (* each object's .text's least alignment: where an instruction can start *)
 }
@@ -46,16 +47,16 @@ type machine = {
 let nop_bytes = String.init 4 (fun k -> Char.chr ((Isa.nop lsr (8 * k)) land 0xFF))
 
 let machines = [
-  { mname = Riscv64; em = 243; mbase = base; mpage = page; code_align = 4; insn_align = 4;
+  { arch = Riscv64; elf_machine = 243; base; page; code_align = 4; insn_align = 4;
     (* zeros up to the next word, then no-ops, as GNU as pads *)
-    mfill =
+    fill =
       (fun n ->
         String.make (n mod 4) '\000' ^ String.concat "" (List.init (n / 4) (fun _ -> nop_bytes)))
   };
-  { mname = Aarch64; em = 183; mbase = 0x400000; mpage = 0x10000; code_align = 4; insn_align = 4;
-    mfill = A64.fill };
-  { mname = X86_64; em = 62; mbase = 0x400000; mpage = 0x1000; code_align = 16; insn_align = 1;
-    mfill = X64.link_fill };
+  { arch = Aarch64; elf_machine = 183; base = 0x400000; page = 0x10000; code_align = 4;
+    insn_align = 4; fill = A64.fill };
+  { arch = X86_64; elf_machine = 62; base = 0x400000; page = 0x1000; code_align = 16;
+    insn_align = 1; fill = X64.link_fill };
 ]
 
 let machine_of (objs : obj array) =
@@ -65,7 +66,7 @@ let machine_of (objs : obj array) =
   in
   match names with
   | [] -> List.hd machines
-  | [ n ] -> List.find (fun m -> Machine.name m.mname = n) machines
+  | [ n ] -> List.find (fun m -> Machine.name m.arch = n) machines
   | _ -> fail "objects for different machines: %s" (String.concat ", " names)
 
 let round_up v a = (v + a - 1) / a * a
@@ -93,11 +94,12 @@ module Smap = Map.Make (struct type t = Section.t let compare = compare end)
 
 type slot = Place of Section.t | New_page
 
+(* Where everything goes: made by [place], then only read. *)
 type layout = {
-  addr : int Smap.t;
-  size : int Smap.t;
-  out : Bytes.t array;
-  part : int array array;
+  addr : int Smap.t;        (* a section's address *)
+  size : int Smap.t;        (* a section's size *)
+  out : Bytes.t array;      (* by object section: the objects' bytes, concatenated *)
+  part : int array array;   (* [part.(i).(s)]: where object i's section s starts in [out.(s)] *)
 }
 
 let out lay sec = lay.out.(sec)
@@ -116,7 +118,7 @@ let place (objs : obj array) ~start ?(synth = []) order =
     let pad = size' - size in
     if sec <> bss then begin
       (* .text is padded with no-ops *)
-      if sec = text then Buffer.add_string out.(sec) (mach.mfill pad)
+      if sec = text then Buffer.add_string out.(sec) (mach.fill pad)
       else Elfbuf.zeros out.(sec) pad;
       Buffer.add_bytes out.(sec) o.sections.(sec)
     end;
@@ -124,7 +126,7 @@ let place (objs : obj array) ~start ?(synth = []) order =
     size' + Assembler.size o sec
   in
   let step (cur, addr, size) = function
-    | New_page -> (round_up cur mach.mpage + (cur mod mach.mpage), addr, size)
+    | New_page -> (round_up cur mach.page + (cur mod mach.page), addr, size)
     | Place s ->
         let start, sz =
           match List.assoc_opt s synth with
@@ -164,14 +166,14 @@ let symbols (objs : obj array) (part : int array array) =
   let table = Ordered.create () in
   Array.iteri (fun i o ->
       Array.iter (fun s ->
-          let a = part.(i).(s.ssec) + s.soff in
-          if is_global o s.sname then begin
-            if Hashtbl.mem exported s.sname then fail "symbol %s is defined in two objects" s.sname;
-            Hashtbl.replace exported s.sname a;
-            Ordered.replace table s.sname a
-          end else if not (is_local_label s.sname) then
+          let a = part.(i).(s.sec) + s.off in
+          if is_global o s.name then begin
+            if Hashtbl.mem exported s.name then fail "symbol %s is defined in two objects" s.name;
+            Hashtbl.replace exported s.name a;
+            Ordered.replace table s.name a
+          end else if not (is_local_label s.name) then
             let name =
-              if Ordered.mem table s.sname then Printf.sprintf "%s.%d" s.sname i else s.sname
+              if Ordered.mem table s.name then Printf.sprintf "%s.%d" s.name i else s.name
             in
             Ordered.replace table name a)
         o.symbols;
@@ -183,7 +185,7 @@ let symbols (objs : obj array) (part : int array array) =
 
 let lookup (objs : obj array) part exported i name =
   match find_symbol objs.(i) name with
-  | Some s -> Some (part.(i).(s.ssec) + s.soff)
+  | Some s -> Some (part.(i).(s.sec) + s.off)
   | None -> Hashtbl.find_opt exported name
 
 let patch buf ~at kind ~place ~target sym =
@@ -207,12 +209,13 @@ let patch buf ~at kind ~place ~target sym =
   with Isa.Encode_error e | Insn.Bad e -> fail "%s is out of reach from 0x%x: %s" sym place e
 
 (* the address of an object's reference, and where it is in [lay.out] *)
-let place_of lay i r =
-  let p = lay.part.(i).(r.rsec) + r.roff in
-  (p, p - addr_of lay (Section.of_obj r.rsec))
+let place_of lay i (r : reloc) =
+  let p = lay.part.(i).(r.sec) + r.off in
+  (p, p - addr_of lay (Section.of_obj r.sec))
 
+(* A linked program before it is written: made by [layout_and_relocate]. *)
 type image = {
-  entry : int;
+  entry : int;                       (* the address of the entry symbol *)
   lay : layout;
   table : (string * int) list;       (* every symbol for the symbol table *)
   mach : machine;
@@ -223,18 +226,18 @@ let layout_and_relocate ?(entry = "_start") objs =
   let text_off = (64 + (2 * 56) + 15) land lnot 15 in
   let mach = machine_of objs in
   let lay =
-    place objs ~start:(mach.mbase + text_off)
+    place objs ~start:(mach.base + text_off)
       [ Place Text; Place Rodata; New_page; Place Data; Place Bss ]
   in
   let exported, table = symbols objs lay.part in
   Array.iteri (fun i o ->
-      Array.iter (fun r ->
-          if r.rsec = bss then fail "relocation in .bss";
+      Array.iter (fun (r : reloc) ->
+          if r.sec = bss then fail "relocation in .bss";
           match lookup objs lay.part exported i r.sym with
           | None -> fail "undefined symbol %s" r.sym
           | Some target ->
               let place, at = place_of lay i r in
-              patch lay.out.(r.rsec) ~at r.kind ~place ~target:(target + r.addend) r.sym)
+              patch lay.out.(r.sec) ~at r.kind ~place ~target:(target + r.addend) r.sym)
         o.relocs)
     objs;
   match Hashtbl.find_opt exported entry with
@@ -289,7 +292,7 @@ let static_section_headers blob im ~(names : (Section.t * int) list) ~symtab ~st
     offsets =
   let lay = im.lay in
   let ad = addr_of lay in
-  let off s = ad s - im.mach.mbase in
+  let off s = ad s - im.mach.base in
   let size_out sec = Bytes.length lay.out.(sec) in
   let shdr s = Elfbuf.shdr blob ~name:(List.assoc s names) in
   let a_ = shf_alloc and w_ = shf_write and x_ = shf_execinstr in
@@ -312,22 +315,22 @@ let static_section_headers blob im ~(names : (Section.t * int) list) ~symtab ~st
 let static_headers im ~shoff =
   let lay = im.lay and mach = im.mach in
   let ad = addr_of lay in
-  let off s = ad s - mach.mbase in
+  let off s = ad s - mach.base in
   let ro_size = Bytes.length lay.out.(rodata) and data_size = Bytes.length lay.out.(data) in
   let hdr = Elfbuf.create () in
-  Elfbuf.ehdr ~em:mach.em hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2
+  Elfbuf.ehdr ~em:mach.elf_machine hdr ~typ:2 ~entry:im.entry ~phoff:64 ~shoff ~phnum:2
     ~shnum:(List.length static_sections + 1) ~shstrndx:(section_index Shstrtab);
   let rx_size = off Rodata + ro_size in
   let rw_mem = ad Bss + size_of lay Bss - ad Data in
-  Elfbuf.phdr hdr ~typ:1 ~flags:5 ~offset:0 ~vaddr:mach.mbase ~filesz:rx_size ~memsz:rx_size
-    ~align:mach.mpage;
+  Elfbuf.phdr hdr ~typ:1 ~flags:5 ~offset:0 ~vaddr:mach.base ~filesz:rx_size ~memsz:rx_size
+    ~align:mach.page;
   Elfbuf.phdr hdr ~typ:1 ~flags:6 ~offset:(off Data) ~vaddr:(ad Data) ~filesz:data_size
-    ~memsz:rw_mem ~align:mach.mpage;
+    ~memsz:rw_mem ~align:mach.page;
   hdr
 
 (* File layout: body, symtab, strtab, shstrtab, section headers; ELF headers go over the start. *)
 let write_elf im =
-  let off s = addr_of im.lay s - im.mach.mbase in
+  let off s = addr_of im.lay s - im.mach.base in
   let body = file_body im.lay off in
   let symtab, strtab = static_symtab im in
   let blob = Elfbuf.create () in

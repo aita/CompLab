@@ -152,7 +152,7 @@ let dynamic_options (a : args) libs =
     Some
       { Dynamic.shared = a.shared; needed = libs; interp = a.interp;
         runpath = (if a.no_origin then [] else [ "$ORIGIN" ]) @ a.rpath;
-        dsoname = Some (if a.soname <> "" then a.soname else Filename.basename a.out) }
+        soname = Some (if a.soname <> "" then a.soname else Filename.basename a.out) }
   else if libs <> [] then error "a .so can only be linked with --dynamic or --shared"
   else None
 

@@ -42,7 +42,11 @@ let wreg s =
       else None
 
 (* d: a d register, 0..31 (the reals' registers, doc/23-real.md) *)
-type reg = { num : int; w : bool; d : bool }
+type reg = {
+  num : int;   (* the register number, 0..31 *)
+  w : bool;    (* a w register (32 bits) *)
+  d : bool;    (* a d register (floating point) *)
+}
 
 let dreg s =
   let n = String.length s in
@@ -279,7 +283,7 @@ let add_sub name d n o rest =
         addsub_imm lor List.assoc name addsub lor (rd ~sp_ok:true n lsl 5)
         lor rd ~sp_ok:(not s_form) d
       in
-      let fixup = { foff = 0; fkind = Assembler.Add_lo12; fsym = sym; faddend = 0 } in
+      let fixup = { off = 0; kind = Assembler.Add_lo12; sym = sym; addend = 0 } in
       { data = word_bytes w; fixups = [ fixup ] }
   | Imm i ->
       let sh = if rest <> [] then shift_of rest 0 else 0 in
@@ -426,7 +430,7 @@ let pair name t1 t2 ops =
   | _ -> fail "memory operand expected"
 
 let branch_to w kind = function
-  | Sym s -> { data = word_bytes w; fixups = [ { foff = 0; fkind = kind; fsym = s; faddend = 0 } ] }
+  | Sym s -> { data = word_bytes w; fixups = [ { off = 0; kind = kind; sym = s; addend = 0 } ] }
   | _ -> fail "label expected"
 
 (* The operands from the k-th on. *)
@@ -521,7 +525,7 @@ let load_store_lo12 op (t : reg) base sym n =
     lor (rd ~sp_ok:true (xr base) lsl 5)
     lor if t.d then t.num else rd t
   in
-  let fixup = { foff = 0; fkind = Assembler.Ldst64_lo12; fsym = sym; faddend = 0 } in
+  let fixup = { off = 0; kind = Assembler.Ldst64_lo12; sym = sym; addend = 0 } in
   { data = word_bytes w; fixups = [ fixup ] }
 
 (* Loads, stores, pairs and [adrp]. *)
@@ -540,7 +544,7 @@ let encode_memory op ops =
       x_only [ d ];
       Some
         { data = word_bytes (0x90000000 lor rd d);
-          fixups = [ { foff = 0; fkind = Assembler.Adr_page; fsym = s; faddend = 0 } ] }
+          fixups = [ { off = 0; kind = Assembler.Adr_page; sym = s; addend = 0 } ] }
     | _ -> assert false
   else None
 

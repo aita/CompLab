@@ -39,26 +39,30 @@ type kind =
   | Branch | Jal | Call | Pcrel | Abs64 | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12
   | Ldst64_lo12
 
+(* A reference to [sym] + [addend] at offset [off] of section [sec], to be filled in by the
+   linker. Made in pass 2 (and by Twopass); never changed after. *)
 type reloc = {
-  rsec : int;
-  roff : int;
+  sec : int;
+  off : int;
   kind : kind;
   sym : string;
   addend : int;
-  rd : int;
+  rd : int;        (* for Call and Pcrel: the register of the pair; else 0 *)
 }
 
-type symbol = { sname : string; ssec : int; soff : int }
+(* A label: its name, section and offset in that section. Made when pass 1 reads it. *)
+type symbol = { name : string; sec : int; off : int }
 
+(* The result of assembling one source, built once at the end. *)
 type obj = {
   machine : Sable_ir.Machine.t;
-  sections : Bytes.t array;
+  sections : Bytes.t array;          (* by section; .bss's is empty *)
   bss_size : int;
-  align : int array;
-  symbols : symbol array;
-  symtab : (string, symbol) Hashtbl.t;
-  globals : string list;
-  relocs : reloc array;
+  align : int array;                 (* by section: its least alignment *)
+  symbols : symbol array;            (* in definition order *)
+  symtab : (string, symbol) Hashtbl.t;  (* the same symbols, by name *)
+  globals : string list;             (* in .globl order, without duplicates *)
+  relocs : reloc array;              (* in the order they were made *)
 }
 
 let size o sec = if sec = bss then o.bss_size else Bytes.length o.sections.(sec)
@@ -331,7 +335,14 @@ let words mn args =
   | La | Lla | Call_ | Tail -> 2
   | _ -> 1
 
-type line = { no : int; lsec : int; loff : int; mn : mnemonic; args : string array }
+(* An instruction line of pass 1: where its words go, for pass 2 to encode. *)
+type line = {
+  no : int;                (* the line number in the source *)
+  sec : int;               (* the section it is in (always .text) *)
+  off : int;               (* its offset there *)
+  mn : mnemonic;
+  args : string array;     (* the operands, numeric references resolved before pass 2 *)
+}
 
 let reg s = match Isa.reg_of_name s with Some r -> r | None -> fail "not a register: %s" s
 
@@ -370,9 +381,9 @@ let mem s =
 
 (* The symbol an instruction refers to, for a relocation: its kind, the
    symbol, and the register of a CALL or PCREL pair. *)
-type reference = { ref_kind : kind; ref_sym : string; ref_rd : int }
+type reference = { kind : kind; sym : string; rd : int }
 
-let refers ref_kind ref_sym ref_rd = Some { ref_kind; ref_sym; ref_rd }
+let refers kind sym rd = Some { kind; sym; rd }
 let no_reference words = (words, None)
 
 (* The D extension's loads, stores, square root, conversions and moves. *)
@@ -556,22 +567,30 @@ let encode mn args =
 
 module Sset = Set.Make (String)
 
-(* What pass 1 builds up. The lists are newest first. *)
+(* What pass 1 builds up: made by [fresh_state], mutated by every line read, then read by
+   pass 2 and [assemble]. The lists are newest first. *)
 type state = {
-  bufs : Buffer.t array;
-  align : int array;
-  symtab : (string, symbol) Hashtbl.t;
+  bufs : Buffer.t array;               (* the bytes so far, by section (.bss's stays empty) *)
+  align : int array;                   (* by section: its least alignment *)
+  symtab : (string, symbol) Hashtbl.t; (* the labels, by name *)
   numeric : (string, (int * string) list) Hashtbl.t;
       (* 1: -> (instruction index, unique name), newest first *)
-  mutable sec : int;
+  mutable sec : int;                   (* the current section *)
   mutable bss_size : int;
-  mutable symbols : symbol list;
-  mutable globals : string list;
-  mutable global_set : Sset.t;
-  mutable relocs : reloc list;
-  mutable lines : line list;
-  mutable nlines : int;
-  mutable counter : int;
+  mutable symbols : symbol list;       (* the labels *)
+  mutable globals : string list;       (* the names .globl exports *)
+  mutable global_set : Sset.t;         (* the same, for the duplicate check *)
+  mutable relocs : reloc list;         (* those pass 1 makes: symbols in .dword *)
+  mutable lines : line list;           (* the instructions *)
+  mutable nlines : int;                (* their number *)
+  mutable counter : int;               (* makes numeric labels' names unique *)
+}
+
+let fresh_state () = {
+  bufs = Array.init 4 (fun _ -> Buffer.create 256); align = Array.make 4 1;
+  symtab = Hashtbl.create 64; numeric = Hashtbl.create 16;
+  sec = text; bss_size = 0; symbols = []; globals = []; global_set = Sset.empty;
+  relocs = []; lines = []; nlines = 0; counter = 0;
 }
 
 let here st = if st.sec = bss then st.bss_size else Buffer.length st.bufs.(st.sec)
@@ -588,7 +607,7 @@ let define_label st no name =
   in
   if Hashtbl.mem st.symtab name then
     raise (Asm_error (no, Printf.sprintf "label %s defined twice" name));
-  let sy = { sname = name; ssec = st.sec; soff = here st } in
+  let sy = { name = name; sec = st.sec; off = here st } in
   Hashtbl.replace st.symtab name sy;
   st.symbols <- sy :: st.symbols
 
@@ -620,7 +639,7 @@ let data_directive st width args =
         Bytes.set_int64_le le 0 (fst (number64 a));
         Buffer.add_subbytes buf le 0 width
       end else if width = 8 then begin
-        let r = { rsec = st.sec; roff = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } in
+        let r = { sec = st.sec; off = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } in
         st.relocs <- r :: st.relocs;
         Buffer.add_string buf (String.make 8 '\000')
       end else fail "a symbol needs 8 bytes: %s" a) args
@@ -657,7 +676,7 @@ let instruction st no op args =
   let args = Array.of_list args in
   let mn = mnemonic_of_string op in
   let size = 4 * words mn args in
-  st.lines <- { no; lsec = st.sec; loff = here st; mn; args } :: st.lines;
+  st.lines <- { no; sec = st.sec; off = here st; mn; args } :: st.lines;
   st.nlines <- st.nlines + 1;
   Buffer.add_string st.bufs.(st.sec) (String.make size '\000')
 
@@ -699,12 +718,7 @@ let resolve_numeric st ln li a =
     match found with Some u -> u | None -> raise (Asm_error (ln.no, "no label " ^ a))
 
 let assemble src =
-  let st = {
-    bufs = Array.init 4 (fun _ -> Buffer.create 256); align = Array.make 4 1;
-    symtab = Hashtbl.create 64; numeric = Hashtbl.create 16;
-    sec = text; bss_size = 0; symbols = []; globals = []; global_set = Sset.empty;
-    relocs = []; lines = []; nlines = 0; counter = 0;
-  } in
+  let st = fresh_state () in
   List.iteri (fun i raw ->
       let no = i + 1 in
       try pass1_line st no raw with
@@ -724,11 +738,11 @@ let assemble src =
               raise (Asm_error (ln.no, Printf.sprintf "%s %s: %s" (mnemonic_name ln.mn)
                                   (String.concat ", " (Array.to_list ln.args)) m))
         in
-        List.iteri (fun k w -> Elfbuf.put_u32 secs.(ln.lsec) (ln.loff + (4 * k)) w) words;
+        List.iteri (fun k w -> Elfbuf.put_u32 secs.(ln.sec) (ln.off + (4 * k)) w) words;
         match reference with
         | None -> relocs
-        | Some { ref_kind = kind; ref_sym = sym; ref_rd = rd } ->
-          { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: relocs)
+        | Some { kind; sym; rd } ->
+          { sec = ln.sec; off = ln.off; kind; sym; addend = 0; rd } :: relocs)
       st.relocs lines
   in
   { machine = Sable_ir.Machine.Riscv64; sections = secs; bss_size = st.bss_size; align = st.align;

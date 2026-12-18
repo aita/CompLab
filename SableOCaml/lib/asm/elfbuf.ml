@@ -41,17 +41,22 @@ let ehdr ?(em = em_riscv) b ~typ ~entry ~phoff ~shoff ~phnum ~shnum ~shstrndx =
   u16 b typ; u16 b em; u32 b 1; u64 b entry; u64 b phoff; u64 b shoff; u32 b 0;
   u16 b 64; u16 b 56; u16 b phnum; u16 b 64; u16 b shnum; u16 b shstrndx
 
-type strtab = { sb : Buffer.t; seen : (string, int) Hashtbl.t }
+(* A string table being built: made empty (just the leading NUL) by [strtab], appended to by
+   [add_str] and [intern]. *)
+type strtab = {
+  bytes : Buffer.t;                  (* the table's bytes: each string NUL-terminated *)
+  seen : (string, int) Hashtbl.t;    (* string -> its offset, for [intern] *)
+}
 
 let strtab () =
-  let sb = Buffer.create 256 in
-  Buffer.add_char sb '\000';
-  { sb; seen = Hashtbl.create 64 }
+  let bytes = Buffer.create 256 in
+  Buffer.add_char bytes '\000';
+  { bytes; seen = Hashtbl.create 64 }
 
 let add_str t s =
-  let n = Buffer.length t.sb in
-  Buffer.add_string t.sb s;
-  Buffer.add_char t.sb '\000';
+  let n = Buffer.length t.bytes in
+  Buffer.add_string t.bytes s;
+  Buffer.add_char t.bytes '\000';
   n
 
 let intern t s =
@@ -62,4 +67,4 @@ let intern t s =
       Hashtbl.replace t.seen s n;
       n
 
-let contents t = Buffer.contents t.sb
+let contents t = Buffer.contents t.bytes
