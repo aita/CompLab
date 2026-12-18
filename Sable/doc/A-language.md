@@ -94,7 +94,7 @@ repeat set shl shr string then to type unit until uses var while with xor
 | `array[I, J] of T` | `array[I] of array[J] of T` と同じ | |
 | `record f, g: T; h: U end` | レコード。フィールドは大きさに応じて揃えて配置 | |
 | `set of T` | `T` の値は 0..255。**0..63 に収まれば 1 語**、他は 32 バイト | 8 か 32 |
-| `^T` | `T` へのポインタ。`T` は後で宣言してもよい | 8 |
+| `^T` | `T` へのポインタ。`T` は型の名前か `string` で、後で宣言してもよい | 8 |
 | `String`、`String[n]` | ShortString。先頭 1 バイトが長さ。`String` は `String[255]`。n は 1..255 | n + 1 |
 
 - `packed` は書けますが、意味を持ちません。
@@ -133,17 +133,20 @@ type PNode = ^Node;                 { Node はまだ宣言していなくてよ�
 const N = 10;                                  { 定数式。型は式から決まる }
       Msg = 'ab' + 'cd';
       Letters = ['a'..'z', 'A'..'Z'];          { 集合の定数 }
+      Consonants = Letters - ['a', 'e', 'i', 'o', 'u', 'A', 'E', 'I', 'O', 'U'];
       Primes: array[1..4] of Integer = (2, 3, 5, 7);   { 型付き定数 }
       M: array[1..2, 1..3] of Integer = ((1, 2, 3), (4, 5, 6));
       Calls: Integer = 0;
 ```
 
 定数式には、リテラル、定数の名前、算術・比較・論理の演算、`Ord`・`Chr`・`Succ`・`Pred`・`Abs`・`Sqr`・
-`Odd`・`UpCase`・`Length`・`SizeOf`・`Low`・`High`、型による変換が使えます。
+`Odd`・`UpCase`・`Length`・`SizeOf`・`Low`・`High`、型による変換が使えます。集合の定数式は、要素が定数の
+構築子と集合の定数を `+`・`-`・`*` でつないだもので、コンパイル時に計算します。
 
 **型付き定数**は、初期値を持つ静的な変数です（Turbo Pascal と同じ）。順序型なら、値は型の範囲に
 入っていなければなりません（`const b: Byte = 300` は `constant out of range`）。書き換えられ、手続きの中で宣言
-しても値は呼び出しをまたいで残ります。配列の値は `( , )` で並べます。**要素が 1 つの配列は並びで初期化
+しても値は呼び出しをまたいで残ります。集合の型付き定数の値は集合の定数式（`const v: set of Char = ['a', 'e'];`）、
+ポインタの型付き定数の値は `nil` だけです。配列の値は `( , )` で並べます。**要素が 1 つの配列は並びで初期化
 できません**（`(7)` は括弧付きの式 7 になるため。[1 章 §6](01-syntax.md#6-3-つめの衝突--lean-が見つけたもの)）。
 
 **変数**
@@ -187,7 +190,8 @@ end;
 - 手続きは**入れ子にでき**、内側から外側の変数と引数を読み書きできます。再帰も相互再帰もできます。
 - `forward` 宣言（`procedure P(n: Integer); forward;`）で、本体より先に名前と引数だけを宣言できます。
   後で同じ名前の本体を書きます。相互再帰で、先に呼ぶ側を前に置きたいときに使います。本体では
-  Turbo Pascal と同じく引数の並び（と関数の結果の型）を省けます。書くなら `forward` 宣言と同じ名前・
+  Turbo Pascal と同じく引数の並びと関数の結果の型を省けます（`function F; begin ... end;`。省いた本体が
+  `forward` 宣言のない関数なら `the function 'F' needs a result type`）。書くなら `forward` 宣言と同じ名前・
   渡し方・型でなければなりません（`'P' does not match its forward declaration`）。同じ名前の本体を
   2 度書くと `'P' is already declared in this scope` です。
 - `const` 引数には代入できません（`cannot assign to the const parameter 'c'`。フィールドや要素も、`with` で見せたフィールドも）。
@@ -290,7 +294,7 @@ if c in ['a'..'z'] then ...
 定数の要素が集合の型の範囲の外なら、コンパイル時の誤りです（`constant set element out of range`）。
 
 **文字列**：`+` で連結します（結果は `String`、255 文字まで。定数どうしの連結が 255 文字を超えると
-誤り）。`s[i]` は `Char` で、`s[0]` は長さのバイトです。`i` が定数なら 0..最大長でなければなりません
+誤り）。`Char` どうしも連結です（`c + c` は 2 文字の文字列）。`s[i]` は `Char` で、`s[0]` は長さのバイトです。`i` が定数なら 0..最大長でなければなりません
 （`constant index out of range`）。
 
 **ポインタ**：`New(p)` で確保し、`p^` で指す先を読み書きします。`@x` は変数 `x` の番地です。`nil` は
@@ -308,7 +312,7 @@ if c in ['a'..'z'] then ...
 | `Ord`、`Chr` | | 順序の値、その値の文字 |
 | `Succ`、`Pred` | | 次、前の値 |
 | `Low`、`High` | `Low(型か変数)` | 順序型・配列の添字・文字列（`0` と最大長）の上下限 |
-| `SizeOf` | `SizeOf(型か変数)` | バイト数 |
+| `SizeOf` | `SizeOf(型か変数)` | バイト数。型は名前のほか `string`、`string[n]` とも書ける |
 | `Abs`、`Sqr`、`Odd` | | 絶対値、2 乗、奇数か。`Abs`・`Sqr` は実数なら実数 |
 | `Sqrt`、`Ln` | | 平方根、自然対数。負の数（`Ln` は 0 も）と NaN は実行時エラー 207 |
 | `Sin`、`Cos`、`ArcTan`、`Exp` | | 引数はラジアン。どれも誤差 1 ulp 以内（23 章 §7） |

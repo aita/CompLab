@@ -207,8 +207,8 @@ class Printer:
                 return f"{ind}type {n.text} = {self.type_(t)};"
             case A.VarDecl(names=ns, type=t):
                 return f"{ind}var " + ", ".join(n.text for n in ns) + f": {self.type_(t)};"
-            case A.Routine(name=n, params=ps, result=res, body=body):
-                kw = "procedure" if res is None else "function"
+            case A.Routine(name=n, params=ps, result=res, body=body, function=fn):
+                kw = "function" if fn else "procedure"
                 head = f"{ind}{kw} {n.text}"
                 if ps:
                     head += "(" + "; ".join(("" if p.mode == "val" else p.mode + " ")

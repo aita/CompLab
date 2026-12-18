@@ -1,0 +1,5 @@
+bad/b291.pas:2:12: type 'string' used as a value
+bad/b291.pas:2:31: 'String' is not a routine
+bad/b291.pas:2:55: string length must be a constant in 1..255
+bad/b291.pas:2:79: string length must be a constant in 1..255
+bad/b291.pas:2:90: type 'string' used as a value
