@@ -406,7 +406,8 @@ private partial def place (e : A.Expr) : LowerM (Temp × Int) := do
       let some t := (← get).withs[(w, k)]? | bug "with"
       return (t, off)
     | some (.var v) => varPlace v
-    | _ => bug "place of a name"
+    -- 文字列定数や引数のない関数：値（下の最後の場合と同じ）
+    | _ => return (← asTemp (← value e), 0)
   | .field _ _ b n _ =>
     let bt ← ty b
     let (base, off) ← place b
@@ -890,9 +891,11 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
       let a ← address (argE 1)
       discard <| lib "StrReal" (fa ++ [.temp a, imm (ts.maxlen st)])
       return imm 0
+    -- 幅を先に（Write と同じ）
+    let w ← match args[0]!.width with | some w => value w | none => pure (imm 0)
     let v ← value x
     let a ← address (argE 1)
-    rtProc "int_str" [v, .temp a, imm (ts.maxlen st)]
+    rtProc "int_str" [v, .temp a, imm (ts.maxlen st), w]
   | .chr, some x => return ← cast e x
   | .ord, some x => return ← value x
   | .succ, some x | .pred, some x =>

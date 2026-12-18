@@ -190,7 +190,7 @@ end;
   Turbo Pascal と同じく引数の並び（と関数の結果の型）を省けます。書くなら `forward` 宣言と同じ名前・
   渡し方・型でなければなりません（`'P' does not match its forward declaration`）。同じ名前の本体を
   2 度書くと `'P' is already declared in this scope` です。
-- `const` 引数には代入できません（`cannot assign to the const parameter 'c'`。フィールドや要素も）。
+- `const` 引数には代入できません（`cannot assign to the const parameter 'c'`。フィールドや要素も、`with` で見せたフィールドも）。
   `var` 引数として渡すことも、`Read`・`Inc`・`Dec`・`New`・`Str` で書き換えることも、`for` の制御変数に
   することもできません（`cannot modify the const parameter 'c'`）。
 

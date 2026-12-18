@@ -600,8 +600,9 @@ class FnLower:
                 sym = self.info.refs[e]
                 if isinstance(sym, WithField):
                     return (self.withs[(sym.with_stmt, sym.index)], sym.offset)
-                assert isinstance(sym, VarSym)
-                return self.var_place(sym)
+                if isinstance(sym, VarSym):
+                    return self.var_place(sym)
+                # a string constant or a parameterless function: a value (below)
             case A.Field(base=b, name=n):
                 bt = self.ty(b)
                 assert isinstance(bt, T.RecordT)
@@ -1274,7 +1275,9 @@ class FnLower:
                 if isinstance(self.ty(x), T.RealT):
                     self.lib("StrReal", *self.real_format(args[0]), self.address(args[1].expr), Imm(st.maxlen))
                 else:
-                    self.rt_proc("int_str", self.value(x), self.address(args[1].expr), Imm(st.maxlen))
+                    w = self.value(args[0].width) if args[0].width is not None else Imm(0)
+                    v = self.value(x)
+                    self.rt_proc("int_str", v, self.address(args[1].expr), Imm(st.maxlen), w)
 
     def ordinal_builtin(self, e: A.Expr, name: str, x: A.Expr) -> Operand:
         """Ord, Chr, a cast and Succ, Pred: no code but the step, or the

@@ -226,26 +226,42 @@ __rt_writeln:
     mov x0, #10
     b __rt_putc
 
-__rt_int_str:                   // x0 = value, x1 = destination string, x2 = its max length
-    stp x30, x19, [sp, #-48]!
-    str x20, [sp, #16]
+__rt_int_str:                   // x0 = value, x1 = destination string, x2 = its max length, x3 = field width
+    stp x30, x19, [sp, #-64]!
+    stp x20, x21, [sp, #16]
     mov x19, x1
     mov x20, x2
-    add x1, sp, #24
+    mov x21, x3
+    add x1, sp, #32
     bl __rt_digits              // x0 = digits, x1 = count
-    cmp x1, x20
-    b.le 1f
-    mov x1, x20
-1:  strb w1, [x19]
-2:  cbz x1, 3f
-    ldrb w9, [x0]
-    strb w9, [x19, #1]
+    mov x9, #0                  // spaces: width - count, if positive
+    cmp x1, x21                 // compare, as width - count may overflow
+    b.ge 1f
+    sub x9, x21, x1
+1:  cmp x9, x20                 // at most the max length
+    b.le 2f
+    mov x9, x20
+2:  add x10, x9, x1             // the length: at most the max length
+    cmp x10, x20
+    b.le 3f
+    mov x10, x20
+3:  strb w10, [x19]
+    sub x10, x10, x9            // the digits that fit
+    mov x11, #32
+4:  cbz x9, 5f
+    strb w11, [x19, #1]
+    add x19, x19, #1
+    sub x9, x9, #1
+    b 4b
+5:  cbz x10, 6f
+    ldrb w11, [x0]
+    strb w11, [x19, #1]
     add x0, x0, #1
     add x19, x19, #1
-    sub x1, x1, #1
-    b 2b
-3:  ldr x20, [sp, #16]
-    ldp x30, x19, [sp], #48
+    sub x10, x10, #1
+    b 5b
+6:  ldp x20, x21, [sp, #16]
+    ldp x30, x19, [sp], #64
     ret
 
 // ---------------------------------------------------------------------- input

@@ -787,18 +787,24 @@ class Checker:
             return self.err(e.pos, "cannot assign to this expression")
         c = self.const_root(e)
         if c is not None:
-            return self.err(c.pos, f"cannot assign to the const parameter '{c.text}'")
+            return self.err(c[1], f"cannot assign to the const parameter '{c[0]}'")
         return t
 
-    def const_root(self, e: A.Expr) -> A.Name | None:
-        """The const parameter a designator is part of (cs[1], cr.f), if any;
+    def const_root(self, e: A.Expr) -> tuple[str, Pos] | None:
+        """The const parameter a designator is part of (cs[1], cr.f, a field
+        named in ``with cr do``), if any, with the position to report;
         through a pointer (cp^.f) it is not the parameter that changes."""
+        at: Pos | None = None             # a with field's position
         while True:
             match self.info.alias.get(e, e):
                 case A.Name() as n:
                     sym = self.info.refs.get(n)
+                    if isinstance(sym, WithField):
+                        at = at or n.pos
+                        e = sym.with_stmt.records[sym.index]
+                        continue
                     if isinstance(sym, VarSym) and sym.is_const_param:
-                        return n
+                        return (n.text, at or n.pos)
                     return None
                 case A.Field(base=b) | A.Index(base=b):
                     e = b
@@ -809,7 +815,7 @@ class Checker:
         """e is about to be changed (Inc, Read, a var argument...): not a const parameter."""
         c = self.const_root(e)
         if c is not None:
-            self.err(c.pos, f"cannot modify the const parameter '{c.text}'")
+            self.err(c[1], f"cannot modify the const parameter '{c[0]}'")
 
     def inside(self, r: RoutineSym) -> bool:
         """Is the routine being checked r, or nested in r?"""

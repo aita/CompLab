@@ -111,6 +111,16 @@ CASES = {
      "1:56: 'RealBits' is not declared"),
  'realfor': ('program p; var x: Real; begin for x := 1 to 2 do end.',
      '1:35: the control variable must be of an ordinal type'),
+ 'constwith': ("program p; type TI = record x: Integer end; TR = record a: Integer; s: string; i: TI end;\n"
+               "procedure V(var x: Integer); begin end;\n"
+               "procedure Q(const r: TR); var w: TR;\n"
+               "begin with r do a := 1; with r do V(a); with r do Inc(a); with r do Read(a); with r do Str(1, s);\n"
+               "with r.i do x := 2; with r, i do x := 3; with w do with r do a := 4; with w do a := 5 end;\n"
+               "begin end.",
+     "4:17: cannot assign to the const parameter 'r'\n4:37: cannot modify the const parameter 'r'\n"
+     "4:55: cannot modify the const parameter 'r'\n4:74: cannot modify the const parameter 'r'\n"
+     "4:95: cannot modify the const parameter 'r'\n5:13: cannot assign to the const parameter 'r'\n"
+     "5:34: cannot assign to the const parameter 'r'\n5:62: cannot assign to the const parameter 'r'"),
 }
 
 
