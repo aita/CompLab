@@ -49,9 +49,13 @@ let level (e : expr) =
   | Binary ((Mul | Div | Mod | And | Shl | Shr), _, _) -> 2
   | _ -> 3
 
-type printer = { b : Buffer.t; hex : int64 -> bool }
+(* Made for one [program] or [unit_] call. *)
+type printer = {
+  buf : Buffer.t;              (* the text so far *)
+  hex : int64 -> bool;         (* which integers are printed in hex *)
+}
 
-let add out s = Buffer.add_string out.b s
+let add out s = Buffer.add_string out.buf s
 
 (* The items, [sep] between two. *)
 let separated out sep print items =
@@ -364,15 +368,15 @@ let uses out (ns : name list) =
   end
 
 let program ?(hex = fun _ -> false) (prog : program) =
-  let out = { b = Buffer.create 1024; hex } in
+  let out = { buf = Buffer.create 1024; hex } in
   add out ("program " ^ prog.name ^ ";");
   uses out prog.uses;
   block out 0 prog.block;
   add out ".\n";
-  Buffer.contents out.b
+  Buffer.contents out.buf
 
 let unit_ ?(hex = fun _ -> false) (u : unit_) =
-  let out = { b = Buffer.create 1024; hex } in
+  let out = { buf = Buffer.create 1024; hex } in
   add out ("unit " ^ u.name.text ^ ";\ninterface");
   uses out u.uses;
   List.iter (decl out 0 ~iface:true) u.intf;
@@ -389,4 +393,4 @@ let unit_ ?(hex = fun _ -> false) (u : unit_) =
        add out " end"
    | None -> add out "\nend");
   add out ".\n";
-  Buffer.contents out.b
+  Buffer.contents out.buf

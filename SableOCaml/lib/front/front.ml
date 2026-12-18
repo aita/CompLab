@@ -243,7 +243,7 @@ let front_file ?(search = []) ?(full = true) (path : string) : part list =
 
   (* a module that uses Real uses SysReal; it uses no unit, so it comes first
      after the root (units come after the units they use: link_dynamic) *)
-  let uses_real (p : part) = p.info.Semant.reals in
+  let uses_real (p : part) = p.info.reals in
   let has_sysreal = List.exists (fun p -> p.name = Semant.real_unit) parts in
   if full && List.exists uses_real parts && not has_sysreal then begin
     let add_sysreal p =
@@ -276,7 +276,7 @@ let lowered p = p.lowered
 
 let compile_program ~(search : string list) (path : string) :
     ((string * Q.module_) list, string) result =
-  Result.map (List.map (fun p -> (p.name, (lowered p).m))) (compile_program_ex ~search path)
+  Result.map (List.map (fun p -> (p.name, (lowered p).quad))) (compile_program_ex ~search path)
 
 (* Compiling a program held in a string. *)
 
@@ -290,11 +290,11 @@ let front_string (text : string) : Semant.info * Lower.lowered =
    ("line:col: message", one per line, sorted). *)
 let compile_string (text : string) : (Q.module_, string) result =
   match front_string text with
-  | info, l when info.Semant.reals ->
+  | (info : Semant.info), l when info.reals ->
       (* a program that uses Real comes with SysReal, merged into its module *)
       let sysreal = real_unit (new_units ()) in
-      Ok (merge [ l.m; sysreal.lowered.m ])
-  | _, l -> Ok l.m
+      Ok (merge [ l.quad; sysreal.lowered.quad ])
+  | _, l -> Ok l.quad
   | exception Compile_error ds -> Error (format_diags ds)
   | exception (Stack_overflow | Out_of_memory as e) -> raise e
   | exception e -> Error (internal e)

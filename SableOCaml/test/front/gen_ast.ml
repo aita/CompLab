@@ -68,7 +68,7 @@ and expr st d rc : expr =
     | _ -> expr st 0 rc
 
 (* A subrange's bound must not print starting with "(" (that is an enumeration). *)
-let printed e = let p = { Ast_print.b = Buffer.create 16; hex = (fun _ -> false) } in Ast_print.expr ~at:1 p e; Buffer.contents p.b
+let printed e = let p : Ast_print.printer = { buf = Buffer.create 16; hex = (fun _ -> false) } in Ast_print.expr ~at:1 p e; Buffer.contents p.buf
 let bound st d =
   let e = expr st d false in
   let s = printed e in

@@ -20,7 +20,7 @@
    is taken, or if it is an aggregate. Everything else lives in a temp.
 
    Symbols are mutable records compared by identity ([==]); each also has a
-   number ([id], [id]) so that the lowering can key tables by it.
+   number ([id]) so that the lowering can key tables by it.
 
    The file goes: symbols and [info], the checker, expressions (with the
    builtins), statements, types, declarations, programs and units. *)
@@ -93,8 +93,10 @@ and symbol =
   | SConst of const_sym
   | SType of string * ty
   | SBuiltin of Builtin.t
-  | SWithField of { with_id : int; windex : int; woffset : int; wty : ty }
-      (* a field name made visible by "with": the record's address is in a temp *)
+  | SWithField of { stmt : int; record : int; offset : int; ty : ty }
+      (* a field name made visible by "with": field of the [record]th record of the
+         with statement numbered [stmt]; the record's address is in a temp, [offset]
+         is the field's *)
   | SUnit of unit_sym              (* a unit named in a uses clause *)
 
 (* A scope's names: a Python dict, whose iteration follows first insertion. *)
@@ -131,20 +133,26 @@ type call_target = CRoutine of routine_sym | CBuiltin of Builtin.t
 
 type export = ExVar of var_sym | ExRoutine of routine_sym
 
-(* Everything the analysis learned, keyed by node number. The tables keyed by
-   node are shared by all the units of one compilation ([share]); the lists
-   of what the module defines are its own. *)
-type info = {
+(* What the analysis learned about each node, keyed by its number. One set
+   is shared by all the modules of a compilation ([share]). *)
+type tables = {
   alias : (int, expr) Hashtbl.t;           (* U.x read as the name x of unit U *)
-  types : (int, ty) Hashtbl.t;
-  refs : (int, symbol) Hashtbl.t;
-  consts : (int, cval) Hashtbl.t;
-  calls : (int, call_target) Hashtbl.t;
-  set_ctx : (int, ty) Hashtbl.t;
-  with_types : (int, ty list) Hashtbl.t;
-  for_vars : (int, var_sym) Hashtbl.t;
+  types : (int, ty) Hashtbl.t;             (* the type of an expression *)
+  refs : (int, symbol) Hashtbl.t;          (* the symbol a name stands for *)
+  consts : (int, cval) Hashtbl.t;          (* the value of a constant expression *)
+  calls : (int, call_target) Hashtbl.t;    (* what a call calls *)
+  set_ctx : (int, ty) Hashtbl.t;           (* the set type a set constructor builds *)
+  with_types : (int, ty list) Hashtbl.t;   (* the record types of a with statement, by statement *)
+  for_vars : (int, var_sym) Hashtbl.t;     (* the control variable of a for statement *)
+}
+
+(* Everything the analysis learned about one module (a program or a unit).
+   Made by [new_info] (or [share]) and filled in by the checker; read by the
+   lowering. *)
+type info = {
+  tables : tables;
   mutable routines : routine_sym list;     (* in order of declaration *)
-  mutable main : routine_sym option;
+  mutable main : routine_sym option;       (* the main program, or a unit's init routine *)
   mutable globals : var_sym list;          (* typed constants, in order *)
   mutable unit : string;                   (* a unit's name as declared; "" for the program *)
   mutable inits : string list;             (* V$init of each unit in uses, in order *)
@@ -152,44 +160,47 @@ type info = {
   mutable reals : bool;                    (* the module uses Real: FP registers and SysReal *)
 }
 
-let new_info () = {
+let new_tables () = {
   alias = Hashtbl.create 16; types = Hashtbl.create 256; refs = Hashtbl.create 256;
-  consts = Hashtbl.create 256;
-  calls = Hashtbl.create 64; set_ctx = Hashtbl.create 16; with_types = Hashtbl.create 16;
-  for_vars = Hashtbl.create 16; routines = []; main = None; globals = []; unit = "";
+  consts = Hashtbl.create 256; calls = Hashtbl.create 64; set_ctx = Hashtbl.create 16;
+  with_types = Hashtbl.create 16; for_vars = Hashtbl.create 16;
+}
+
+let new_info () = {
+  tables = new_tables (); routines = []; main = None; globals = []; unit = "";
   inits = []; exports = []; reals = false;
 }
 
 (* The side tables of [info], read and written by node. *)
 module Node = struct
-  let type_ info (e : expr) = Hashtbl.find info.types e.uid
-  let type_opt info (e : expr) = Hashtbl.find_opt info.types e.uid
-  let set_type info (e : expr) t = Hashtbl.replace info.types e.uid t
+  let type_ info (e : expr) = Hashtbl.find info.tables.types e.uid
+  let type_opt info (e : expr) = Hashtbl.find_opt info.tables.types e.uid
+  let set_type info (e : expr) t = Hashtbl.replace info.tables.types e.uid t
 
   (* the symbol a name stands for *)
-  let symbol info (e : expr) = Hashtbl.find info.refs e.uid
-  let symbol_opt info (e : expr) = Hashtbl.find_opt info.refs e.uid
-  let set_symbol info (e : expr) sym = Hashtbl.replace info.refs e.uid sym
+  let symbol info (e : expr) = Hashtbl.find info.tables.refs e.uid
+  let symbol_opt info (e : expr) = Hashtbl.find_opt info.tables.refs e.uid
+  let set_symbol info (e : expr) sym = Hashtbl.replace info.tables.refs e.uid sym
 
   (* the value of a constant expression *)
-  let const info (e : expr) = Hashtbl.find info.consts e.uid
-  let const_opt info (e : expr) = Hashtbl.find_opt info.consts e.uid
-  let has_const info (e : expr) = Hashtbl.mem info.consts e.uid
-  let set_const info (e : expr) v = Hashtbl.replace info.consts e.uid v
+  let const info (e : expr) = Hashtbl.find info.tables.consts e.uid
+  let const_opt info (e : expr) = Hashtbl.find_opt info.tables.consts e.uid
+  let has_const info (e : expr) = Hashtbl.mem info.tables.consts e.uid
+  let set_const info (e : expr) v = Hashtbl.replace info.tables.consts e.uid v
 
   (* what a call calls *)
-  let call info (e : expr) = Hashtbl.find info.calls e.uid
-  let call_opt info (e : expr) = Hashtbl.find_opt info.calls e.uid
-  let has_call info (e : expr) = Hashtbl.mem info.calls e.uid
-  let set_call info (e : expr) target = Hashtbl.replace info.calls e.uid target
+  let call info (e : expr) = Hashtbl.find info.tables.calls e.uid
+  let call_opt info (e : expr) = Hashtbl.find_opt info.tables.calls e.uid
+  let has_call info (e : expr) = Hashtbl.mem info.tables.calls e.uid
+  let set_call info (e : expr) target = Hashtbl.replace info.tables.calls e.uid target
 
   (* U.x: the name x of unit U that stands for it *)
-  let alias_opt info (e : expr) = Hashtbl.find_opt info.alias e.uid
-  let set_alias info (e : expr) n = Hashtbl.replace info.alias e.uid n
+  let alias_opt info (e : expr) = Hashtbl.find_opt info.tables.alias e.uid
+  let set_alias info (e : expr) n = Hashtbl.replace info.tables.alias e.uid n
 
   (* the set type a set constructor builds *)
-  let set_context info (e : expr) = Hashtbl.find info.set_ctx e.uid
-  let set_set_context info (e : expr) t = Hashtbl.replace info.set_ctx e.uid t
+  let set_context info (e : expr) = Hashtbl.find info.tables.set_ctx e.uid
+  let set_set_context info (e : expr) t = Hashtbl.replace info.tables.set_ctx e.uid t
 end
 
 (* The elements of a constant set expression (checked already): a constructor
@@ -335,14 +346,17 @@ let same_set_family a b =
    Compile_error (unit not found, circular reference, ...) if it cannot. *)
 type loader = name -> unit_sym
 
+(* The state of one check: made by [new_checker] for a program, a unit's
+   interface or its implementation; [errors], [routine], [loops] and [scope]
+   change as declarations and statements are checked. *)
 type checker = {
-  info : info;
-  load : loader option;
+  info : info;                        (* what is learned; its tables are shared by the units *)
+  load : loader option;                     (* reads a unit named in a uses clause *)
   qual : (int, unit_sym) Hashtbl.t;         (* the alias of U.x -> U *)
   mutable errors : (pos * string) list;     (* reversed *)
-  mutable routine : routine_sym option;
-  mutable loops : int;
-  mutable scope : scope;
+  mutable routine : routine_sym option;     (* the routine whose body is being checked *)
+  mutable loops : int;                      (* how many loops enclose the statement *)
+  mutable scope : scope;                    (* the innermost scope *)
   with_records : (int, expr list) Hashtbl.t;  (* a with's records, for const_root *)
 }
 
@@ -361,7 +375,7 @@ let errf_ checker pos fmt = Printf.ksprintf (err_ checker pos) fmt
 let top_scope () =
   let top = new_scope None None in
   let add name sym = Ordered_table.replace top.names name sym in
-  let add_const name ty v = add name (SConst { name = name; ty = ty; value = CV (CInt v) }) in
+  let add_const name ty v = add name (SConst { name; ty; value = CV (CInt v) }) in
   List.iter
     (fun (n, t) -> add n (SType (n, t)))
     [ ("integer", TInt); ("longint", TInt); ("byte", byte); ("char", TChar); ("boolean", TBool);
@@ -455,7 +469,7 @@ let declare checker (n : name) sym =
        | _ -> ()));
   Ordered_table.replace checker.scope.names n.id sym
 
-(* [info.alias.get(e, e)] *)
+(* [info.tables.alias.get(e, e)] *)
 let unaliased checker (e : expr) = match Node.alias_opt checker.info e with Some n -> n | None -> e
 
 (* U.x, where U names a unit (and no other name hides it), is the name x of
@@ -525,9 +539,9 @@ let const_root checker (e : expr) : (string * pos) option =
     match e.e with
     | Name n -> (
         match Node.symbol_opt checker.info e with
-        | Some (SWithField { with_id; windex; _ }) ->
-            let record = List.nth (Hashtbl.find checker.with_records with_id) windex in
-            go (Some (Option.value at ~default:n.pos)) record
+        | Some (SWithField { stmt; record; _ }) ->
+            let base = List.nth (Hashtbl.find checker.with_records stmt) record in
+            go (Some (Option.value at ~default:n.pos)) base
         | Some (SVar v) when v.kind = Param && v.mode = Const ->
             Some (n.text, Option.value at ~default:n.pos)
         | _ -> None)
@@ -893,7 +907,7 @@ and name checker (e : expr) (n : name) stmt : ty =
       | SConst { ty; value; _ } ->
           (match value with CV v -> set_const checker e v | CSet _ -> ());
           ty
-      | SWithField { wty; _ } -> wty
+      | SWithField { ty; _ } -> ty
       | SType _ -> errf checker e.pos "type '%s' used as a value" n.text
       | SRoutine r ->
           Node.set_call checker.info e (CRoutine r);
@@ -1440,7 +1454,7 @@ and with_stmt checker (s : stmt) recs b =
             List.iter
               (fun (fname, (off, ft)) ->
                 Ordered_table.replace checker.scope.names fname
-                  (SWithField { with_id = s.uid; windex = k; woffset = off; wty = ft }))
+                  (SWithField { stmt = s.uid; record = k; offset = off; ty = ft }))
               fields;
             rt
         | _ ->
@@ -1448,7 +1462,7 @@ and with_stmt checker (s : stmt) recs b =
             TRecord { fields = []; size = 0; name = ""; align = 1 })
       recs
   in
-  Hashtbl.replace checker.info.with_types s.uid rts;
+  Hashtbl.replace checker.info.tables.with_types s.uid rts;
   stmt checker b;
   checker.scope <- outer
 
@@ -1503,7 +1517,7 @@ and for_stmt checker (s : stmt) (v : expr) lo hi b =
         else if not (is_ordinal sv.ty) then
           err checker n.pos "the control variable must be of an ordinal type"
         else begin
-          Hashtbl.replace checker.info.for_vars s.uid sv;
+          Hashtbl.replace checker.info.tables.for_vars s.uid sv;
           touch checker sv;
           sv.ty
         end
@@ -1709,28 +1723,28 @@ let rec check_init checker (init : expr) t =
 let set_constructor checker pos (elems : IntSet.t) (t : ty) : expr =
   let base = match t with TSet { base = elem; _ } -> elem | _ -> TError in
   let lit v =
-    let x = { uid = Parser.fresh (); pos = pos; e = IntLit (Some (Int64.of_int v)) } in
+    let x = { uid = Parser.fresh (); pos; e = IntLit (Some (Int64.of_int v)) } in
     Node.set_type checker.info x base;
     set_const checker x (CInt (Int64.of_int v));
     x
   in
   let range (lo, hi) = (lit lo, if hi > lo then Some (lit hi) else None) in
   let ranges = List.map range (int_ranges elems) in
-  let e = { uid = Parser.fresh (); pos = pos; e = SetCons ranges } in
+  let e = { uid = Parser.fresh (); pos; e = SetCons ranges } in
   Node.set_set_context checker.info e t;
   Node.set_type checker.info e t;
   e
 
 (* const x = v (a constant) or const x: T = v (a typed constant, which is
    an initialised global variable). *)
-let const_decl checker (cname : name) (ctype : type_expr option) (value : expr) (r : routine_sym) =
-  match ctype with
+let const_decl checker (name : name) (ty : type_expr option) (value : expr) (r : routine_sym) =
+  match ty with
   | None -> (
       match value.e with
       | InitList _ ->
           let msg = "a parenthesised list needs a type: write 'const name: T = (...)'" in
           err_ checker value.pos msg;
-          declare checker cname (SConst { name = cname.id; ty = TError; value = CV (CInt 0L) })
+          declare checker name (SConst { name = name.id; ty = TError; value = CV (CInt 0L) })
       | _ -> (
           let t = expr checker value in
           match value.e, t with
@@ -1740,7 +1754,7 @@ let const_decl checker (cname : name) (ctype : type_expr option) (value : expr) 
               in
               if not (List.for_all constant elems) then
                 err_ checker value.pos "constant expression expected";
-              declare checker cname (SConst { name = cname.id; ty = t; value = CSet value })
+              declare checker name (SConst { name = name.id; ty = t; value = CSet value })
           | _, TSet _ ->
               (* L - ['q'], or another set constant's name: folded into a constructor. *)
               let elems =
@@ -1749,19 +1763,19 @@ let const_decl checker (cname : name) (ctype : type_expr option) (value : expr) 
                 | None -> err_ checker value.pos "constant expression expected"; IntSet.empty
               in
               let value = CSet (set_constructor checker value.pos elems t) in
-              declare checker cname (SConst { name = cname.id; ty = t; value })
+              declare checker name (SConst { name = name.id; ty = t; value })
           | _ ->
               let v =
                 match get_const checker value with
                 | Some v -> v
                 | None -> err_ checker value.pos "constant expression expected"; CInt 0L
               in
-              declare checker cname (SConst { name = cname.id; ty = t; value = CV v })))
+              declare checker name (SConst { name = name.id; ty = t; value = CV v })))
   | Some te ->
       let t = type_expr checker te "" (ref []) in
       check_init checker value t;
-      let v = new_var ~escapes:true ~init:value ~owner:r cname.id t 0 Typedconst in
-      declare checker cname (SVar v);
+      let v = new_var ~escapes:true ~init:value ~owner:r name.id t 0 Typedconst in
+      declare checker name (SVar v);
       checker.info.globals <- checker.info.globals @ [ v ]
 
 (* The implementation repeats the interface's heading: the same parameters,
@@ -1775,7 +1789,8 @@ let same_heading (a : routine) (b : routine) =
     | None -> `None
   in
   let params (r : routine) =
-    List.map (fun (g : param) -> (g.mode, List.map (fun (n : name) -> n.id) g.names, ref_ (Some g.ty))) r.params
+    let group (g : param) = (g.mode, List.map (fun (n : name) -> n.id) g.names, ref_ (Some g.ty)) in
+    List.map group r.params
   in
   params a = params b
   && ref_ a.result = ref_ b.result
@@ -1897,7 +1912,8 @@ and routine_decl checker (d : routine) (parent : routine_sym) =
         let outer_scope = checker.scope and outer_routine = checker.routine in
         checker.scope <- new_scope (Some checker.scope) (Some r);
         checker.routine <- Some r;
-        List.iter (fun (v : var_sym) -> Ordered_table.replace checker.scope.names v.name (SVar v)) r.params;
+        let bind (v : var_sym) = Ordered_table.replace checker.scope.names v.name (SVar v) in
+        List.iter bind r.params;
         block checker body r;
         r.syntax.body <- Some body.body;
         checker.scope <- outer_scope;
@@ -1989,7 +2005,7 @@ let unit_interface checker (u : unit_) : unit_sym =
       | _ -> ())
     (Ordered_table.values checker.scope.names);
   raise_errors checker;
-  { name = name; names = Ordered_table.copy checker.scope.names; init = init.label }
+  { name; names = Ordered_table.copy checker.scope.names; init = init.label }
 
 (* The second half, in the scope the interface left: the implementation's
    declarations and the initialisation part. *)

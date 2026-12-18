@@ -7,10 +7,10 @@
 (** A lowered module, and for a unit the symbols it exports (its
     initialisation routine first, then the interface's routines and
     variables). *)
-type lowered = { m : Sable_ir.Quad.module_; exports : string list }
+type lowered = { quad : Sable_ir.Quad.module_; exports : string list }
 
 (** Lower a program or unit that {!Semant} has checked. *)
 val lower_ex : Semant.info -> lowered
 
-(** [lower info] is [(lower_ex info).m]. *)
+(** [lower info] is [(lower_ex info).quad]. *)
 val lower : Semant.info -> Sable_ir.Quad.module_

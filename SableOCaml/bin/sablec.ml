@@ -105,26 +105,27 @@ let index o =
 
 type toolchain = Sable | Gnu
 
-(* The command line, as argparse leaves it. *)
+(* The command line, as argparse leaves it: [defaults] with each option's
+   setting applied in turn ([parse_args]). Read by [main] and the steps it calls. *)
 type args = {
-  source : string option;
-  output : string option;
-  compile_only : bool;
-  include_ : string list;
-  optimize : bool;
+  source : string option;           (* the positional argument: a .pas or .json file *)
+  output : string option;           (* -o: the assembly file *)
+  compile_only : bool;              (* -c *)
+  include_ : string list;           (* -I, in order: where units are looked for *)
+  optimize : bool;                  (* -O (the default) or -O0 *)
   regalloc : Back.regalloc;
-  k : int option;
+  k : int option;                   (* --k; None: all the target's registers *)
   target : Machine.t;
-  dump : string;
+  dump : string;                    (* --dump: comma-separated stage names *)
   stats : bool;
-  run : bool;
-  exe : string option;
-  toolchain : toolchain option;
+  run : bool;                       (* --run: link and run *)
+  exe : string option;              (* --exe: where to write the executable *)
+  toolchain : toolchain option;     (* --toolchain; None: Sable's own *)
   dynamic : bool;
-  dynamic_linker : string option;
-  rpath : string list;
-  interp : bool;
-  emit_quad : string option;
+  dynamic_linker : string option;   (* PT_INTERP with --dynamic *)
+  rpath : string list;              (* -rpath, in order *)
+  interp : bool;                    (* --interp: run the Quad IR instead *)
+  emit_quad : string option;        (* --emit-quad: the file for the Quad IR as JSON *)
 }
 
 let defaults =
@@ -250,9 +251,6 @@ let read_stdin () =
 
 (* The compiler's steps, in the order Python takes them. *)
 
-(* A module to compile: the program or one of its units. *)
-type part = { pname : string; is_unit : bool; uses : string list; m : Quad.module_ }
-
 let programs (outs : Back.output list) =
   List.map (fun (o : Back.output) -> o.program) outs
 
@@ -281,8 +279,8 @@ let dump_stages dump =
   if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
   List.filter_map Back.Stage.of_name names
 
-let lowered_part (p : Front.part) =
-  { pname = p.name; is_unit = p.is_unit; uses = p.uses; m = (Front.lowered p).m }
+(* The Quad module of a part. *)
+let quad (p : Front.part) = (Front.lowered p).quad
 
 (* The modules to compile, whether the first is compiled alone (a unit, or
    -c: without the units it uses), and the one module for the interpreter. *)
@@ -303,7 +301,7 @@ let front_end a src text =
         prerr_endline msg;
         exit 1
     | Ok ps ->
-        let parts = List.map lowered_part ps in
+        let parts = ps in
         let root = List.hd parts in
         let alone = a.compile_only || root.is_unit in
         let parts = if alone then [ root ] else parts in
@@ -313,8 +311,8 @@ let front_end a src text =
         let merged =
           lazy
             (match parts with
-             | [ p ] -> p.m
-             | _ -> Front.merge (List.map (fun p -> p.m) parts))
+             | [ p ] -> quad p
+             | _ -> Front.merge (List.map quad parts))
         in
         (parts, alone, merged)
 
@@ -338,7 +336,7 @@ let relower a src parts merged =
     match Front.compile_program_ex ~search:a.include_ src with
     | Ok ps ->
         let first = List.filteri (fun i _ -> i < List.length parts) ps in
-        List.map2 (fun p (q : Front.part) -> { p with m = (Front.lowered q).m }) parts first
+        first
     | Error msg ->
         prerr_endline msg;
         exit 1
@@ -356,8 +354,8 @@ let exe_path a asm_path =
 let link_dynamic a parts (outs : Back.output list) exe =
   let program = (List.hd outs).program in
   let units = List.filteri (fun i _ -> i > 0) (List.combine parts outs) in
-  let unit_library (p, (o : Back.output)) = (p.pname, o.program, p.uses) in
-  let uses = match parts with p :: _ -> p.uses | [] -> [] in
+  let unit_library ((p : Front.part), (o : Back.output)) = (p.name, o.program, p.uses) in
+  let uses = match (parts : Front.part list) with p :: _ -> p.uses | [] -> [] in
   ignore
     (Toolchain.link_dynamic ?interp:a.dynamic_linker ~rpath:a.rpath ~program ~exe ~uses
        ~units:(List.map unit_library units) ())
@@ -409,13 +407,12 @@ let run a exe =
       Printf.eprintf "sable: the program did not finish in %g s\n" t;
       exit 124
 
-(* The options that do not go together; the back end's target, K, the
-   toolchain and the source's path. *)
+(* What [check_options] settles once the options are known to go together. *)
 type checked = {
-  target : Sable_back.Target.t;
-  k : int;
+  target : Sable_back.Target.t;     (* the back end's description of [args.target] *)
+  k : int;                          (* registers the allocator may use, within the target's range *)
   toolchain : toolchain;
-  src : string;
+  src : string;                     (* the source's path, as pathlib spells it *)
 }
 
 let check_options (a : args) =
@@ -438,8 +435,8 @@ let check_options (a : args) =
    per unit next to it. *)
 let write_assembly asm_path ~alone ~full_asm parts (outs : Back.output list) =
   write_file asm_path (if alone then (List.hd outs).program else full_asm);
-  let write_unit i (p, (o : Back.output)) =
-    let name = String.lowercase_ascii p.pname ^ ".s" in
+  let write_unit i ((p : Front.part), (o : Back.output)) =
+    let name = String.lowercase_ascii p.name ^ ".s" in
     if i > 0 then write_file (Filename.concat (Filename.dirname asm_path) name) o.program
   in
   if parts <> [] then List.iteri write_unit (List.combine parts outs)
@@ -459,7 +456,7 @@ let main () =
   let parts = relower a src parts merged in
   let compile m = Back.compile ~target ~optimize:a.optimize ~regalloc:a.regalloc ~k m in
   let outs =
-    if parts <> [] then List.map (fun p -> compile p.m) parts
+    if parts <> [] then List.map (fun p -> compile (quad p)) parts
     else [ compile (Lazy.force merged) ]
   in
   print_string (Back.show_dumps outs dumps);
