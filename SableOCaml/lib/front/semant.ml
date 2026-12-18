@@ -367,7 +367,12 @@ let declare c (n : name) sym =
        let both_routines =
          (match sym, prev with SRoutine _, SRoutine pr -> not pr.defined | _ -> false) in
        if not both_routines then err_ c n.npos (Printf.sprintf "'%s' is already declared in this scope" n.text)
-   | None -> ());
+   | None -> (
+       (* In a function's own scope its name is the result, as in Turbo Pascal. *)
+       match c.scope.sroutine with
+       | Some r when r.result_ty <> None && n.id = r.rname_ ->
+           err_ c n.npos (Printf.sprintf "'%s' is already declared in this scope" n.text)
+       | _ -> ()));
   Ordered_table.replace c.scope.names n.id sym
 
 (* [info.alias.get(e, e)] *)
@@ -514,7 +519,7 @@ and expr_ c e want stmt : ty =
       | TError -> bt
       | TPointer { target = Some t; _ } -> t
       | _ -> err c e.epos (Printf.sprintf "'%s' is not a pointer" (show bt)))
-  | Call (fn, args) -> call c e fn args stmt
+  | Call (fn, args, _) -> call c e fn args stmt
   | Unary (op, x) -> unary c e op x want
   | Binary (op, l, r) -> binary c e op l r want
   | SetCons elems -> set_cons c e elems want
@@ -1210,7 +1215,16 @@ let case_label c (e : expr) sel : int64 option =
   | Some v ->
       if (not (same_ordinal_family t sel)) && not (is_error sel) then
         err_ c e.epos (Printf.sprintf "case label of type %s for a %s selector" (show t) (show sel));
-      if is_ordinal t then Some (ordinal_value v) else None
+      if not (is_ordinal t) then None
+      else
+        let x = ordinal_value v in
+        let lo, hi = bounds sel in
+        if is_ordinal sel && same_ordinal_family t sel && (x < lo || x > hi) then begin
+          (* As in Turbo Pascal: a label the selector's type cannot hold. *)
+          err_ c e.epos "constant out of range";
+          None
+        end
+        else Some x
 
 let rec stmt c (s : stmt) =
   match s.s with
@@ -1604,11 +1618,17 @@ and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
   declare c d.rname (SRoutine r);
   parent.nested <- parent.nested @ [ r ];
   c.info.routines <- c.info.routines @ [ r ];
+  (* a function's name is its result: no parameter may have it, nor two parameters one name *)
+  let seen = Hashtbl.create 8 in
+  if d.result <> None then Hashtbl.replace seen d.rname.id ();
   List.iter
     (fun (g : param) ->
       let t = type_expr c g.ptype "" (ref []) in
       List.iter
         (fun (n : name) ->
+          if Hashtbl.mem seen n.id then
+            err_ c n.npos (Printf.sprintf "'%s' is already declared in this scope" n.text);
+          Hashtbl.replace seen n.id ();
           let v = new_var ~mode:g.mode ~owner:r n.id t r.level Param in
           v.escapes <- (not (is_ref v)) && not (is_scalar t);   (* copied into the frame *)
           r.params <- r.params @ [ v ])
@@ -1632,6 +1652,10 @@ and routine_head c (d : routine) (parent : routine_sym) : routine_sym =
 and routine_decl c (d : routine) (parent : routine_sym) =
   let r =
     match Ordered_table.find_opt c.scope.names d.rname.id with
+    | Some (SRoutine prev) when (not prev.defined) && prev.level = parent.level + 1 && d.rbody = None ->
+        (* a second forward heading (or a forward one after the interface's) *)
+        err_ c d.rname.npos (Printf.sprintf "'%s' is already declared in this scope" d.rname.text);
+        prev
     | Some (SRoutine prev) when (not prev.defined) && prev.level = parent.level + 1 ->
         (* the body of a forward declaration *)
         (match prev.iface with

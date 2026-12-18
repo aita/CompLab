@@ -386,9 +386,15 @@ __rt_read_int:\n\
 \x20   addi t0, a0, -48\n\
 \x20   li t1, 10\n\
 \x20   bgeu t0, t1, 7f\n\
+\x20   li t2, -1\n\
+\x20   srli t2, t2, 1\n\
+\x20   add t2, t2, s2              # the largest magnitude: 2^63 - 1, or 2^63 after a minus\n\
 \x20   li t1, 10\n\
+\x20   divu t3, t2, t1\n\
+\x20   bltu t3, s1, 9f             # s1 * 10 would pass it: too big for 64 bits\n\
 \x20   mul s1, s1, t1\n\
 \x20   add s1, s1, t0\n\
+\x20   bltu t2, s1, 9f\n\
 \x20   call __rt_getc\n\
 \x20   j 6b\n\
 7:  mv a0, s1\n\

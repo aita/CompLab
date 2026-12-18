@@ -3,7 +3,7 @@
 The printer puts in the fewest parentheses Pascal's precedence needs, so that
 ``parse(show(tree))`` exercises the parser's precedence and associativity,
 not only its handling of parentheses. ``{$R+}``/``{$R-}`` are written just
-before the token at which the parser samples them (``:=``, ``[``, ``^``),
+before the token at which the parser samples them (``:=``, ``[``, ``^``, ``(``),
 so that the ``rcheck`` flags come back too.
 """
 
@@ -93,9 +93,9 @@ class Printer:
             case A.Deref(base=b, rcheck=rc):
                 base = self.at(b, FACTOR)
                 return f"{base}{self.directive(rc)}^", FACTOR
-            case A.Call(fn=f, args=args):
+            case A.Call(fn=f, args=args, rcheck=rc):
                 fn = self.at(f, FACTOR)
-                return f"{fn}(" + ", ".join(self.arg(a) for a in args) + ")", FACTOR
+                return f"{fn}{self.directive(rc)}(" + ", ".join(self.arg(a) for a in args) + ")", FACTOR
             case A.Unary(op="not", operand=x):
                 return f"not {self.at(x, FACTOR)}", FACTOR
             case A.Unary(op=op, operand=x):

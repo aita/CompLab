@@ -70,7 +70,7 @@ let width t = if size_of t = 1 then 1 else 8
 type ms = {
   info : info;
   mutable data : Q.data list;                       (* reversed *)
-  strings : (string, string) Hashtbl.t;
+  strings : (string * int, string) Hashtbl.t;     (* (text, size in bytes) *)
   mutable nstrings : int;
   slots : (int, Q.slot) Hashtbl.t;
   mutable slot_owner : (int * routine_sym) list;   (* reversed *)
@@ -152,16 +152,19 @@ let new_slot ms (owner : routine_sym) size align name =
 
 let add_data ms d = ms.data <- d :: ms.data
 
-let string_label ms (s : string) =
-  match Hashtbl.find_opt ms.strings s with
+(* The label of a string literal, added to the read-only data once; padded
+   with zeros to [size] bytes if that is more than it needs. *)
+let string_label ?(size = 0) ms (s : string) =
+  let n = String.length s in
+  let size = max size (n + 1) in
+  match Hashtbl.find_opt ms.strings (s, size) with
   | Some l -> l
   | None ->
       let label = Printf.sprintf "%sS.%d" ms.prefix ms.nstrings in
       ms.nstrings <- ms.nstrings + 1;
-      Hashtbl.replace ms.strings s label;
-      let n = String.length s in
+      Hashtbl.replace ms.strings (s, size) label;
       add_data ms
-        { Q.label; dsize = n + 1; dalign = 1;
+        { Q.label; dsize = size; dalign = 1;
           init = Some (String.make 1 (Char.chr (n land 255)) ^ s); readonly = true };
       label
 
@@ -669,7 +672,7 @@ and value ?(want_result = true) fl (e : expr) : Q.operand =
             | SConst { cvalue = CSet cons; _ } -> set_cons fl cons
             | _ -> failwith ("unexpected name " ^ n.id))
       | Field _ | Index _ | Deref _ -> load_place fl e
-      | Call (_, args) -> call_expr fl e args want_result
+      | Call (_, args, _) -> call_expr fl e args want_result
       | NilLit -> imm 0L
       | Unary (op, x) ->
           let xv = value fl x in
@@ -902,12 +905,13 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
   match Hashtbl.find (info fl).calls e.eid with
   | CBuiltin name -> builtin fl e name args
   | CRoutine r ->
+      let rc = call_rcheck e in
       (* the caller provides the buffer for a string result, as a hidden first argument *)
       let result = if returns_string r then Some (temp_slot fl 256 1 "result") else None in
       let rec arguments args params =
         match args, params with
         | a :: ar, p :: pr ->
-            let v = argument fl a p in
+            let v = argument fl a p rc in
             v :: arguments ar pr
         | _ -> []
       in
@@ -923,23 +927,59 @@ and call_expr fl (e : expr) (args : arg list) want_result : Q.operand =
           | Some d -> tw d
           | None -> imm 0L)
 
+(* {$R+} was in force at the call's "(". *)
+and call_rcheck (e : expr) = match e.e with Call (_, _, rc) -> rc | _ -> false
+
 (* The operand passed for parameter p: an address for a var parameter or an
-   aggregate, a value otherwise. *)
-and argument fl (a : arg) (p : var_sym) : Q.operand =
+   aggregate, a value otherwise. Under {$R+} (rc) a value for a subrange or
+   enumeration is checked, as in an assignment. *)
+and argument fl (a : arg) (p : var_sym) rc : Q.operand =
   if p.vmode = Var then tw (address fl a.aexpr)
-  else if is_string p.vty then tw (string_addr fl a.aexpr)
+  else if is_string p.vty then begin
+    match p.vmode, p.vty with
+    | Const, TString { maxlen } -> tw (const_string_arg fl a.aexpr maxlen)
+    | _ -> tw (string_addr fl a.aexpr)
+  end
   else if (match p.vty with TSet _ -> true | _ -> false) then begin
     let v = set_value fl a.aexpr p.vty in
     if is_small_set p.vty then v else tw (as_temp fl v)
   end
   else if not (is_scalar p.vty) then tw (as_temp fl (value fl a.aexpr))
   else if p.vty == TReal then real_value fl a.aexpr
-  else if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
-    (* passing a value parameter is an assignment: a wider value wraps to the byte *)
-    match value fl a.aexpr with
-    | Q.Imm n -> imm (Int64.logand n 255L)
-    | v -> tw (bin fl Q.AND v (imm 255L))
-  else value fl a.aexpr
+  else begin
+    let v = value fl a.aexpr in
+    if rc then range_check fl v p.vty;
+    if width p.vty = 1 && size_of (ty fl a.aexpr) <> 1 then
+      (* passing a value parameter is an assignment: a wider value wraps to the byte *)
+      match v with
+      | Q.Imm n -> imm (Int64.logand n 255L)
+      | v -> tw (bin fl Q.AND v (imm 255L))
+    else v
+  end
+
+(* The address passed for a const string parameter of maximum length n.
+   const means a value parameter, so the callee must see n + 1 bytes of its
+   own, cut to n characters and defined up to s[n]: a constant is put in the
+   read-only data padded with zeros; a string of maximum length n is passed
+   by address; any other is copied into a zeroed slot. *)
+and const_string_arg fl (e : expr) n : Q.temp =
+  match const_opt fl e with
+  | Some ((CStr _ | CInt _) as v) ->
+      let s = const_string v in
+      let s = if String.length s > n then String.sub s 0 n else s in
+      let a = tmp fl in
+      emit fl (Q.Addr { dst = a; sym = string_label ~size:(n + 1) fl.ms s });
+      a
+  | _ ->
+      let src = string_addr fl e in
+      let m = match ty fl e with TString { maxlen } -> maxlen | _ -> 1 in
+      if m = n then src
+      else begin
+        let d = temp_slot fl (n + 1) 1 "const" in
+        rt_proc fl Rt.Memzero [ tw d; imm_i (n + 1) ];
+        rt_proc fl Rt.Str_assign [ tw d; imm_i n; tw src ];
+        d
+      end
 
 (* A nested routine gets the frame of its parent as the static link. *)
 and static_link fl (r : routine_sym) : Q.operand =
@@ -956,13 +996,14 @@ and static_link fl (r : routine_sym) : Q.operand =
    Imm 0. *)
 and builtin fl (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
   if Builtin.is_procedure name then begin
-    builtin_procedure fl name args;
+    builtin_procedure fl name args (call_rcheck e);
     imm 0L
   end
   else builtin_function fl e name args
 
-(* Write, Read, Inc, Break, Exit, Halt, New, Str, ...: called for their effect *)
-and builtin_procedure fl (name : Builtin.t) (args : arg list) : unit =
+(* Write, Read, Inc, Break, Exit, Halt, New, Str, ...: called for their effect;
+   rc: {$R+} was in force at the call *)
+and builtin_procedure fl (name : Builtin.t) (args : arg list) rc : unit =
   let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
   let first () = match first_arg with Some x -> x | None -> assert false in
   let argn k = (List.nth args k).aexpr in
@@ -971,7 +1012,7 @@ and builtin_procedure fl (name : Builtin.t) (args : arg list) : unit =
       write fl args;
       if name = Writeln then rt_proc fl Rt.Writeln []
   | Read | Readln ->
-      read fl args;
+      read fl args rc;
       if name = Readln then rt_proc fl Rt.Readln []
   | Inc | Dec ->
       let step = if List.length args = 2 then value fl (argn 1) else imm 1L in
@@ -1099,8 +1140,9 @@ and write fl (args : arg list) =
       end)
     args
 
-(* Read each argument: a string, a Char or an integer. *)
-and read fl (args : arg list) =
+(* Read each argument: a string, a Char or an integer; under {$R+} (rc) a
+   value for a subrange is checked, as in an assignment. *)
+and read fl (args : arg list) rc =
   List.iter
     (fun a ->
       let t = ty fl a.aexpr in
@@ -1111,6 +1153,7 @@ and read fl (args : arg list) =
       | _ ->
           let routine = match base_of t with TChar -> Rt.Read_char | _ -> Rt.Read_int in
           let v = rt fl routine [] in
+          if rc then range_check fl (tw v) t;
           store fl a.aexpr (tw v) t)
     args
 

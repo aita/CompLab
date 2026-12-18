@@ -129,6 +129,12 @@ CASES = {
      "2:12: type 'string' used as a value\n2:31: 'String' is not a routine\n2:55: string length must be a constant in 1..255\n2:79: string length must be a constant in 1..255\n2:90: type 'string' used as a value"),
  'setconstexpr': ("program p; type CS = set of Char; Small = set of 0..63; PI = ^Integer;\nvar c: Char; g: CS; i: Integer;\nconst L = ['a'..'z']; M = L - [c]; K = g + L; x: CS = [c]; y: Small = L;\n  z: CS = g; p: PI = @i; q: Integer = nil; r: PI = 0; t: Small = [1, 70];\nbegin end.",
      '3:29: constant expression expected\n3:42: constant expression expected\n3:55: constant expression expected\n3:71: cannot initialise Small with set of 0..255\n4:11: constant expression expected\n4:22: constant expression expected\n4:39: constant expression expected\n4:52: cannot initialise PI with Integer\n4:70: constant set element out of range'),
+ 'caseconst': ('program p; type E = (ea, eb, ec); TS = eb..ec; var b: Byte; s: 1..10; c: Char; x: TS;\nbegin case b of 1: ; 300: ; 255: end; case s of 0..5: ; 11: ; 7..12: end;\ncase c of #0..#255: end; case x of ea: ; ec: end; case b of -1: end end.',
+     '2:22: constant out of range\n2:49: constant out of range\n2:57: constant out of range\n2:66: constant out of range\n3:36: constant out of range\n3:61: constant out of range'),
+ 'funcname': ('program p;\nfunction f(f: Integer): Integer; begin f := 1 end;\nfunction g: Integer; var g: Integer; begin g := 1 end;\nfunction h: Integer; const h = 3; procedure h; begin end; begin end;\nfunction k(a: Integer): Integer; procedure n; var k: Integer; begin k := 2 end; begin k := a end;\nprocedure q(q: Integer); begin end;\nprocedure d(a: Integer; var b, a: Char); begin end;\nbegin end.',
+     "2:12: 'f' is already declared in this scope\n3:26: 'g' is already declared in this scope\n4:28: 'h' is already declared in this scope\n4:45: 'h' is already declared in this scope\n7:32: 'a' is already declared in this scope"),
+ 'forward2': ('program p; procedure r; forward; procedure r; forward;\nfunction s(x: Integer): Integer; forward; function s(x: Integer): Integer; forward;\nprocedure r; begin end; function s(x: Integer): Integer; begin s := x end; begin end.',
+     "1:44: 'r' is already declared in this scope\n2:52: 's' is already declared in this scope"),
 }
 
 

@@ -53,7 +53,12 @@
 `var WriteLn: Integer;` も `function Integer: Boolean;` も、Turbo Pascal と同じく通ります。
 
 同じ層で同じ名前を 2 度宣言すると誤りです（`Checker.declare`）。名前は小文字に揃えてあるので、
-大文字小文字だけが違う名前も同じ名前です。
+大文字小文字だけが違う名前も同じ名前です。Turbo Pascal と同じく、関数の層では関数自身の名前が結果の
+名前として埋まっているので、関数と同じ名前の引数（`function f(f: Integer): Integer`）や局所の宣言
+（`var f: Integer`）も、同じ名前の 2 つの引数（`procedure q(a: Integer; var a: Char)`）も、同じ誤りです。
+引数は `new_routine` が見出しを読むときに、局所は `declare` が調べます。手続きなら自分の名前の引数を
+持てます（`procedure q(q: Integer)`）。`forward` の見出しを 2 度書くのも同じ誤りです（`routine_decl`）。
+以前はどれも黙って通っていました（[16 章](16-props.md)のバグ 18）。
 
 ```
 $ cat c2.pas
@@ -131,7 +136,9 @@ ne.pas:13:3: cannot assign array[1..3] of Integer to Vec
 
 順序型は値を整数に写せる型で、`bounds` がその範囲を返します。`Integer` は 64 ビットの全範囲、
 `Boolean` は 0..1、`Char` は 0..255、列挙型は 0..（個数 − 1）、部分範囲は書いた範囲です。`Byte` は
-あらかじめ宣言された `0..255` です。
+あらかじめ宣言された `0..255` です。`case` のラベルの値が選択子の型の `bounds` の外なら、Turbo Pascal と
+同じく `constant out of range` です（`case_label`。`Byte` の選択子に `300` を書くと、以前は黙って
+決して当たらない腕になっていました。[16 章](16-props.md)のバグ 18）。
 
 **大きさ**（`size_of`）は、0..255 に収まる部分範囲と `Boolean`・`Char`・小さい列挙型が 1 バイト、
 それ以外の順序型が 8 バイトです。メモリに置くときだけこの大きさを使い、temp の中ではどれも 64 ビット
@@ -245,10 +252,10 @@ B0:
 なり、文字列を期待する場所では 1 文字の文字列として扱われます。`+` は連結で、結果は `String`
 （最大 255 文字）です。2 つの定数の連結はここで畳みます（`'ab' + 'cd'` は `'abcd'`）。`Char` どうしの
 `+` も連結です（`c + c`、`Chr(66) + A`）。以前は片方が文字列の型かリテラルのときだけ連結にしていたので、
-`c + c` が「operator '+' on Char and Char」になっていました（[16 章](16-props.md)のバグ 24）。
+`c + c` が「operator '+' on Char and Char」になっていました（[16 章](16-props.md)のバグ 22）。
 
 `SizeOf`・`Low`・`High` は、引数が型の名前ならその型を、`string[n]` ならその文字列型を使います
-（`Checker.type_or_expr`。バグ 25）。`string[n]` は構文の上では名前 `string` への添字ですが、`string` と
+（`Checker.type_or_expr`。バグ 23）。`string[n]` は構文の上では名前 `string` への添字ですが、`string` と
 綴る名前は宣言できないので、予約語の `string` だと分かります。
 
 関数は文字列を返せます。その場合、呼ぶ側が 256 バイトの領域を用意し、その番地を**隠れた第 1 引数**と
@@ -278,8 +285,12 @@ B0:
 フィールドの名前の位置です。
 
 `var` の実引数は変数でなければならず、型は仮引数と**同じ**でなければなりません（`same_for_var`）。
-代入の互換より厳しいのは、呼ばれた側が仮引数の型で書き込むからです。ただし文字列はどの長さどうしでも
-渡せます。
+代入の互換より厳しいのは、呼ばれた側が仮引数の型で書き込むからです。ただし文字列は、実引数の最大長が
+仮引数の最大長**以上**なら長さが違っても渡せます。呼ばれた側は仮引数の最大長まで書き込むので、短い
+変数（`var s: string` に `string[3]`）は渡せません（`var argument of type string[3] for string`）。
+
+`const` の文字列引数は値引数と同じ意味です。最大長が仮引数と同じ文字列は番地で渡し、他は下降が
+仮引数の大きさの、切って 0 で埋めた写しを渡します（[3 章](03-quad.md) §10、[16 章](16-props.md)のバグ 20）。
 
 引数の数に制限はありません。8 個目までは `a0`〜`a7` で、9 個目からはスタックで渡します（文字列を返す
 関数の隠れた引数も 1 個に数えます）。どう渡すかは命令選択の仕事で（[7章 §5](07-select.md)）、意味解析は
@@ -464,7 +475,7 @@ P.Demo.Inner  level=2 has_link=True
 またいで残ります。初期値のバイト列は `lower.encode_init` が作ります。集合の型付き定数は集合の定数式の
 要素のビット（小さい集合は 8 バイト、メモリの集合は 32 バイト。その大きさの集合が持てない要素は代入と
 同じく落とします）、ポインタの型付き定数は `nil` だけで、8 バイトの 0 です。以前はどちらも
-「constant expression expected」でした（[16 章](16-props.md)のバグ 27）。
+「constant expression expected」でした（[16 章](16-props.md)のバグ 25）。
 
 ---
 
@@ -482,7 +493,7 @@ P.Demo.Inner  level=2 has_link=True
   集合の定数は値を `Info.consts` に入れず、構築子のまま `ConstSym.value` に持ちます（`c in K` を比較の
   連なりにするため。[3 章](03-quad.md)）。`const M = L - ['q']` のように集合の定数と構築子を `+`・`-`・`*`
   でつないだ式は、`set_value` が要素の集合を計算し、`Checker.set_constructor` がそれを `[lo..hi, ...]` の
-  形の構築子に作り直して持ちます。以前は構築子しか書けませんでした（バグ 28）。
+  形の構築子に作り直して持ちます。以前は構築子しか書けませんでした（バグ 26）。
 
   ```
   cd.pas:3:13: constant expression expected        （const K = n + 1; で n が変数）
@@ -616,7 +627,7 @@ e1.pas:10:11: 'q' is not declared
 | `Scope`、`Checker.declare`、`resolve_pointers` | 有効範囲、二重宣言、`^Name` の後からの解決 |
 | `Checker.block`、`const_decl`、`routine_decl` | 宣言。水準、引数の渡し方 |
 | `Checker.type_expr` | 型の式から `PType` へ。レコードの配置もここ |
-| `Checker.stmt`、`lvalue`、`condition` | 文。代入の左辺、for の制御変数、case のラベルの重複 |
+| `Checker.stmt`、`lvalue`、`condition` | 文。代入の左辺、for の制御変数、case のラベルの重複と範囲 |
 | `Checker.expr`、`binary`、`call`、`check_args`、`builtin` | 式の型と定数の値、呼び出し、組み込み |
 | `Checker.touch`、`address_taken` | 脱出解析 |
 | `constfold.py` の `fold`、`wrap` | 64 ビットの定数演算 |

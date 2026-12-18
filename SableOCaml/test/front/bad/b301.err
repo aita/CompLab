@@ -1,0 +1,5 @@
+bad/b301.pas:2:12: 'f' is already declared in this scope
+bad/b301.pas:3:26: 'g' is already declared in this scope
+bad/b301.pas:4:28: 'h' is already declared in this scope
+bad/b301.pas:4:45: 'h' is already declared in this scope
+bad/b301.pas:7:32: 'a' is already declared in this scope
