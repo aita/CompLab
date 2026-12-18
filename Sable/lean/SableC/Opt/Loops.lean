@@ -428,11 +428,35 @@ private def makePointers (st0 : PtrSt) (l : Loop) (d : DomInfo) (copies : HashMa
       madeHere := madeHere.push (ptr, dst)
   return (st, madeHere)
 
+/-- `if i = n`（ブロック `bb` の分岐、初期値 `init`・歩幅 `s` の帰納変数 i）を、歩幅 `c` のポインタ
+    `ptr`（`x` を置き換えたもの）の検査にしてよいか（Python の `_lftr_safe`、doc/21-backopt.md §4）。
+    k 周目のポインタの検査は k·c ≡ K·c（mod 2⁶⁴、K = (n − i₀)·s）で成り立つ。これが k ≡ K と同じ周で
+    初めて成り立つのは、c が奇数のとき、n と i₀ が定数で K·|c| < 2⁶⁴ のとき、または判定が唯一の出口で、
+    呼び出しも検査も内側のループもなく、`ptr` を通る読み書きが毎周走るとき（K·|c| ≥ 2⁶⁴ なら、その
+    番地が番地の空間を一回りして変数の外に落ちる）。 -/
+private def lftrSafe (f : Fn) (loops : Array Loop) (l : Loop) (d : DomInfo) (bb : BlockId)
+    (n init : Operand) (s : Int) (ptr x : Temp) (c : Int) : Bool := Id.run do
+  if c % 2 != 0 then return true
+  if let (.imm nv, .imm iv) := (n, init) then
+    let k := ((nv - iv) * s) % (2 ^ 64 : Int)
+    return k.toNat * c.natAbs < 2 ^ 64
+  if loops.any (fun m => m.header != l.header && l.blocks.contains m.header) then return false
+  for b in l.blocks.toArray do
+    let blk := f.blk b
+    if let .ret _ := blk.term then return false
+    if blk.body.any (fun q => match q with | .call .. | .check .. => true | _ => false) then return false
+    if b != bb && (successors blk.term).any (fun t => !l.blocks.contains t) then return false
+  let latch := l.latches[0]!
+  return l.blocks.toArray.any fun b => d.dominates b latch && (f.blk b).body.any fun q => match q with
+    | .load _ base _ _ | .store base _ _ _ => base == x || base == ptr
+    | _ => false
+
 /-- 出口の検査の付け替え（LFTR、Python の `_replace_tests`）：歩幅 ±1 の基本帰納変数 i を
     ループの不変量 n と比べる `i = n`・`i ≠ n` を、ポインタ `ptr` と、前ヘッダで計算した
-    `start + (n − init) * (c * step)` との比較にする（i をほかで使わないときだけ）。付け替えた数。 -/
-private def replaceTests (st : PtrSt) (l : Loop) (basics : Array BasicIV) (pre : BlockId) (ptr : Temp) :
-    Fn × Nat := Id.run do
+    `start + (n − init) * (c * step)` との比較にする（i をほかで使わないときだけ、`lftrSafe` が
+    許すときだけ）。`ptr` は `x` を置き換えたもの。付け替えた数。 -/
+private def replaceTests (st : PtrSt) (loops : Array Loop) (l : Loop) (d : DomInfo) (basics : Array BasicIV)
+    (pre : BlockId) (ptr x : Temp) : Fn × Nat := Id.run do
   let mut f := st.f
   let mut tests := 0
   for iv in basics do
@@ -456,8 +480,9 @@ private def replaceTests (st : PtrSt) (l : Loop) (basics : Array BasicIV) (pre :
     let n := if ba == .temp i then bb' else ba
     if let .temp nt := n then
       if st.inside.contains nt then continue
-
     let p := st.ivs[ptr]!
+    if !lftrSafe f loops l d bb n iv.init iv.step ptr x p.step then continue
+
     let mut delta := n
     if iv.init != .imm 0 then
       let (t, f') := f.newTemp
@@ -474,7 +499,7 @@ private def replaceTests (st : PtrSt) (l : Loop) (basics : Array BasicIV) (pre :
     tests := tests + 1
   return (f, tests)
 
-/-- 付け替えに使うポインタの歩幅の上限：これより大きい歩幅は掛け算があふれうる。 -/
+/-- 付け替えに使うポインタの歩幅の上限（試すポインタを絞るため。正しさは `lftrSafe` が確かめる）。 -/
 private def maxPointerStep : Nat := 2 ^ 20
 
 /-- 帰納変数と不変量の和の番地を、それ自身の帰納変数に。ループの出口の検査をその 1 つに移す
@@ -501,9 +526,9 @@ def ivpointers (f0 : Fn) (loops : Array Loop) (d : DomInfo) : Fn × Nat × Nat :
     -- 長い和の途中のほかに、まだ何かが読むポインタ
     let useful := madeHere.filterMap fun (p, x) =>
       let step := (st.ivs[p]!).step
-      if !(readers f x).isEmpty && 0 < step.natAbs && step.natAbs < maxPointerStep then some p else none
+      if !(readers f x).isEmpty && 0 < step.natAbs && step.natAbs < maxPointerStep then some (p, x) else none
     if useful.isEmpty then continue
-    let (f', n) := replaceTests st l basics pre useful[0]!
+    let (f', n) := replaceTests st loops l d basics pre useful[0]!.1 useful[0]!.2
     f := f'
     tests := tests + n
   return (f, made, tests)

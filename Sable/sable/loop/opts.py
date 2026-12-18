@@ -43,9 +43,28 @@ pointer that steps by 8.
 **Linear-function test replacement.** ``if i = n`` (or ``≠``) on a basic
 induction variable with step ±1 that nothing else reads but its increment,
 with ``n`` invariant, becomes ``if q = q₀ + (n − i₀)·(±c)`` on such a pointer
-``q``; then ``i`` and its increment die. The two tests agree unless the
-loop runs 2⁶⁴/gcd(c, 2⁶⁴) more iterations, which with ``|c| < 2²⁰`` means
-more than 2⁴⁴ of them.
+``q``; then ``i`` and its increment die. In iteration k (from 0), ``i`` is
+``i₀ ± k`` and ``q`` is ``q₀ + k·c``, mod 2⁶⁴, so the old test holds when
+k ≡ K and the new one when k·c ≡ K·c, where K = (n − i₀)·(±1) mod 2⁶⁴. If
+K·|c| < 2⁶⁴, no k < K satisfies the second (0 < (K − k)·|c| < 2⁶⁴), and
+the two tests first hold in the same iteration. Otherwise the new test
+may hold early, at K mod 2⁶⁴/gcd(c, 2⁶⁴), and a loop that leaves another
+way first (``Break``, a second test, a trap) is cut short: ``for i := 0 to
+2305843009213693955`` with a ``Break`` after 7 iterations stopped after 4
+with ``c = 8``. So the test is replaced only if
+
+* ``c`` is odd (a walk over bytes): k·c ≡ K·c then means k ≡ K; or
+* ``n`` and ``i₀`` are constants and K·|c| < 2⁶⁴; or
+* the original loop must run all K iterations and then walks the pointer
+  over 2⁶⁴ bytes: the test is the loop's only exit, the loop holds no
+  call, no check and no inner loop (so every iteration finishes and
+  nothing stops the program), and a load or store through ``q`` runs in
+  every iteration (its block dominates the latch). Then K·|c| ≥ 2⁶⁴
+  would make those accesses sweep the whole address space, so some fall
+  outside every variable; Sable promises nothing for such a program.
+
+The number of iterations alone is no argument: ``|c| < 2²⁰`` still lets
+2⁴⁴ iterations differ, and a loop can leave long before K.
 """
 
 from __future__ import annotations
@@ -58,8 +77,8 @@ from ..quad import Imm, Op, Operand
 from ..ssa.dom import DomInfo
 from .forest import Loop
 
-# Test replacement needs a pointer step below this: the two tests then agree
-# unless the loop runs more than 2^44 times (see the module docstring).
+# Test replacement needs a pointer step below this (a cheap limit on the
+# pointers tried; soundness comes from _lftr_safe, see the module docstring).
 MAX_LFTR_STEP = 1 << 20
 
 
@@ -328,7 +347,9 @@ def ivpointers(f: Q.Function, loops: list[Loop], d: DomInfo) -> tuple[int, int]:
         # the pointers something still reads, besides a longer sum
         useful = [p for p, x in made_here if readers(f, x) and 0 < abs(ivs[p].step) < MAX_LFTR_STEP]
         if useful:
-            tests += _replace_tests(f, l, basics, inside, ivs, useful[0])
+            ptr = useful[0]
+            x = next(x for p, x in made_here if p == ptr)
+            tests += _replace_tests(f, l, d, basics, inside, ivs, ptr, x)
     return made, tests
 
 
@@ -414,9 +435,10 @@ def _pointer_start(f: Q.Function, l: Loop, x: int, inv: Operand, init: Operand) 
     return start
 
 
-def _replace_tests(f: Q.Function, l: Loop, basics: list[BasicIV], inside: set[int],
-                   ivs: dict[int, IVStep], ptr: int) -> int:
-    """Linear-function test replacement onto pointer ptr; returns how many tests."""
+def _replace_tests(f: Q.Function, l: Loop, d: DomInfo, basics: list[BasicIV], inside: set[int],
+                   ivs: dict[int, IVStep], ptr: int, x: int) -> int:
+    """Linear-function test replacement onto pointer ptr (which replaced x);
+    returns how many tests."""
     assert l.preheader is not None
     pre = f.blocks[l.preheader]
     tests = 0
@@ -438,6 +460,8 @@ def _replace_tests(f: Q.Function, l: Loop, basics: list[BasicIV], inside: set[in
         n = br.b if br.a == i else br.a
         if isinstance(n, int) and n in inside:
             continue
+        if not _lftr_safe(f, l, d, br, iv, n, ptr, ivs[ptr].step, x):
+            continue
 
         # The test becomes ptr = start + (n - init) × c × step.
         start, c = ivs[ptr].init, ivs[ptr].step
@@ -454,3 +478,26 @@ def _replace_tests(f: Q.Function, l: Loop, basics: list[BasicIV], inside: set[in
         br.a, br.b = ptr, end
         tests += 1
     return tests
+
+
+def _lftr_safe(f: Q.Function, l: Loop, d: DomInfo, br: Q.Branch, iv: BasicIV, n: Operand,
+               ptr: int, c: int, x: int) -> bool:
+    """Whether ``if i = n`` (br, on iv) may become a test on pointer ptr
+    with step c (ptr replaced x): the two tests first hold in the same
+    iteration (see the module docstring)."""
+    if c % 2:
+        return True
+    if isinstance(n, Imm) and isinstance(iv.init, Imm):
+        k = ((n.value - iv.init.value) * iv.step) & Q.MASK
+        return k * abs(c) < 1 << 64
+    if l.children:
+        return False
+    for b in l.blocks:
+        blk = f.blocks[b]
+        if isinstance(blk.term, Q.Ret) or any(isinstance(q, (Q.Call, Q.Check)) for q in blk.body):
+            return False
+        if blk.term is not br and any(s not in l.blocks for s in Q.successors(blk.term)):
+            return False
+    latch = l.latches[0]
+    return any(isinstance(q, (Q.Load, Q.Store)) and q.base in (x, ptr)
+               for b in l.blocks if d.dominates(b, latch) for q in f.blocks[b].body)
