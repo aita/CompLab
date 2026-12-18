@@ -400,7 +400,7 @@ end.
 
 ## 5. 見つけたコンパイラのバグ
 
-見つけたバグは 26 個で、**すべて直っています**。表の 11 以降は、後のバグ探しで見つけて直したものです。性質の試験を書いた作業ではコンパイラを直さず
+見つけたバグは 27 個で、**すべて直っています**。表の 11 以降は、後のバグ探しで見つけて直したものです。性質の試験を書いた作業ではコンパイラを直さず
 （意味解析、下降、リンカは他の作業と重なっていたため）、それぞれ最小のプログラムを `examples/` に
 回帰試験として置いて報告しました。直したのはその後の別の作業です。
 
@@ -429,13 +429,14 @@ end.
 | 17 | `{$R+}` でも部分範囲の値引数と `Read` を検査しない | （バグ探し） | `rcheckarg.pas`、`rcheckread.pas` | `parser`（`Call` の `rcheck`）・`lower.argument`・`lower.read`、Lean と OCaml も |
 | 18 | 選択子の型に入らない `case` ラベル、関数と同じ名前の引数・局所、同じ名前の 2 つの引数、2 度目の `forward` を通す | （バグ探し） | `test_front_errors.py` の `caseconst`・`funcname`・`forward2` | `semant.case_label`・`declare`・`new_routine`・`routine_decl`、Lean と OCaml も |
 | 19 | 64 ビットに入らない整数の `Read` が黙って回る | （バグ探し） | `readbig.pas` | `__rt_read_int`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean の `Runtime.lean` |
-| 20 | `const` の文字列引数が仮引数の最大長で切られず、短い実引数では `s[High(s)]` が隣のデータを読む | （バグ探し） | `conststr.pas` | `lower.argument`、Lean と OCaml も |
+| 20 | `const` の文字列引数が仮引数の最大長で切られず、短い実引数では `s[High(s)]` が隣のデータを読む | （バグ探し） | `conststr.pas`、`constvarstr.pas` | `lower.argument`・`const_string`、Lean と OCaml も |
 | 21 | `forward` の関数の本体が結果の型を省けない | （バグ探しで、コードを読んで） | `fwdresult.pas`、`test_front_errors.py` の `fwdresult` | `parser.heading`・`semant.check_heading_again`、Lean と OCaml も |
 | 22 | `Char` どうしの `+` が、片方がリテラルでないと誤り | （バグ探しで、コードを読んで） | `charconcat.pas` | `semant.binary`、Lean と OCaml も |
 | 23 | `SizeOf(String)`・`SizeOf(string[5])` が構文の誤り | （バグ探しで、コードを読んで） | `sizeofstr.pas`、`test_front_errors.py` の `stringtype` | `parser.designator`・`semant.type_or_expr`、Lean と OCaml も |
 | 24 | `^String` が構文の誤り | （バグ探しで、コードを読んで） | `ptrstring.pas` | `parser.type_`・`semant`（一番外の `string`）、Lean と OCaml も |
 | 25 | 集合とポインタの型付き定数が「constant expression expected」 | （バグ探しで、コードを読んで） | `typedsetconst.pas`、`test_front_errors.py` の `setconstexpr` | `semant.check_init`・`lower.encode_init`、Lean と OCaml も |
 | 26 | 集合の定数式（`L - ['q']`）が書けない | （バグ探しで、コードを読んで） | `setconstexpr.pas` | `semant.const_decl`・`set_value`、Lean と OCaml も |
+| 27 | `Char` の集合と整数の集合が混ざっても通る（`v := ['a']` に `set of 0..63`） | （バグ探しで、コードを読んで） | `test_front_errors.py` の `setmix`、OCaml の `bad/b310` | `semant.set_cons`・`binary`・`comparison`・`types.show`、Lean と OCaml も |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -662,7 +663,8 @@ OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）に�
 **バグ 18 — 通るべきでない宣言と `case` ラベル**（`test_front_errors.py` の `caseconst`・`funcname`・
 `forward2`、OCaml の `bad/b300`〜`b302`）。`Byte` の選択子に `case b of 300:` と書くと、決して当たらない
 腕が黙って通っていました。Turbo Pascal と同じく `constant out of range`（型付き定数の範囲外と同じ文言）に
-します。`function f(f: Integer): Integer` と `function f: Integer; var f: Integer;` も通っていました。
+します。選択子の型は式の型なので、`{$R-}` の下で実際に 256 になりうる `Succ(b)` でも、
+`case Succ(b) of 256:` は誤りになりました（`Succ` の型は `b` と同じ `Byte`。付録 A §5）。`function f(f: Integer): Integer` と `function f: Integer; var f: Integer;` も通っていました。
 関数の中では関数の名前が結果を表すので、Turbo Pascal は「Duplicate identifier」です。
 `'f' is already declared in this scope` にします。調べてみると `procedure q(a: Integer; var a: Char)`
 （同じ名前の 2 つの引数）も通っていたので、一緒に直しました（`new_routine`）。同じ手続きの `forward` を
@@ -686,6 +688,16 @@ OCaml の `bad/b137.pas`（8 つの引数の 1 つが関数と同じ名前 `f`�
 まで定まった自分の `High(s) + 1` バイトを見られるようにします。最大長が仮引数と同じ文字列は前と同じく
 番地で渡し、定数は 0 で埋めて読み出し専用の領域に置き、他は 0 にしたフレームの作業領域に写します
 （[3 章 §10](03-quad.md)）。下降で決まるので `-O` と `-O0` で同じです。
+
+後の見直しで、この「最大長が仮引数と同じなら番地で渡す」にも穴が見つかりました
+（`examples/constvarstr.pas`）。`var` の文字列引数には型より長い文字列を渡せる（`procedure V(var v: S3)` に
+`string[10]`、[2 章](02-semant.md)）ので、`V` の中の `v` は型が `string[3]` でも 8 文字を持ちえます。
+`V` から `procedure Show(const s: S3)` に `Show(v)` と渡すと、番地のままなので `[abcdefgh] 8 3` と、また
+`Length(s) > High(s)` でした。**直し方：** 実引数が `var` の文字列引数（`var_string_param`）なら、最大長が
+同じでも写します。他に型の最大長が中身の上限にならない場所も調べました。`with` が見せるのはレコードの
+フィールドで、`var` のレコード引数のフィールドも型は宣言どおりです。`^S3` に `^S10` は代入できません
+（行き先の型が同じでなければならない）。型のない `Pointer` を通した読み替えだけは、どの使い方でも
+型を偽れるので扱いません。
 
 バグ 21 から 26 は、本（付録 A と 1・2 章）や Turbo Pascal が書けるとしているのに、フロントエンドが
 拒んでいたものです。
@@ -727,6 +739,24 @@ OCaml の `bad/b137.pas`（8 つの引数の 1 つが関数と同じ名前 `f`�
 この 6 つを直すついでに、2 つの小さな食い違いも直しました。定義のない `forward` の手続きの誤り
 「forward routine 'k' is never defined」が名前を小文字で出していたのを書いたとおりの綴りに、
 `High(x)` の `x` が誤りのときに続けて出ていた `high of <error>` を出さないようにしました。
+
+**バグ 27 — `Char` の集合と整数の集合が混ざる**（`test_front_errors.py` の `setmix`、OCaml の
+`bad/b310`）。`var v: set of 0..63` への `v := ['a']`、`const K: set of Char = [1]`、`['a'] + [1]` が
+通っていました（`v := ['a']` は `65 in v` が偽になるだけで、何も知らせません）。集合の構築子は置かれた
+所の集合の型をもらう（`set_cons` の `want`）のに、要素がその型の族かを見ていなかったからです。
+`same_ordinal_family` は正しく `Char` と `Integer` を分けますが、構築子の型を決めるときには呼ばれず、
+集合どうしの `+`・`-`・`*` と比較も、両方が集合なら族を見ずに通していました（`s = t` に
+`set of 0..10` と `set of Char`）。**直し方：** 要素の族が求められた集合と違う構築子は、求めを無視して
+要素の型の集合（`['a']` なら Char の集合）になり、置かれた所が「cannot assign set of Char to set of 0..63」
+「cannot initialise set of Char with set of 0..255」と知らせます。集合どうしの演算と比較は、要素の族が
+違えば「operator '+' on set of Char and set of 0..255」「cannot compare set of 0..10 with set of Char」です。
+メッセージで構築子 `['a']` の型が `set of 0..255` と整数の集合に見えていたので、`types.show` は
+`Char` の 0..255 の部分範囲を `Char` と書くようにしました（`cannot initialise Small with set of Char`）。
+
+ついでに、宣言した手続きの名前を小文字で出していた「procedure 'myproc' used as a value」と
+「'myproc' takes 1 arguments, 0 given」を、最初に宣言したときの綴りにしました（`RoutineSym.text`）。
+`no field 'bar'` も書いたとおりの綴りにしました。型の名前（`'foot' is not a type`）は、構文木の
+`TName` が小文字の名前しか持たないので、そのままです。
 
 ---
 

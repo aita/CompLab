@@ -73,6 +73,7 @@ and routine_sym = {
   rpos_ : pos;
   runit : string;                  (* the unit it belongs to ("" in the main program) *)
   mutable iface : routine option;  (* its heading in the unit's interface *)
+  rtext : string;                  (* the name as first declared (rname_ is in lower case), for messages *)
 }
 
 type const_value = CV of cval | CSet of expr  (* a set constant is kept as its constructor *)
@@ -196,7 +197,8 @@ let new_var ?(mode = Val) ?(escapes = false) ?init ?owner name ty level kind =
 let new_routine ?parent ?decl ?(unit = "") ?(defined = false) name label level pos =
   { rid = fresh_id (); rname_ = name; label; level; parent; params = []; result_ty = None;
     result_var = None; locals = []; nested = []; decl; body = None; defined;
-    rpos_ = pos; runit = unit; iface = None }
+    rpos_ = pos; runit = unit; iface = None;
+    rtext = (match decl with Some (d : routine) -> d.rname.text | None -> name) }
 
 (* Python's arithmetic folded into 64 bits; Int64 wraps the same way. *)
 let fold op a b : int64 option =
@@ -254,6 +256,13 @@ let same_for_var p a =
     | _ ->
         is_ordinal p && is_ordinal a && same_ordinal_family p a && bounds p = bounds a
         && size_of p = size_of a
+
+(* Can sets a and b meet in + - * or a comparison? Their elements must have
+   the same host type (a set of Char and a set of 0..63 cannot). *)
+let same_set_family a b =
+  match a, b with
+  | TSet { sbase = x; _ }, TSet { sbase = y; _ } -> is_error x || is_error y || same_ordinal_family x y
+  | _ -> false
 
 (* The checker's state, scopes and name lookup. *)
 
@@ -503,14 +512,14 @@ and expr_ c e want stmt : ty =
       if String.length s = 1 then TChar else TString { maxlen = max (String.length s) 1 }
   | NilLit -> TNil
   | Name n -> name c e n stmt
-  | Field (b, f, _) -> (
+  | Field (b, f, ftext) -> (
       let bt = expr c b in
       match bt with
       | TError -> bt
       | TRecord { fields; _ } -> (
           match List.assoc_opt f fields with
           | Some (_, ft) -> ft
-          | None -> err c e.epos (Printf.sprintf "no field '%s'" f))
+          | None -> err c e.epos (Printf.sprintf "no field '%s'" ftext))
       | _ -> err c e.epos (Printf.sprintf "'%s' has no fields" (show bt)))
   | Index (b, ix, _) -> index c e b ix
   | Deref (b, _) -> (
@@ -595,6 +604,7 @@ and index c e b ix : ty =
    or else from its elements. A constant element must lie in the base type. *)
 and set_cons c e elems want : ty =
   (* the base type of the first ordinal element (after an erroneous one) *)
+  let mixed = ref false in
   let base =
     List.fold_left
       (fun base x ->
@@ -604,7 +614,10 @@ and set_cons c e elems want : ty =
           match base with
           | None | Some TError -> Some (base_of xt)
           | Some b ->
-              if not (same_ordinal_family b xt) then err_ c x.epos "set elements of different types";
+              if not (same_ordinal_family b xt) then begin
+                err_ c x.epos "set elements of different types";
+                mixed := true
+              end;
               base)
       None
       (List.concat_map (fun (lo, hi) -> lo :: Option.to_list hi) elems)
@@ -615,8 +628,12 @@ and set_cons c e elems want : ty =
   let st =
     match want with
     (* an untyped [] (the other side of [] = [k]) wants nothing: its small
-       set would drop k = 255 *)
-    | Some (TSet { sbase; _ } as w) when not (is_error sbase) -> w
+       set would drop k = 255. A set of other elements than the one wanted
+       keeps its own type, so that ['a'] is no set of 0..63: where it stands
+       reports the mismatch (unless the elements were reported already). *)
+    | Some (TSet { sbase; _ } as w)
+      when (not (is_error sbase))
+           && (!mixed || match base with None | Some TError -> true | Some b -> same_ordinal_family b sbase) -> w
     | _ -> (
         match base with
         | Some (TError | TEnum _ | TBool) | None ->
@@ -689,7 +706,7 @@ and binary c e op l r want : ty =
     end
     else
       match lt, rt with
-      | TSet _, TSet _ when List.mem op [ Add; Sub; Mul ] ->
+      | TSet _, TSet _ when List.mem op [ Add; Sub; Mul ] && same_set_family lt rt ->
           (* a set in memory on either side makes the result one: no element is lost *)
           if is_small_set lt && not (is_small_set rt) then rt else lt
       | _ when List.mem op [ Add; Sub; Mul; RDiv ] && is_numeric lt && is_numeric rt
@@ -747,7 +764,7 @@ and comparison c e op lt rt lv rv : ty =
   else
     match lt, rt with
     | (TPointer _ | TNil), (TPointer _ | TNil) when op = Eq || op = Ne -> TBool
-    | TSet _, TSet _ when List.mem op [ Eq; Ne; Le; Ge ] -> TBool
+    | TSet _, TSet _ when List.mem op [ Eq; Ne; Le; Ge ] && same_set_family lt rt -> TBool
     | _ -> err c e.epos (Printf.sprintf "cannot compare %s with %s" (show lt) (show rt))
 
 and name c e (n : name) stmt : ty =
@@ -804,11 +821,11 @@ and call c e (fn : expr) args stmt : ty =
   | _ -> err c e.epos "only a routine can be called"
 
 and check_args c e (r : routine_sym) (args : arg list) stmt : ty =
-  if r.result_ty = None && not stmt then err c e.epos (Printf.sprintf "procedure '%s' used as a value" r.rname_)
+  if r.result_ty = None && not stmt then err c e.epos (Printf.sprintf "procedure '%s' used as a value" r.rtext)
   else begin
     if List.length args <> List.length r.params then
       err_ c e.epos
-        (Printf.sprintf "'%s' takes %d arguments, %d given" r.rname_ (List.length r.params) (List.length args));
+        (Printf.sprintf "'%s' takes %d arguments, %d given" r.rtext (List.length r.params) (List.length args));
     let rec zip a p =
       match a, p with
       | a :: ar, p :: pr ->
@@ -1706,8 +1723,7 @@ let check_defined c (main : routine_sym) =
         | Some h ->
             err_ c r.rpos_ (Printf.sprintf "'%s' is declared in the interface but not implemented" h.rname.text)
         | None ->
-            let name = match r.decl with Some d -> d.rname.text | None -> r.rname_ in
-            err_ c r.rpos_ (Printf.sprintf "forward routine '%s' is never defined" name))
+            err_ c r.rpos_ (Printf.sprintf "forward routine '%s' is never defined" r.rtext))
     c.info.routines
 
 (* Programs and units: the entry points of the analysis. *)

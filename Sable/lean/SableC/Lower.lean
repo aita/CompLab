@@ -372,6 +372,17 @@ private def isReg (e : A.Expr) : LowerM (Option Temp) := do
       if let .reg t ← varLoc v then return some t
   return none
 
+/-- e は var の文字列引数か。型の最大長より長い文字列を持ちうる（`Semant` の `sameForVar` は
+長い文字列を通す）。 -/
+private def isVarStringParam (e : A.Expr) : LowerM Bool := do
+  let I ← info
+  let e := I.unalias e
+  if let .name .. := e then
+    if let some (.var v) := I.refs[e.nid]? then
+      let V := I.var v
+      return V.kind == .param && V.mode == .var
+  return false
+
 /-- 呼び出しの "(" で {$R+} だったか。 -/
 private def callRcheck : A.Expr → Bool
   | .call _ _ _ _ rc => rc
@@ -798,8 +809,9 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
         argv := argv.push (.temp (← address a.expr))
       else if ts.isString P.type && P.mode == .const then
         -- const は値引数と同じ意味：呼ばれた側は最大長 n で切った n + 1 バイトを s[n] まで読める。
-        -- 定数は 0 で埋めて読み出し専用の領域に置き、最大長が n の文字列は番地で渡し、
-        -- 他は 0 にした作業領域に写す
+        -- 定数は 0 で埋めて読み出し専用の領域に置き、最大長が n の文字列の変数は番地で渡し、
+        -- 他は 0 にした作業領域に写す。var の文字列引数も写す：長い文字列を渡せるので、
+        -- 型の最大長は下限でしかない
         let n := ts.maxlen P.type
         match I.consts[a.expr.nid]? with
         | some (.str s) =>
@@ -814,7 +826,7 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
           let src ← stringAddr a.expr
           let aty ← ty a.expr
           let m := if ts.isString aty then ts.maxlen aty else 1
-          if m == n then
+          if m == n && !(← isVarStringParam a.expr) then
             argv := argv.push (.temp src)
           else
             let d ← tempSlot (n + 1) 1 "const"

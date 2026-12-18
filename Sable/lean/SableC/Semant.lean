@@ -430,6 +430,13 @@ private def touch (v : VId) : CheckM Unit := do
 private def isStringish (ts : TyTab) (t : Ty) : Bool :=
   ts.isString t || ts.isChar t || (ts.isSubrange t && ts.isChar (ts.baseOf t))
 
+/-- 集合 a と b を + - * や比較で合わせられるか。要素の親の型が同じでなければならない
+    （Char の集合と 0..63 の集合は合わせられない）。 -/
+private def sameSetFamily (ts : TyTab) (a b : Ty) : Bool :=
+  let x := ts.setBase a
+  let y := ts.setBase b
+  ts.isError x || ts.isError y || ts.sameOrdinalFamily x y
+
 /-- var 引数は引数の型と同じでなければならない。文字列の変数は引数の型より短くなければよい
     （呼ばれた側はその長さまで書く）。 -/
 private def sameForVar (ts : TyTab) (p a : Ty) : Bool :=
@@ -592,14 +599,14 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
     newTy (.string (max s.length 1))
   | .nilLit .. => return NIL
   | .name _ _ nm => name e nm stmt
-  | .field _ p b f _ =>
+  | .field _ p b f ftext =>
     let bt ← expr b
     let ts ← tys
     if ts.isError bt then return bt
     if !ts.isRecord bt then return ← err p s!"'{ts.showTy bt}' has no fields"
     match ts.field? bt f with
     | some (_, ft) => return ft
-    | none => err p s!"no field '{f}'"
+    | none => err p s!"no field '{ftext}'"
   | .index _ p b ix _ =>
     let bt ← expr b
     let it ← expr ix
@@ -653,6 +660,7 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
   | .binary _ p op l r => binary e p op l r want
   | .setCons _ _ elems =>
     let mut base : Option Ty := none
+    let mut mixed := false
     for (lo, hi) in elems do
       for x in [some lo, hi] do
         let some x := x | continue
@@ -664,10 +672,17 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
           base := some (ts.baseOf xt)
         else if !ts.sameOrdinalFamily base.get! xt then
           err_ x.pos "set elements of different types"
+          mixed := true
     let ts ← tys
     let st ← match want with
-      -- 型のない [] （[] = [k] の反対側）は何も求めない：小さい集合では k = 255 が落ちる
-      | some w => if ts.isSet w && !ts.isError (ts.setBase w) then pure w else mkSet base
+      -- 型のない [] （[] = [k] の反対側）は何も求めない：小さい集合では k = 255 が落ちる。
+      -- 求められたのと違う要素の集合は自分の型のまま（['a'] は set of 0..63 にならない）で、
+      -- 置かれた所が食い違いを知らせる（要素の食い違いを知らせた後は求めどおり）
+      | some w =>
+        let fits := mixed || match base with
+          | some b => ts.isError b || ts.sameOrdinalFamily b (ts.setBase w)
+          | none => true
+        if ts.isSet w && !ts.isError (ts.setBase w) && fits then pure w else mkSet base
       | none => mkSet base
     modInfo fun I => { I with setCtx := I.setCtx.insert e.nid st }
     let ts ← tys
@@ -744,7 +759,8 @@ private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr)
     if isStringish ts lt && isStringish ts rt then return BOOLEAN
     if (ts.isPointer lt || ts.isNil lt) && (ts.isPointer rt || ts.isNil rt) && (op == .eq || op == .ne) then
       return BOOLEAN
-    if ts.isSet lt && ts.isSet rt && [.eq, .ne, .le, .ge].contains op then return BOOLEAN
+    if ts.isSet lt && ts.isSet rt && [.eq, .ne, .le, .ge].contains op && sameSetFamily ts lt rt then
+      return BOOLEAN
     return ← err p s!"cannot compare {sh lt} with {sh rt}"
   if op.isLogic && ts.isBool lb && ts.isBool rb then
     if let (some a, some b) := (lv, rv) then
@@ -755,7 +771,7 @@ private partial def binary (e : Expr) (p : Pos) (op : BinOp) (left right : Expr)
       if a.length + b.length > 255 then err_ p "string constant longer than 255 characters"
       setConst e (.str ((a ++ b).take 255))
     return STRING
-  if ts.isSet lt && ts.isSet rt && op.isSetArith then
+  if ts.isSet lt && ts.isSet rt && op.isSetArith && sameSetFamily ts lt rt then
     -- どちらかがメモリの集合なら結果もメモリの集合：要素を落とさない
     return if ts.isSmallSet lt && !ts.isSmallSet rt then rt else lt
   if [.add, .sub, .mul, .rdiv].contains op && ts.isNumeric lt && ts.isNumeric rt &&
@@ -822,9 +838,9 @@ private partial def call (e : Expr) (p : Pos) (fn : Expr) (args : List Arg) (stm
 
 private partial def checkArgs (e : Expr) (r : RId) (args : List Arg) (stmt : Bool) : CheckM Ty := do
   let R ← getR r
-  if R.result.isNone && !stmt then return ← err e.pos s!"procedure '{R.name}' used as a value"
+  if R.result.isNone && !stmt then return ← err e.pos s!"procedure '{R.text}' used as a value"
   if args.length != R.params.size then
-    err_ e.pos s!"'{R.name}' takes {R.params.size} arguments, {args.length} given"
+    err_ e.pos s!"'{R.text}' takes {R.params.size} arguments, {args.length} given"
   for (a, pv) in args.zip R.params.toList do
     let P ← getVar pv
     if a.width.isSome then err_ a.pos "a width is allowed only in Write and Str"

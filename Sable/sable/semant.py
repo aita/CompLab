@@ -89,6 +89,7 @@ class RoutineSym:
     pos: Pos = field(default_factory=lambda: Pos(0, 0))
     unit: str = ""                # the unit it belongs to ("" in the main program)
     iface: A.Routine | None = None  # its heading in the unit's interface
+    text: str = ""                # the name as first declared (name is in lower case), for messages
 
     @property
     def has_link(self) -> bool:
@@ -280,8 +281,7 @@ class Checker:
                 if r.iface is not None:
                     self.err(r.pos, f"'{r.iface.name.text}' is declared in the interface but not implemented")
                 else:
-                    name = r.decl.name.text if r.decl is not None else r.name
-                    self.err(r.pos, f"forward routine '{name}' is never defined")
+                    self.err(r.pos, f"forward routine '{r.text}' is never defined")
 
     def use_units(self, names: tuple[A.Name, ...]) -> None:
         """uses A, B: a scope for each unit's interface, in order, inside the
@@ -522,7 +522,8 @@ class Checker:
         else:
             label = "P." + d.name.text
         r = RoutineSym(d.name.id, label,
-                       parent.level + 1, parent, decl=d, pos=d.pos, unit=parent.unit)
+                       parent.level + 1, parent, decl=d, pos=d.pos, unit=parent.unit,
+                       text=d.name.text)
         self.declare(d.name, r)
         parent.nested.append(r)
         self.info.routines.append(r)
@@ -1037,7 +1038,7 @@ class Checker:
         if not isinstance(bt, T.RecordT):
             return self.err(e.pos, f"'{T.show(bt)}' has no fields")
         if e.name not in bt.fields:
-            return self.err(e.pos, f"no field '{e.name}'")
+            return self.err(e.pos, f"no field '{e.text}'")
         return bt.fields[e.name][1]
 
     def index_type(self, e: A.Index) -> PType:
@@ -1101,6 +1102,7 @@ class Checker:
         otherwise the type of its elements decides."""
         # The elements must all be of one ordinal type.
         base: PType | None = None
+        mixed = False
         for lo, hi in e.elems:
             for x in (lo, hi):
                 if x is None:
@@ -1112,11 +1114,16 @@ class Checker:
                     base = T.base_of(xt)
                 elif not T.same_ordinal_family(base, xt):
                     self.err(x.pos, "set elements of different types")
+                    mixed = True
 
         # Integers and characters make a set of 0..255; an enumeration or
         # Boolean a set of that type. An untyped ``[]`` (on the other side of
-        # ``[] = [k]``) wants nothing: its small set would drop k = 255.
-        if isinstance(want, T.SetT) and not isinstance(want.base, T.ErrorT):
+        # ``[] = [k]``) wants nothing: its small set would drop k = 255. A set
+        # of other elements than the one wanted keeps its own type, so that
+        # ``['a']`` is no set of 0..63: where it stands reports the mismatch
+        # (unless the elements were reported already).
+        if isinstance(want, T.SetT) and not isinstance(want.base, T.ErrorT) and (
+                mixed or base is None or isinstance(base, T.ErrorT) or T.same_ordinal_family(base, want.base)):
             st = want
         elif base is not None and not isinstance(base, (T.ErrorT, T.EnumT, T.BoolT)):
             st = T.SetT(T.SubrangeT(base, 0, 255))
@@ -1166,7 +1173,7 @@ class Checker:
             return T.BOOLEAN
         if op == "+" and is_stringish(lt) and is_stringish(rt):
             return self.concatenation(e, lv, rv)
-        if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*"):
+        if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("+", "-", "*") and same_set_family(lt, rt):
             # A set in memory on either side makes the result one: no element is lost.
             return rt if T.is_small_set(lt) and not T.is_small_set(rt) else lt
         if op in ("+", "-", "*", "/") and T.is_numeric(lt) and T.is_numeric(rt) and (
@@ -1242,7 +1249,8 @@ class Checker:
             return T.BOOLEAN
         if isinstance(lt, (T.PointerT, T.NilT)) and isinstance(rt, (T.PointerT, T.NilT)) and op in ("=", "<>"):
             return T.BOOLEAN
-        if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("=", "<>", "<=", ">="):
+        if isinstance(lt, T.SetT) and isinstance(rt, T.SetT) and op in ("=", "<>", "<=", ">=") \
+                and same_set_family(lt, rt):
             return T.BOOLEAN
         return self.err(e.pos, f"cannot compare {T.show(lt)} with {T.show(rt)}")
 
@@ -1305,9 +1313,9 @@ class Checker:
     def check_args(self, e: A.Expr, r: RoutineSym, args: tuple[A.Arg, ...], stmt: bool) -> PType:
         """The arguments of a call of a declared routine, against its parameters."""
         if r.result is None and not stmt:
-            return self.err(e.pos, f"procedure '{r.name}' used as a value")
+            return self.err(e.pos, f"procedure '{r.text}' used as a value")
         if len(args) != len(r.params):
-            self.err(e.pos, f"'{r.name}' takes {len(r.params)} arguments, {len(args)} given")
+            self.err(e.pos, f"'{r.text}' takes {len(r.params)} arguments, {len(args)} given")
         for a, p in zip(args, r.params):
             if a.width is not None:
                 self.err(a.pos, "a width is allowed only in Write and Str")
@@ -1675,6 +1683,13 @@ def same_heading(a: A.Routine, b: A.Routine) -> bool:
         return [(g.mode, [n.id for n in g.names], ref(g.type)) for g in r.params]
     return params(a) == params(b) and ref(a.result) == ref(b.result) and (a.result is None) == (b.result is None) \
         and a.function == b.function
+
+
+def same_set_family(a: T.SetT, b: T.SetT) -> bool:
+    """Can sets a and b meet in + - * or a comparison? Their elements must
+    have the same host type (a set of Char and a set of 0..63 cannot)."""
+    return isinstance(a.base, T.ErrorT) or isinstance(b.base, T.ErrorT) \
+        or T.same_ordinal_family(a.base, b.base)
 
 
 def same_for_var(p: PType, a: PType) -> bool:

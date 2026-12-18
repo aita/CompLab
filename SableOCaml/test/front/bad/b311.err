@@ -1,0 +1,4 @@
+bad/b311.pas:4:48: no field 'Total'
+bad/b311.pas:4:58: 'Twice' takes 1 arguments, 0 given
+bad/b311.pas:4:65: 'MyProc' takes 1 arguments, 0 given
+bad/b311.pas:4:84: procedure 'MyProc' used as a value
