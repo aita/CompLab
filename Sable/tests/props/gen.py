@@ -1050,8 +1050,18 @@ class Gen:
                     return None
                 args.append(e)
             else:
-                args.append(self.expr(prm.ty, d - 1))
+                args.append(self.in_range(prm.ty, self.expr(prm.ty, d - 1)))
         return Call(r.name, args, r.result or INT)
+
+    def in_range(self, ty: Ty, v: Expr) -> Expr:
+        """A value for a subrange ``ty`` (an assignment's or a value argument's):
+        mostly in range, under {$R+} the rest fail with 201."""
+        if ty.kind == "sub" and self.chance(70) and v.const() is None:
+            n = ty.hi - ty.lo + 1
+            v = Bin("+", Lit(INT, ty.lo), Call("Abs", [Bin("mod", v, Lit(INT, n), INT)], INT), INT)
+        if ty.kind == "sub" and isinstance(v.const(), int) and not ty.lo <= v.const() <= ty.hi:  # type: ignore[operator]
+            v = Lit(INT, ty.lo)                   # a constant out of range is a compile-time error
+        return v
 
     def fuel(self, r: Routine) -> Expr:
         """The ``d`` a call of ``r`` passes: from the main program at most ``r.fuel``
@@ -1369,13 +1379,7 @@ class Gen:
         v = self.expr(ty, 3)
         if ty.kind == "byte" and self.chance(50):
             v = Bin("and", v, Lit(INT, 255), INT)
-        if ty.kind == "sub" and self.chance(70) and v.const() is None:
-            # mostly in range; under {$R+} the rest fail with 201
-            n = ty.hi - ty.lo + 1
-            v = Bin("+", Lit(INT, ty.lo), Call("Abs", [Bin("mod", v, Lit(INT, n), INT)], INT), INT)
-        if ty.kind == "sub" and isinstance(v.const(), int) and not ty.lo <= v.const() <= ty.hi:  # type: ignore[operator]
-            v = Lit(INT, ty.lo)                   # a constant out of range is a compile-time error
-        return Assign(tgt, v)
+        return Assign(tgt, self.in_range(ty, v))
 
     def aggregate_assign(self) -> Stmt:
         aggs = [v for v in self.visible_vars() if v.ty.kind in ("arr", "rec")]
@@ -1508,7 +1512,8 @@ class Gen:
             sel = self.expr(CHAR, 2)
         else:
             e = self.expr(INT, 2)
-            sel = e if self.chance(30) else Bin("mod", e, Lit(INT, 9), INT)
+            # a Byte or subrange selector would make some labels out of its range (an error)
+            sel = e if self.chance(30) and e.ty.kind == "int" else Bin("mod", e, Lit(INT, 9), INT)
             if isinstance(sel.const(), int):
                 sel = Lit(INT, self.int_(-3, 9))
         else_ = self.stmts(d - 1, 1, 2) if self.chance(50) else None
@@ -1530,7 +1535,8 @@ class Gen:
             arms.append((labels, self.stmts(d - 1, 1, 2)))
         e = self.expr(INT, 2)
         lo = arms[0][0][0][0]
-        sel = e if self.chance(40) else Bin("+", Lit(INT, lo), Bin("mod", e, Lit(INT, at - lo + 3), INT), INT)
+        sel = e if self.chance(40) and e.ty.kind == "int" else \
+            Bin("+", Lit(INT, lo), Bin("mod", e, Lit(INT, at - lo + 3), INT), INT)
         if sel.const() is not None:
             sel = Lit(INT, lo)
         return Case(sel, arms, self.stmts(d - 1, 1, 2) if self.chance(50) else None)
