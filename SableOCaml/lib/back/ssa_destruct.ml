@@ -37,8 +37,8 @@ let destruct (f : function_) =
           List.iter
             (fun (pred, a) ->
               let l = Option.value ~default:[] (Ordered_table.find_opt copies pred) in
-              Ordered_table.replace copies pred (l @ [ (p.pdst, a) ]))
-            p.pargs)
+              Ordered_table.replace copies pred (l @ [ (p.dst, a) ]))
+            p.args)
         b.phis;
       b.phis <- [])
     (blocks f);

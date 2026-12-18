@@ -1,4 +1,6 @@
 (* Instruction selection: Quad IR to RISC-V instructions over temps.
+   The shape of a routine and the register classes are [Common]'s; this module is RISC-V's
+   own part of it: the patterns of every quad and the branches.
 
    Python counterpart: Sable/sable/select.py.
    Book: Sable/doc/07-select.md (reals: Sable/doc/23-real.md §4).
@@ -7,6 +9,7 @@
 open Sable_ir
 open Quad
 open Assem
+module C = Common
 
 let branch = function
   | EQ -> "beq" | NE -> "bne" | LT -> "blt" | GE -> "bge" | LE -> "ble" | GT -> "bgt"
@@ -41,96 +44,9 @@ let fun_ = function
   | FABS -> "fabs.d"
   | _ -> "fsqrt.d"
 
-(** Where each argument goes, on every target: (false, k) the k-th argument
-    register of its class, (true, k) the stack at sp + 8k (doc/23-real.md §4). *)
-let arg_places (reals : bool list) : (bool * int) list =
-  let used = [| 0; 0 |] (* registers taken: integer, real *) in
-  let stack = ref 0 in
-  List.map
-    (fun real ->
-      let c = if real then 1 else 0 in
-      if used.(c) < 8 then begin
-        let k = used.(c) in
-        used.(c) <- k + 1;
-        (false, k)
-      end
-      else begin
-        let k = !stack in
-        incr stack;
-        (true, k)
-      end)
-    reals
-
-(** Whether a routine touches the floating-point registers: a real temp, a
-    real parameter or result, or a call of a routine that has one. *)
-let uses_reals (f : function_) fsig =
-  let calls_real = function
-    | Call { fn; _ } -> List.mem_assoc fn fsig
-    | _ -> false in
-  f.fregs
-  && (Hashtbl.length f.freal > 0
-      || List.mem_assoc f.name fsig
-      || List.exists (fun b -> List.exists calls_real b.body) (blocks f))
-
-(** The argument classes of a call of [fn] with [n] arguments, and whether the result is a real. *)
-let sig_of fsig fn n =
-  match List.assoc_opt fn fsig with
-  | Some (a, r) -> (a, r)
-  | None -> (List.init n (fun _ -> false), false)
-
-let rec zip3 a b c =
-  match a, b, c with
-  | x :: a, y :: b, z :: c -> (x, y, z) :: zip3 a b c
-  | _ -> []
-
 let fits12 v = Int64.compare v (-2048L) >= 0 && Int64.compare v 2048L < 0
 let fits12l v = Int64.compare (-2048L) v <= 0 && Int64.compare v 2048L < 0
-let block_label (f : function_) b = Printf.sprintf ".L%s.B%d" f.name b
 let i64 = Int64.to_string
-
-type selector = {
-  f : function_;
-  mutable out : instr list;  (* reversed *)
-  mutable count : int;
-  callee_saved : int list;
-  mutable saves : (int * int) list;
-  long : bool;
-  tune : Target.tuning option;
-  mutable flip : Layout.IS.t;
-  mutable homes : (block_id, block_id) Hashtbl.t;  (** loop block -> preheader (-O) *)
-  mutable room : (block_id, int option) Hashtbl.t;  (** preheader -> how many constants *)
-  mutable cur : block_id;  (** the block being selected *)
-  mutable framed : bool;  (** false before a shrink-wrapped frame *)
-  consts : (block_id * int64, int) Hashtbl.t;  (** (preheader, value) -> temp *)
-  pending : (block_id, (int64 * int) list) Hashtbl.t;  (** preheader -> [(value, temp)], reversed *)
-  fsig : (string * fsig) list;
-  fpu : bool;  (** the routine touches the floating-point registers *)
-  fconsts : (block_id * int64, int) Hashtbl.t;  (** the same as consts, for real constants *)
-}
-
-let emit s i = s.out <- i :: s.out; s.count <- s.count + 1
-let shrink_wrap s = match s.tune with Some t -> t.Target.wrap | None -> None
-let op s ?jumps ?slot asm dst src = emit s (oper ?jumps ?slot asm dst src)
-let tmp s = new_temp s.f
-(* A fresh temp for a real: it goes in a floating-point register. *)
-let ftmp s =
-  let t = new_temp s.f in
-  Hashtbl.replace s.f.freal t ();
-  t
-
-(** Whether temp t is in a floating-point register. *)
-let isf s t = Hashtbl.mem s.f.freal t || (s.f.fregs && 32 <= t && t < 64)
-
-let mv s d src =
-  if d <> src then begin
-    let asm = if s.f.fregs && isf s d then "fmv.d `d0, `s0" else "mv `d0, `s0" in
-    emit s (Move { asm; dst = d; src })
-  end
-
-(* The prefix of the literal pool's labels, and the label of real constant v
-   (its bits) in the module's literal pool (target/common.py literal). *)
-let pool_prefix = "__sable_real_"
-let literal (v : int64) = Printf.sprintf "%s%016Lx" pool_prefix v
 
 (* Whether li of the 64 bits v is at most two instructions (lui and addiw, or
    addi and slli, as the assembler expands it): a real constant is then li t6
@@ -151,101 +67,15 @@ let short_li v =
 let fconst_asm v =
   if v = 0L then ("fmv.d.x `d0, `s0", [ zero ])
   else if short_li v then (Printf.sprintf "li t6, %Ld\n    fmv.d.x `d0, t6" v, [])
-  else (Printf.sprintf "la t6, %s\n    fld `d0, 0(t6)" (literal v), [])
+  else (Printf.sprintf "la t6, %s\n    fld `d0, 0(t6)" (C.literal v), [])
 
-(** (advanced: -O only; doc/21-backopt.md §2) The preheader in which to
-    build constant [v] for the current block, or None to build it in place:
-    outside a loop, or when the preheader has no room left for another
-    ([built] has the constants it already has). *)
-let hoist_to s built v =
-  match Hashtbl.find_opt s.homes s.cur with
-  | Some pre when not (Hashtbl.mem built (pre, v)) -> (
-    match Hashtbl.find s.room pre with
-    | Some room when List.length (Tbl.list s.pending pre) >= room -> None
-    | _ -> Some pre)
-  | x -> x
-
-(** An operand in a register: zero for 0, otherwise li into a fresh temp
-    (at -O, in the loop's preheader). *)
-let const s v =
-  match hoist_to s s.consts v with
-  | None ->
-    let t = tmp s in
-    op s ("li `d0, " ^ i64 v) [ t ] [];
-    t
-  | Some pre ->
-    (match Hashtbl.find_opt s.consts (pre, v) with
-     | Some t -> t
-     | None ->
-       let t = tmp s in
-       Hashtbl.replace s.consts (pre, v) t;
-       Tbl.push s.pending pre (v, t);
-       t)
-
-(** A floating-point register that holds the real whose bits are v: like
-    [const], built before the loop at -O. *)
-let fconst s v =
-  match hoist_to s s.fconsts v with
-  | None ->
-    let t = ftmp s in
-    let asm, src = fconst_asm v in
-    op s asm [ t ] src;
-    t
-  | Some pre ->
-    (match Hashtbl.find_opt s.fconsts (pre, v) with
-     | Some t -> t
-     | None ->
-       let t = ftmp s in
-       Hashtbl.replace s.fconsts (pre, v) t;
-       Tbl.push s.pending pre (v, t);
-       t)
-
-let reg s = function
-  | Temp t when s.f.fregs && isf s t ->
-    (* a real's bits, moved across *)
-    let x = tmp s in
-    op s "fmv.x.d `d0, `s0" [ x ] [ t ];
-    x
-  | Temp t -> t
-  | Imm 0L -> zero
-  | Imm v -> const s v
-
-let to_ s d = function Imm v -> op s ("li `d0, " ^ i64 v) [ d ] [] | Temp t -> mv s d t
-
-(** An operand in a floating-point register. *)
-let freg s = function
-  | Imm v -> fconst s v
-  | Temp t when isf s t -> t
-  | Temp t ->
-    let x = ftmp s in
-    op s "fmv.d.x `d0, `s0" [ x ] [ t ];
-    x
-
-(** [make r] writes a register of the class [real]; d gets its value, moved
-    across if d is of the other class. *)
-let into s d real make =
-  if isf s d = real then make d
-  else begin
-    let r = if real then ftmp s else tmp s in
-    make r;
-    op s (if real then "fmv.x.d `d0, `s0" else "fmv.d.x `d0, `s0") [ d ] [ r ]
-  end
-
-(** d := o, whatever the classes of d and o. *)
-let move_to s d o =
-  if not s.f.fregs then to_ s d o
-  else if isf s d then (
-    match o with
-    | Imm v ->
-      let asm, src = fconst_asm v in
-      op s asm [ d ] src
-    | Temp t when isf s t ->
-      if d <> t then emit s (Move { asm = "fmv.d `d0, `s0"; dst = d; src = t })
-    | Temp t -> op s "fmv.d.x `d0, `s0" [ d ] [ t ])
-  else
-    match o with
-    | Temp t when isf s t -> op s "fmv.x.d `d0, `s0" [ d ] [ t ]
-    | _ -> to_ s d o
+let op = C.op
+let reg = C.reg
+let tmp = C.tmp
+let const = C.const
+let freg = C.freg
+let into = C.into
+let move_to = C.move_to
 
 (** An operator on reals, or between reals and integers. *)
 let fbinop s d op_ a b =
@@ -372,19 +202,10 @@ let store s ins sr base off =
     op s (ins ^ " `s0, 0(`s1)") [] [ sr; t ]
   end
 
-let rec quad s q =
+(* The quads that the register classes do not change (RISC-V's patterns). *)
+let quad s q =
   match q with
-  | Bin { dst; op = op_; a; b } when real_result op_ || real_operands op_ -> fbinop s dst op_ a b
-  | Bin { dst; op = op_; a; b } ->
-    if s.f.fregs && isf s dst then
-      into s dst false (fun r -> quad s (Bin { dst = r; op = op_; a; b }))
-    else binop s dst op_ a b
-  | Copy { dst; src } -> move_to s dst src
-  | Load { dst; base; off; width = 8 } when s.f.fregs && isf s dst -> load s "fld" dst base off
-  | Store { base; off; src = Temp t; width = _ } when s.f.fregs && isf s t ->
-    store s "fsd" t base off
-  | Load { dst; base; off; width } when s.f.fregs && isf s dst ->
-    into s dst false (fun r -> quad s (Load { dst = r; base; off; width }))
+  | Bin { dst; op = op_; a; b; _ } -> binop s dst op_ a b
   | Load { dst; base; off; width } -> load s (if width = 1 then "lbu" else "ld") dst base off
   | Store { base; off; src; width } ->
     let sr = reg s src in
@@ -395,7 +216,7 @@ let rec quad s q =
     | None -> op s "addi `d0, `s0, 0" [ dst ] [ base ]
     | Some sl -> op s ~slot:sl "addi `d0, `s0, {off}" [ dst ] [ base ])
   | Addr { dst; sym } -> op s ("la `d0, " ^ sym) [ dst ] []
-  | Call { dst; fn; args = xs; link } -> call s dst fn xs link
+  | Call { dst; fn; args; link } -> C.call s dst fn args link
   | Check { code; rel; a; b } ->
     let ra = reg s a in
     let rb = reg s b in
@@ -403,193 +224,50 @@ let rec quad s q =
        [__rt_error] never returns, so [ra] may go *)
     op s (Printf.sprintf "%s `s0, `s1, 1f\n    call __rt_error%d\n1:" (branch rel) code)
       [] [ ra; rb ]
+  | Copy { dst; src } -> move_to s dst src
   | Phi _ -> failwith "φ reached instruction selection"
 
-(* d := fn(args), with the static link [link] for a nested routine.  A call
-   is one instruction that reads the argument registers it uses and defines
-   every caller-saved register. *)
-and call s dst fn xs link =
-  let reals, real_res = sig_of s.fsig fn (List.length xs) in
-  let places = arg_places reals in
-  (* past the eighth of a class: at sp, sp+8, ..., before the registers are filled *)
-  List.iter2
-    (fun a (stack, k) ->
-      if stack then quad s (Store { base = sp; off = Int64.of_int (8 * k); src = a; width = 8 }))
-    xs places;
-  let regs =
-    List.filter_map
-      (fun (a, r, (stack, k)) ->
-        if stack then None
-        else begin
-          let reg = List.nth (if r then fargs else args) k in
-          move_to s reg a;
-          Some reg
-        end)
-      (zip3 xs reals places)
-  in
-  let used = regs @ (match link with Some lk -> to_ s t2 lk; [ t2 ] | None -> []) in
-  (* -O: jal (±1 MiB) to a routine of this module that is not exported *)
-  let near = match s.tune with Some t -> List.mem fn t.near | None -> false in
-  let clobbered = caller @ (if s.fpu then ftemps @ fargs else []) in
-  op s ((if near then "jal " else "call ") ^ fn) clobbered used;
-  let ret = if List.mem_assoc fn s.fsig && real_res then List.hd fargs else List.hd args in
-  Option.iter (fun d -> move_to s d (Temp ret)) dst
+(* A conditional branch to [lt] when a rel b; [jumps]: both successors, [Common.ops]. *)
+let cond_branch ~long s rel a b lt jumps =
+  let ra = reg s a in
+  let rb = reg s b in
+  let jumps = Lazy.force jumps in  (* after the operands: the label holds the count *)
+  if long then
+    op s ~jumps (Printf.sprintf "%s `s0, `s1, 1f\n    j %s\n1:" (branch (negate rel)) lt)
+      [] [ ra; rb ]
+  else op s ~jumps (Printf.sprintf "%s `s0, `s1, %s" (branch rel) lt) [] [ ra; rb ]
 
-let term s t nxt here =
-  let f = s.f in
-  match t with
-  | Jump { target } ->
-    if Some target <> nxt then
-      let l = block_label f target in
-      op s ~jumps:[ l ] ("j " ^ l) [] []
-  | Branch { rel; a; b; then_; else_ } ->
-    let rel, th, el =
-      (* fall into then, or (-O) jump to the colder then: branch on the negation *)
-      if Some then_ = nxt || (Some else_ <> nxt && Layout.IS.mem here s.flip) then
-        (negate rel, else_, then_)
-      else (rel, then_, else_)
-    in
-    let ra = reg s a in
-    let rb = reg s b in
-    let lt = block_label f th and le = block_label f el in
-    let fall = if Some el = nxt then le else lt ^ ".f" ^ string_of_int s.count in
-    if s.long then
-      op s ~jumps:[ lt; fall ]
-        (Printf.sprintf "%s `s0, `s1, 1f\n    j %s\n1:" (branch (negate rel)) lt) [] [ ra; rb ]
-    else op s ~jumps:[ lt; fall ] (Printf.sprintf "%s `s0, `s1, %s" (branch rel) lt) [] [ ra; rb ];
-    if Some el <> nxt then begin
-      emit s (Label { asm = fall ^ ":"; label = fall });
-      op s ~jumps:[ le ] ("j " ^ le) [] []
-    end
-  | Ret { value } ->
-    let ret =
-      match List.assoc_opt f.name s.fsig with Some (_, true) -> List.hd fargs | _ -> List.hd args
-    in
-    Option.iter (fun v -> move_to s ret v) value;
-    if s.framed then List.iter (fun (r, t) -> mv s r t) s.saves;
-    let src = (if value <> None then [ ret ] else []) @ List.map fst s.saves in
-    op s ~jumps:[] "ret" [] src
+(* RISC-V's parts of the shared selector; [long]: every conditional branch reaches by a jump. *)
+let ops ~long (tune : Target.tuning option) : C.ops =
+  { li = (fun s r v -> op s ("li `d0, " ^ i64 v) [ r ] []);
+    store_arg =
+      (fun s k a -> C.quad s (Store { base = sp; off = Int64.of_int k; src = a; width = 8 }));
+    (* -O: jal (±1 MiB) to a routine of this module that is not exported *)
+    call_asm =
+      (fun fn ->
+        let near = match tune with Some t -> List.mem fn t.near | None -> false in
+        (if near then "jal " else "call ") ^ fn);
+    jump_asm = (fun l -> "j " ^ l);
+    quad;
+    branch = cond_branch ~long;
+    fconst_asm;
+    cross = (fun into_real -> if into_real then "fmv.d.x `d0, `s0" else "fmv.x.d `d0, `s0");
+    fbinop;
+    fload = (fun s d base off -> load s "fld" d base off);
+    fstore = (fun s src base off -> store s "fsd" src base off);
+    start_block = (fun _ _ -> ()) }
 
-(* The order of the blocks: Cfg.layout, or at -O the rotated layout with
-   the branches it flips; shrink-wrapped (doc/21-backopt.md §3), the entry,
-   the frameless return, then the rest. *)
-let block_order s =
-  let f = s.f in
-  let order =
-    match s.tune with
-    | None -> Cfg.layout f
-    | Some tune ->
-      let order, flip = Layout.rotated_layout f in
-      s.flip <- flip;
-      if tune.hoist then begin
-        let homes, room = Layout.hoist_homes f tune.saved in
-        s.homes <- homes;
-        s.room <- room
-      end;
-      order
-  in
-  match shrink_wrap s with
-  | None -> order
-  | Some w ->
-    let x =
-      match (block f f.entry).term with
-      | Branch r -> if r.else_ = w then r.then_ else r.else_
-      | _ -> assert false
-    in
-    f.entry :: x :: List.filter (fun b -> b <> f.entry && b <> x) order
-
-(* The entry: callee-saved registers into temps (not before a shrink-wrapped
-   frame), then the parameters and the static link. *)
-let entry s =
-  let f = s.f in
-  emit s (Label { asm = f.name ^ ":"; label = f.name });
-  List.iter
-    (fun r ->
-      let t = if r >= 32 then ftmp s else tmp s in
-      s.saves <- s.saves @ [ (r, t) ];
-      if shrink_wrap s = None then mv s t r)
-    s.callee_saved;
-  let reals, _ = sig_of s.fsig f.name (List.length f.params) in
-  let places = zip3 f.params reals (arg_places reals) in
-  (* the first eight of each class arrive in registers *)
-  List.iter
-    (fun (p, real, (stack, k)) ->
-      if not stack then move_to s p (Temp (List.nth (if real then fargs else args) k)))
-    places;
-  (* the caller stored the ones past the eighth of a class at its sp: our fp *)
-  List.iter
-    (fun (p, _, (stack, k)) ->
-      if stack then quad s (Load { dst = p; base = fp; off = Int64.of_int (8 * k); width = 8 }))
-    places;
-  Option.iter (fun l -> mv s l t2) f.link
-
-(* The blocks in [order].  The result maps the position of each preheader's
-   jump to the preheader, for the hoisted constants. *)
-let select_blocks s order =
-  let f = s.f in
-  let pres = Hashtbl.fold (fun _ p acc -> Layout.IS.add p acc) s.homes Layout.IS.empty in
-  let at = Hashtbl.create 8 in
-  let rec go = function
-    | [] -> ()
-    | b :: rest ->
-      let nxt = match rest with n :: _ -> Some n | [] -> None in
-      let blk = block f b in
-      let lab = block_label f b in
-      emit s (Label { asm = lab ^ ":"; label = lab });
-      if Some b = shrink_wrap s then begin
-        (* the frame is set up here (emit) *)
-        let fl = Layout.frame_label f in
-        emit s (Label { asm = fl ^ ":"; label = fl });
-        s.framed <- true;
-        List.iter (fun (r, x) -> mv s x r) s.saves
-      end;
-      s.cur <- b;
-      List.iter (quad s) blk.body;
-      if Layout.IS.mem b pres then Hashtbl.replace at s.count b;
-      term s blk.term nxt b;
-      go rest
-  in
-  go order;
-  at
-
-(* The routine's instructions: its entry, then its blocks in layout order,
-   with the hoisted constants before each preheader's jump. *)
-let run s =
-  let f = s.f in
-  let order = block_order s in
-  entry s;
-  let at = select_blocks s order in
-  let out = List.rev s.out in
-  let hoisted k =
-    match Hashtbl.find_opt at k with
-    | Some p ->
-      List.rev_map
-        (fun (v, t) ->
-          if Hashtbl.mem f.freal t then begin
-            let asm, src = fconst_asm v in
-            oper asm [ t ] src
-          end
-          else oper ("li `d0, " ^ i64 v) [ t ] [])
-        (Tbl.list s.pending p)
-    | None -> []
-  in
-  List.concat (List.mapi (fun k i -> hoisted k @ [ i ]) out) @ hoisted (List.length out)
-
-let selector ~long (f : function_) callee_saved tune fsig =
-  f.freal <- (if f.fregs then Fclass.real_temps f fsig else Hashtbl.create 1);
-  let fpu = uses_reals f fsig in
-  let callee_saved = if fpu then callee_saved else List.filter (fun r -> r < 32) callee_saved in
-  { f; out = []; count = 0; callee_saved; saves = []; long; tune; flip = Layout.IS.empty;
-    homes = Hashtbl.create 1; room = Hashtbl.create 1; cur = -1;
-    framed = (match tune with Some t -> t.Target.wrap = None | None -> true);
-    consts = Hashtbl.create 8; pending = Hashtbl.create 8; fsig; fpu; fconsts = Hashtbl.create 8 }
+let selector ~long target (f : function_) callee_saved tune fsig =
+  let fpu, callee_saved = C.prepare f callee_saved fsig in
+  C.make target f ~callee_saved ~tune ~fsig ~fpu (ops ~long tune)
 
 (** Short conditional branches, unless that gives more than 900 instructions. *)
-let select ?(fsig = []) (f : function_) (callee_saved : int list) tune : instr list =
-  let out = run (selector ~long:false f callee_saved tune fsig) in
-  if List.length out > 900 then run (selector ~long:true f callee_saved tune fsig) else out
+let select ?(fsig = []) target (f : function_) (callee_saved : int list) tune : instr list =
+  let out = C.run (selector ~long:false target f callee_saved tune fsig) in
+  if List.length out > 900 then C.run (selector ~long:true target f callee_saved tune fsig)
+  else out
 
 (** With every conditional branch long (target/riscv64.py:
     [Selector(f, callee_saved, True).run()]). *)
-let select_long ?(fsig = []) (f : function_) (callee_saved : int list) tune : instr list =
-  run (selector ~long:true f callee_saved tune fsig)
+let select_long ?(fsig = []) target (f : function_) (callee_saved : int list) tune : instr list =
+  C.run (selector ~long:true target f callee_saved tune fsig)

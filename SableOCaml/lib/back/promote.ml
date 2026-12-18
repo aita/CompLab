@@ -69,7 +69,7 @@ let def_counts (f : function_) params =
   List.iter (Tbl.incr ndefs) params;
   List.iter
     (fun b ->
-      List.iter (fun phi -> Tbl.incr ndefs phi.pdst) b.phis;
+      List.iter (fun phi -> Tbl.incr ndefs phi.dst) b.phis;
       List.iter (fun q -> List.iter (Tbl.incr ndefs) (defs q)) b.body)
     (blocks f);
   ndefs

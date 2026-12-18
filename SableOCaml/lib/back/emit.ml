@@ -72,7 +72,7 @@ let bit_length n =
 
 (* The data: .rodata, .data and .bss, each item aligned and labelled (emit.py data_lines). *)
 let data_lines (m : module_) =
-  let p2 d = Printf.sprintf "    .p2align %d" (bit_length (max d.dalign 1) - 1) in
+  let p2 d = Printf.sprintf "    .p2align %d" (bit_length (max d.align 1) - 1) in
   let label d =
     (if List.mem d.label m.exports then [ "    .globl " ^ d.label ] else []) @ [ d.label ^ ":" ]
   in
@@ -87,7 +87,7 @@ let data_lines (m : module_) =
   in
   let initialised d =
     let init = Option.get d.init in
-    let zeros = d.dsize - String.length init in
+    let zeros = d.size - String.length init in
     (p2 d :: label d) @ bytes init
     @ if zeros > 0 then [ Printf.sprintf "    .zero %d" zeros ] else []
   in
@@ -100,7 +100,7 @@ let data_lines (m : module_) =
         (List.filter (fun d -> (not d.readonly) && d.init <> None) m.data)
         initialised;
       section ".bss" (List.filter (fun d -> d.init = None) m.data)
-        (fun d -> (p2 d :: label d) @ [ Printf.sprintf "    .zero %d" d.dsize ]) ]
+        (fun d -> (p2 d :: label d) @ [ Printf.sprintf "    .zero %d" d.size ]) ]
 
 (** The module's assembly, without the runtime: [target] emits the routines;
     the data is the same on every target. *)

@@ -402,9 +402,9 @@ let load_module ~stdin ~fuel (m : module_) : machine =
   let data_end =
     List.fold_left
       (fun a d ->
-        let a = align a d.dalign in
+        let a = align a d.align in
         Hashtbl.replace labels d.label a;
-        a + d.dsize)
+        a + d.size)
       data_base m.data
   in
   let stack_top = align data_end page_size + stack_size in
@@ -447,7 +447,7 @@ let addr frame t off =
 let enter frame prev b =
   if b.phis <> [] then begin
     let prev = match prev with Some p -> p | None -> failwith "φ in the entry block" in
-    let nw = List.map (fun p -> (p.pdst, value frame (phi_get p prev))) b.phis in
+    let nw = List.map (fun p -> (p.dst, value frame (phi_get p prev))) b.phis in
     List.iter (fun (d, v) -> Hashtbl.replace frame.env d v) nw
   end;
   frame.current <- b;

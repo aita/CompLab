@@ -603,7 +603,7 @@ let drop_dead_slots (m : module_) changed =
     rewrites in each. *)
 let inplace_module (m : module_) : (string * int) list =
   let refs = slot_refs m in
-  let aligned = List.filter_map (fun d -> if d.dalign >= 8 then Some d.label else None) m.data in
+  let aligned = List.filter_map (fun d -> if d.align >= 8 then Some d.label else None) m.data in
   let out = List.map (fun f -> (f.name, rewrite_function refs aligned f)) m.functions in
   drop_dead_slots m (fun f -> List.assoc f.name out > 0);
   out

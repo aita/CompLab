@@ -58,13 +58,12 @@ let after asm prefix =
 
 let fits32 n = -(1 lsl 31) <= n && n < 1 lsl 31
 
-(* What the rules need: the target, the colours, the registers never
-   rewritten (fp, zero, sp), the spill slots and the spill instructions. *)
+(* What the rules need, built once per routine by [rules_of] and read-only. *)
 type rules = {
-  tg : Target.t;
-  colour : colour;
-  fixed : int list;
-  spills : int list;
+  target : Target.t;
+  colour : colour;  (** the allocation: temp -> register *)
+  fixed : int list;  (** the registers never rewritten (fp, zero, sp) *)
+  spills : int list;  (** the spill slots of the routine *)
   load : string;  (** the assembly of a spill load (register and slot 0) *)
   store : string;  (** the assembly of a spill store (register and slot 0) *)
 }
@@ -73,7 +72,8 @@ let plain r ts = List.for_all (fun t -> not (List.mem (reg r.colour t) r.fixed))
 (* of the floating-point registers' kind if d is in one: AArch64 spills both kinds with the
    same asm *)
 let move r d s =
-  Move { asm = (if reg r.colour d >= 32 then r.tg.fmove_asm else r.tg.move_asm); dst = d; src = s }
+  let rf = if reg r.colour d >= 32 then r.target.float else r.target.int in
+  Move { asm = rf.move_asm; dst = d; src = s }
 
 (* Rules on one instruction. *)
 
@@ -82,7 +82,7 @@ let identity r i =
   match i with
   | Oper { asm; dst = [ d ]; src = [ s ]; jumps = None; slot = None } when plain r [ d; s ] ->
     let ok =
-      match r.tg.machine with
+      match r.target.machine with
       | Riscv64 ->
         List.mem asm
           [ "addi `d0, `s0, 0"; "ori `d0, `s0, 0"; "xori `d0, `s0, 0"; "slli `d0, `s0, 0";
@@ -117,7 +117,7 @@ let neg = Option.map (fun n -> -n)
 (** [n] if the instruction adds the constant [n] to one register into one. *)
 let addend r = function
   | Oper { asm; dst = [ _ ]; src = [ _ ]; jumps = None; slot = None } -> (
-    match r.tg.machine with
+    match r.target.machine with
     | Riscv64 -> after asm "addi `d0, `s0, "
     | Aarch64 -> (
       match after asm "add `d0, `s0, #" with
@@ -132,7 +132,7 @@ let addend r = function
 let add_imm r d s n =
   if n = 0 then Some (move r d s)
   else
-    match r.tg.machine with
+    match r.target.machine with
     | Riscv64 ->
       if -2048 <= n && n < 2048 then Some (oper (Printf.sprintf "addi `d0, `s0, %d" n) [ d ] [ s ])
       else None
@@ -163,7 +163,7 @@ let lea r x y _live =
   match (x, y) with
   | ( Move { dst = d; src = a; _ },
       Oper { asm; dst = [ yd ]; src = ys :: rest; jumps = None; slot = None } )
-    when r.tg.machine = X86_64 ->
+    when r.target.machine = X86_64 ->
     let c = reg r.colour d in
     if reg r.colour a = c || reg r.colour yd <> c || reg r.colour ys <> c
        || not (plain r [ d; a ]) then None
@@ -203,7 +203,7 @@ let address r x y live shape table =
   match (x, y) with
   | ( Oper { asm = xa; dst = [ p ]; src = xs; jumps = None; slot = None },
       Oper { asm = ya; dst = yd; src = ys; jumps = None; slot = None } )
-    when r.tg.machine = Aarch64 && xa = shape && List.mem_assoc ya table ->
+    when r.target.machine = Aarch64 && xa = shape && List.mem_assoc ya table ->
     let c = reg r.colour p in
     if not (plain r (p :: xs)) || reg r.colour (last ys) <> c then None
     else
@@ -237,7 +237,7 @@ let rules_of (tg : Target.t) colour spills =
   (* the stack pointer, where it is an ordinary register number *)
   let sp = match tg.machine with Riscv64 -> [ 2 ] | X86_64 -> [ 5 ] | Aarch64 -> [] in
   let asm_of = function Oper { asm; _ } -> asm | _ -> "" in
-  { tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills;
+  { target = tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills;
     load = asm_of (tg.spill_load 0 0 false); store = asm_of (tg.spill_store 0 0 false) }
 
 (* Join the last two instructions of [out] (last first) as long as a rule

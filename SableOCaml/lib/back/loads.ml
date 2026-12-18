@@ -339,8 +339,8 @@ let read_slots (f : function_) named =
     (fun b ->
       List.iter
         (fun (phi : phi) ->
-          mark phi.pdst;
-          List.iter (function _, Temp t -> mark t | _, Imm _ -> ()) phi.pargs)
+          mark phi.dst;
+          List.iter (function _, Temp t -> mark t | _, Imm _ -> ()) phi.args)
         b.phis;
       List.iter visit b.body;
       List.iter mark (term_uses b.term))

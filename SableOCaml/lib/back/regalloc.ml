@@ -900,9 +900,9 @@ let plan_splits (f : Quad.function_) (tg : Target.t) (code : instr array) calls 
       Hashtbl.replace f.freal s ();
       List.iter
         (fun g ->
-          push before (List.hd g) (Move { asm = tg.fmove_asm; dst = s; src = t });
+          push before (List.hd g) (Move { asm = tg.float.move_asm; dst = s; src = t });
           let last = List.nth g (List.length g - 1) in
-          push after last (Move { asm = tg.fmove_asm; dst = t; src = s }))
+          push after last (Move { asm = tg.float.move_asm; dst = t; src = s }))
         groups
     end
   in
@@ -924,7 +924,7 @@ let split_around_calls (f : Quad.function_) (code : instr list) (tg : Target.t) 
     | _ -> false
   in
   let calls = List.filter (fun k -> is_call arr.(k)) (List.init (Array.length arr) Fun.id) in
-  if tg.fcallee <> [] || Hashtbl.length f.freal = 0 || calls = [] then code
+  if tg.float.callee <> [] || Hashtbl.length f.freal = 0 || calls = [] then code
   else begin
     let before, after = plan_splits f tg arr calls in
     if Hashtbl.length before = 0 then code
@@ -990,7 +990,7 @@ let colour_classes (f : Quad.function_) c code =
   let saves, opened = callee_saves ~tuned:c.tuned ~phys:c.phys c.callee c.fresh code in
   let remat = if c.tuned then remat_values ~phys:c.phys c.target code else Hashtbl.create 1 in
   let sizes = Hashtbl.create 16 in
-  Hashtbl.iter (fun t i -> Hashtbl.replace sizes t (c.target.Target.remat_size i)) remat;
+  Hashtbl.iter (fun t i -> Hashtbl.replace sizes t (c.target.remat_size i)) remat;
   let arr = Array.of_list code in
   let graph ?member cs =
     create ~tuned:c.tuned ~saves ~opened ~remat:sizes ?member ~phys:c.phys arr cs
@@ -1040,7 +1040,7 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
   let c =
     { target; tuned; phys; real; colours = Target.colours target k;
       fcolours = (if real then Target.fcolours target k else []);
-      callee = (target.Target.callee @ if real then target.fcallee else []);
+      callee = (target.int.callee @ if real then target.float.callee else []);
       fresh = Hashtbl.create 16 }
   in
   let code = if tuned && real then split_around_calls f code target else code in
@@ -1049,7 +1049,7 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
     let spilled = List.concat_map (fun (g : irc) -> List.rev g.spilled) graphs in
     if spilled = [] then finished ~phys code graphs rounds spilled_all
     else begin
-      if rounds > 20 then failwith (f.Quad.name ^ ": register allocation does not converge");
+      if rounds > 20 then failwith (f.name ^ ": register allocation does not converge");
       let cheap = List.fold_left (fun c (g : irc) -> IS.union c g.cheap) IS.empty graphs in
       let code = rewrite ~remat ~cheap target f code spilled c.fresh in
       round code (rounds + 1) (spilled_all @ spilled)

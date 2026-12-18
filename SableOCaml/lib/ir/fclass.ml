@@ -46,7 +46,7 @@ let gather_evidence f fsig parent add =
   List.iter
     (fun b ->
       let union_args p =
-        List.iter (function _, Temp v -> union parent p.pdst v | _ -> ()) p.pargs
+        List.iter (function _, Temp v -> union parent p.dst v | _ -> ()) p.args
       in
       List.iter union_args b.phis;
       List.iter quad b.body;

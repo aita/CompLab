@@ -133,19 +133,19 @@ let optimise_module (m : Quad.module_) =
   let calls = Inline.inline_module ~tails m in
   (places, calls)
 
-let create ~target ~optimize ~regalloc ~k (m : Quad.module_) =
+let create ~(target : Target.t) ~optimize ~regalloc ~k (m : Quad.module_) =
   let places, calls = if optimize then optimise_module m else ([], []) in
   let promotion = if optimize then Some (Promote.analyse m) else None in
   let callee =
     let colours_k = Target.colours target k in
     match regalloc with
-    | Irc -> List.filter (fun r -> List.mem r colours_k) target.Target.callee
+    | Irc -> List.filter (fun r -> List.mem r colours_k) target.int.callee
     | Naive -> []
   in
   let fcallee =
     let fcolours_k = Target.fcolours target k in
     match regalloc with
-    | Irc -> List.filter (fun r -> List.mem r fcolours_k) target.fcallee
+    | Irc -> List.filter (fun r -> List.mem r fcolours_k) target.float.callee
     | Naive -> []
   in
   let tune =

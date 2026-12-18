@@ -169,7 +169,7 @@ let string_label ?(size = 0) mstate (s : string) =
       mstate.nstrings <- mstate.nstrings + 1;
       Hashtbl.replace mstate.strings (s, size) label;
       add_data mstate
-        { Q.label; dsize = size; dalign = 1;
+        { Q.label; size = size; align = 1;
           init = Some (String.make 1 (Char.chr (n land 255)) ^ s); readonly = true };
       label
 
@@ -1576,8 +1576,8 @@ let allocate_storage mstate =
           else if r.level = 0 then begin
             if v.escapes then
               add_data mstate
-                { Q.label = global_label v; dsize = size_of v.vty;
-                  dalign = max (align_of v.vty) 8; init = None; readonly = false }
+                { Q.label = global_label v; size = size_of v.vty;
+                  align = max (align_of v.vty) 8; init = None; readonly = false }
           end
           else if v.escapes || (v.vkind = Result && returns_string r) then begin
             if v.vkind = Result && returns_string r then
@@ -1594,7 +1594,7 @@ let allocate_storage mstate =
     (fun (v : var_sym) ->
       let init = match v.vinit with Some i -> i | None -> assert false in
       add_data mstate
-        { Q.label = global_label v; dsize = size_of v.vty; dalign = max (align_of v.vty) 8;
+        { Q.label = global_label v; size = size_of v.vty; align = max (align_of v.vty) 8;
           init = Some (encode_init info init v.vty); readonly = false })
     info.globals
 
@@ -1615,7 +1615,7 @@ let lower_ex (info : info) : lowered =
     if info.unit <> "" then begin
       (* the one-byte flag that makes U$init run once (appendix B §1.6) *)
       let flag = info.unit ^ "$.inited" in
-      add_data mstate { Q.label = flag; dsize = 1; dalign = 1; init = None; readonly = false };
+      add_data mstate { Q.label = flag; size = 1; align = 1; init = None; readonly = false };
       main.label
       :: List.map (function ExRoutine r -> r.label | ExVar v -> global_label v) info.exports
     end

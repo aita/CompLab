@@ -83,6 +83,7 @@ let cmp s r a b =
     ("cmp `s0, `s1", [ ra; rb ], r)
 
 let branch s r a b target jumps =
+  let jumps = Lazy.force jumps in
   let text, src, r = cmp s r a b in
   C.op s ~jumps (Printf.sprintf "%s\n    j%s %s" text (cc r) target) [] src
 
@@ -224,7 +225,7 @@ let truth_temps (f : function_) =
   List.iter
     (fun (blk : block) ->
       List.iter
-        (fun (p : phi) -> note (List.filter_map (function _, Temp t -> Some t | _ -> None) p.pargs))
+        (fun (p : phi) -> note (List.filter_map (function _, Temp t -> Some t | _ -> None) p.args))
         blk.phis;
       List.iter
         (fun q ->
@@ -418,9 +419,9 @@ let select (target : Target.t) fsig f callee_saved tune =
   C.use_counts f counts;
   Hashtbl.reset folded;
   C.run
-    (C.make target f ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg
-       ~call_asm:(fun fn -> "call " ^ fn) ~jump_asm:(fun l -> "jmp " ^ l) ~quad ~branch
-       ~fconst_asm ~cross ~fbinop ~fload ~fstore ~start_block:foldable)
+    (C.make target f ~callee_saved ~tune ~fsig ~fpu
+       { li; store_arg; call_asm = (fun fn -> "call " ^ fn); jump_asm = (fun l -> "jmp " ^ l);
+         quad; branch; fconst_asm; cross; fbinop; fload; fstore; start_block = foldable })
 
 (* RISC-V's frame shape: rbp is the stack pointer at entry plus 8, the return
    address at fp-8, the caller's rbp at fp-16, the slots below. *)
@@ -443,27 +444,26 @@ let remat phys i =
 
 let rec target : Target.t =
   { machine = X86_64;
-    regs;
+    int =
+      { names = regs;
+        args = List.map num [ "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9"; "r10"; "r11" ];
+        ret = rax;
+        temps = [ rax ];
+        callee = List.map num [ "rbx"; "r12"; "r13"; "r14"; "r15" ];
+        move_asm = "mov `d0, `s0";
+        (* callee-saved: the naive allocator saves them itself *)
+        naive_scratch = [ rbx; num "r12"; num "r13" ] };
+    float =
+      { names = xmm; args = List.init 8 (fun i -> 32 + i); ret = 32;
+        temps = List.init 8 (fun i -> 40 + i); callee = []; move_asm = "movapd `d0, `s0";
+        naive_scratch = [ 45; 46; 47 ] };
     wide = [ ('b', byte); ('d', dword) ];
     zero = None;
     fp = rbp;
-    args = List.map num [ "rdi"; "rsi"; "rdx"; "rcx"; "r8"; "r9"; "r10"; "r11" ];
-    ret = rax;
     link = rax;
-    temps = [ rax ];
-    callee = List.map num [ "rbx"; "r12"; "r13"; "r14"; "r15" ];
     kmin = 9;
     k_reason =
       "the eight argument registers and rax are needed for every call, and there are 14 in all";
-    (* callee-saved: the naive allocator saves them itself *)
-    naive_scratch = [ rbx; num "r12"; num "r13" ];
-    move_asm = "mov `d0, `s0";
-    fnames = xmm;
-    fargs = List.init 8 (fun i -> 32 + i);
-    ftemps = List.init 8 (fun i -> 40 + i);
-    fcallee = [];
-    fmove_asm = "movapd `d0, `s0";
-    fnaive_scratch = [ 45; 46; 47 ];
     prelude = [ "    .intel_syntax noprefix"; "    .text" ];
     format = (fun phys colour i -> Target.generic_format target phys colour i);
     select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);

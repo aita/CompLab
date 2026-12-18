@@ -192,7 +192,7 @@ let evaluate op (a : int64) (b : int64) : int64 =
 (* Instructions, blocks, functions and modules. *)
 
 (** A φ: its arguments are ordered like a Python dict (predecessor -> value). *)
-type phi = { mutable pdst : temp; mutable pargs : (block_id * operand) list }
+type phi = { mutable dst : temp; mutable args : (block_id * operand) list }
 
 type quad =
   | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
@@ -256,8 +256,8 @@ type fsig = bool list * bool
 
 type data = {
   label : string;
-  dsize : int;
-  dalign : int;
+  size : int;
+  align : int;
   init : string option;  (** None: zero-initialised (.bss) *)
   readonly : bool;
 }
@@ -318,7 +318,7 @@ let operands = function
   | FrameAddr { base; _ } -> (match base with None -> [] | Some b -> [ Temp b ])
   | Addr _ -> []
   | Call { args; link; _ } -> args @ (match link with None -> [] | Some l -> [ l ])
-  | Phi p -> List.map snd p.pargs
+  | Phi p -> List.map snd p.args
 
 let term_operands = function
   | Branch { a; b; _ } -> [ a; b ]
@@ -332,7 +332,7 @@ let term_uses t = temps_of (term_operands t)
 let defs = function
   | Bin { dst; _ } | Copy { dst; _ } | Load { dst; _ } | FrameAddr { dst; _ } | Addr { dst; _ } ->
     [ dst ]
-  | Phi p -> [ p.pdst ]
+  | Phi p -> [ p.dst ]
   | Call { dst; _ } -> (match dst with None -> [] | Some d -> [ d ])
   | Store _ | Check _ -> []
 
@@ -364,7 +364,7 @@ let map_operands f q =
   | Call r ->
     r.args <- List.map f r.args;
     (match r.link with Some l -> r.link <- Some (f l) | None -> ())
-  | Phi p -> p.pargs <- List.map (fun (k, v) -> (k, f v)) p.pargs
+  | Phi p -> p.args <- List.map (fun (k, v) -> (k, f v)) p.args
 
 let map_term_operands f t =
   match t with
@@ -389,7 +389,7 @@ let copy_quad = function
   | Addr r -> Addr { r with dst = r.dst }
   | FrameAddr r -> FrameAddr { r with dst = r.dst }
   | Call r -> Call { r with dst = r.dst }
-  | Phi p -> Phi { p with pdst = p.pdst }
+  | Phi p -> Phi { p with dst = p.dst }
 
 let copy_term = function
   | Branch r -> Branch { r with rel = r.rel }
@@ -402,22 +402,22 @@ let is_pure = function
   | Load _ | Store _ | Call _ | Check _ -> false
 
 (* Small helpers on φ arguments (ordered like a Python dict). *)
-let phi_get p k = List.assoc k p.pargs
+let phi_get p k = List.assoc k p.args
 
 let phi_set p k v =
-  if List.mem_assoc k p.pargs then
-    p.pargs <- List.map (fun (k', v') -> (k', if k' = k then v else v')) p.pargs
-  else p.pargs <- p.pargs @ [ (k, v) ]
+  if List.mem_assoc k p.args then
+    p.args <- List.map (fun (k', v') -> (k', if k' = k then v else v')) p.args
+  else p.args <- p.args @ [ (k, v) ]
 
-let phi_remove p k = p.pargs <- List.remove_assoc k p.pargs
+let phi_remove p k = p.args <- List.remove_assoc k p.args
 
 (* Printing, as Python's str does. *)
 
 let show_operand = function Imm v -> Int64.to_string v | Temp t -> "%" ^ string_of_int t
 
-let show_phi show_arg pdst pargs =
+let show_phi show_arg dst args =
   let arg (k, v) = Printf.sprintf "B%d: %s" k (show_arg v) in
-  Printf.sprintf "%%%d = \xcf\x86(%s)" pdst (String.concat ", " (List.map arg pargs))
+  Printf.sprintf "%%%d = \xcf\x86(%s)" dst (String.concat ", " (List.map arg args))
 
 let show_call show_args dst fn link =
   let lk = match link with None -> "" | Some l -> " link " ^ show_operand l in
@@ -438,7 +438,7 @@ let show_real_quad is_real fsig q =
       let rec zip a b = match a, b with x :: a, y :: b -> (x, y) :: zip a b | _ -> [] in
       let shown = List.map (fun (a, real) -> if real then r a else show_operand a) (zip args sg) in
       Some (show_call shown dst fn link)
-  | Phi { pdst; pargs } when is_real pdst -> Some (show_phi r pdst pargs)
+  | Phi { dst; args } when is_real dst -> Some (show_phi r dst args)
   | _ -> None
 
 (* [reals] (the temps that hold reals, [Fclass]) and [fsig] show the
@@ -473,7 +473,7 @@ let show_quad ?reals ?fsig q =
       | Call { dst; fn; args; link } -> show_call (List.map s args) dst fn link
       | Check { code; rel; a; b } ->
           Printf.sprintf "check%d %s %s %s" code (s a) (spelling rel) (s b)
-      | Phi { pdst; pargs } -> show_phi s pdst pargs)
+      | Phi { dst; args } -> show_phi s dst args)
 
 let show_term ?(real_ret = false) t =
   let s = show_operand in

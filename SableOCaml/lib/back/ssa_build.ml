@@ -36,7 +36,7 @@ let block_liveness (f : function_) : (block_id, IS.t) Hashtbl.t =
       in
       let u, d =
         List.fold_left step
-          (IS.empty, IS.of_list (List.map (fun p -> p.pdst) b.phis))
+          (IS.empty, IS.of_list (List.map (fun p -> p.dst) b.phis))
           (List.map (fun q -> (uses q, defs q)) b.body @ [ (term_uses b.term, []) ])
       in
       Hashtbl.replace use b.id u;
@@ -54,11 +54,11 @@ let block_liveness (f : function_) : (block_id, IS.t) Hashtbl.t =
             List.fold_left
               (fun out s ->
                 let sb = block f s in
-                let phidst = IS.of_list (List.map (fun p -> p.pdst) sb.phis) in
+                let phidst = IS.of_list (List.map (fun p -> p.dst) sb.phis) in
                 let out = IS.union out (IS.diff (Hashtbl.find live_in s) phidst) in
                 List.fold_left
                   (fun out p ->
-                    match List.assoc_opt b p.pargs with Some (Temp a) -> IS.add a out | _ -> out)
+                    match List.assoc_opt b p.args with Some (Temp a) -> IS.add a out | _ -> out)
                   out sb.phis)
               IS.empty (successors blk.term)
           in
@@ -104,7 +104,7 @@ let place_phis (f : function_) (d : Dom.t) live params =
               (fun y more ->
                 if (not (Hashtbl.mem has_phi y)) && IS.mem v (Hashtbl.find live y) then begin
                   Hashtbl.replace has_phi y ();
-                  Tbl.push placed y { pdst = v; pargs = [] };
+                  Tbl.push placed y { dst = v; args = [] };
                   if Probe_set.mem sites y then more else y :: more
                 end else more)
               (Hashtbl.find d.frontier x) rest
@@ -125,9 +125,9 @@ let place_phis (f : function_) (d : Dom.t) live params =
    it pushed. *)
 let rename (f : function_) (d : Dom.t) params =
   (* the variable of each φ (Python keys this by id(φ)): beside its block's
-     φs, in their order, taken before the renaming changes their pdst *)
+     φs, in their order, taken before the renaming changes their dst *)
   let phi_vars = Hashtbl.create 64 in
-  List.iter (fun b -> Hashtbl.replace phi_vars b.id (List.map (fun p -> p.pdst) b.phis)) (blocks f);
+  List.iter (fun b -> Hashtbl.replace phi_vars b.id (List.map (fun p -> p.dst) b.phis)) (blocks f);
   let with_vars b fn = List.iter2 fn (block f b).phis (Hashtbl.find phi_vars b) in
   let stacks : (temp, temp list) Hashtbl.t = Hashtbl.create 64 in
   Probe_set.iter (fun t -> Hashtbl.replace stacks t [ t ]) params;
@@ -152,7 +152,7 @@ let rename (f : function_) (d : Dom.t) params =
     | `Enter b :: rest ->
       let pushed = ref [] in
       let blk = block f b in
-      with_vars b (fun p v -> p.pdst <- fresh v pushed);
+      with_vars b (fun p v -> p.dst <- fresh v pushed);
       List.iter
         (fun q ->
           map_operands rename_use q;
@@ -207,10 +207,10 @@ let check_ssa (f : function_) =
       let blk = block f b in
       List.iter
         (fun p ->
-          if Hashtbl.mem where p.pdst then fail "%%%d defined twice" p.pdst;
-          Hashtbl.replace where p.pdst (b, -1);
-          if List.sort compare (List.map fst p.pargs) <> List.sort_uniq compare (Dom.preds d b) then
-            fail "φ %%%d in B%d: args do not match preds" p.pdst b)
+          if Hashtbl.mem where p.dst then fail "%%%d defined twice" p.dst;
+          Hashtbl.replace where p.dst (b, -1);
+          if List.sort compare (List.map fst p.args) <> List.sort_uniq compare (Dom.preds d b) then
+            fail "φ %%%d in B%d: args do not match preds" p.dst b)
         blk.phis;
       List.iteri
         (fun k q ->
@@ -236,7 +236,7 @@ let check_ssa (f : function_) =
               match a with
               | Temp a -> if not (avail a pred (1 lsl 30)) then fail "φ arg %%%d from B%d" a pred
               | Imm _ -> ())
-            p.pargs)
+            p.args)
         blk.phis;
       let items = List.map uses blk.body @ [ term_uses blk.term ] in
       List.iteri
