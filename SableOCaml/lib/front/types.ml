@@ -19,19 +19,19 @@ type ty =
   | TReal                 (* IEEE 754 binary64 *)
   | TNil
   | TError                (* the type of an expression that already had an error *)
-  | TEnum of { ename : string; members : string list }
-  | TSub of { base : ty; lo : int64; hi : int64; sname : string }
-  | TArray of { index : ty; elem : ty; aname : string }
-  | TRecord of { mutable fields : (string * (int * ty)) list; mutable size : int; rname : string;
-                mutable ralign : int }
-      (* ralign: the largest alignment of a field, kept (computed from the
+  | TEnum of { name : string; members : string list }
+  | TSub of { base : ty; lo : int64; hi : int64; name : string }
+  | TArray of { index : ty; elem : ty; name : string }
+  | TRecord of { mutable fields : (string * (int * ty)) list; mutable size : int; name : string;
+                mutable align : int }
+      (* align: the largest alignment of a field, kept (computed from the
          fields at each use, records of records took time exponential in
          their nesting) *)
-  | TSet of { sbase : ty; setname : string }
-  | TPointer of { mutable target : ty option; pname : string }   (* None until resolved *)
+  | TSet of { base : ty; name : string }
+  | TPointer of { mutable target : ty option; name : string }   (* None until resolved *)
   | TString of { maxlen : int }
 
-let byte = TSub { base = TInt; lo = 0L; hi = 255L; sname = "Byte" }
+let byte = TSub { base = TInt; lo = 0L; hi = 255L; name = "Byte" }
 let string255 = TString { maxlen = 255 }
 
 let is_ordinal = function TInt | TBool | TChar | TEnum _ | TSub _ -> true | _ -> false
@@ -49,8 +49,8 @@ let bounds = function
   | _ -> (0L, 0L)
 
 let is_small_set = function
-  | TSet { sbase; _ } ->
-      let lo, hi = bounds sbase in
+  | TSet { base = elem; _ } ->
+      let lo, hi = bounds elem in
       Int64.compare lo 0L >= 0 && Int64.compare hi 63L <= 0
   | _ -> false
 
@@ -76,7 +76,7 @@ let rec size_of t =
 let rec align_of t =
   match t with
   | TArray { elem; _ } -> align_of elem
-  | TRecord { ralign; _ } -> ralign
+  | TRecord { align; _ } -> align
   | TString _ -> 1
   | TSet _ -> 8
   | _ -> size_of t
@@ -87,18 +87,18 @@ let rec show t =
   | TBool -> "Boolean"
   | TChar -> "Char"
   | TReal -> "Real"
-  | TEnum { ename = n; _ } when n <> "" -> n
-  | TSub { sname = n; _ } when n <> "" -> n
-  | TArray { aname = n; _ } when n <> "" -> n
-  | TRecord { rname = n; _ } when n <> "" -> n
-  | TSet { setname = n; _ } when n <> "" -> n
-  | TPointer { pname = n; _ } when n <> "" -> n
+  | TEnum { name = n; _ } when n <> "" -> n
+  | TSub { name = n; _ } when n <> "" -> n
+  | TArray { name = n; _ } when n <> "" -> n
+  | TRecord { name = n; _ } when n <> "" -> n
+  | TSet { name = n; _ } when n <> "" -> n
+  | TPointer { name = n; _ } when n <> "" -> n
   (* what ['a'] and ['a'..'z'] are sets of *)
   | TSub { base = TChar; lo = 0L; hi = 255L; _ } -> "Char"
   | TSub { lo; hi; _ } -> Printf.sprintf "%Ld..%Ld" lo hi
   | TArray { index; elem; _ } -> Printf.sprintf "array[%s] of %s" (show index) (show elem)
   | TRecord _ -> "record"
-  | TSet { sbase; _ } -> "set of " ^ show sbase
+  | TSet { base = elem; _ } -> "set of " ^ show elem
   | TPointer { target; _ } -> "^" ^ (match target with Some tt -> show tt | None -> "?")
   | TString { maxlen } -> if maxlen = 255 then "string" else Printf.sprintf "string[%d]" maxlen
   | TNil -> "nil"
@@ -136,5 +136,5 @@ let assignable dst src =
     | TPointer { target = dt; _ }, TPointer { target = st; _ } ->
         (match st, dt with None, _ | _, None -> true | Some s, Some d -> s == d)
     | TPointer _, _ -> false
-    | TSet { sbase = db; _ }, TSet { sbase = sb; _ } -> sb == TError || same_ordinal_family db sb
+    | TSet { base = db; _ }, TSet { base = sb; _ } -> sb == TError || same_ordinal_family db sb
     | _ -> false

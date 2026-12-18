@@ -92,14 +92,18 @@ exception Located of string * (pos * string) list
 (* The positions of a diagnostic that has no file yet are in [path]. *)
 let at path f = try f () with Compile_error ds -> raise (Located (path, ds))
 
+(* A unit whose interface has been checked ([interface]); kept in
+   [units.loaded] so that it is read once, and used again for its
+   implementation. *)
 type unit_state = {
   ast : Ast.unit_;
-  upath : string;
+  path : string;
   checker : Semant.checker;
   sym : Semant.unit_sym;
 }
 
-(* One module of a compilation: the program, or one unit. *)
+(* One module of a compilation: the program, or one unit. Made by [finish],
+   once the part is lowered. *)
 type part = {
   name : string;                 (* as declared in its 'program' or 'unit' heading *)
   path : string;
@@ -111,10 +115,10 @@ type part = {
 
 (* A part checked but not lowered yet: every part is checked before any is
    lowered, as in Python. *)
-type checked = { cinfo : Semant.info; finish : Lower.lowered -> part }
+type checked = { info : Semant.info; finish : Lower.lowered -> part }
 
 let checked ~name ~path ~is_unit ~uses info =
-  { cinfo = info; finish = (fun lowered -> { name; path; is_unit; uses; info; lowered }) }
+  { info; finish = (fun lowered -> { name; path; is_unit; uses; info; lowered }) }
 
 (* The units of one compilation, each read once (appendix B §1.2-1.3). *)
 type units = {
@@ -139,7 +143,7 @@ and load units (n : Ast.name) where : Semant.unit_sym =
     let rec drop = function (u : Ast.name) :: r when u.id <> n.id -> drop r | l -> l in
     let cycle = drop stack in
     let names = List.map (fun (u : Ast.name) -> u.text) cycle @ [ (List.hd cycle).text ] in
-    raise (error n.npos ("circular unit reference: " ^ String.concat " -> " names))
+    raise (error n.pos ("circular unit reference: " ^ String.concat " -> " names))
   end;
 
   match Hashtbl.find_opt units.loaded n.id with
@@ -150,20 +154,20 @@ and load units (n : Ast.name) where : Semant.unit_sym =
       let path =
         match List.find_opt (fun d -> is_file (join d fname)) (where :: units.include_) with
         | Some d -> join d fname
-        | None -> raise (error n.npos (Printf.sprintf "unit '%s' not found" n.text))
+        | None -> raise (error n.pos (Printf.sprintf "unit '%s' not found" n.text))
       in
 
       let text = read_file path in
       if not (String.is_valid_utf_8 text) then
-        raise (error n.npos (Printf.sprintf "cannot read %s: not a UTF-8 text file" fname));
+        raise (error n.pos (Printf.sprintf "cannot read %s: not a UTF-8 text file" fname));
       let ast = at path (fun () -> Parser.parse_comp_unit ~iface_only:(not units.full) text) in
       match ast with
       | Ast.Program _ ->
-          raise (error n.npos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
+          raise (error n.pos (Printf.sprintf "%s is a program, not unit '%s'" fname n.text))
       | Ast.Unit u ->
-          if u.uname.id <> n.id then begin
-            let msg = Printf.sprintf "%s declares unit '%s', not '%s'" fname u.uname.text n.text in
-            raise (error n.npos msg)
+          if u.name.id <> n.id then begin
+            let msg = Printf.sprintf "%s declares unit '%s', not '%s'" fname u.name.text n.text in
+            raise (error n.pos msg)
           end;
           (interface units u path).sym
 
@@ -173,14 +177,14 @@ and new_checker units path =
 
 (* Check a unit's interface (with the units it uses, recursively). *)
 and interface units (ast : Ast.unit_) path : unit_state =
-  units.stack <- ast.uname :: units.stack;
+  units.stack <- ast.name :: units.stack;
   let checker = new_checker units path in
   let sym =
     Fun.protect ~finally:(fun () -> units.stack <- List.tl units.stack)
       (fun () -> at path (fun () -> Semant.unit_interface checker ast))
   in
-  let u = { ast; upath = path; checker = checker; sym } in
-  Hashtbl.replace units.loaded ast.uname.id u;
+  let u = { ast; path; checker; sym } in
+  Hashtbl.replace units.loaded ast.name.id u;
   units.order <- u :: units.order;
   u
 
@@ -188,13 +192,13 @@ and interface units (ast : Ast.unit_) path : unit_state =
 let uses_of units (names : Ast.name list) =
   List.filter_map
     (fun (n : Ast.name) ->
-      Option.map (fun u -> u.sym.Semant.uname) (Hashtbl.find_opt units.loaded n.id))
+      Option.map (fun u -> u.sym.name) (Hashtbl.find_opt units.loaded n.id))
     names
 
 (* Check a unit's implementation, after its interface. *)
 let implementation units (u : unit_state) : checked =
-  let info = at u.upath (fun () -> Semant.unit_implementation u.checker u.ast) in
-  checked ~name:u.ast.uname.text ~path:u.upath ~is_unit:true ~uses:(uses_of units u.ast.iuses) info
+  let info = at u.path (fun () -> Semant.unit_implementation u.checker u.ast) in
+  checked ~name:u.ast.name.text ~path:u.path ~is_unit:true ~uses:(uses_of units u.ast.uses) info
 
 (* SysReal (runtime/sysreal.pas), checked and lowered as a unit of this
    compilation: the routines that every module using Real calls. *)
@@ -202,7 +206,7 @@ let real_unit units : part =
   match Parser.parse_comp_unit Sysreal_src.text with
   | Ast.Unit u ->
       let c = implementation units (interface units u "sysreal.pas") in
-      c.finish (Lower.lower_ex c.cinfo)
+      c.finish (Lower.lower_ex c.info)
   | Ast.Program _ -> assert false
 
 (* A compilation with no unit read yet. *)
@@ -232,14 +236,14 @@ let front_file ?(search = []) ?(full = true) (path : string) : part list =
     | Ast.Program p ->
         let checker = new_checker units path in
         let info = at path (fun () -> Semant.program_with checker p) in
-        let root = checked ~name:p.pname ~path ~is_unit:false ~uses:(uses_of units p.uses) info in
+        let root = checked ~name:p.name ~path ~is_unit:false ~uses:(uses_of units p.uses) info in
         root :: List.map (implementation units) (if full then List.rev units.order else [])
   in
-  let parts = List.map (fun c -> c.finish (Lower.lower_ex c.cinfo)) parts in
+  let parts = List.map (fun c -> c.finish (Lower.lower_ex c.info)) parts in
 
   (* a module that uses Real uses SysReal; it uses no unit, so it comes first
      after the root (units come after the units they use: link_dynamic) *)
-  let uses_real p = p.info.Semant.reals in
+  let uses_real (p : part) = p.info.Semant.reals in
   let has_sysreal = List.exists (fun p -> p.name = Semant.real_unit) parts in
   if full && List.exists uses_real parts && not has_sysreal then begin
     let add_sysreal p =
