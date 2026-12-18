@@ -294,12 +294,25 @@ let real_round x =
 (* A real is never made an integer without saying how. *)
 let trunc_hint dst src = if src == TReal && is_ordinal dst then ": use Trunc or Round" else ""
 
-(* Whether a value of the type is or holds a real. *)
-let rec has_real = function
-  | TReal -> true
-  | TArray { elem; _ } -> has_real elem
-  | TRecord { fields; _ } -> List.exists (fun (_, (_, ft)) -> has_real ft) fields
-  | _ -> false
+(* Whether a value of the type is or holds a real. A record type is a DAG:
+   [W1 = record a, b: W0 end] names W0 twice, so 40 such levels have 2^40
+   paths; each record is visited once (by identity, [==]). *)
+let has_real t =
+  let seen = ref [] in
+  let rec go t =
+    match t with
+    | TReal -> true
+    | TArray { elem; _ } -> go elem
+    | TRecord { fields; _ } -> (
+        match List.assq_opt t !seen with
+        | Some b -> b
+        | None ->
+            let b = List.exists (fun (_, (_, ft)) -> go ft) fields in
+            seen := (t, b) :: !seen;
+            b)
+    | _ -> false
+  in
+  go t
 
 (* A real constant expression's value: an infinity (or a NaN) is an error,
    as a literal too large is. *)

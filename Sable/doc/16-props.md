@@ -399,7 +399,7 @@ end.
 
 ## 5. 見つけたコンパイラのバグ
 
-見つけたバグは 10 個で、**すべて直っています**。表の 11 以降は、後のバグ探しで見つけて直したものです。性質の試験を書いた作業ではコンパイラを直さず
+見つけたバグは 16 個で、**すべて直っています**。表の 11 以降は、後のバグ探しで見つけて直したものです。性質の試験を書いた作業ではコンパイラを直さず
 （意味解析、下降、リンカは他の作業と重なっていたため）、それぞれ最小のプログラムを `examples/` に
 回帰試験として置いて報告しました。直したのはその後の別の作業です。
 
@@ -423,6 +423,8 @@ end.
 | 12 | `with` を通すと `const` 引数を書き換えられる | （バグ探しで、コードを読んで） | `constwith.pas`、`test_front_errors.py` の `constwith` | `semant.const_root`、Lean と OCaml も |
 | 13 | `Str(i:w, s)` が整数の幅を無視する | （バグ探しで、コードを読んで） | `strwidth.pas` | `lower`（`Str`）、`__rt_int_str`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean と OCaml も |
 | 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
+| 15 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
+| 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -607,6 +609,7 @@ procedure P(const r: TR); begin with r do a := 5 end;
 第 4 引数として幅を足し（3 つのターゲットの `rt.s`、Python の `runtime.py`、OCaml の解釈実行器）、
 `Write` と同じく空白を詰めてから最大長で切ります（[9 章](09-emit.md)）。幅の式は `Write` と同じく値より
 先に評価します。`Str` の畳み込みはないので、他に合わせる所はありません。
+
 **バグ 14 — LFTR の終わりの番地が回る**（`examples/lftrbreak.pas`）。
 
 ```
@@ -625,6 +628,18 @@ begin s := s + a[j]; j := j + 1; if j = 7 then Break end
 定数で `(n − i₀)·|c| < 2⁶⁴` のとき、または判定が唯一の出口で、ループに呼び出しも検査も内側の
 ループもなく、`q` を通る読み書きが毎周走るときです（理由は 21 章 §4）。Lean の `lftrSafe` と
 OCaml の `lftr_safe` も同じ規則です。
+
+**バグ 15 — 解釈実行器のメモリが 32 MiB**（`examples/bigmem.pas`）。性質の試験ではなく、3 つの実装を
+大きな入力で比べるバグ探しで見つけたものです。言語は 1 つ 64 MiB までの変数を許し、機械語のヒープは
+`brk` で伸びるのに、Python と OCaml の解釈実行器はメモリを 32 MiB に固定していたので、64 MiB の
+大域変数は「bad address」、1 MiB の `New` 40 回は Runtime error 203 で止まりました。直し方：
+メモリをデータとスタックの分から始め、ヒープに合わせて伸ばします（1 GiB まで。
+[3 章 §11](03-quad.md)）。
+
+**バグ 16 — OCaml の解釈実行器で `[0..MaxInt]` が空**（`examples/setrangemax.pas`）。`__rt_set_range` の
+OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）にしてから 0..255 に切っていたので、
+2^62 以上の端が負に折り返り、`i := 0; j := MaxInt; b := [i..j]` が空の集合になりました。直し方：
+`Int64` のまま切ってから `int` にします。
 
 ---
 

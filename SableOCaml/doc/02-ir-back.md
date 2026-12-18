@@ -202,9 +202,10 @@ Python はトレースバックの最後の行（`KeyError: '**'`）を出すの
 形式は [Sable/lean/QUAD.md](../../Sable/lean/QUAD.md) のとおりです。
 
 `Quadinterp.run` は `quadinterp.py` と同じ参照意味論です。燃料（既定 5000 万命令）、
-フレームの配置（`frame_layout`）、データの配置（`0x10000` から）、ヒープ、スタック（32 MiB の
-メモリの末尾）を同じにし、ランタイム呼び出し（`__rt_write_int` など）は `runtime.py` と同じ動作を
-OCaml で書いています。
+フレームの配置（`frame_layout`）、データの配置（`0x10000` から）、その後ろのスタック（8 MiB）と
+ヒープ（必要なだけ伸び、1 GiB まで）を同じにし、ランタイム呼び出し（`__rt_write_int` など）は `runtime.py` と同じ動作を
+OCaml で書いています。メモリの `Bytes` は倍々に取り直し、使ってよい範囲は `mapped` までです
+（Python の `bytearray` の長さにあたります）。
 
 ただし Pascal の呼び出しは OCaml の呼び出しにしません。フレーム（一時変数の表、ブロックの残りの命令、
 戻り値の行き先）をリストに積んで 1 つのループで回すので、再帰の深さを決めるのは OCaml の

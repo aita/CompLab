@@ -14,9 +14,14 @@ from __future__ import annotations
 import struct
 from collections.abc import Callable
 
-MEM_SIZE = 1 << 25            # 32 MiB of guest memory
 DATA_BASE = 0x10000
-STACK_TOP = MEM_SIZE - 16
+# The most guest memory (data, stack and heap) a run may have: New past it
+# fails with error 203. The machine code's heap grows with brk as long as the
+# kernel lets it (untouched pages cost nothing); the interpreter's memory is a
+# byte array that holds every page, so it stops at 1 GiB, 16 times the
+# largest variable.
+MEM_LIMIT = 1 << 30
+BRK_SLACK = 1 << 16           # the heap grows past the block, as rt.s grows the break
 
 # The meaning of each run-time error code, as Turbo Pascal numbers them (the
 # table of doc/09-emit.md §5); the program prints only "Runtime error N".
@@ -33,15 +38,22 @@ class Exit(Exception):
 
 
 class Memory:
-    """The guest's memory: MEM_SIZE bytes, little-endian, the first page unmapped."""
+    """The guest's memory: the bytes below ``len(b)``, little-endian, the first
+    page unmapped. It starts as large as the data and the stack need and grows
+    with the heap (``grow``), so a small program does not pay for a large one."""
 
-    def __init__(self) -> None:
-        self.b = bytearray(MEM_SIZE)
+    def __init__(self, size: int) -> None:
+        self.b = bytearray(size)
 
     def check(self, a: int, n: int) -> None:
         """Fail unless the ``n`` bytes at ``a`` are all in mapped memory."""
-        if not (0x1000 <= a and a + n <= MEM_SIZE):
+        if not (0x1000 <= a and a + n <= len(self.b)):
             raise MemoryError(f"bad address {a:#x}")
+
+    def grow(self, end: int) -> None:
+        """Map the memory up to ``end`` (zero bytes, as brk gives)."""
+        if end > len(self.b):
+            self.b.extend(bytes(end - len(self.b)))
 
     def load(self, a: int, w: int) -> int:
         """The byte (w = 1, unsigned) or the signed 64-bit word at ``a``."""
@@ -204,11 +216,13 @@ class Runtime:
         self.mem.b[dst:dst + n] = bytes(n)
 
     def rt_new(self, n: int) -> int:
-        """New: n zeroed bytes from the heap, 8-byte aligned (error 203 when it meets the stack)."""
+        """New: n zeroed bytes from the heap, 8-byte aligned (error 203 past MEM_LIMIT)."""
         a = self.heap
         self.heap += (max(n, 1) + 7) & ~7
-        if self.heap >= STACK_TOP - (1 << 22):
+        if self.heap > MEM_LIMIT:
             self.fail(203)
+        if self.heap > len(self.mem.b):
+            self.mem.grow(min(self.heap + BRK_SLACK, MEM_LIMIT))
         self.rt_memzero(a, n)
         return a
 

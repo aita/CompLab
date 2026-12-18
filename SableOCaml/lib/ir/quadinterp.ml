@@ -10,9 +10,16 @@
 
 open Quad
 
-let mem_size = 1 lsl 25
 let data_base = 0x10000
-let stack_top = mem_size - 16
+let stack_size = 1 lsl 23   (* 8 MiB, as the machine's stack *)
+let page_size = 4096        (* the stack and the heap start on pages of their own *)
+
+(* The most guest memory (data, stack and heap) a run may have: New past it
+   fails with error 203. The machine code's heap grows with brk as long as the
+   kernel lets it; the interpreter's memory holds every page, so it stops at
+   1 GiB, 16 times the largest variable. *)
+let mem_limit = 1 lsl 30
+let brk_slack = 1 lsl 16    (* the heap grows past the block, as rt.s grows the break *)
 
 type ending = Exited of int | Fault of string | Out_of_fuel
 type outcome = { output : string; steps : int; ending : ending }
@@ -48,8 +55,11 @@ let frame_layout (f : function_) : (slot_id * int) list * int =
 
 (* The guest's memory and the state of the run-time library. *)
 
+(* [mem] holds the bytes below [mapped] (and maybe more: it grows by
+   doubling); the memory grows with the heap ([grow]). *)
 type rt = {
-  mem : Bytes.t;
+  mutable mem : Bytes.t;
+  mutable mapped : int;
   mutable heap : int;
   out : Buffer.t;
   inp : string;
@@ -62,24 +72,35 @@ let bad_address a =
     (if Int64.compare a 0L < 0 then Printf.sprintf "bad address -%#Lx" (Int64.neg a)
      else Printf.sprintf "bad address %#Lx" a)
 
-let check a n = if a < 0x1000 || a + n > mem_size then raise (bad_address (Int64.of_int a))
+let check rt a n = if a < 0x1000 || a + n > rt.mapped then raise (bad_address (Int64.of_int a))
+
+(* Map the memory up to [end_] (zero bytes, as brk gives). *)
+let grow rt end_ =
+  if end_ > rt.mapped then begin
+    if end_ > Bytes.length rt.mem then begin
+      let nw = Bytes.make (min mem_limit (max end_ (2 * Bytes.length rt.mem))) '\000' in
+      Bytes.blit rt.mem 0 nw 0 rt.mapped;
+      rt.mem <- nw
+    end;
+    rt.mapped <- end_
+  end
 
 let load rt a w =
-  check a w;
+  check rt a w;
   if w = 1 then Int64.of_int (Bytes.get_uint8 rt.mem a) else Bytes.get_int64_le rt.mem a
 
 let store rt a v w =
-  check a w;
+  check rt a w;
   if w = 1 then Bytes.set_uint8 rt.mem a (Int64.to_int v land 255) else Bytes.set_int64_le rt.mem a v
 
 let pstr rt a =
   let n = Int64.to_int (load rt a 1) in
-  check a (n + 1);
+  check rt a (n + 1);
   Bytes.sub_string rt.mem (a + 1) n
 
 let set_pstr rt a s maxlen =
   let s = if String.length s > maxlen then String.sub s 0 (max 0 maxlen) else s in
-  check a (String.length s + 1);
+  check rt a (String.length s + 1);
   Bytes.set_uint8 rt.mem a (String.length s);
   Bytes.blit_string s 0 rt.mem (a + 1) (String.length s)
 
@@ -243,21 +264,22 @@ let rt_call rt name (args : int64 list) : int64 =
       if c >= lower_a && c <= lower_z then Int64.sub c 32L else c
   | Some Memcpy, [ dst; src; n ] ->
       let n = i n in
-      check (i dst) n;
-      check (i src) n;
+      check rt (i dst) n;
+      check rt (i src) n;
       if n > 0 then Bytes.blit rt.mem (i src) rt.mem (i dst) n;
       0L
   | Some Memzero, [ dst; n ] ->
       let n = i n in
-      check (i dst) n;
+      check rt (i dst) n;
       if n > 0 then Bytes.fill rt.mem (i dst) n '\000';
       0L
   | Some New, [ n ] ->
       (* the heap grows up from the end of the data, 8 bytes at a time *)
       let a = rt.heap in
       rt.heap <- rt.heap + ((max (i n) 1 + 7) land lnot 7);
-      if rt.heap >= stack_top - (1 lsl 22) then fail rt heap_overflow;
-      check a (i n);
+      if rt.heap > mem_limit then fail rt heap_overflow;
+      if rt.heap > rt.mapped then grow rt (min (rt.heap + brk_slack) mem_limit);
+      check rt a (i n);
       if i n > 0 then Bytes.fill rt.mem a (i n) '\000';
       Int64.of_int a
   | Some Set_in, [ x; s ] ->
@@ -267,7 +289,9 @@ let rt_call rt name (args : int64 list) : int64 =
       end
       else 0L
   | Some Set_range, [ s; a; b ] ->
-      for x = max (i a) 0 to min (i b) 255 do
+      (* clamp as int64 first: [Int64.to_int] of a bound past 2^62 wraps *)
+      let lo = Int64.to_int (min (max a 0L) 256L) and hi = Int64.to_int (max (min b 255L) (-1L)) in
+      for x = lo to hi do
         let p = i s + (x lsr 3) in
         Bytes.set_uint8 rt.mem p (Bytes.get_uint8 rt.mem p lor (1 lsl (x land 7)))
       done;
@@ -306,22 +330,30 @@ type machine = {
   frame_size : (string, int) Hashtbl.t;
   slot_offset : (slot_id, int) Hashtbl.t;
   mutable sp : int;
+  stack_top : int;
   mutable steps : int;
   fuel : int;
 }
 
 let load_module ~stdin ~fuel (m : module_) : machine =
-  let mem = Bytes.make mem_size '\000' in
+  (* the static data from data_base, as the linker lays it out; the stack
+     follows on pages of its own, then the heap. The machine code has the
+     stack at the top of the address space instead; no program sees where. *)
   let labels = Hashtbl.create 16 in
   let data_end =
     List.fold_left
       (fun a d ->
         let a = align a d.dalign in
         Hashtbl.replace labels d.label a;
-        Option.iter (fun s -> Bytes.blit_string s 0 mem a (String.length s)) d.init;
         a + d.dsize)
       data_base m.data
   in
+  let stack_top = align data_end page_size + stack_size in
+  let heap = stack_top + page_size in
+  let mem = Bytes.make heap '\000' in
+  List.iter
+    (fun d -> Option.iter (fun s -> Bytes.blit_string s 0 mem (Hashtbl.find labels d.label) (String.length s)) d.init)
+    m.data;
   let funcs = Hashtbl.create 16 and frame_size = Hashtbl.create 16 and slot_offset = Hashtbl.create 16 in
   List.iter
     (fun f ->
@@ -330,8 +362,8 @@ let load_module ~stdin ~fuel (m : module_) : machine =
       Hashtbl.replace frame_size f.name size;
       List.iter (fun (s, o) -> Hashtbl.replace slot_offset s o) offs)
     m.functions;
-  let rt = { mem; heap = align data_end 4096; out = Buffer.create 256; inp = stdin; ip = 0 } in
-  { rt; funcs; labels; frame_size; slot_offset; sp = stack_top; steps = 0; fuel }
+  let rt = { mem; mapped = heap; heap; out = Buffer.create 256; inp = stdin; ip = 0 } in
+  { rt; funcs; labels; frame_size; slot_offset; sp = stack_top; stack_top; steps = 0; fuel }
 
 let tick mc =
   mc.steps <- mc.steps + 1;
@@ -364,7 +396,7 @@ let enter fr prev b =
 let push mc f (args : int64 list) (link : int64 option) ret_dst =
   let fp = mc.sp in
   mc.sp <- mc.sp - Hashtbl.find mc.frame_size f.name;
-  if mc.sp < stack_top - (1 lsl 23) then raise (Memory_error "stack overflow");
+  if mc.sp < mc.stack_top - stack_size then raise (Memory_error "stack overflow");
   let env : (temp, int64) Hashtbl.t = Hashtbl.create 64 in
   (* Python's dict(zip(params, args)): the shorter list decides (a call with
      more or fewer arguments than parameters, in hand-written Quad JSON) *)
