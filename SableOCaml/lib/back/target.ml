@@ -27,7 +27,8 @@ type tuning = {
   hoist : bool;  (** constants a loop builds in a register, built before it *)
   near : string list;  (** routines a call reaches directly (RISC-V jal) *)
   saved : int;  (** callee-saved registers the allocator may use *)
-  wrap : Quad.block_id option;  (** the block that sets up the frame (Layout.shrink_wrap), per routine *)
+  wrap : Quad.block_id option;
+      (** the block that sets up the frame (Layout.shrink_wrap), per routine *)
 }
 
 let default_tuning = { rotate = true; hoist = true; near = []; saved = 0; wrap = None }
@@ -35,7 +36,8 @@ let default_tuning = { rotate = true; hoist = true; near = []; saved = 0; wrap =
 type t = {
   machine : Machine.t;
   regs : string array;  (** 32 names: regs.(t) for temp t < 32 *)
-  wide : (char * string array) list;  (** other widths: 'b' byte (x86), 'd' 32-bit (x86), 'w' 32-bit (AArch64) *)
+  wide : (char * string array) list;
+      (** other widths: 'b' byte (x86), 'd' 32-bit (x86), 'w' 32-bit (AArch64) *)
   zero : int option;  (** a register that reads 0, if the machine has one *)
   fp : int;
   args : int list;
@@ -58,7 +60,8 @@ type t = {
   fmove_asm : string;
   fnaive_scratch : int list;
   format : int -> colour option -> instr -> string;  (** [format phys colour i] *)
-  select : (string * Quad.fsig) list -> Quad.function_ -> int list -> bool -> tuning option -> instr list;
+  select :
+    (string * Quad.fsig) list -> Quad.function_ -> int list -> bool -> tuning option -> instr list;
       (** [select fsig f callee_saved long_branches tuning] *)
   out_of_reach : Quad.function_ -> instr list -> colour -> bool;
       (** whether a short conditional branch in the allocated code may not reach
@@ -70,8 +73,10 @@ type t = {
   remat_size : instr -> int;  (** how many machine instructions such an instruction is *)
   spill_load : int -> int -> bool -> instr;  (** [spill_load r slot real] *)
   spill_store : int -> int -> bool -> instr;
-  emit_function : bool -> bool -> Quad.function_ -> instr list -> colour -> (int, int) Hashtbl.t -> string list;
-      (** [emit_function globl light f code colour offsets]; [light]: -O's lighter frame, where the machine has one *)
+  emit_function :
+    bool -> bool -> Quad.function_ -> instr list -> colour -> (int, int) Hashtbl.t -> string list;
+      (** [emit_function globl light f code colour offsets]; [light]: -O's lighter frame, where
+          the machine has one *)
 }
 
 (** The machine's name, as --target spells it. *)
@@ -115,7 +120,8 @@ let colours t k =
 let k_error t =
   match t.machine with
   | Riscv64 -> Printf.sprintf "--k must be between %d and %d: %s" t.kmin (kmax t) t.k_reason
-  | Aarch64 | X86_64 -> Printf.sprintf "--k must be between %d and %d on %s: %s" t.kmin (kmax t) (name t) t.k_reason
+  | Aarch64 | X86_64 ->
+    Printf.sprintf "--k must be between %d and %d on %s: %s" t.kmin (kmax t) (name t) t.k_reason
 
 let format_instr ?colour ?(phys = 32) t i = t.format phys colour i
 
@@ -130,7 +136,8 @@ let reg_name t ?colour ?width ?(phys = 32) r =
 
 (** An instruction as text: `d0 and `s1 become register names; a suffix .b,
     .w names the register at another width (the regex `([sd])(\d+)(?:\.([a-z]))?). *)
-let generic_format t phys colour i = format_with ~widths:true (fun width r -> reg_name t ?colour ?width ~phys r) i
+let generic_format t phys colour i =
+  format_with ~widths:true (fun width r -> reg_name t ?colour ?width ~phys r) i
 
 (** A frame is needed for slots, for a call (it overwrites the return
     address), and wherever the frame pointer is used (target/common.py).
@@ -140,12 +147,14 @@ let needs_frame (f : Quad.function_) (code : instr list) fp calls =
   || List.exists
        (function
          | Oper { asm; dst; src; _ } ->
-           List.exists (fun prefix -> String.starts_with ~prefix asm) calls || List.mem fp src || List.mem fp dst
+           List.exists (fun prefix -> String.starts_with ~prefix asm) calls
+           || List.mem fp src || List.mem fp dst
          | Move { dst; src; _ } -> dst = fp || src = fp
          | Label _ -> false)
        code
 
-let globl_line (f : Quad.function_) globl = if globl || f.name = "sable_main" then "    .globl " ^ f.name else ""
+let globl_line (f : Quad.function_) globl =
+  if globl || f.name = "sable_main" then "    .globl " ^ f.name else ""
 
 (** Python's str.replace: every occurrence. *)
 let replace_all s sub by =
@@ -164,7 +173,8 @@ let replace_first s sub by =
   let n = String.length s and m = String.length sub in
   let rec go i =
     if i + m > n then s
-    else if String.sub s i m = sub then String.concat "" [ String.sub s 0 i; by; String.sub s (i + m) (n - i - m) ]
+    else if String.sub s i m = sub then
+      String.concat "" [ String.sub s 0 i; by; String.sub s (i + m) (n - i - m) ]
     else go (i + 1)
   in
   go 0

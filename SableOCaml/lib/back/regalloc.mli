@@ -20,4 +20,5 @@ type result = {
     spilling and starting again until nothing spills.  [tuned] (-O) turns on
     the advanced parts (doc/08-regalloc.md §6, §9, §12, §13).  New temps and
     spill slots are allocated in [f].  Fails after 20 rounds. *)
-val allocate : ?target:Target.t -> ?tuned:bool -> Sable_ir.Quad.function_ -> Assem.instr list -> int -> result
+val allocate :
+  ?target:Target.t -> ?tuned:bool -> Sable_ir.Quad.function_ -> Assem.instr list -> int -> result

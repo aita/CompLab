@@ -28,9 +28,12 @@ let encode = function
       let op, f3 = List.assoc name Isa.i_ops in
       Isa.i_type ~op ~f3 ~rd ~rs1 imm
   | Shift (name, rd, rs1, sh) -> Isa.shift name ~rd ~rs1 sh
-  | Load (name, rd, rs1, off) -> Isa.i_type ~op:Isa.op_load ~f3:(List.assoc name Isa.loads) ~rd ~rs1 off
-  | Store (name, rs2, rs1, off) -> Isa.s_type ~op:Isa.op_store ~f3:(List.assoc name Isa.stores) ~rs1 ~rs2 off
-  | Branch (name, rs1, rs2, off) -> Isa.b_type ~op:Isa.op_branch ~f3:(List.assoc name Isa.branches) ~rs1 ~rs2 off
+  | Load (name, rd, rs1, off) ->
+    Isa.i_type ~op:Isa.op_load ~f3:(List.assoc name Isa.loads) ~rd ~rs1 off
+  | Store (name, rs2, rs1, off) ->
+    Isa.s_type ~op:Isa.op_store ~f3:(List.assoc name Isa.stores) ~rs1 ~rs2 off
+  | Branch (name, rs1, rs2, off) ->
+    Isa.b_type ~op:Isa.op_branch ~f3:(List.assoc name Isa.branches) ~rs1 ~rs2 off
   | Lui (rd, imm) -> Isa.u_type ~op:Isa.op_lui ~rd imm
   | Auipc (rd, imm) -> Isa.u_type ~op:Isa.op_auipc ~rd imm
   | Jal (rd, off) -> Isa.j_type ~op:Isa.op_jal ~rd off

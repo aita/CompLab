@@ -30,7 +30,8 @@ let remove_unreachable (f : function_) : block_id list =
   let gone = List.filter (fun b -> not (IS.mem b keep)) (Ordered_table.keys f.blocks) in
   List.iter (Ordered_table.remove f.blocks) gone;
   List.iter
-    (fun b -> List.iter (fun p -> p.pargs <- List.filter (fun (k, _) -> IS.mem k keep) p.pargs) b.phis)
+    (fun b ->
+      List.iter (fun p -> p.pargs <- List.filter (fun (k, _) -> IS.mem k keep) p.pargs) b.phis)
     (blocks f);
   gone
 
@@ -41,7 +42,8 @@ let thread_jumps (f : function_) =
     let rec go b =
       let blk = block f b in
       match blk.term with
-      | Jump { target } when b <> f.entry && blk.body = [] && blk.phis = [] && not (Hashtbl.mem seen b) ->
+      | Jump { target }
+        when b <> f.entry && blk.body = [] && blk.phis = [] && not (Hashtbl.mem seen b) ->
         Hashtbl.replace seen b ();
         if (block f target).phis <> [] then b else go target
       | _ -> b
@@ -76,7 +78,8 @@ let split_critical_edges (f : function_) : (block_id * block_id * block_id) list
             phi_set p m.id v
           | None -> ())
         (block f s).phis;
-      Hashtbl.replace preds s (List.map (fun x -> if x = b then m.id else x) (Hashtbl.find preds s));
+      let renamed = List.map (fun x -> if x = b then m.id else x) (Hashtbl.find preds s) in
+      Hashtbl.replace preds s renamed;
       Some m.id
     end else None
   in

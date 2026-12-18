@@ -31,7 +31,11 @@ val zip3 : 'a list -> 'b list -> 'c list -> ('a * 'b * 'c) list
 
 (** [select f callee_saved tuning]: Appel's shape (see [Common]); short
     conditional branches unless that gives more than 900 instructions. *)
-val select : ?fsig:(string * Quad.fsig) list -> Quad.function_ -> int list -> Target.tuning option -> Assem.instr list
+val select :
+  ?fsig:(string * Quad.fsig) list -> Quad.function_ -> int list -> Target.tuning option ->
+  Assem.instr list
 
 (** With every conditional branch long. *)
-val select_long : ?fsig:(string * Quad.fsig) list -> Quad.function_ -> int list -> Target.tuning option -> Assem.instr list
+val select_long :
+  ?fsig:(string * Quad.fsig) list -> Quad.function_ -> int list -> Target.tuning option ->
+  Assem.instr list

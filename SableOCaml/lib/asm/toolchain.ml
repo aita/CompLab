@@ -4,7 +4,8 @@
    The same steps as Sable/sable/compiler.py (link_own, link_units,
    shared_runtime, link_dynamic, run_exe).
 
-   Python counterpart: Sable/sable/compiler.py (link_own, link_units, shared_runtime, link_dynamic, run_exe).
+   Python counterpart: Sable/sable/compiler.py (link_own, link_units, shared_runtime, link_dynamic,
+   run_exe).
    Book: Sable/doc/13-asm.md, Sable/doc/14-units.md, Sable/doc/15-dynlink.md. *)
 
 module Machine = Sable_ir.Machine
@@ -38,7 +39,8 @@ let link_own ?target program = link_units ?target [ program ]
 
 (* libsablert.so (from rt.s) and ld-sable.so (from ldsable.s), linked once per process *)
 let libsablert = lazy (Dynamic.link ~dyn:(Dynamic.shared_library "libsablert.so") [ Lazy.force rt ])
-let ld_sable = lazy (Dynamic.link ~dyn:(Dynamic.shared_library ~runpath:[] "ld-sable.so") [ Lazy.force ldsable ])
+let ld_sable =
+  lazy (Dynamic.link ~dyn:(Dynamic.shared_library ~runpath:[] "ld-sable.so") [ Lazy.force ldsable ])
 
 let shared_runtime = function
   | "libsablert.so" -> Lazy.force libsablert
@@ -57,7 +59,8 @@ let py_repr s =
       | '\r' -> Buffer.add_string b "\\r"
       | '\t' -> Buffer.add_string b "\\t"
       | c when c = q -> Buffer.add_char b '\\'; Buffer.add_char b c
-      | c when Char.code c < 32 || Char.code c = 127 -> Buffer.add_string b (Printf.sprintf "\\x%02x" (Char.code c))
+      | c when Char.code c < 32 || Char.code c = 127 ->
+          Buffer.add_string b (Printf.sprintf "\\x%02x" (Char.code c))
       | c -> Buffer.add_char b c) s;
   Buffer.add_char b q;
   Buffer.contents b
@@ -66,19 +69,21 @@ let py_repr s =
 let signal_number s =
   if s > 0 then s
   else
-    let table = [ Sys.sighup, 1; Sys.sigint, 2; Sys.sigquit, 3; Sys.sigill, 4; Sys.sigtrap, 5; Sys.sigabrt, 6;
-                  Sys.sigbus, 7; Sys.sigfpe, 8; Sys.sigkill, 9; Sys.sigusr1, 10; Sys.sigsegv, 11; Sys.sigusr2, 12;
-                  Sys.sigpipe, 13; Sys.sigalrm, 14; Sys.sigterm, 15; Sys.sigchld, 17; Sys.sigcont, 18;
-                  Sys.sigstop, 19; Sys.sigtstp, 20; Sys.sigttin, 21; Sys.sigttou, 22; Sys.sigurg, 23;
-                  Sys.sigxcpu, 24; Sys.sigxfsz, 25; Sys.sigvtalrm, 26; Sys.sigprof, 27; Sys.sigpoll, 29;
-                  Sys.sigsys, 31 ] in
+    let table =
+      [ Sys.sighup, 1; Sys.sigint, 2; Sys.sigquit, 3; Sys.sigill, 4; Sys.sigtrap, 5;
+        Sys.sigabrt, 6; Sys.sigbus, 7; Sys.sigfpe, 8; Sys.sigkill, 9; Sys.sigusr1, 10;
+        Sys.sigsegv, 11; Sys.sigusr2, 12; Sys.sigpipe, 13; Sys.sigalrm, 14; Sys.sigterm, 15;
+        Sys.sigchld, 17; Sys.sigcont, 18; Sys.sigstop, 19; Sys.sigtstp, 20; Sys.sigttin, 21;
+        Sys.sigttou, 22; Sys.sigurg, 23; Sys.sigxcpu, 24; Sys.sigxfsz, 25; Sys.sigvtalrm, 26;
+        Sys.sigprof, 27; Sys.sigpoll, 29; Sys.sigsys, 31 ] in
     match List.assoc_opt s table with Some n -> n | None -> -s
 
-let signal_names = [ 1, "SIGHUP"; 2, "SIGINT"; 3, "SIGQUIT"; 4, "SIGILL"; 5, "SIGTRAP"; 6, "SIGABRT"; 7, "SIGBUS";
-                     8, "SIGFPE"; 9, "SIGKILL"; 10, "SIGUSR1"; 11, "SIGSEGV"; 12, "SIGUSR2"; 13, "SIGPIPE";
-                     14, "SIGALRM"; 15, "SIGTERM"; 16, "SIGSTKFLT"; 17, "SIGCHLD"; 18, "SIGCONT"; 19, "SIGSTOP";
-                     20, "SIGTSTP"; 21, "SIGTTIN"; 22, "SIGTTOU"; 23, "SIGURG"; 24, "SIGXCPU"; 25, "SIGXFSZ";
-                     26, "SIGVTALRM"; 27, "SIGPROF"; 28, "SIGWINCH"; 29, "SIGIO"; 30, "SIGPWR"; 31, "SIGSYS" ]
+let signal_names =
+  [ 1, "SIGHUP"; 2, "SIGINT"; 3, "SIGQUIT"; 4, "SIGILL"; 5, "SIGTRAP"; 6, "SIGABRT"; 7, "SIGBUS";
+    8, "SIGFPE"; 9, "SIGKILL"; 10, "SIGUSR1"; 11, "SIGSEGV"; 12, "SIGUSR2"; 13, "SIGPIPE";
+    14, "SIGALRM"; 15, "SIGTERM"; 16, "SIGSTKFLT"; 17, "SIGCHLD"; 18, "SIGCONT"; 19, "SIGSTOP";
+    20, "SIGTSTP"; 21, "SIGTTIN"; 22, "SIGTTOU"; 23, "SIGURG"; 24, "SIGXCPU"; 25, "SIGXFSZ";
+    26, "SIGVTALRM"; 27, "SIGPROF"; 28, "SIGWINCH"; 29, "SIGIO"; 30, "SIGPWR"; 31, "SIGSYS" ]
 
 (* subprocess's returncode: the exit status, or minus the signal *)
 let returncode = function
@@ -88,10 +93,11 @@ let returncode = function
 (* Python's OSError text: [Errno n] strerror: 'name' *)
 let errno_number (e : Unix.error) =
   match e with
-  | EPERM -> 1 | ENOENT -> 2 | EINTR -> 4 | EIO -> 5 | E2BIG -> 7 | ENOEXEC -> 8 | EBADF -> 9 | ENOMEM -> 12
-  | EACCES -> 13 | EBUSY -> 16 | EEXIST -> 17 | EXDEV -> 18 | ENOTDIR -> 20 | EISDIR -> 21 | EINVAL -> 22
-  | ENFILE -> 23 | EMFILE -> 24 | EFBIG -> 27 | ENOSPC -> 28 | ESPIPE -> 29 | EROFS -> 30
-  | EMLINK -> 31 | EPIPE -> 32 | ENAMETOOLONG -> 36 | ENOTEMPTY -> 39 | ELOOP -> 40 | EUNKNOWNERR n -> n
+  | EPERM -> 1 | ENOENT -> 2 | EINTR -> 4 | EIO -> 5 | E2BIG -> 7 | ENOEXEC -> 8 | EBADF -> 9
+  | ENOMEM -> 12 | EACCES -> 13 | EBUSY -> 16 | EEXIST -> 17 | EXDEV -> 18 | ENOTDIR -> 20
+  | EISDIR -> 21 | EINVAL -> 22 | ENFILE -> 23 | EMFILE -> 24 | EFBIG -> 27 | ENOSPC -> 28
+  | ESPIPE -> 29 | EROFS -> 30 | EMLINK -> 31 | EPIPE -> 32 | ENAMETOOLONG -> 36
+  | ENOTEMPTY -> 39 | ELOOP -> 40 | EUNKNOWNERR n -> n
   | _ -> 0
 
 let os_error_text (e : Unix.error) name =
@@ -100,8 +106,9 @@ let os_error_text (e : Unix.error) name =
 (* the class Python raises for an errno *)
 let os_error_class (e : Unix.error) =
   match e with
-  | ENOENT -> "FileNotFoundError" | EACCES | EPERM -> "PermissionError" | EEXIST -> "FileExistsError"
-  | EISDIR -> "IsADirectoryError" | ENOTDIR -> "NotADirectoryError" | _ -> "OSError"
+  | ENOENT -> "FileNotFoundError" | EACCES | EPERM -> "PermissionError"
+  | EEXIST -> "FileExistsError" | EISDIR -> "IsADirectoryError"
+  | ENOTDIR -> "NotADirectoryError" | _ -> "OSError"
 
 (* What subprocess raises, as Python prints it: FileNotFoundError and the
    like for a program that cannot be started, CalledProcessError for one
@@ -122,7 +129,8 @@ let utf8_error (t : string) : string option =
         let need = if b >= 0xc2 && b <= 0xdf then 2 else if b >= 0xe0 && b <= 0xef then 3
           else if b >= 0xf0 && b <= 0xf4 then 4 else 0 in
         let why =
-          if need = 0 then Printf.sprintf "can't decode byte 0x%02x in position %d: invalid start byte" b i
+          if need = 0 then
+            Printf.sprintf "can't decode byte 0x%02x in position %d: invalid start byte" b i
           else
             (* the bytes present that could still continue the sequence *)
             let cont k c =
@@ -136,24 +144,34 @@ let utf8_error (t : string) : string option =
             let rec ok k = if k < need && i + k < n && cont k t.[i + k] then ok (k + 1) else k in
             let k = ok 1 in
             if k < need && i + k >= n then
-              (if k = 1 then Printf.sprintf "can't decode byte 0x%02x in position %d: unexpected end of data" b i
-               else Printf.sprintf "can't decode bytes in position %d-%d: unexpected end of data" i (i + k - 1))
-            else Printf.sprintf "can't decode byte 0x%02x in position %d: invalid continuation byte" b i in
+              (if k = 1 then
+                 Printf.sprintf "can't decode byte 0x%02x in position %d: unexpected end of data"
+                   b i
+               else
+                 Printf.sprintf "can't decode bytes in position %d-%d: unexpected end of data" i
+                   (i + k - 1))
+            else
+              Printf.sprintf "can't decode byte 0x%02x in position %d: invalid continuation byte"
+                b i in
         Some ("UnicodeDecodeError: 'utf-8' codec " ^ why)
       end in
   go 0
 
 (* A failing system call on [path], as Python raises it *)
-let os_call path f = try f () with Unix.Unix_error (e, _, _) -> raise (Os_error (e, os_error_text e path))
+let os_call path f =
+  try f () with Unix.Unix_error (e, _, _) -> raise (Os_error (e, os_error_text e path))
 
 let chmod path perm = os_call path (fun () -> Unix.chmod path perm)
 
 (* Path.write_bytes: Os_error as FileNotFoundError, PermissionError, ... *)
 let write_file ?(exec = false) path data =
-  let fd = os_call path (fun () -> Unix.openfile path [ O_WRONLY; O_CREAT; O_TRUNC; O_CLOEXEC ] 0o666) in
+  let fd =
+    os_call path (fun () -> Unix.openfile path [ O_WRONLY; O_CREAT; O_TRUNC; O_CLOEXEC ] 0o666)
+  in
   Fun.protect ~finally:(fun () -> Unix.close fd) (fun () ->
       let n = String.length data in
-      let rec go o = if o < n then go (o + os_call path (fun () -> Unix.write_substring fd data o (n - o))) in
+      let write o = os_call path (fun () -> Unix.write_substring fd data o (n - o)) in
+      let rec go o = if o < n then go (o + write o) in
       go 0);
   if exec then chmod path 0o755
 
@@ -175,7 +193,10 @@ let realpath p =
   (* normalise . and .. without touching the file system, then resolve links of the directory *)
   let parts = String.split_on_char '/' p in
   let stack = List.fold_left (fun acc s ->
-      match s with "" | "." -> acc | ".." -> (match acc with _ :: r -> r | [] -> []) | s -> s :: acc) [] parts in
+      match s with
+      | "" | "." -> acc
+      | ".." -> (match acc with _ :: r -> r | [] -> [])
+      | s -> s :: acc) [] parts in
   let p = "/" ^ String.concat "/" (List.rev stack) in
   let dir = Filename.dirname p and base = Filename.basename p in
   let dir = match Unix.realpath dir with d -> d | exception _ -> dir in
@@ -191,7 +212,8 @@ let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
   (* libsablert.so is the run-time library's *)
   List.iter (fun (name, _, _) ->
       if String.lowercase_ascii name = "sablert" then
-        raise (Linker.Link_error (Printf.sprintf "unit %s would be libsablert.so, the run-time library: rename the unit" name)))
+        raise (Linker.Link_error (Printf.sprintf
+          "unit %s would be libsablert.so, the run-time library: rename the unit" name)))
     units;
   let out = Filename.dirname exe in
   let written = ref [] in       (* newest first *)
@@ -202,7 +224,8 @@ let link_dynamic ?interp ?(rpath = []) ~program ~exe ~(uses : string list)
   let runpath = "$ORIGIN" :: rpath in
   (* each unit's library, by its lower-case name; [units] come after the units they use *)
   let libs = Hashtbl.create 8 in
-  let needed used = List.map (fun u -> Hashtbl.find libs (String.lowercase_ascii u)) used @ [ rt ] in
+  let needed used =
+    List.map (fun u -> Hashtbl.find libs (String.lowercase_ascii u)) used @ [ rt ] in
   List.iter (fun (name, asm, used) ->
       let soname = "lib" ^ String.lowercase_ascii name ^ ".so" in
       let dyn = Dynamic.shared_library ~runpath ~needed:(needed used) soname in
@@ -241,7 +264,9 @@ let check_call (argv : string list) =
       raise (Called_process_error
                (if rc < 0 then
                   Printf.sprintf "Command '%s' died with <Signals.%s: %d>." cmd
-                    (Option.value (List.assoc_opt (-rc) signal_names) ~default:("SIG" ^ string_of_int (-rc))) (-rc)
+                    (Option.value (List.assoc_opt (-rc) signal_names)
+                       ~default:("SIG" ^ string_of_int (-rc)))
+                    (-rc)
                 else Printf.sprintf "Command '%s' returned non-zero exit status %d." cmd rc))
 
 (* tempfile.TemporaryDirectory: $TMPDIR/tmpXXXXXXXX, removed afterwards *)
@@ -250,7 +275,8 @@ let temp_names = lazy (Random.State.make_self_init ())
 let with_temp_dir f =
   let chars = "abcdefghijklmnopqrstuvwxyz0123456789_" in
   let rec make n =
-    let name = "tmp" ^ String.init 8 (fun _ -> chars.[Random.State.int (Lazy.force temp_names) (String.length chars)]) in
+    let random_char _ = chars.[Random.State.int (Lazy.force temp_names) (String.length chars)] in
+    let name = "tmp" ^ String.init 8 random_char in
     let d = Filename.concat (Filename.get_temp_dir_name ()) name in
     match Unix.mkdir d 0o700 with
     | () -> d
@@ -273,7 +299,8 @@ let run_timeout = 60.0
 let run_captured ?(stdin = "") ?(timeout = run_timeout) (argv : string list) : string * int =
   let a = Array.of_list argv in
   with_temp_dir (fun d ->
-      let fin = Filename.concat d "in" and fout = Filename.concat d "out" and ferr = Filename.concat d "err" in
+      let fin = Filename.concat d "in" and fout = Filename.concat d "out"
+      and ferr = Filename.concat d "err" in
       write_file fin stdin;
       let open_ f flags = Unix.openfile f (flags @ [ Unix.O_CLOEXEC ]) 0o600 in
       let i = open_ fin [ O_RDONLY ] and o = open_ fout [ O_WRONLY; O_CREAT; O_TRUNC ]
@@ -347,7 +374,8 @@ let gnu_link ?(single = false) ~as_ ~ld ~ld_flags asms exe =
 (* riscv64 with --toolchain gnu: $SABLE_CROSS as/ld, --no-relax (the runtime never sets gp) *)
 let gnu_link_riscv asms exe =
   let prefix = Option.value (Sys.getenv_opt "SABLE_CROSS") ~default:"riscv64-linux-gnu-" in
-  gnu_link ~single:(List.length asms = 1) ~as_:(prefix ^ "as") ~ld:(prefix ^ "ld") ~ld_flags:[ "--no-relax" ] asms exe
+  gnu_link ~single:(List.length asms = 1) ~as_:(prefix ^ "as") ~ld:(prefix ^ "ld")
+    ~ld_flags:[ "--no-relax" ] asms exe
 
 let link_target target asms exe =
   let as_, ld, _ = target_tools target in

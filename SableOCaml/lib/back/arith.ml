@@ -3,7 +3,8 @@
 
    Python counterpart: Sable/sable/opt/arith.py.
    Book: Sable/doc/21-backopt.md §11, §12.
-   Algorithm: Granlund and Montgomery, "Division by invariant integers using multiplication" (1994); interval analysis.
+   Algorithm: Granlund and Montgomery, "Division by invariant integers using multiplication"
+   (1994); interval analysis.
 
    [ranges] is the same one-pass interval analysis as Python's [Ranges]:
    Python's intervals are unbounded integers that [_fits] keeps inside 64
@@ -22,12 +23,14 @@ let hi64 = Int64.max_int
 
 let add_ovf a b =
   let s = Int64.add a b in
-  if (Int64.compare a 0L >= 0) = (Int64.compare b 0L >= 0) && (Int64.compare s 0L >= 0) <> (Int64.compare a 0L >= 0)
+  if (Int64.compare a 0L >= 0) = (Int64.compare b 0L >= 0)
+     && (Int64.compare s 0L >= 0) <> (Int64.compare a 0L >= 0)
   then None else Some s
 
 let sub_ovf a b =
   let s = Int64.sub a b in
-  if (Int64.compare a 0L >= 0) <> (Int64.compare b 0L >= 0) && (Int64.compare s 0L >= 0) <> (Int64.compare a 0L >= 0)
+  if (Int64.compare a 0L >= 0) <> (Int64.compare b 0L >= 0)
+     && (Int64.compare s 0L >= 0) <> (Int64.compare a 0L >= 0)
   then None else Some s
 
 let mul_ovf a b =
@@ -45,7 +48,8 @@ let mask_of_bits n = if n >= 63 then hi64 else Int64.pred (Int64.shift_left 1L n
 
 (** k if c = 2^k with 1 <= k <= 62. *)
 let power_of_two c =
-  if Int64.compare c 2L >= 0 && Int64.logand c (Int64.pred c) = 0L && bit_length c - 1 <= 62 then Some (bit_length c - 1)
+  if Int64.compare c 2L >= 0 && Int64.logand c (Int64.pred c) = 0L && bit_length c - 1 <= 62 then
+    Some (bit_length c - 1)
   else None
 
 (** The multiplier M, shift s and correction (+1, -1 or 0) for [x div d] by
@@ -94,12 +98,36 @@ type ranges = {
 
 let of_ r = function Imm v -> Some (v, v) | Temp t -> Hashtbl.find_opt r.iv t
 
+(* [x op c] for a shift, a division or a remainder by the constant [c]. *)
+let by_constant op (x : interval option) c : interval option =
+  let k = Int64.to_int (Int64.logand c 63L) in
+  match op with
+  | SHR when k <> 0 -> (
+    match x with
+    | Some (l, h) when Int64.compare l 0L >= 0 ->
+      Some (Int64.shift_right l k, Int64.shift_right h k)
+    | _ -> Some (0L, mask_of_bits (64 - k)))
+  | SAR ->
+    let l, h = Option.value x ~default:(lo64, hi64) in
+    Some (Int64.shift_right l k, Int64.shift_right h k)
+  | DIV when Int64.compare c 0L > 0 ->
+    let l, h = Option.value x ~default:(lo64, hi64) in
+    Some (Int64.div l c, Int64.div h c)
+  | REM when c <> 0L && c <> lo64 -> (
+    let m = Int64.pred (Int64.abs c) in
+    match x with
+    | Some (l, h) when Int64.compare l 0L >= 0 -> Some (0L, imin m h)
+    | Some (l, h) when Int64.compare h 0L <= 0 -> Some (imax (Int64.neg m) l, 0L)
+    | _ -> Some (Int64.neg m, m))
+  | _ -> None
+
 let binop op (x : interval option) (y : interval option) : interval option =
   let corners f =
     match (x, y) with
     | Some (a0, a1), Some (b0, b1) -> (
       match (f a0 b0, f a0 b1, f a1 b0, f a1 b1) with
-      | Some p, Some q, Some r, Some s -> Some (imin (imin p q) (imin r s), imax (imax p q) (imax r s))
+      | Some p, Some q, Some r, Some s ->
+        Some (imin (imin p q) (imin r s), imax (imax p q) (imax r s))
       | _ -> None)
     | _ -> None
   in
@@ -114,36 +142,17 @@ let binop op (x : interval option) (y : interval option) : interval option =
     | _ -> None)
   | MUL -> corners mul_ovf
   | AND -> (
-    let his = List.filter_map (function Some (l, h) when Int64.compare l 0L >= 0 -> Some h | _ -> None) [ x; y ] in
+    let his =
+      List.filter_map (function Some (l, h) when Int64.compare l 0L >= 0 -> Some h | _ -> None)
+        [ x; y ]
+    in
     match his with [] -> None | h :: t -> Some (0L, List.fold_left imin h t))
   | OR | XOR -> (
     match (x, y) with
     | Some (a0, a1), Some (b0, b1) when Int64.compare a0 0L >= 0 && Int64.compare b0 0L >= 0 ->
       Some (0L, mask_of_bits (bit_length (imax a1 b1)))
     | _ -> None)
-  | _ -> (
-    match y with
-    | Some (c, c') when c = c' -> (
-      let k = Int64.to_int (Int64.logand c 63L) in
-      match op with
-      | SHR when k <> 0 -> (
-        match x with
-        | Some (l, h) when Int64.compare l 0L >= 0 -> Some (Int64.shift_right l k, Int64.shift_right h k)
-        | _ -> Some (0L, mask_of_bits (64 - k)))
-      | SAR ->
-        let l, h = Option.value x ~default:(lo64, hi64) in
-        Some (Int64.shift_right l k, Int64.shift_right h k)
-      | DIV when Int64.compare c 0L > 0 ->
-        let l, h = Option.value x ~default:(lo64, hi64) in
-        Some (Int64.div l c, Int64.div h c)
-      | REM when c <> 0L && c <> lo64 -> (
-        let m = Int64.pred (Int64.abs c) in
-        match x with
-        | Some (l, h) when Int64.compare l 0L >= 0 -> Some (0L, imin m h)
-        | Some (l, h) when Int64.compare h 0L <= 0 -> Some (imax (Int64.neg m) l, 0L)
-        | _ -> Some (Int64.neg m, m))
-      | _ -> None)
-    | _ -> None)
+  | _ -> ( match y with Some (c, c') when c = c' -> by_constant op x c | _ -> None)
 
 let transfer r = function
   | Copy { src; _ } -> of_ r src
@@ -162,13 +171,15 @@ let ranges (f : function_) : ranges =
           if parts <> [] && List.for_all Option.is_some parts then begin
             let parts = List.filter_map Fun.id parts in
             Hashtbl.replace r.iv p.pdst
-              (List.fold_left (fun m (l, _) -> imin m l) hi64 parts, List.fold_left (fun m (_, h) -> imax m h) lo64 parts)
+              ( List.fold_left (fun m (l, _) -> imin m l) hi64 parts,
+                List.fold_left (fun m (_, h) -> imax m h) lo64 parts )
           end)
         blk.phis;
       List.iter
         (fun q ->
           (match q with
-           | Bin { op = OR; a; b; dst } when List.exists (function Imm v -> v <> 0L | Temp _ -> false) [ a; b ] ->
+           | Bin { op = OR; a; b; dst }
+             when List.exists (function Imm v -> v <> 0L | Temp _ -> false) [ a; b ] ->
              Hashtbl.replace r.ors dst ()
            | _ -> ());
           match transfer r q with Some i -> Hashtbl.replace r.iv (List.hd (defs q)) i | None -> ())
@@ -231,16 +242,20 @@ let at r o block : interval option =
       (facts r x block);
     if !lo = lo64 && !hi = hi64 then None else Some (!lo, !hi)
 
-let nonneg r o block = match at r o block with Some (l, _) -> Int64.compare l 0L >= 0 | None -> false
+let nonneg r o block =
+  match at r o block with Some (l, _) -> Int64.compare l 0L >= 0 | None -> false
 
 let nonzero r o block =
   match o with
   | Imm v -> v <> 0L
   | Temp x ->
     Hashtbl.mem r.ors x || List.mem (NE, 0L) (facts r x block)
-    || (match at r o block with Some (l, h) -> Int64.compare l 0L > 0 || Int64.compare h 0L < 0 | None -> false)
+    || (match at r o block with
+        | Some (l, h) -> Int64.compare l 0L > 0 || Int64.compare h 0L < 0
+        | None -> false)
 
-(* The passes: strength reduction of division by constants, and dropping division-by-zero checks that cannot fail. *)
+(* The passes: strength reduction of division by constants, and dropping division-by-zero
+   checks that cannot fail. *)
 
 (* (k, x) for x * 2^k, 2^k * x, x div 2^k and x mod 2^k *)
 let candidate = function
@@ -270,7 +285,9 @@ let tested_against_zero (f : function_) =
           let handled = match q with Bin { op = EQ | NE; a; b; _ } -> pair (a, b) | _ -> false in
           if not handled then List.iter (fun t -> Hashtbl.replace bad t ()) (uses q))
         blk.body;
-      let handled = match blk.term with Branch { rel = EQ | NE; a; b; _ } -> pair (a, b) | _ -> false in
+      let handled =
+        match blk.term with Branch { rel = EQ | NE; a; b; _ } -> pair (a, b) | _ -> false
+      in
       if not handled then List.iter (fun t -> Hashtbl.replace bad t ()) (term_uses blk.term))
     (blocks f);
   fun t -> Hashtbl.mem ok t && not (Hashtbl.mem bad t)
@@ -283,67 +300,73 @@ let real_reciprocal v =
     let r = 1.0 /. c in
     if Float.is_finite r && r *. c = 1.0 then Some (real_bits r) else None
 
-(** I: multiplication, division and remainder by a power of two. *)
-let divconst (f : function_) : bool =
-  (* the ranges, computed the first time a block needs them *)
-  let rg = ref None in
-  let ranges_once () =
-    match !rg with
-    | Some r -> r
-    | None ->
-      let r = ranges f in
-      rg := Some r;
-      r
-  in
+(* The ranges of [f], computed the first time a block needs them. *)
+let lazy_ranges (f : function_) = lazy (ranges f)
+
+(* x / c by a real constant becomes x * (1 / c) where that is exact. *)
+let real_divisions (f : function_) =
   let changed = ref false in
-  List.iter
-    (fun blk ->
-      blk.body <-
-        List.map
-          (function
-            | Bin { dst; op = FDIV; a; b = Imm v } as q -> (
-              match real_reciprocal v with
-              | Some r -> changed := true; Bin { dst; op = FMUL; a; b = Imm r }
-              | None -> q)
-            | q -> q)
-          blk.body)
-    (blocks f);
+  let rewrite = function
+    | Bin { dst; op = FDIV; a; b = Imm v } as q -> (
+      match real_reciprocal v with
+      | Some r ->
+        changed := true;
+        Bin { dst; op = FMUL; a; b = Imm r }
+      | None -> q)
+    | q -> q
+  in
+  List.iter (fun blk -> blk.body <- List.map rewrite blk.body) (blocks f);
+  !changed
+
+let bin dst op a b = Bin { dst; op; a; b }
+
+(* x / 2^k or x mod 2^k of a signed x: add 2^k - 1 to a negative x first
+   (the bias, from its sign), so that the shift rounds toward zero. *)
+let signed_pow2 (f : function_) op d x k =
+  let bias = new_temp f in
+  let pre =
+    if k = 1 then [ bin bias SHR (Temp x) (Imm 63L) ]
+    else
+      let sign = new_temp f in
+      [ bin sign SAR (Temp x) (Imm 63L); bin bias SHR (Temp sign) (Imm (Int64.of_int (64 - k))) ]
+  in
+  let t = new_temp f in
+  let sum = bin t ADD (Temp x) (Temp bias) in
+  if op = DIV then pre @ [ sum; bin d SAR (Temp t) (Imm (Int64.of_int k)) ]
+  else
+    let u = new_temp f in
+    let mask = Imm (Int64.neg (Int64.shift_left 1L k)) in
+    pre @ [ sum; bin u AND (Temp t) mask; bin d SUB (Temp x) (Temp u) ]
+
+(* [d := x op 2^k] as shifts and masks, in block [b]. *)
+let pow2_quads (f : function_) r ~tested b op d x k =
+  let low = Int64.pred (Int64.shift_left 1L k) in
+  if op = MUL then [ bin d SHL (Temp x) (Imm (Int64.of_int k)) ]
+  else if op = REM && tested d then [ bin d AND (Temp x) (Imm low) ]
+  else if nonneg r (Temp x) b then
+    [ (if op = DIV then bin d SAR (Temp x) (Imm (Int64.of_int k))
+       else bin d AND (Temp x) (Imm low)) ]
+  else signed_pow2 f op d x k
+
+(** I: multiplication, division and remainder by a power of two as shifts and
+    masks, and real division by a constant as a multiplication. *)
+let divconst (f : function_) : bool =
+  let ranges = lazy_ranges f in
+  let changed = ref (real_divisions f) in
   let tested = tested_against_zero f in
+  let rewrite r b q =
+    match (candidate q, q) with
+    | Some (k, x), Bin { dst = d; op; _ } ->
+      changed := true;
+      pow2_quads f r ~tested b op d x k
+    | _ -> [ q ]
+  in
   List.iter
     (fun blk ->
       let b = blk.id in
       if List.exists (fun q -> candidate q <> None) blk.body then begin
-        let r = ranges_once () in
-        if Hashtbl.mem r.d.Dom.pre b then
-          blk.body <-
-            List.concat_map
-              (fun q ->
-                match (candidate q, q) with
-                | Some (k, x), Bin { dst = d; op; _ } ->
-                  changed := true;
-                  let bin dst op a b = Bin { dst; op; a; b } in
-                  let low = Int64.pred (Int64.shift_left 1L k) in
-                  if op = MUL then [ bin d SHL (Temp x) (Imm (Int64.of_int k)) ]
-                  else if op = REM && tested d then [ bin d AND (Temp x) (Imm low) ]
-                  else if nonneg r (Temp x) b then
-                    [ (if op = DIV then bin d SAR (Temp x) (Imm (Int64.of_int k)) else bin d AND (Temp x) (Imm low)) ]
-                  else begin
-                    let bias = new_temp f in
-                    let pre =
-                      if k = 1 then [ bin bias SHR (Temp x) (Imm 63L) ]
-                      else
-                        let sign = new_temp f in
-                        [ bin sign SAR (Temp x) (Imm 63L); bin bias SHR (Temp sign) (Imm (Int64.of_int (64 - k))) ]
-                    in
-                    let t = new_temp f in
-                    let sum = bin t ADD (Temp x) (Temp bias) in
-                    if op = DIV then pre @ [ sum; bin d SAR (Temp t) (Imm (Int64.of_int k)) ]
-                    else
-                      let u = new_temp f in
-                      pre @ [ sum; bin u AND (Temp t) (Imm (Int64.neg (Int64.shift_left 1L k))); bin d SUB (Temp x) (Temp u) ]
-                  end
-                | _ -> [ q ])
-              blk.body
+        let r = Lazy.force ranges in
+        if Hashtbl.mem r.d.Dom.pre b then blk.body <- List.concat_map (rewrite r b) blk.body
       end)
     (blocks f);
   !changed
@@ -352,24 +375,18 @@ let zero_check = function Check { code = 200; rel = NE; b = Imm 0L; _ } -> true 
 
 (** J: division-by-zero checks whose divisor cannot be zero. *)
 let divchecks (f : function_) : bool =
-  (* the ranges, computed the first time a block needs them *)
-  let rg = ref None in
-  let ranges_once () =
-    match !rg with
-    | Some r -> r
-    | None ->
-      let r = ranges f in
-      rg := Some r;
-      r
-  in
+  let ranges = lazy_ranges f in
   let changed = ref false in
   List.iter
     (fun blk ->
       let b = blk.id in
       if List.exists zero_check blk.body then begin
-        let r = ranges_once () in
+        let r = Lazy.force ranges in
+        let redundant q =
+          zero_check q && match q with Check { a; _ } -> nonzero r a b | _ -> false
+        in
         if Hashtbl.mem r.d.Dom.pre b then begin
-          let keep = List.filter (fun q -> not (zero_check q && match q with Check { a; _ } -> nonzero r a b | _ -> false)) blk.body in
+          let keep = List.filter (fun q -> not (redundant q)) blk.body in
           if List.length keep <> List.length blk.body then begin
             changed := true;
             blk.body <- keep

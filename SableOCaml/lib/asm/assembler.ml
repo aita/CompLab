@@ -32,9 +32,12 @@ let bss = 3
 let section_names = [| ".text"; ".rodata"; ".data"; ".bss" |]
 
 let section_index = function
-  | ".text" -> Some text | ".rodata" -> Some rodata | ".data" -> Some data | ".bss" -> Some bss | _ -> None
+  | ".text" -> Some text | ".rodata" -> Some rodata | ".data" -> Some data | ".bss" -> Some bss
+  | _ -> None
 
-type kind = Branch | Jal | Call | Pcrel | Abs64 | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12 | Ldst64_lo12
+type kind =
+  | Branch | Jal | Call | Pcrel | Abs64 | Pc8 | Pc32 | Jump26 | Condbr19 | Adr_page | Add_lo12
+  | Ldst64_lo12
 
 type reloc = {
   rsec : int;
@@ -145,7 +148,8 @@ let number64 s =
   let s = strip s in
   if not (is_num s) then fail "number expected: %s" s;
   let neg, base, digits = literal s in
-  if base = 10 && String.length digits > 1 && digits.[0] = '0' && String.exists (fun c -> c <> '0') digits then
+  if base = 10 && String.length digits > 1 && digits.[0] = '0'
+     && String.exists (fun c -> c <> '0') digits then
     fail "invalid literal for int() with base 0: '%s'" s;
   let v, exact =
     String.fold_left (fun (v, exact) c ->
@@ -204,7 +208,8 @@ let match_label s =
   let n = String.length s in
   let word c = is_digit c || is_letter c || c = '_' || c = '.' || c = '$' in
   let ending =
-    if st < n && (is_letter s.[st] || s.[st] = '_' || s.[st] = '.' || s.[st] = '$') then Some (skip word s (st + 1))
+    if st < n && (is_letter s.[st] || s.[st] = '_' || s.[st] = '.' || s.[st] = '$') then
+      Some (skip word s (st + 1))
     else if st < n && is_digit s.[st] then Some (skip is_digit s (st + 1))
     else None
   in
@@ -229,10 +234,12 @@ let split_lines text =
         | '\r' when at (i + 1) '\n' -> 2
         | '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' -> 1
         | '\xc2' when at (i + 1) '\x85' -> 2
-        | '\xe2' when i + 2 < n && at (i + 1) '\x80' && (at (i + 2) '\xa8' || at (i + 2) '\xa9') -> 3
+        | '\xe2' when i + 2 < n && at (i + 1) '\x80' && (at (i + 2) '\xa8' || at (i + 2) '\xa9') ->
+          3
         | _ -> 0
       in
-      if eol = 0 then go start (i + 1) acc else go (i + eol) (i + eol) (String.sub text start (i - start) :: acc)
+      if eol = 0 then go start (i + 1) acc
+      else go (i + eol) (i + eol) (String.sub text start (i - start) :: acc)
   in
   go 0 0 []
 
@@ -277,17 +284,20 @@ type mnemonic =
   | Store of string                     (* Isa.stores *)
   | Br of string                        (* Isa.branches *)
   | Br_swapped of string * string       (* bgt a, b = blt b, a *)
-  | Br_zero of string * string * bool   (* beqz a = beq a, zero; true: zero first (blez a = bge zero, a) *)
-  | Fp of string                        (* the D extension's: Isa.fp_ops, fp_cmps, fp_sign, fp_others *)
+  | Br_zero of string * string * bool
+      (* beqz a = beq a, zero; true: zero first (blez a = bge zero, a) *)
+  | Fp of string  (* the D extension's: Isa.fp_ops, fp_cmps, fp_sign, fp_others *)
   | Lui | Auipc | Jal_ | Jalr | Ecall | Ebreak | Nop | Li | Mv | Not | Neg
   | Seqz | Snez | Sltz | Sgtz | J | Ret | La | Lla | Call_ | Tail
   | Unknown of string
 
 let mnemonic_name = function
-  | Op n | Op_imm n | Shift n | Load n | Store n | Br n | Br_swapped (n, _) | Br_zero (n, _, _) | Fp n | Unknown n -> n
-  | Lui -> "lui" | Auipc -> "auipc" | Jal_ -> "jal" | Jalr -> "jalr" | Ecall -> "ecall" | Ebreak -> "ebreak"
-  | Nop -> "nop" | Li -> "li" | Mv -> "mv" | Not -> "not" | Neg -> "neg" | Seqz -> "seqz" | Snez -> "snez"
-  | Sltz -> "sltz" | Sgtz -> "sgtz" | J -> "j" | Ret -> "ret" | La -> "la" | Lla -> "lla" | Call_ -> "call"
+  | Op n | Op_imm n | Shift n | Load n | Store n | Br n | Br_swapped (n, _) | Br_zero (n, _, _)
+  | Fp n | Unknown n -> n
+  | Lui -> "lui" | Auipc -> "auipc" | Jal_ -> "jal" | Jalr -> "jalr" | Ecall -> "ecall"
+  | Ebreak -> "ebreak" | Nop -> "nop" | Li -> "li" | Mv -> "mv" | Not -> "not" | Neg -> "neg"
+  | Seqz -> "seqz" | Snez -> "snez" | Sltz -> "sltz" | Sgtz -> "sgtz" | J -> "j" | Ret -> "ret"
+  | La -> "la" | Lla -> "lla" | Call_ -> "call"
   | Tail -> "tail"
 
 let others = [ Lui; Auipc; Jal_; Jalr; Ecall; Ebreak; Nop; Li; Mv; Not; Neg;
@@ -304,7 +314,8 @@ let mnemonic_of_string s =
   else if in_table Isa.shifts then Shift s
   else if in_table Isa.loads then Load s
   else if in_table Isa.stores then Store s
-  else if in_table Isa.fp_ops || in_table Isa.fp_sign || in_table Isa.fp_cmps || List.mem s Isa.fp_others then Fp s
+  else if in_table Isa.fp_ops || in_table Isa.fp_sign || in_table Isa.fp_cmps
+          || List.mem s Isa.fp_others then Fp s
   else if in_table Isa.branches then Br s
   else
     match List.assoc_opt s swapped, List.assoc_opt s zero_branch with
@@ -324,7 +335,8 @@ type line = { no : int; lsec : int; loff : int; mn : mnemonic; args : string arr
 
 let reg s = match Isa.reg_of_name s with Some r -> r | None -> fail "not a register: %s" s
 
-let freg s = match Isa.freg_of_name s with Some r -> r | None -> fail "not a floating-point register: %s" s
+let freg s =
+  match Isa.freg_of_name s with Some r -> r | None -> fail "not a floating-point register: %s" s
 
 (** GNU as takes no operand past the [n] of a D-extension instruction, but a
     rounding mode if the instruction rounds ([rounds]). *)
@@ -335,7 +347,10 @@ let at_most name args n rounds =
 (* The rounding mode written as operand k, or dynamic. *)
 let rounding args k =
   if Array.length args <= k then 7
-  else match List.assoc_opt args.(k) Isa.rounding with Some r -> r | None -> fail "not a rounding mode: %s" args.(k)
+  else
+    match List.assoc_opt args.(k) Isa.rounding with
+    | Some r -> r
+    | None -> fail "not a rounding mode: %s" args.(k)
 
 (* the operand without spaces must be OFF(REG); the register is read first *)
 let mem s =
@@ -347,130 +362,194 @@ let mem s =
   | None -> bad ()
   | Some p ->
       let r = String.sub s (p + 1) (n - p - 2) in
-      if r = "" || not (String.for_all (fun c -> is_digit c || is_letter c || c = '_') r) then bad ();
+      if r = "" || not (String.for_all (fun c -> is_digit c || is_letter c || c = '_') r) then
+        bad ();
       let base = reg r in
       let off = String.sub s 0 p in
       ((if off = "" then 0 else number off), base)
 
-(* The words of one instruction, and the reference it makes: (kind, symbol,
-   the register of a CALL or PCREL pair). *)
+(* The symbol an instruction refers to, for a relocation: its kind, the
+   symbol, and the register of a CALL or PCREL pair. *)
+type reference = { ref_kind : kind; ref_sym : string; ref_rd : int }
+
+let refers ref_kind ref_sym ref_rd = Some { ref_kind; ref_sym; ref_rd }
+let no_reference words = (words, None)
+
+(* The D extension's loads, stores, square root, conversions and moves. *)
+let encode_fp_move name args =
+  let arg = operand args in
+  let reg k = reg (arg k) and freg k = freg (arg k) in
+  let r ~f3 ~f7 rd rs1 rs2 = no_reference [ Isa.r_type ~op:Isa.op_fp ~f3 ~f7 ~rd ~rs1 ~rs2 ] in
+  at_most name args 2 (List.mem name Isa.fp_rounding);
+  match name with
+  | "fld" ->
+    let off, rs1 = mem (arg 1) in
+    no_reference [ Isa.i_type ~op:0x07 ~f3:3 ~rd:(freg 0) ~rs1 off ]
+  | "fsd" ->
+    let off, rs1 = mem (arg 1) in
+    no_reference [ Isa.s_type ~op:0x27 ~f3:3 ~rs1 ~rs2:(freg 0) off ]
+  | "fsqrt.d" ->
+    let f3 = rounding args 2 in
+    let rd = freg 0 in
+    r ~f3 ~f7:0x2D rd (freg 1) 0
+  | "fcvt.d.l" ->
+    let f3 = rounding args 2 in
+    let rd = freg 0 in
+    r ~f3 ~f7:0x69 rd (reg 1) 2
+  | "fcvt.l.d" ->
+    let f3 = rounding args 2 in
+    let rd = reg 0 in
+    r ~f3 ~f7:0x61 rd (freg 1) 2
+  | "fmv.x.d" ->
+    let rd = reg 0 in
+    r ~f3:0 ~f7:0x71 rd (freg 1) 0
+  | _ (* fmv.d.x *) ->
+    let rd = freg 0 in
+    r ~f3:0 ~f7:0x79 rd (reg 1) 0
+
+(* The D extension: arithmetic, sign injection, comparisons, then the rest.
+   The registers are read in the order of the operands, so that the first
+   bad one is the one reported. *)
+let encode_fp name args =
+  let arg = operand args in
+  let reg k = reg (arg k) and freg k = freg (arg k) in
+  let r ~f3 ~f7 rd rs1 rs2 = no_reference [ Isa.r_type ~op:Isa.op_fp ~f3 ~f7 ~rd ~rs1 ~rs2 ] in
+  match
+    ( List.assoc_opt name Isa.fp_ops,
+      List.assoc_opt name Isa.fp_sign,
+      List.assoc_opt name Isa.fp_cmps )
+  with
+  | Some (f7, f3), _, _ ->
+    (* fadd.d and the like round; the sign injections do not *)
+    let rounds = f3 = 7 in
+    at_most name args 3 rounds;
+    let f3 = if rounds then rounding args 3 else f3 in
+    let rd = freg 0 in
+    let rs1 = freg 1 in
+    r ~f3 ~f7 rd rs1 (freg 2)
+  | _, Some f3, _ ->
+    at_most name args 2 false;
+    let rd = freg 0 in
+    let rs = freg 1 in
+    r ~f3 ~f7:0x11 rd rs rs
+  | _, _, Some f3 ->
+    at_most name args 3 false;
+    let rd = reg 0 in
+    let rs1 = freg 1 in
+    r ~f3 ~f7:0x51 rd rs1 (freg 2)
+  | _ -> encode_fp_move name args
+
+(* The pseudo-instructions of one register and one operand: [rd, rs] as one
+   real instruction. *)
+let encode_unary mn rd rs =
+  let r ~f3 ~f7 ~rs1 ~rs2 = Isa.r_type ~op:Isa.op_reg ~f3 ~f7 ~rd ~rs1 ~rs2 in
+  match mn with
+  | Mv -> Isa.addi ~rd ~rs1:rs 0
+  | Not -> Isa.i_type ~op:Isa.op_imm ~f3:4 ~rd ~rs1:rs (-1)
+  | Neg -> r ~f3:0 ~f7:0x20 ~rs1:0 ~rs2:rs
+  | Seqz -> Isa.i_type ~op:Isa.op_imm ~f3:3 ~rd ~rs1:rs 1
+  | Snez -> r ~f3:3 ~f7:0 ~rs1:0 ~rs2:rs
+  | Sltz -> r ~f3:2 ~f7:0 ~rs1:rs ~rs2:0
+  | _ (* Sgtz *) -> r ~f3:2 ~f7:0 ~rs1:0 ~rs2:rs
+
+(* Jumps, calls and the address of a symbol: their words and reference. *)
+let encode_jump mn args =
+  let arg = operand args in
+  let reg k = reg (arg k) in
+  match mn with
+  | Jal_ ->
+    let rd, target =
+      if Array.length args = 1 then (1, arg 0)
+      else
+        let rd = reg 0 in
+        (rd, arg 1)
+    in
+    ([ Isa.j_type ~op:Isa.op_jal ~rd 0 ], refers Jal target 0)
+  | Jalr ->
+    if Array.length args = 1 then
+      no_reference [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:1 ~rs1:(reg 0) 0 ]
+    else
+      let off, rs1 = mem (arg 1) in
+      no_reference [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:(reg 0) ~rs1 off ]
+  | J -> ([ Isa.j_type ~op:Isa.op_jal ~rd:0 0 ], refers Jal (arg 0) 0)
+  | Ret -> no_reference [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:0 ~rs1:1 0 ]
+  | La | Lla ->
+    let rd = reg 0 in
+    ([ Isa.u_type ~op:Isa.op_auipc ~rd 0; Isa.addi ~rd ~rs1:rd 0 ], refers Pcrel (arg 1) rd)
+  | Call_ ->
+    ( [ Isa.u_type ~op:Isa.op_auipc ~rd:1 0; Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:1 ~rs1:1 0 ],
+      refers Call (arg 0) 1 )
+  | _ (* Tail *) ->
+    ( [ Isa.u_type ~op:Isa.op_auipc ~rd:6 0; Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:0 ~rs1:6 0 ],
+      refers Call (arg 0) 6 )
+
+(* Conditional branches: the registers compared, then the target. *)
+let encode_branch mn args =
+  let arg = operand args in
+  let reg k = reg (arg k) in
+  let branch name ~rs1 ~rs2 target =
+    ( [ Isa.b_type ~op:Isa.op_branch ~f3:(List.assoc name Isa.branches) ~rs1 ~rs2 0 ],
+      refers Branch target 0 )
+  in
+  match mn with
+  | Br name ->
+    let rs1 = reg 0 in
+    let rs2 = reg 1 in
+    branch name ~rs1 ~rs2 (arg 2)
+  | Br_swapped (_, name) ->
+    let rs1 = reg 1 in
+    let rs2 = reg 0 in
+    branch name ~rs1 ~rs2 (arg 2)
+  | Br_zero (_, name, zero_first) ->
+    let r = reg 0 in
+    if zero_first then branch name ~rs1:0 ~rs2:r (arg 1) else branch name ~rs1:r ~rs2:0 (arg 1)
+  | _ -> assert false (* [encode] sends only branches here *)
+
+(* The words of one instruction, and the reference it makes. *)
 let encode mn args =
   let arg = operand args in
   let reg k = reg (arg k) in
-  let none words = (words, None) in
-  let branch name ~rs1 ~rs2 target =
-    ([ Isa.b_type ~op:Isa.op_branch ~f3:(List.assoc name Isa.branches) ~rs1 ~rs2 0 ], Some (Branch, target, 0)) in
   match mn with
   | Op name ->
-      let op, f3, f7 = List.assoc name Isa.r_ops in
-      let rd = reg 0 in
-      let rs1 = reg 1 in
-      none [ Isa.r_type ~op ~f3 ~f7 ~rd ~rs1 ~rs2:(reg 2) ]
+    let op, f3, f7 = List.assoc name Isa.r_ops in
+    let rd = reg 0 in
+    let rs1 = reg 1 in
+    no_reference [ Isa.r_type ~op ~f3 ~f7 ~rd ~rs1 ~rs2:(reg 2) ]
   | Op_imm name ->
-      let op, f3 = List.assoc name Isa.i_ops in
-      let rd = reg 0 in
-      let rs1 = reg 1 in
-      none [ Isa.i_type ~op ~f3 ~rd ~rs1 (number (arg 2)) ]
+    let op, f3 = List.assoc name Isa.i_ops in
+    let rd = reg 0 in
+    let rs1 = reg 1 in
+    no_reference [ Isa.i_type ~op ~f3 ~rd ~rs1 (number (arg 2)) ]
   | Shift name ->
-      let rd = reg 0 in
-      let rs1 = reg 1 in
-      none [ Isa.shift name ~rd ~rs1 (number (arg 2)) ]
+    let rd = reg 0 in
+    let rs1 = reg 1 in
+    no_reference [ Isa.shift name ~rd ~rs1 (number (arg 2)) ]
   (* loads and stores: the memory operand, then the register *)
   | Load name ->
-      let off, rs1 = mem (arg 1) in
-      none [ Isa.i_type ~op:Isa.op_load ~f3:(List.assoc name Isa.loads) ~rd:(reg 0) ~rs1 off ]
+    let off, rs1 = mem (arg 1) in
+    no_reference [ Isa.i_type ~op:Isa.op_load ~f3:(List.assoc name Isa.loads) ~rd:(reg 0) ~rs1 off ]
   | Store name ->
-      let off, rs1 = mem (arg 1) in
-      none [ Isa.s_type ~op:Isa.op_store ~f3:(List.assoc name Isa.stores) ~rs1 ~rs2:(reg 0) off ]
-  | Fp name -> (
-      let freg k = freg (arg k) in
-      let r ~f3 ~f7 rd rs1 rs2 = none [ Isa.r_type ~op:Isa.op_fp ~f3 ~f7 ~rd ~rs1 ~rs2 ] in
-      match List.assoc_opt name Isa.fp_ops, List.assoc_opt name Isa.fp_sign, List.assoc_opt name Isa.fp_cmps with
-      | Some (f7, f3), _, _ ->
-        (* fadd.d and the like round; the sign injections do not *)
-        let rounds = f3 = 7 in
-        at_most name args 3 rounds;
-        let f3 = if rounds then rounding args 3 else f3 in
-        let rd = freg 0 in let rs1 = freg 1 in r ~f3 ~f7 rd rs1 (freg 2)
-      | _, Some f3, _ -> at_most name args 2 false; let rd = freg 0 in let rs = freg 1 in r ~f3 ~f7:0x11 rd rs rs
-      | _, _, Some f3 -> at_most name args 3 false; let rd = reg 0 in let rs1 = freg 1 in r ~f3 ~f7:0x51 rd rs1 (freg 2)
-      | _ -> (
-        at_most name args 2 (List.mem name Isa.fp_rounding);
-        match name with
-        | "fld" ->
-          let off, rs1 = mem (arg 1) in
-          none [ Isa.i_type ~op:0x07 ~f3:3 ~rd:(freg 0) ~rs1 off ]
-        | "fsd" ->
-          let off, rs1 = mem (arg 1) in
-          none [ Isa.s_type ~op:0x27 ~f3:3 ~rs1 ~rs2:(freg 0) off ]
-        | "fsqrt.d" -> let f3 = rounding args 2 in let rd = freg 0 in r ~f3 ~f7:0x2D rd (freg 1) 0
-        | "fcvt.d.l" -> let f3 = rounding args 2 in let rd = freg 0 in r ~f3 ~f7:0x69 rd (reg 1) 2
-        | "fcvt.l.d" -> let f3 = rounding args 2 in let rd = reg 0 in r ~f3 ~f7:0x61 rd (freg 1) 2
-        | "fmv.x.d" -> let rd = reg 0 in r ~f3:0 ~f7:0x71 rd (freg 1) 0
-        | _ (* fmv.d.x *) -> let rd = freg 0 in r ~f3:0 ~f7:0x79 rd (reg 1) 0))
-  | Br name ->
-      let rs1 = reg 0 in
-      let rs2 = reg 1 in
-      branch name ~rs1 ~rs2 (arg 2)
-  | Br_swapped (_, name) ->
-      let rs1 = reg 1 in
-      let rs2 = reg 0 in
-      branch name ~rs1 ~rs2 (arg 2)
-  | Br_zero (_, name, zero_first) ->
-      let r = reg 0 in
-      if zero_first then branch name ~rs1:0 ~rs2:r (arg 1) else branch name ~rs1:r ~rs2:0 (arg 1)
+    let off, rs1 = mem (arg 1) in
+    let f3 = List.assoc name Isa.stores in
+    no_reference [ Isa.s_type ~op:Isa.op_store ~f3 ~rs1 ~rs2:(reg 0) off ]
+  | Fp name -> encode_fp name args
+  | Br _ | Br_swapped _ | Br_zero _ -> encode_branch mn args
   | Lui ->
-      let rd = reg 0 in
-      none [ Isa.u_type ~op:Isa.op_lui ~rd (number (arg 1)) ]
+    let rd = reg 0 in
+    no_reference [ Isa.u_type ~op:Isa.op_lui ~rd (number (arg 1)) ]
   | Auipc ->
-      let rd = reg 0 in
-      none [ Isa.u_type ~op:Isa.op_auipc ~rd (number (arg 1)) ]
-  | Jal_ ->
-      let rd, target = if Array.length args = 1 then (1, arg 0) else let rd = reg 0 in (rd, arg 1) in
-      ([ Isa.j_type ~op:Isa.op_jal ~rd 0 ], Some (Jal, target, 0))
-  | Jalr ->
-      if Array.length args = 1 then none [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:1 ~rs1:(reg 0) 0 ]
-      else
-        let off, rs1 = mem (arg 1) in
-        none [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:(reg 0) ~rs1 off ]
-  | Ecall -> none [ Isa.ecall ]
-  | Ebreak -> none [ Isa.ebreak ]
-  | Nop -> none [ Isa.nop ]
+    let rd = reg 0 in
+    no_reference [ Isa.u_type ~op:Isa.op_auipc ~rd (number (arg 1)) ]
+  | Ecall -> no_reference [ Isa.ecall ]
+  | Ebreak -> no_reference [ Isa.ebreak ]
+  | Nop -> no_reference [ Isa.nop ]
   | Li ->
-      let rd = reg 0 in
-      none (Isa.li_sequence rd (fst (number64 (arg 1))))
-  | Mv ->
-      let rd = reg 0 in
-      none [ Isa.addi ~rd ~rs1:(reg 1) 0 ]
-  | Not ->
-      let rd = reg 0 in
-      none [ Isa.i_type ~op:Isa.op_imm ~f3:4 ~rd ~rs1:(reg 1) (-1) ]
-  | Neg ->
-      let rd = reg 0 in
-      none [ Isa.r_type ~op:Isa.op_reg ~f3:0 ~f7:0x20 ~rd ~rs1:0 ~rs2:(reg 1) ]
-  | Seqz ->
-      let rd = reg 0 in
-      none [ Isa.i_type ~op:Isa.op_imm ~f3:3 ~rd ~rs1:(reg 1) 1 ]
-  | Snez ->
-      let rd = reg 0 in
-      none [ Isa.r_type ~op:Isa.op_reg ~f3:3 ~f7:0 ~rd ~rs1:0 ~rs2:(reg 1) ]
-  | Sltz ->
-      let rd = reg 0 in
-      none [ Isa.r_type ~op:Isa.op_reg ~f3:2 ~f7:0 ~rd ~rs1:(reg 1) ~rs2:0 ]
-  | Sgtz ->
-      let rd = reg 0 in
-      none [ Isa.r_type ~op:Isa.op_reg ~f3:2 ~f7:0 ~rd ~rs1:0 ~rs2:(reg 1) ]
-  | J -> ([ Isa.j_type ~op:Isa.op_jal ~rd:0 0 ], Some (Jal, arg 0, 0))
-  | Ret -> none [ Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:0 ~rs1:1 0 ]
-  | La | Lla ->
-      let rd = reg 0 in
-      ([ Isa.u_type ~op:Isa.op_auipc ~rd 0; Isa.addi ~rd ~rs1:rd 0 ], Some (Pcrel, arg 1, rd))
-  | Call_ ->
-      ([ Isa.u_type ~op:Isa.op_auipc ~rd:1 0; Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:1 ~rs1:1 0 ],
-       Some (Call, arg 0, 1))
-  | Tail ->
-      ([ Isa.u_type ~op:Isa.op_auipc ~rd:6 0; Isa.i_type ~op:Isa.op_jalr ~f3:0 ~rd:0 ~rs1:6 0 ],
-       Some (Call, arg 0, 6))
+    let rd = reg 0 in
+    no_reference (Isa.li_sequence rd (fst (number64 (arg 1))))
+  | Mv | Not | Neg | Seqz | Snez | Sltz | Sgtz ->
+    let rd = reg 0 in
+    no_reference [ encode_unary mn rd (reg 1) ]
+  | Jal_ | Jalr | J | Ret | La | Lla | Call_ | Tail -> encode_jump mn args
   | Unknown name -> fail "unknown instruction %s" name
 
 (* Pass 1 lays out every line; pass 2 writes the bytes and the relocations. *)
@@ -482,7 +561,8 @@ type state = {
   bufs : Buffer.t array;
   align : int array;
   symtab : (string, symbol) Hashtbl.t;
-  numeric : (string, (int * string) list) Hashtbl.t;   (* 1: -> (instruction index, unique name), newest first *)
+  numeric : (string, (int * string) list) Hashtbl.t;
+      (* 1: -> (instruction index, unique name), newest first *)
   mutable sec : int;
   mutable bss_size : int;
   mutable symbols : symbol list;
@@ -506,10 +586,44 @@ let define_label st no name =
       uniq
     end else name
   in
-  if Hashtbl.mem st.symtab name then raise (Asm_error (no, Printf.sprintf "label %s defined twice" name));
+  if Hashtbl.mem st.symtab name then
+    raise (Asm_error (no, Printf.sprintf "label %s defined twice" name));
   let sy = { sname = name; ssec = st.sec; soff = here st } in
   Hashtbl.replace st.symtab name sy;
   st.symbols <- sy :: st.symbols
+
+(* .p2align n and .align n (2^n bytes), .balign n (n bytes): padded with nops in .text. *)
+let align_directive st unit arg0 =
+  let buf = st.bufs.(st.sec) in
+  let a = number arg0 in
+  let ok =
+    match unit with
+    | `Bytes -> a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
+    | `Power -> a >= 0 && a <= max_p2align
+  in
+  if not ok then fail "bad alignment: %s (a power of two up to %d)" arg0 (1 lsl max_p2align);
+  let n = if unit = `Bytes then a else 1 lsl a in
+  st.align.(st.sec) <- max st.align.(st.sec) n;
+  let pad = (((- here st) mod n) + n) mod n in
+  if st.sec = bss then st.bss_size <- st.bss_size + pad
+  else if st.sec = text && pad mod 4 = 0 then
+    for _ = 1 to pad / 4 do Buffer.add_int32_le buf (Int32.of_int Isa.nop) done
+  else Buffer.add_string buf (String.make pad '\000')
+
+(* .byte, .half, .word, .dword: numbers, or a symbol's address (8 bytes) for the linker. *)
+let data_directive st width args =
+  let buf = st.bufs.(st.sec) in
+  if st.sec = bss then fail "data in .bss";
+  let le = Bytes.create 8 in
+  List.iter (fun a ->
+      if is_num a then begin
+        Bytes.set_int64_le le 0 (fst (number64 a));
+        Buffer.add_subbytes buf le 0 width
+      end else if width = 8 then begin
+        let r = { rsec = st.sec; roff = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } in
+        st.relocs <- r :: st.relocs;
+        Buffer.add_string buf (String.make 8 '\000')
+      end else fail "a symbol needs 8 bytes: %s" a) args
 
 let directive st d args =
   let arg = operand (Array.of_list args) in
@@ -525,37 +639,14 @@ let directive st d args =
             st.global_set <- Sset.add g st.global_set;
             st.globals <- g :: st.globals
           end) args
-  | Align unit ->
-      let a = number (arg 0) in
-      let ok =
-        match unit with
-        | `Bytes -> a >= 1 && a <= 1 lsl max_p2align && a land (a - 1) = 0
-        | `Power -> a >= 0 && a <= max_p2align
-      in
-      if not ok then fail "bad alignment: %s (a power of two up to %d)" (arg 0) (1 lsl max_p2align);
-      let n = if unit = `Bytes then a else 1 lsl a in
-      st.align.(st.sec) <- max st.align.(st.sec) n;
-      let pad = (((- here st) mod n) + n) mod n in
-      if st.sec = bss then st.bss_size <- st.bss_size + pad
-      else if st.sec = text && pad mod 4 = 0 then
-        for _ = 1 to pad / 4 do Buffer.add_int32_le buf (Int32.of_int Isa.nop) done
-      else Buffer.add_string buf (String.make pad '\000')
+  | Align unit -> align_directive st unit (arg 0)
   | Zero ->
       let n = number (arg 0) in
       if n < 0 || n > (if st.sec = bss then max_bss else max_zero) then
         fail "bad size: %s (0 to %d in .bss, to %d elsewhere)" (arg 0) max_bss max_zero;
-      if st.sec = bss then st.bss_size <- st.bss_size + n else Buffer.add_string buf (String.make n '\000')
-  | Int width ->
-      if st.sec = bss then fail "data in .bss";
-      let le = Bytes.create 8 in
-      List.iter (fun a ->
-          if is_num a then begin
-            Bytes.set_int64_le le 0 (fst (number64 a));
-            Buffer.add_subbytes buf le 0 width
-          end else if width = 8 then begin
-            st.relocs <- { rsec = st.sec; roff = here st; kind = Abs64; sym = a; addend = 0; rd = 0 } :: st.relocs;
-            Buffer.add_string buf (String.make 8 '\000')
-          end else fail "a symbol needs 8 bytes: %s" a) args
+      if st.sec = bss then st.bss_size <- st.bss_size + n
+      else Buffer.add_string buf (String.make n '\000')
+  | Int width -> data_directive st width args
   | Ascii { nul } ->
       List.iter (fun a ->
           Buffer.add_string buf (parse_string a);
@@ -601,7 +692,8 @@ let resolve_numeric st ln li a =
     let name = String.sub a 0 (n - 1) in
     let defs = Option.value ~default:[] (Hashtbl.find_opt st.numeric name) in   (* newest first *)
     let found =
-      if a.[n - 1] = 'f' then List.fold_left (fun acc (at, u) -> if at > li then Some u else acc) None defs
+      if a.[n - 1] = 'f' then
+        List.fold_left (fun acc (at, u) -> if at > li then Some u else acc) None defs
       else List.find_map (fun (at, u) -> if at <= li then Some u else None) defs
     in
     match found with Some u -> u | None -> raise (Asm_error (ln.no, "no label " ^ a))
@@ -635,7 +727,8 @@ let assemble src =
         List.iteri (fun k w -> Elfbuf.put_u32 secs.(ln.lsec) (ln.loff + (4 * k)) w) words;
         match reference with
         | None -> relocs
-        | Some (kind, sym, rd) -> { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: relocs)
+        | Some { ref_kind = kind; ref_sym = sym; ref_rd = rd } ->
+          { rsec = ln.lsec; roff = ln.loff; kind; sym; addend = 0; rd } :: relocs)
       st.relocs lines
   in
   { machine = Sable_ir.Machine.Riscv64; sections = secs; bss_size = st.bss_size; align = st.align;
