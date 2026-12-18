@@ -1,5 +1,6 @@
-(* What the selectors of AArch64 and x86-64 share (RISC-V keeps its own
-   selector, select.ml).
+(* What the selectors of all three machines share: the shape of a routine, the register
+   classes, the hoisted constants.  Each machine gives its own instruction patterns as a
+   [Common.ops] (select.ml for RISC-V, aarch64.ml, x86_64.ml).
 
    Python counterpart: Sable/sable/target/common.py.
    Book: Sable/doc/07-select.md, Sable/doc/18-targets.md.
@@ -115,7 +116,8 @@ and ops = {
       (** the real whose bits are v into `d0, and the sources *)
   cross : bool -> string;
       (** the move of 64 bits into the other register file (true: into a real one) *)
-  fbinop : sel -> int -> op -> operand -> operand -> unit;  (** an operator on reals (doc/23-real.md §4) *)
+  fbinop : sel -> int -> op -> operand -> operand -> unit;
+      (** an operator on reals, or between reals and integers (doc/23-real.md §4) *)
   fload : sel -> int -> int -> int64 -> unit;  (** [fload s d base off] *)
   fstore : sel -> int -> int -> int64 -> unit;  (** [fstore s src base off] *)
   start_block : sel -> block -> unit;  (** called before the quads of each block are selected *)

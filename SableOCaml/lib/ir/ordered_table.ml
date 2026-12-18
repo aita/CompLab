@@ -10,10 +10,10 @@
 module IntMap = Map.Make (Int)
 
 type ('k, 'v) t = {
-  tbl : ('k, int * 'v) Hashtbl.t;
-  mutable order : ('k * 'v) IntMap.t;
-  mutable next : int;
-  mutable cache : ('k * 'v) list option;
+  tbl : ('k, int * 'v) Hashtbl.t;  (** key -> (its sequence number, its value) *)
+  mutable order : ('k * 'v) IntMap.t;  (** sequence number -> binding *)
+  mutable next : int;  (** the next sequence number *)
+  mutable cache : ('k * 'v) list option;  (** [bindings], until the next change *)
 }
 
 let create () = { tbl = Hashtbl.create 16; order = IntMap.empty; next = 0; cache = None }

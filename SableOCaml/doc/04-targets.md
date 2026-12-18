@@ -29,7 +29,12 @@ Python の `Target` はクラスで、機械ごとにサブクラスがフィー
 `move_asm`、`prelude` など）と関数（`select`、`out_of_reach`、`spill_load`、`spill_store`、
 `emit_function`、`format`）を 1 つのレコード `Target.t` に入れました。各機械のモジュールが
 そのレコードを 1 つずつ定義します（`Riscv64.target`、`Aarch64.target`、`X86_64.target`）。
-自分自身を参照する関数（`format` が `regs` を読むなど）は `let rec target = { ... }` で書けます。
+自分自身を参照する関数（`format` が `int.names` を読むなど）は `let rec target = { ... }` で書けます。
+
+整数レジスタと浮動小数点レジスタは、同じ形のレコード `Target.regfile`（`names`・`args`・`ret`・`temps`・
+`callee`・`move_asm`・`naive_scratch`）にまとめ、`Target.t` の `int` と `float` に 1 つずつ持たせました
+（Python の `regs`・`fnames`、`temps`・`ftemps` のような対の名前に当たります）。実数のレジスタは temp 32..63 で、
+`float.names` は temp − 32 で引きます。
 
 基底クラスに一度だけ書かれた `caller`・`allocatable`・`colours`・`k_error`・`reg_name` と、幅の付いた
 置き換え（`` `d0.w `` や `` `s0.b ``、正規表現 `` `([sd])(\d+)(?:\.([a-z]))? ``）をする `format_instr` は、
@@ -44,17 +49,21 @@ temp n が x(n−1)、x86-64 は temp n がハードウェアの番号 n−1 の
 ### 選択器の骨組み
 
 `common.py` の `BaseSelector` は、サブクラスが `li`・`store_arg`・`call_asm`・`jump_asm`・`quad`・`branch` を
-埋める形です。OCaml では選択器の状態のレコード `Common.sel` に、この 6 つを関数のフィールドとして
-持たせました（`store_arg` は 9 個目からの引数を `sp` からの位置に書くもの。x86-64 は `rsp` を基底にした
+埋める形です。OCaml では選択器の状態のレコード `Common.sel` に、機械の部品のレコード `Common.ops`
+（この 6 つに、実数の `fconst_asm`・`cross`・`fbinop`・`fload`・`fstore`・`start_block` を足したもの）を
+持たせました。RISC-V の `select.ml` も同じ `Common.run` を使い、`Select.ops` が RISC-V の部品です
+（Python の `select.py` は別のクラスですが、骨組みは同じなので 1 つにしました）（`store_arg` は 9 個目からの引数を `sp` からの位置に書くもの。x86-64 は `rsp` を基底にした
 普通の `Store`、AArch64 は `sp` をテンプレートに直接書きます。Sable の
 [7章 §5](../../Sable/doc/07-select.md)）。`Common.reg`・`to_`・`call`・`term`・`run` はそのフィールドを呼ぶので、継承なしで
 同じ形になります。
 
 出力を同じにするために気を付けたのは次のところです。
 
-* 条件分岐の fall-through のラベル `.f<n>` の n は、**分岐の比較の命令を出す前の**出力の長さです
-  （`common.py` は `fall` を先に決めてから `branch` を呼びます）。RISC-V の `select.py` は
-  比較のレジスタを用意した後で決めるので、2 つは違う順番のまま写してあります。
+* 条件分岐の fall-through のラベル `.f<n>` の n は、AArch64 と x86-64 では**分岐の比較の命令を出す前の**
+  出力の長さです（`common.py` は `fall` を先に決めてから `branch` を呼びます）。RISC-V の `select.py` は
+  比較のレジスタを用意した後で決めるので、2 つは違う順番のまま写してあります。`Common.term` は両方の
+  successor のラベルを遅延（`Lazy.t`）で `branch` に渡し、各機械が好きな時点で `Lazy.force` します
+  （AArch64 と x86-64 は最初に、RISC-V はレジスタを用意した後）。
 * OCaml は関数の引数を右から評価します。Python のリスト `[self.reg(a), self.reg(b)]` のように
   2 つの副作用（temp を作り `li` を出す）が並ぶところは、必ず `let` で左から順に束縛しました。
 * 9 個目からの引数は、Python と同じく呼び出しではスタックへの格納を**全て先に**、レジスタへの move を
@@ -69,7 +78,7 @@ temp n が x(n−1)、x86-64 は temp n がハードウェアの番号 n−1 の
 ### スピルと naive 割り付け
 
 `Regalloc.allocate` と `Naive.allocate` は `?target` を取り（省略時は RISC-V）、見るのは
-`colours`、スピルの 2 命令、`naive_scratch` だけです。x86-64 では naive の作業用レジスタ
+`colours`、スピルの 2 命令、`int.naive_scratch` と `float.naive_scratch` だけです。x86-64 では naive の作業用レジスタ
 `rbx`・`r12`・`r13` が callee-saved なので、入口で枠に保存し、各 `ret` の前に戻します（`keep`）。
 その枠は、他のどのスピルの枠よりも先に作ります（スロットの順番がフレームの配置を決めるため）。
 

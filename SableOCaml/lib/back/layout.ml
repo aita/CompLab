@@ -331,11 +331,12 @@ let peel_entry (f : function_) : bool =
       | _ -> false)
     | _ -> false
 
+(* A routine's blocks, as [snapshot] copied them: restored if shrink-wrapping does not pay. *)
 type snapshot = {
-  saved_blocks : (block_id * block) list;
-  saved_entry : block_id;
-  saved_next_temp : int;
-  saved_next_block : int;
+  blocks : (block_id * block) list;  (** copies, in the order of [f.blocks] *)
+  entry : block_id;
+  next_temp : int;
+  next_block : int;
 }
 
 let snapshot (f : function_) : snapshot =
@@ -343,15 +344,15 @@ let snapshot (f : function_) : snapshot =
     { id = b.id; phis = List.map (fun phi -> { phi with dst = phi.dst }) b.phis;
       body = List.map copy_quad b.body; term = copy_term b.term }
   in
-  { saved_blocks = List.map (fun (i, b) -> (i, copy b)) (Ordered_table.bindings f.blocks);
-    saved_entry = f.entry; saved_next_temp = f.next_temp; saved_next_block = f.next_block }
+  { blocks = List.map (fun (i, b) -> (i, copy b)) (Ordered_table.bindings f.blocks);
+    entry = f.entry; next_temp = f.next_temp; next_block = f.next_block }
 
 let restore (f : function_) (s : snapshot) =
   Ordered_table.clear f.blocks;
-  List.iter (fun (i, b) -> Ordered_table.replace f.blocks i b) s.saved_blocks;
-  f.entry <- s.saved_entry;
-  f.next_temp <- s.saved_next_temp;
-  f.next_block <- s.saved_next_block
+  List.iter (fun (i, b) -> Ordered_table.replace f.blocks i b) s.blocks;
+  f.entry <- s.entry;
+  f.next_temp <- s.next_temp;
+  f.next_block <- s.next_block
 
 (* The [ret] a block can end with in place of its terminator: its own, or
    that of the empty block it jumps to. *)

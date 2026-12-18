@@ -104,15 +104,15 @@ let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
 (* The state of one module's compilation (compiler.py ModuleCompiler). *)
 type module_compiler = {
   target : Target.t;
-  optimize : bool;
+  optimize : bool;  (** -O *)
   regalloc : regalloc;
-  k : int;
-  m : Quad.module_;
+  k : int;  (** the number of colours the allocator may use *)
+  m : Quad.module_;  (** rewritten in place *)
   dumps : (Stage.t, string list) Hashtbl.t;  (* stage -> texts, reversed *)
   places : (string * int) list;  (* -O: in-place updates per routine *)
   calls : (string * (int * int)) list;  (* -O: tail calls and inlined calls per routine *)
   promotion : Promote.t option;  (* -O: module-wide facts for register promotion *)
-  tune : Target.tuning option;
+  tune : Target.tuning option;  (** what -O asks of selection and the emitter *)
   callee : int list;  (* the callee-saved registers among the K colours *)
   fcallee : int list;  (* the same for reals *)
 }

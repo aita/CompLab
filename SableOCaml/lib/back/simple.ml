@@ -136,13 +136,14 @@ let vn_key = function
   | FrameAddr { slot; base; _ } -> Some (KFrame (slot, base))
   | _ -> None
 
-(* The tables of value numbering, with what the current block added. *)
+(* The tables of value numbering, with what the current block added; made once per routine,
+   mutated while its blocks are numbered. *)
 type tables = {
   table : (key, temp) Hashtbl.t;  (** the temp that holds each key's value *)
   checks : (key, unit) Hashtbl.t;  (** the checks made *)
-  mutable added : key list;
-  mutable added_checks : key list;
-  mutable changed : bool;
+  mutable added : key list;  (** the keys the current block put in [table] (removed at its end) *)
+  mutable added_checks : key list;  (** the same for [checks] *)
+  mutable changed : bool;  (** some quad was replaced *)
 }
 
 (* A quad of the block being numbered: a copy of the earlier result, nothing

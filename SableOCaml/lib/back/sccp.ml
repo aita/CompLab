@@ -27,14 +27,15 @@ let meet a b =
 (* A use of a temp: a φ, a body instruction, or the terminator of a block. *)
 type item = IPhi of phi | IQuad of quad | ITerm
 
+(* The state of one run of the analysis: made by [create], mutated until the worklists are empty. *)
 type t = {
   f : function_;
-  value : (temp, lat) Hashtbl.t;
-  exec_edges : (block_id * block_id, unit) Hashtbl.t;
-  reached : (block_id, unit) Hashtbl.t;
+  value : (temp, lat) Hashtbl.t;  (** the lattice value of every temp (absent: Top) *)
+  exec_edges : (block_id * block_id, unit) Hashtbl.t;  (** the edges found executable *)
+  reached : (block_id, unit) Hashtbl.t;  (** the blocks found reachable *)
   users : (temp, (block_id * item) list) Hashtbl.t;  (* temp -> its uses, in code order *)
-  mutable edge_work : (block_id * block_id) list;
-  mutable ssa_work : temp list;
+  mutable edge_work : (block_id * block_id) list;  (** the CFG worklist *)
+  mutable ssa_work : temp list;  (** the SSA worklist: temps whose value changed *)
 }
 
 let create (f : function_) =

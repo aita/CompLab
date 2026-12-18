@@ -37,14 +37,15 @@ type items = (block_id, item list) Hashtbl.t
 let items_of (items : items) b = Hashtbl.find items b
 let append_items (items : items) b more = Hashtbl.replace items b (items_of items b @ more)
 
+(* The module-wide facts, computed once by [analyse] before any routine changes; read-only. *)
 type t = {
-  promotable : IS.t;
+  promotable : IS.t;  (** the slots that may live in temps *)
   foreign : (int, unit) Hashtbl.t;  (** slots named by a routine other than the owner *)
-  slot_size : (int, int) Hashtbl.t;
-  owner : (int, string) Hashtbl.t;
+  slot_size : (int, int) Hashtbl.t;  (** slot -> bytes *)
+  owner : (int, string) Hashtbl.t;  (** slot -> the routine that declares it *)
   stable : IS.t;  (** slots no routine stores to through a base, whose address goes nowhere *)
-  may_read : (string, IS.t) Hashtbl.t;
-  may_write : (string, IS.t) Hashtbl.t;
+  may_read : (string, IS.t) Hashtbl.t;  (** routine -> the promotable slots a call may read *)
+  may_write : (string, IS.t) Hashtbl.t;  (** the same for writes *)
 }
 
 let size_of p s = Hashtbl.find p.slot_size s
@@ -185,8 +186,9 @@ let around_call p slots q fn ~after =
 
 (* Section: the module-wide facts, computed once before any routine changes. *)
 
-(* Where a temp defined by a [FrameAddr] points: the slot, and whether through a base. *)
-type frame_address = { addr_slot : int; through_base : bool }
+(* Where a temp defined by a [FrameAddr] points: the slot, and whether through a base.
+   Built by [frame_addresses], read-only after. *)
+type frame_address = { slot : int; through_base : bool }
 
 (* The routine that owns each slot, and the slot's size. *)
 let slot_owners (m : module_) =
@@ -212,7 +214,7 @@ let frame_addresses owner (f : function_) ~bad ~foreign =
       let mine = Hashtbl.find_opt owner s = Some f.name in
       if (not (Hashtbl.mem owner s)) || (base = None) <> mine || Hashtbl.find ndefs dst <> 1 then
         Hashtbl.replace bad s ();
-      Hashtbl.replace addr dst { addr_slot = s; through_base = base <> None };
+      Hashtbl.replace addr dst { slot = s; through_base = base <> None };
       if base <> None then Hashtbl.replace foreign s ()
     | _ -> ()
   in
@@ -224,14 +226,14 @@ let frame_addresses owner (f : function_) ~bad ~foreign =
 let check_accesses slot_size addr (f : function_) ~bad =
   let access t off width into =
     match Hashtbl.find_opt addr t with
-    | Some { addr_slot = s; through_base } ->
+    | Some ({ slot = s; through_base } : frame_address) ->
       if off <> 0L || Some width <> Hashtbl.find_opt slot_size s then Hashtbl.replace bad s ();
       if through_base then IS.add s into else into
     | None -> into
   in
   let escapes t =
     match Hashtbl.find_opt addr t with
-    | Some { addr_slot; _ } -> Hashtbl.replace bad addr_slot ()
+    | Some ({ slot; _ } : frame_address) -> Hashtbl.replace bad slot ()
     | None -> ()
   in
   let visit (reads, writes) = function
@@ -498,8 +500,9 @@ let rewrite_own (p : t) (f : function_) : int =
 
 (* Section: promotion in a nested routine, of its parents' slots. *)
 
-(* A [FrameAddr] through a base, as found in a nested routine. *)
-type based_address = { based_slot : int option; base_temp : temp }
+(* A [FrameAddr] through a base, as found in a nested routine: the slot (None: the frame
+   pointer itself) of the frame the base temp holds.  Built by [frame_keys], read-only. *)
+type based_address = { slot : int option; base : temp }
 
 (* The frame each base temp of [f] holds, as the link slots followed from
    [f]'s static link to reach it (the link itself: []). *)
@@ -508,7 +511,7 @@ let frame_keys p (f : function_) link ndef =
   let note_base = function
     | FrameAddr { dst; slot; base = Some bt } ->
       Hashtbl.replace bases bt ();
-      if ndef dst = 1 then Hashtbl.replace based dst { based_slot = slot; base_temp = bt }
+      if ndef dst = 1 then Hashtbl.replace based dst { slot; base = bt }
     | Call { link = Some (Temp t); _ } -> Hashtbl.replace bases t ()
     | _ -> ()
   in
@@ -520,8 +523,9 @@ let frame_keys p (f : function_) link ndef =
       when Hashtbl.mem bases dst && (not (Hashtbl.mem key dst)) && ndef dst = 1
            && Hashtbl.mem based base -> (
       match Hashtbl.find based base with
-      | { based_slot = Some ls; base_temp } when IS.mem ls p.stable && Hashtbl.mem key base_temp ->
-        Hashtbl.replace key dst (Hashtbl.find key base_temp @ [ ls ]);
+      | ({ slot = Some ls; base = bt } : based_address)
+        when IS.mem ls p.stable && Hashtbl.mem key bt ->
+        Hashtbl.replace key dst (Hashtbl.find key bt @ [ ls ]);
         true
       | _ -> changed)
     | _ -> changed

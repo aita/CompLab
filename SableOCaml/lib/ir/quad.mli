@@ -91,7 +91,10 @@ val show_real : int64 -> string
 (** {1 Instructions and functions} *)
 
 (** A φ: its arguments are ordered like a Python dict (predecessor -> value). *)
-type phi = { mutable dst : temp; mutable args : (block_id * operand) list }
+type phi = {
+  mutable dst : temp;  (** the temp the φ defines *)
+  mutable args : (block_id * operand) list;  (** predecessor -> the value on that edge *)
+}
 
 type quad =
   | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
@@ -121,29 +124,35 @@ type term =
   | Jump of { mutable target : block_id }
   | Ret of { mutable value : operand option }
 
-(** A basic block: its φs, its straight-line body and its terminator. *)
+(** A basic block: its φs, its straight-line body and its terminator.  Made by
+    [new_block] (or the front end's lowering), mutated by every pass. *)
 type block = {
   id : block_id;
-  mutable phis : phi list;
+  mutable phis : phi list;  (** at the top, in order; empty before SSA and after its destruction *)
   mutable body : quad list;
   mutable term : term;
 }
 
 (** A frame slot: a variable that lives in memory. *)
-type slot = { size : int; align : int; name : string }
+type slot = {
+  size : int;  (** bytes *)
+  align : int;  (** bytes, a power of two *)
+  name : string;  (** the variable's source name, for the dumps *)
+}
 
-(** A routine: its parameters, static link, blocks and frame slots. *)
+(** A routine: its parameters, static link, blocks and frame slots.  Built by
+    the front end's lowering, then rewritten in place by the passes. *)
 type function_ = {
-  name : string;
-  mutable params : temp list;
-  mutable link : temp option;
+  name : string;  (** the assembly label *)
+  mutable params : temp list;  (** the temps that receive the arguments, in order *)
+  mutable link : temp option;  (** the temp that receives the static link of a nested routine *)
   mutable entry : block_id;
-  blocks : (block_id, block) Ordered_table.t;
+  blocks : (block_id, block) Ordered_table.t;  (** in the order they were made *)
   slots : (slot_id, slot) Ordered_table.t;
-  mutable next_temp : int;
-  mutable next_block : int;
-  mutable has_calls : bool;
-  loop_depth : (block_id, int) Hashtbl.t;
+  mutable next_temp : int;  (** the next temp [new_temp] gives *)
+  mutable next_block : int;  (** the next id [new_block] gives *)
+  mutable has_calls : bool;  (** the routine calls another (set by the lowering) *)
+  loop_depth : (block_id, int) Hashtbl.t;  (** loop nesting of each preheader (Forest), else 0 *)
   mutable fregs : bool;  (** the module uses reals: temps 32..63 are FP registers *)
   mutable freal : (temp, unit) Hashtbl.t;  (** the virtual temps in FP registers *)
 }
@@ -156,18 +165,18 @@ type fsig = bool list * bool
 
 (** Static data: a variable of the program or a unit, or a constant. *)
 type data = {
-  label : string;
-  size : int;
-  align : int;
+  label : string;  (** the assembly label *)
+  size : int;  (** bytes *)
+  align : int;  (** bytes, a power of two *)
   init : string option;  (** None: zero-initialised (.bss) *)
   readonly : bool;
 }
 
 (** A program or a unit: its routines and data. *)
 type module_ = {
-  mutable functions : function_ list;
+  mutable functions : function_ list;  (** inlining and the like add or remove routines *)
   data : data list;
-  main : string;
+  main : string;  (** the label of the program's entry routine *)
   exports : string list;  (** labels made .globl (a unit's interface and its init), in order *)
   mutable fsig : (string * fsig) list;  (** the routines with a real parameter or result *)
 }
