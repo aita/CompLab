@@ -189,6 +189,17 @@ let le64 (n : int64) =
 let rec encode_init (info : info) (init : expr) (t : ty) : string =
   match init.e, t with
   | InitList items, TArray { elem; _ } -> String.concat "" (List.map (fun x -> encode_init info x elem) items)
+  | _, TSet _ ->
+      (* The bits of the elements a set of this size holds (as on assignment). *)
+      let n = size_of t in
+      let b = Bytes.make n '\000' in
+      IntSet.iter
+        (fun x ->
+          if x >= 0 && x < 8 * n then
+            Bytes.set b (x / 8) (Char.chr (Char.code (Bytes.get b (x / 8)) lor (1 lsl (x mod 8)))))
+        (Option.get (set_value info init));
+      Bytes.to_string b
+  | _, TPointer _ -> String.make 8 '\000'             (* nil *)
   | _ -> (
       let v = Hashtbl.find info.consts init.eid in
       match t with

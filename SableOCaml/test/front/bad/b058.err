@@ -1,1 +1,1 @@
-bad/b058.pas:1:28: expression expected but 'string' found
+bad/b058.pas:1:21: set base must be an ordinal type

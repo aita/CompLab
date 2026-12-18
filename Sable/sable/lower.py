@@ -41,7 +41,8 @@ from . import quad as Q
 from . import types as T
 from .constfold import TWO_TO_63
 from .quad import DIVISION_BY_ZERO, INVALID_FLOAT_OP, NIL_POINTER, RANGE_CHECK, Imm, Op, Operand, Temp
-from .semant import REAL_UNIT, BuiltinSym, ConstSym, Info, RoutineSym, VarKind, VarSym, WithField, ordinal_value
+from .semant import (REAL_UNIT, BuiltinSym, ConstSym, Info, RoutineSym, VarKind, VarSym, WithField, ordinal_value,
+                     set_value)
 from .source import Pos, error
 from .types import PType
 
@@ -146,6 +147,14 @@ def encode_init(init: A.Init, t: PType, info: Info) -> bytes:
     if isinstance(init, A.InitList):
         assert isinstance(t, T.ArrayT)
         return b"".join(encode_init(x, t.elem, info) for x in init.items)
+    if isinstance(t, T.SetT):
+        # The bits of the elements a set of this size holds (as on assignment).
+        elems = set_value(init, info)
+        assert elems is not None
+        n = T.size_of(t)
+        return sum(1 << x for x in elems if 0 <= x < 8 * n).to_bytes(n, "little")
+    if isinstance(t, T.PointerT):
+        return bytes(8)                         # nil
     v = info.consts[init]
     if isinstance(t, T.RealT):
         assert not isinstance(v, str)

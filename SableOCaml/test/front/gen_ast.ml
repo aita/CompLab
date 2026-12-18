@@ -161,7 +161,7 @@ let rec decl ?(iface = false) st d : decl =
         { rpos = pos0; rname = name st;
           params = (if chance st 2 then [] else List.init (1 + rint st 2) (fun _ -> param st));
           result = (if is_fn then Some (type_ref st) else None);
-          rbody = (if iface || chance st 4 then None else Some (block st (d - 1))) }
+          rbody = (if iface || chance st 4 then None else Some (block st (d - 1))); is_fn }
 
 and block st d : block =
   { bpos = pos0; decls = List.init (rint st 4) (fun _ -> decl st d); body = compound st (d + 1) }
@@ -238,7 +238,7 @@ let rec nd (d : decl) : decl =
       Routine
         { rpos = pos0; rname = nn r.rname;
           params = List.map (fun g -> { ppos = pos0; mode = g.mode; pnames = List.map nn g.pnames; ptype = nt g.ptype }) r.params;
-          result = Option.map nt r.result; rbody = Option.map nb r.rbody }
+          result = Option.map nt r.result; rbody = Option.map nb r.rbody; is_fn = r.is_fn }
 
 and nb (b : block) = { bpos = pos0; decls = List.map nd b.decls; body = ns b.body }
 

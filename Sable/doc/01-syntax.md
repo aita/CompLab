@@ -203,10 +203,10 @@ type        = simpleType
             | [ "packed" ] "array" "[" simpleType { "," simpleType } "]" "of" type
             | "record" [ fieldList ] "end"
             | "set" "of" simpleType
-            | "^" ident .
+            | "^" ( ident | "string" ) .
 simpleType  = "(" identList ")" | simpleExpr [ ".." simpleExpr ] .
 fieldList   = identList ":" type { ";" [ identList ":" type ] } .
-routine     = ( "procedure" ident [ params ] | "function" ident [ params ] ":" typeRef )
+routine     = ( "procedure" ident [ params ] | "function" ident [ params ] [ ":" typeRef ] )
               ";" ( block | "forward" ) ";" .
 params      = "(" paramGroup { ";" paramGroup } ")" .
 paramGroup  = [ "var" | "const" ] identList ":" typeRef .
@@ -231,13 +231,23 @@ factor      = number | string | "nil" | designator | "not" factor | "@" designat
             | "(" expr { "," expr } ")"
             | "[" [ elem { "," elem } ] "]" .
 elem        = expr [ ".." expr ] .
-designator  = ident { "." ident | "[" expr { "," expr } "]" | "^" | "(" arg { "," arg } ")" } .
+designator  = ( ident | "string" ) { "." ident | "[" expr { "," expr } "]" | "^" | "(" arg { "," arg } ")" } .
 arg         = expr [ ":" expr [ ":" expr ] ] .
 identList   = ident { "," ident } .
 ```
 
 `routine` の `"forward"` は予約語で、`Parser.routine` は `self.at_kw("forward")` で見分けます。
-`forward` のときは本体を `None` にして返し、名前の突き合わせは意味解析がします。
+`forward` のときは本体を `None` にして返し、名前の突き合わせは意味解析がします。関数の `":" typeRef`
+を省けるのは `forward` 宣言の後の本体だけですが（Turbo Pascal と同じ）、構文はそれを知らないので、
+省いてよいかは意味解析が決めます（`Routine.function` が関数か手続きかを覚えています）。以前の
+`heading` は関数ならいつも `:` を求めたので、本体の `function F;` が「':' expected but ';' found」に
+なっていました（[16 章](16-props.md)のバグ 23）。
+
+`designator` の先頭の `"string"` は、`SizeOf(string)`・`SizeOf(string[5])`・`High(string)` のための
+ものです。予約語 `string` を名前 `string` として読み、意味解析は組み込みの型の名前として引きます
+（`string` と綴る名前は宣言できないので、ほかの名前とは混ざりません）。`type` の `"^" "string"` も同じく
+`TPointer` の行き先を `string` にします。以前はどちらも名前しか読まず、`SizeOf(String)` と `^String` が
+構文の誤りでした（バグ 25 と 26）。
 
 いくつか、文法の段で決めていることがあります。
 

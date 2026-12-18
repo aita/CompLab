@@ -208,7 +208,7 @@ and factor st =
   | REAL v -> literal st p (RealLit v)
   | STRING s -> literal st p (StrLit s)
   | KEYWORD Kw.Nil -> literal st p NilLit
-  | IDENT _ -> designator st
+  | IDENT _ | KEYWORD Kw.String -> designator st     (* string names its type, as in SizeOf(string) *)
   | SYM Sym.Lparen ->
       (* factor = "(" expr {"," expr} ")": one expression is a parenthesised
          expression, several are an aggregate. *)
@@ -260,7 +260,12 @@ and set_elem st =
   else (lo, None)
 
 and designator st =
-  let n = ident st in
+  let n =
+    if at_kw st [ Kw.String ] then
+      let t = advance st in
+      { npos = t.pos; id = "string"; text = t.text }
+    else ident st
+  in
   let rec go e h =
     let p = (tok st).pos in
     match (tok st).tok with
@@ -376,13 +381,16 @@ and type_inner st : type_expr =
     end
     else if at_sym st [ Sym.Caret ] then begin
       ignore (advance st);
-      let n = ident st in
-      if at_sym st [ Sym.Dot ] then begin
-        (* ^U.T *)
-        ignore (advance st);
-        { tpos = p; t = TPointer ((ident st).id, Some n.id) }
+      if at_kw st [ Kw.String ] then (ignore (advance st); { tpos = p; t = TPointer ("string", None) })
+      else begin
+        let n = ident st in
+        if at_sym st [ Sym.Dot ] then begin
+          (* ^U.T *)
+          ignore (advance st);
+          { tpos = p; t = TPointer ((ident st).id, Some n.id) }
+        end
+        else { tpos = p; t = TPointer (n.id, None) }
       end
-      else { tpos = p; t = TPointer (n.id, None) }
     end
     else simple_type st
   end
@@ -568,8 +576,11 @@ let heading st =
     end
     else []
   in
-  let result = if is_fn then (ignore (sym st Sym.Colon); Some (type_ref st)) else None in
-  (name, params, result)
+  (* the body of a forward function may leave out the result type *)
+  let result =
+    if is_fn && not (at_sym st [ Sym.Semi ]) then (ignore (sym st Sym.Colon); Some (type_ref st)) else None
+  in
+  (name, params, result, is_fn)
 
 (* {"const" ... | "type" ... | "var" ... | routine}: the declarations in order. *)
 let decl_part st routine =
@@ -588,7 +599,7 @@ let decl_part st routine =
   go []
 
 let rec routine st =
-  let name, params, result = heading st in
+  let name, params, result, is_fn = heading st in
   ignore (sym st Sym.Semi);
   let body =
     if at_kw st [ Kw.Forward ] then (ignore (advance st); None)
@@ -600,7 +611,7 @@ let rec routine st =
     end
   in
   ignore (sym st Sym.Semi);
-  Routine { rpos = name.npos; rname = name; params; result; rbody = body }
+  Routine { rpos = name.npos; rname = name; params; result; rbody = body; is_fn }
 
 and decls st = decl_part st routine
 
@@ -638,9 +649,9 @@ let program st : program =
 (* The interface: constants, types, variables and routine headings. *)
 let interface_decls st =
   decl_part st (fun st ->
-      let name, params, result = heading st in
+      let name, params, result, is_fn = heading st in
       ignore (sym st Sym.Semi);
-      Routine { rpos = name.npos; rname = name; params; result; rbody = None })
+      Routine { rpos = name.npos; rname = name; params; result; rbody = None; is_fn })
 
 (* With [iface_only] the parse stops at "implementation": a user of the
    unit reads no further (Python's iface_only). *)

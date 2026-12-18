@@ -360,8 +360,9 @@ class Routine:
     pos: Pos
     name: Name
     params: tuple[Param, ...]
-    result: TypeExpr | None  # None for a procedure
+    result: TypeExpr | None  # None for a procedure, or a function's body that leaves it out
     body: Block | None       # None for a forward declaration
+    function: bool = False
 
 
 type Decl = ConstDecl | TypeDecl | VarDecl | Routine
