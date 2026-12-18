@@ -232,6 +232,7 @@ type checker = {
   mutable routine : routine_sym option;
   mutable loops : int;
   mutable scope : scope;
+  with_records : (int, expr list) Hashtbl.t;  (* a with's records, for const_root *)
 }
 
 (* Record an error; the expression it is about gets the type [TError]. *)
@@ -258,7 +259,8 @@ let top_scope () =
 
 let new_checker ?info ?load () =
   { info = (match info with Some i -> i | None -> new_info ()); load; qual = Hashtbl.create 16;
-    errors = []; routine = None; loops = 0; scope = top_scope () }
+    errors = []; routine = None; loops = 0; scope = top_scope ();
+    with_records = Hashtbl.create 16 }
 
 let set_const c (e : expr) v = Hashtbl.replace c.info.consts e.eid v
 let get_const c (e : expr) = Hashtbl.find_opt c.info.consts e.eid
@@ -373,22 +375,28 @@ and is_designator c (e : expr) =
   | Deref _ -> true
   | _ -> false
 
-(* The const parameter a designator is part of (cs[1], cr.f), if any;
-   through a pointer (cp^.f) it is not the parameter that changes. *)
-let rec const_root c (e : expr) : name option =
-  let e = unaliased c e in
-  match e.e with
-  | Name n -> (
-      match Hashtbl.find_opt c.info.refs e.eid with
-      | Some (SVar v) when v.vkind = Param && v.vmode = Const -> Some n
-      | _ -> None)
-  | Field (b, _, _) | Index (b, _, _) -> const_root c b
-  | _ -> None
+(* The const parameter a designator is part of (cs[1], cr.f, a field named
+   in [with cr do]), if any, with the position to report; through a pointer
+   (cp^.f) it is not the parameter that changes. *)
+let const_root c (e : expr) : (string * pos) option =
+  let rec go at (e : expr) =
+    let e = unaliased c e in
+    match e.e with
+    | Name n -> (
+        match Hashtbl.find_opt c.info.refs e.eid with
+        | Some (SWithField { with_id; windex; _ }) ->
+            go (Some (Option.value at ~default:n.npos)) (List.nth (Hashtbl.find c.with_records with_id) windex)
+        | Some (SVar v) when v.vkind = Param && v.vmode = Const -> Some (n.text, Option.value at ~default:n.npos)
+        | _ -> None)
+    | Field (b, _, _) | Index (b, _, _) -> go at b
+    | _ -> None
+  in
+  go None e
 
 (* e is about to be changed (Inc, Read, a var argument...): not a const parameter. *)
 let no_const c (e : expr) =
   match const_root c e with
-  | Some n -> err_ c n.npos (Printf.sprintf "cannot modify the const parameter '%s'" n.text)
+  | Some (text, pos) -> err_ c pos (Printf.sprintf "cannot modify the const parameter '%s'" text)
   | None -> ()
 
 (* The address of the designator's root variable is needed. *)
@@ -1133,7 +1141,7 @@ let lvalue c (e : expr) : ty =
       if not (is_designator c e) then err c e.epos "cannot assign to this expression"
       else
         match const_root c e with
-        | Some n -> err c n.npos (Printf.sprintf "cannot assign to the const parameter '%s'" n.text)
+        | Some (text, pos) -> err c pos (Printf.sprintf "cannot assign to the const parameter '%s'" text)
         | None -> t
 
 (* The label's value; None if it has none (the error is reported). *)
@@ -1182,6 +1190,7 @@ let rec stmt c (s : stmt) =
 and with_stmt c (s : stmt) recs b =
   let outer = c.scope in
   c.scope <- new_scope (Some c.scope) c.routine;
+  Hashtbl.replace c.with_records s.sid recs;
   let rts =
     List.mapi
       (fun k (r : expr) ->

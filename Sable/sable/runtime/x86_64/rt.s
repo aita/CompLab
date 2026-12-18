@@ -223,27 +223,47 @@ __rt_writeln:
     mov edi, 10
     jmp __rt_putc
 
-__rt_int_str:                   # rdi = value, rsi = destination string, rdx = its max length
+__rt_int_str:                   # rdi = value, rsi = destination string, rdx = its max length, rcx = field width
     push rbx
     push r12
+    push r13
     sub rsp, 32
     mov rbx, rsi
     mov r12, rdx
+    mov r13, rcx
     mov rsi, rsp
     call __rt_digits            # rdi = digits, rsi = count
-    cmp rsi, r12
-    jle 1f
-    mov rsi, r12
-1:  mov byte ptr [rbx], sil
-2:  test rsi, rsi
-    jz 3f
+    xor ecx, ecx                # spaces: width - count, if positive
+    cmp rsi, r13                # compare, as width - count may overflow
+    jge 1f
+    mov rcx, r13
+    sub rcx, rsi
+1:  cmp rcx, r12                # at most the max length
+    jle 2f
+    mov rcx, r12
+2:  mov rdx, rcx                # the length: at most the max length
+    add rdx, rsi
+    cmp rdx, r12
+    jle 3f
+    mov rdx, r12
+3:  mov byte ptr [rbx], dl
+    sub rdx, rcx                # the digits that fit
+4:  test rcx, rcx
+    jz 5f
+    mov byte ptr [rbx + 1], 32
+    inc rbx
+    dec rcx
+    jmp 4b
+5:  test rdx, rdx
+    jz 6f
     movzx eax, byte ptr [rdi]
     mov byte ptr [rbx + 1], al
     inc rdi
     inc rbx
-    dec rsi
-    jmp 2b
-3:  add rsp, 32
+    dec rdx
+    jmp 5b
+6:  add rsp, 32
+    pop r13
     pop r12
     pop rbx
     ret

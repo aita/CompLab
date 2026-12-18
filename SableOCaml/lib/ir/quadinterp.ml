@@ -232,8 +232,11 @@ let rt_call rt name (args : int64 list) : int64 =
   | Some Str_pos, [ sub; s ] ->
       let x = pstr rt (i sub) and y = pstr rt (i s) in
       if x = "" then 0L else Int64.of_int (str_pos x y)
-  | Some Int_str, [ v; dst; maxlen ] ->
-      set_pstr rt (i dst) (Int64.to_string v) (i maxlen);
+  | Some Int_str, [ v; dst; maxlen; w ] ->
+      (* right-aligned in w columns, as Write does, then cut to maxlen *)
+      let d = Int64.to_string v in
+      let pad = if w > Int64.of_int (String.length d) then min (Int64.sub w (Int64.of_int (String.length d))) 255L else 0L in
+      set_pstr rt (i dst) (String.make (i pad) ' ' ^ d) (i maxlen);
       0L
   | Some Upcase, [ c ] ->
       let lower_a = Int64.of_int (Char.code 'a') and lower_z = Int64.of_int (Char.code 'z') in
