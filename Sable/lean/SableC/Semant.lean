@@ -268,13 +268,21 @@ def fold (op : A.BinOp) (a b : Int) : Option Int :=
 /-- Int(x)、Trunc(x)、Round(x) は `Real` に（Python の `real_int`・`real_trunc`・`real_round`）。 -/
 def realInt := Real.int
 
-/-- 型 `t` の値が実数か、実数を持つか（モジュールは SysReal を使う）。 -/
-partial def hasReal (ts : TyTab) (t : Ty) : Bool :=
-  match ts.get t with
-  | .real => true
-  | .array _ el _ => hasReal ts el
-  | .record fs .. => fs.any fun (_, _, ft) => hasReal ts ft
-  | _ => false
+/-- 型 `t` の値が実数か、実数を持つか（モジュールは SysReal を使う）。レコード型は DAG で、
+    `W1 = record a, b: W0 end` は W0 を二度指すので、40 段では道が 2^40 本ある。型ごとに一度だけ
+    調べる（答えを表に覚える）。 -/
+partial def hasRealIn (ts : TyTab) (t : Ty) : StateM (HashMap Ty Bool) Bool := do
+  if let some b := (← get)[t]? then return b
+  let b ← match ts.get t with
+    | .real => pure true
+    | .array _ el _ => hasRealIn ts el
+    | .record fs .. => fs.anyM fun (_, _, ft) => hasRealIn ts ft
+    | _ => pure false
+  modify (·.insert t b)
+  return b
+
+/-- 型 `t` の値が実数か、実数を持つか（`hasRealIn` を空の表から）。 -/
+def hasReal (ts : TyTab) (t : Ty) : Bool := (hasRealIn ts t).run' {}
 
 /-- 実数を整数にするには、どうするかを言う。 -/
 def truncHint (ts : TyTab) (dst src : Ty) : String :=

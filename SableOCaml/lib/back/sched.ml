@@ -100,11 +100,14 @@ let schedule_run (run : instr array) (tg : Target.t) colour : instr array * int 
         in
         match e with
         | Some e ->
-          succ.(k) <- succ.(k) @ [ (j, e) ];
-          pred.(j) <- pred.(j) @ [ (k, e) ]
+          (* consed, so newest first; reversed below (an append here made
+             building the graph cubic) *)
+          succ.(k) <- (j, e) :: succ.(k);
+          pred.(j) <- (k, e) :: pred.(j)
         | None -> ()
       done
     done;
+    let succ = Array.map List.rev succ and pred = Array.map List.rev pred in
 
     (* priority: the longest path to the end of the run *)
     let prio = Array.make n 0 in
