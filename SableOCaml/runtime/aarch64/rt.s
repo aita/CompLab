@@ -349,9 +349,17 @@ __rt_read_int:
     sub x9, x0, #48
     cmp x9, #10
     b.hs 7f
+    mov x11, #-1
+    lsr x11, x11, #1
+    add x11, x11, x20           // the largest magnitude: 2^63 - 1, or 2^63 after a minus
     mov x10, #10
+    udiv x12, x11, x10
+    cmp x19, x12
+    b.hi 9f                     // x19 * 10 would pass it: too big for 64 bits
     mul x19, x19, x10
     add x19, x19, x9
+    cmp x19, x11
+    b.hi 9f
     bl __rt_getc
     b 6b
 7:  mov x0, x19

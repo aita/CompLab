@@ -359,6 +359,11 @@ private def isReg (e : A.Expr) : LowerM (Option Temp) := do
       if let .reg t ← varLoc v then return some t
   return none
 
+/-- 呼び出しの "(" で {$R+} だったか。 -/
+private def callRcheck : A.Expr → Bool
+  | .call _ _ _ _ rc => rc
+  | _ => false
+
 private def rangeCheck (v : Operand) (t : Ty) : LowerM Unit := do
   let ts ← tys
   if ts.isSubrange t || ts.isEnum t then
@@ -599,7 +604,7 @@ private partial def value (e : A.Expr) : LowerM Operand := do
     | some (.const _ _ (.set c)) => setCons c
     | _ => bug "unexpected name"
   | .field .. | .index .. | .deref .. => loadPlace e
-  | .call _ _ _ args => callExpr e args
+  | .call _ _ _ args _ => callExpr e args
   | .nilLit .. => return imm 0
   | .unary _ _ op x =>
     let xv ← value x
@@ -779,7 +784,15 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
       if P.mode == .var then
         argv := argv.push (.temp (← address a.expr))
       else if ts.isString P.type then
-        argv := argv.push (.temp (← stringAddr a.expr))
+        let src ← stringAddr a.expr
+        let aty ← ty a.expr
+        if P.mode == .const && ts.isString aty && ts.maxlen aty > ts.maxlen P.type then
+          -- const は値引数と同じ意味：長い実引数は切った写しを渡す
+          let d ← tempSlot (ts.maxlen P.type + 1) 1 "const"
+          rtProc "str_assign" [.temp d, imm (ts.maxlen P.type), .temp src]
+          argv := argv.push (.temp d)
+        else
+          argv := argv.push (.temp src)
       else if ts.isSet P.type then
         let v ← setValue a.expr P.type
         argv := argv.push (← if ts.isSmallSet P.type then pure v else do pure (.temp (← asTemp v)))
@@ -787,13 +800,17 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
         argv := argv.push (.temp (← asTemp (← value a.expr)))
       else if ts.isReal P.type then
         argv := argv.push (← realValue a.expr)
-      else if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
-        -- 値引数を渡すのは代入：広い値はバイトに回す
-        match ← value a.expr with
-        | .imm n => argv := argv.push (imm (n % 256))
-        | v => argv := argv.push (.temp (← bin .and v (imm 255)))
       else
-        argv := argv.push (← value a.expr)
+        -- {$R+} なら部分範囲と列挙の値を代入と同じく検査する
+        let v ← value a.expr
+        if callRcheck e then rangeCheck v P.type
+        if width ts P.type == 1 && ts.sizeOf (← ty a.expr) != 1 then
+          -- 値引数を渡すのは代入：広い値はバイトに回す
+          match v with
+          | .imm n => argv := argv.push (imm (n % 256))
+          | v => argv := argv.push (.temp (← bin .and v (imm 255)))
+        else
+          argv := argv.push v
     let mut link : Option Operand := none
     if I.hasLink r then
       let some par := R.parent | bug "parent"
@@ -848,6 +865,8 @@ private partial def builtin (e : A.Expr) (b : Builtin) (args : List A.Arg) : Low
         rtProc "read_str" [.temp (← address a.expr), imm (ts.maxlen t)]
       else
         let v ← rt (if ts.isChar (ts.baseOf t) then "read_char" else "read_int") []
+        -- {$R+} なら部分範囲に読む値を代入と同じく検査する
+        if callRcheck e then rangeCheck (.temp v) t
         store a.expr (.temp v) t
     if b == .readln then rtProc "readln" []
   | .inc, some x | .dec, some x =>

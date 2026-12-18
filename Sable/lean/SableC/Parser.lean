@@ -282,10 +282,11 @@ partial def designator : ParseM Expr := do
       e := .deref (← fresh) p e (← get).rcheck
       h ← grow (h + 1) p
     | .sym .lparen =>
+      let rc := (← get).rcheck
       skip
       let args ← sepBy1 (withH arg)
       let _ ← sym .rparen
-      e := .call (← fresh) p e (args.toList.map (·.1))
+      e := .call (← fresh) p e (args.toList.map (·.1)) rc
       h ← grow (max h (args.foldl (fun m x => max m x.2) 0) + 1) p
     | _ => break
   setH h

@@ -368,6 +368,11 @@ private def declare (name : Name) (sym : Sym) : CheckM Unit := do
       | _, _ => pure false
     unless ok do
       err_ name.pos s!"'{name.text}' is already declared in this scope"
+  else if let some r := (← get).routine then
+    -- 関数の有効範囲では、関数の名前は結果（Turbo Pascal と同じ）
+    let R ← getR r
+    if R.result.isSome && name.id == R.name then
+      err_ name.pos s!"'{name.text}' is already declared in this scope"
   setHead name.id sym
 
 /-- 一番外の有効範囲：組み込みの型・定数・手続き。 -/
@@ -591,7 +596,7 @@ private partial def expr_ (e : Expr) (want : Option Ty) (stmt : Bool) : CheckM T
     match ts.pointerTarget bt with
     | some t => if ts.isPointer bt then return t else err p s!"'{ts.showTy bt}' is not a pointer"
     | none => err p s!"'{ts.showTy bt}' is not a pointer"
-  | .call _ p fn args => call e p fn args stmt
+  | .call _ p fn args _ => call e p fn args stmt
   | .unary _ p op x =>
     let xt ← expr x want
     let xv ← constOf x
@@ -1145,6 +1150,11 @@ private def caseLabel (e : Expr) (sel : Ty) : CheckM (Option Int) := do
   if !ts.sameOrdinalFamily t sel && !ts.isError sel then
     err_ e.pos s!"case label of type {ts.showTy t} for a {ts.showTy sel} selector"
   if !ts.isOrdinal t then return none
+  let (lo, hi) := ts.bounds sel
+  if ts.isOrdinal sel && ts.sameOrdinalFamily t sel && !(lo ≤ v.ord && v.ord ≤ hi) then
+    -- Turbo Pascal と同じく、選択子の型に入らないラベルは誤り
+    err_ e.pos "constant out of range"
+    return none
   return some v.ord
 
 private def condition (e : Expr) : CheckM Unit := do
@@ -1349,9 +1359,14 @@ private def newRoutine (parent : RId) (P : RoutineSym) (dpos : Pos) (nm : Name) 
   modR parent fun R => { R with nested := R.nested.push r }
   modInfo fun I => { I with routines := I.routines.push r }
   let lvl := P.level + 1
+  -- 関数の名前は結果：引数には使えない。2 つの引数に同じ名前も使えない
+  let mut seen : List String := if result.isSome then [nm.id] else []
   for g in params do
     let t ← typeExprFresh g.type ""
     for n in g.names do
+      if seen.contains n.id then
+        err_ n.pos s!"'{n.text}' is already declared in this scope"
+      seen := n.id :: seen
       let v ← newVar { name := n.id, type := t, level := lvl, kind := .param, mode := g.mode,
                        owner := some r }
       let ref ← isRef v
@@ -1412,7 +1427,11 @@ private partial def routineDecl (d : Decl) (parent : RId) : CheckM Unit := do
   let r ← match prev with
     | some (.routine pr) =>
       let PR ← getR pr
-      if !PR.defined && PR.level == P.level + 1 then   -- forward 宣言か interface の見出しの本体
+      if !PR.defined && PR.level == P.level + 1 && body.isNone then
+        -- 2 度目の forward 宣言（か interface の見出しの後の forward）
+        err_ nm.pos s!"'{nm.text}' is already declared in this scope"
+        pure pr
+      else if !PR.defined && PR.level == P.level + 1 then   -- forward 宣言か interface の見出しの本体
         if body.isSome && PR.iface then
           -- interface の見出しは字句まで同じに繰り返す（付録 B §1.1）
           if !sameHeading PR.head (params, result) then

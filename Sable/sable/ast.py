@@ -103,6 +103,7 @@ class Call:
     pos: Pos
     fn: Expr
     args: tuple[Arg, ...]
+    rcheck: bool        # {$R+} was in force at "(": value arguments and Read are checked
 
 
 @node

@@ -425,6 +425,10 @@ end.
 | 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
 | 15 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
 | 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
+| 17 | `{$R+}` でも部分範囲の値引数と `Read` を検査しない | （バグ探し） | `rcheckarg.pas`、`rcheckread.pas` | `parser`（`Call` の `rcheck`）・`lower.argument`・`lower.read`、Lean と OCaml も |
+| 18 | 選択子の型に入らない `case` ラベル、関数と同じ名前の引数・局所、同じ名前の 2 つの引数、2 度目の `forward` を通す | （バグ探し） | `test_front_errors.py` の `caseconst`・`funcname`・`forward2` | `semant.case_label`・`declare`・`new_routine`・`routine_decl`、Lean と OCaml も |
+| 19 | 64 ビットに入らない整数の `Read` が黙って回る | （バグ探し） | `readbig.pas` | `__rt_read_int`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean の `Runtime.lean` |
+| 20 | `const` の文字列引数が仮引数の最大長で切られない | （バグ探し） | `conststr.pas` | `lower.argument`、Lean と OCaml も |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -640,6 +644,38 @@ OCaml の `lftr_safe` も同じ規則です。
 OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）にしてから 0..255 に切っていたので、
 2^62 以上の端が負に折り返り、`i := 0; j := MaxInt; b := [i..j]` が空の集合になりました。直し方：
 `Int64` のまま切ってから `int` にします。
+
+**バグ 17 — `{$R+}` でも値引数と `Read` を検査しない**（`examples/rcheckarg.pas`、`rcheckread.pas`）。
+`{$R+}` の下で、部分範囲型への代入と関数の結果（関数の名前への代入）は Runtime error 201 になるのに、
+`procedure P(x: Small)`（`Small = 1..10`）を `P(t * 3)`（t = 5）と呼ぶと 15 がそのまま渡り、`Read(v)`（`v: 1..10`）に
+11 を読むと 11 が入っていました。`rcheck` の印が代入・添字・`^` にしかなく、呼び出しにはなかったからです。
+**直し方：** 構文解析器が `Call` にも `(` の所の `rcheck` を付け、下降が値引数（`const` も）と `Read` の
+値に代入と同じ `range_check` を掛けます（[3 章 §10](03-quad.md)）。`{$R-}` の下では前と同じく検査しません。
+
+**バグ 18 — 通るべきでない宣言と `case` ラベル**（`test_front_errors.py` の `caseconst`・`funcname`・
+`forward2`、OCaml の `bad/b300`〜`b302`）。`Byte` の選択子に `case b of 300:` と書くと、決して当たらない
+腕が黙って通っていました。Turbo Pascal と同じく `constant out of range`（型付き定数の範囲外と同じ文言）に
+します。`function f(f: Integer): Integer` と `function f: Integer; var f: Integer;` も通っていました。
+関数の中では関数の名前が結果を表すので、Turbo Pascal は「Duplicate identifier」です。
+`'f' is already declared in this scope` にします。調べてみると `procedure q(a: Integer; var a: Char)`
+（同じ名前の 2 つの引数）も通っていたので、一緒に直しました（`new_routine`）。同じ手続きの `forward` を
+2 度書くのも通っていたので、同じ誤りにしました（`routine_decl`）。[2 章](02-semant.md)を見てください。
+OCaml の `bad/b137.pas`（8 つの引数の 1 つが関数と同じ名前 `f`）は、これで誤りになりました。
+
+**バグ 19 — 大きすぎる整数の `Read` が回る**（`examples/readbig.pas`）。`__rt_read_int` は数字ごとに
+`v * 10 + d` を 64 ビットで計算するだけだったので、`18446744073709551617`（2⁶⁴ + 1）は 1 と読めて
+いました。**直し方：** 数字のない入力と同じく Runtime error 106 にします。掛ける前に「v ≤ 上限 ÷ 10」、
+足した後に「v ≤ 上限」を符号なしで比べます。上限は 2⁶³ − 1、`-` の後なら 2⁶³ なので、ちょうど
+`-9223372036854775808` は読めます（[9 章](09-emit.md)）。3 つのターゲットの `rt.s`、Python の
+`runtime.py`、OCaml の解釈実行器を直し、Lean の `Runtime.lean` は `tests/gen-runtime.sh` で作り直しました。
+
+**バグ 20 — `const` の文字列引数が切られない**（`examples/conststr.pas`）。`procedure P(const s: S5)` に
+`string[10]` を渡すと、`s` は 10 文字のままで、`Length(s) = 10` なのに `High(s) = 5`、`{$R+}` では
+`s[7]` が Runtime error 201 でした。値引数なら呼ばれた側が 5 文字に切って写します。付録 A §4 は
+`const` を「値渡しと同じ意味」と定めているので、値引数に合わせます。**直し方：** 実引数の最大長が
+仮引数の最大長より長いときだけ、呼ぶ側が切った写しをフレームの作業領域に作って、その番地を渡します。
+短い実引数は前と同じく写さずに番地で渡します（[3 章 §10](03-quad.md)）。下降で決まるので `-O` と
+`-O0` で同じです。
 
 ---
 

@@ -132,7 +132,8 @@ class Runtime:
         return self.inp[self.ip] if self.ip < len(self.inp) else -1
 
     def rt_read_int(self) -> int:
-        """Skip white space, then read an optionally signed decimal integer (error 106 if none)."""
+        """Skip white space, then read an optionally signed decimal integer
+        (error 106 if none, or if it does not fit in 64 bits)."""
         while self.peek() in (32, 9, 13, 10):     # " \t\r\n"; -1 at the end of the input
             self.ip += 1
         neg = False
@@ -144,6 +145,8 @@ class Runtime:
         v = 0
         while ord("0") <= self.peek() <= ord("9"):
             v = v * 10 + self.peek() - ord("0")
+            if v > (1 << 63) - 1 + neg:
+                self.fail(106)
             self.ip += 1
         return -v if neg else v
 
