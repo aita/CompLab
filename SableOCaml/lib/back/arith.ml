@@ -283,67 +283,72 @@ let real_reciprocal v =
     let r = 1.0 /. c in
     if Float.is_finite r && r *. c = 1.0 then Some (real_bits r) else None
 
-(** I: multiplication, division and remainder by a power of two. *)
-let divconst (f : function_) : bool =
-  (* the ranges, computed the first time a block needs them *)
-  let rg = ref None in
-  let ranges_once () =
-    match !rg with
-    | Some r -> r
-    | None ->
-      let r = ranges f in
-      rg := Some r;
-      r
-  in
+(* The ranges of [f], computed the first time a block needs them. *)
+let lazy_ranges (f : function_) = lazy (ranges f)
+
+(* x / c by a real constant becomes x * (1 / c) where that is exact. *)
+let real_divisions (f : function_) =
   let changed = ref false in
-  List.iter
-    (fun blk ->
-      blk.body <-
-        List.map
-          (function
-            | Bin { dst; op = FDIV; a; b = Imm v } as q -> (
-              match real_reciprocal v with
-              | Some r -> changed := true; Bin { dst; op = FMUL; a; b = Imm r }
-              | None -> q)
-            | q -> q)
-          blk.body)
-    (blocks f);
+  let rewrite = function
+    | Bin { dst; op = FDIV; a; b = Imm v } as q -> (
+      match real_reciprocal v with
+      | Some r ->
+        changed := true;
+        Bin { dst; op = FMUL; a; b = Imm r }
+      | None -> q)
+    | q -> q
+  in
+  List.iter (fun blk -> blk.body <- List.map rewrite blk.body) (blocks f);
+  !changed
+
+let bin dst op a b = Bin { dst; op; a; b }
+
+(* x / 2^k or x mod 2^k of a signed x: add 2^k - 1 to a negative x first
+   (the bias, from its sign), so that the shift rounds toward zero. *)
+let signed_pow2 (f : function_) op d x k =
+  let bias = new_temp f in
+  let pre =
+    if k = 1 then [ bin bias SHR (Temp x) (Imm 63L) ]
+    else
+      let sign = new_temp f in
+      [ bin sign SAR (Temp x) (Imm 63L); bin bias SHR (Temp sign) (Imm (Int64.of_int (64 - k))) ]
+  in
+  let t = new_temp f in
+  let sum = bin t ADD (Temp x) (Temp bias) in
+  if op = DIV then pre @ [ sum; bin d SAR (Temp t) (Imm (Int64.of_int k)) ]
+  else
+    let u = new_temp f in
+    let mask = Imm (Int64.neg (Int64.shift_left 1L k)) in
+    pre @ [ sum; bin u AND (Temp t) mask; bin d SUB (Temp x) (Temp u) ]
+
+(* [d := x op 2^k] as shifts and masks, in block [b]. *)
+let pow2_quads (f : function_) r ~tested b op d x k =
+  let low = Int64.pred (Int64.shift_left 1L k) in
+  if op = MUL then [ bin d SHL (Temp x) (Imm (Int64.of_int k)) ]
+  else if op = REM && tested d then [ bin d AND (Temp x) (Imm low) ]
+  else if nonneg r (Temp x) b then
+    [ (if op = DIV then bin d SAR (Temp x) (Imm (Int64.of_int k)) else bin d AND (Temp x) (Imm low)) ]
+  else signed_pow2 f op d x k
+
+(** I: multiplication, division and remainder by a power of two as shifts and
+    masks, and real division by a constant as a multiplication. *)
+let divconst (f : function_) : bool =
+  let ranges = lazy_ranges f in
+  let changed = ref (real_divisions f) in
   let tested = tested_against_zero f in
+  let rewrite r b q =
+    match (candidate q, q) with
+    | Some (k, x), Bin { dst = d; op; _ } ->
+      changed := true;
+      pow2_quads f r ~tested b op d x k
+    | _ -> [ q ]
+  in
   List.iter
     (fun blk ->
       let b = blk.id in
       if List.exists (fun q -> candidate q <> None) blk.body then begin
-        let r = ranges_once () in
-        if Hashtbl.mem r.d.Dom.pre b then
-          blk.body <-
-            List.concat_map
-              (fun q ->
-                match (candidate q, q) with
-                | Some (k, x), Bin { dst = d; op; _ } ->
-                  changed := true;
-                  let bin dst op a b = Bin { dst; op; a; b } in
-                  let low = Int64.pred (Int64.shift_left 1L k) in
-                  if op = MUL then [ bin d SHL (Temp x) (Imm (Int64.of_int k)) ]
-                  else if op = REM && tested d then [ bin d AND (Temp x) (Imm low) ]
-                  else if nonneg r (Temp x) b then
-                    [ (if op = DIV then bin d SAR (Temp x) (Imm (Int64.of_int k)) else bin d AND (Temp x) (Imm low)) ]
-                  else begin
-                    let bias = new_temp f in
-                    let pre =
-                      if k = 1 then [ bin bias SHR (Temp x) (Imm 63L) ]
-                      else
-                        let sign = new_temp f in
-                        [ bin sign SAR (Temp x) (Imm 63L); bin bias SHR (Temp sign) (Imm (Int64.of_int (64 - k))) ]
-                    in
-                    let t = new_temp f in
-                    let sum = bin t ADD (Temp x) (Temp bias) in
-                    if op = DIV then pre @ [ sum; bin d SAR (Temp t) (Imm (Int64.of_int k)) ]
-                    else
-                      let u = new_temp f in
-                      pre @ [ sum; bin u AND (Temp t) (Imm (Int64.neg (Int64.shift_left 1L k))); bin d SUB (Temp x) (Temp u) ]
-                  end
-                | _ -> [ q ])
-              blk.body
+        let r = Lazy.force ranges in
+        if Hashtbl.mem r.d.Dom.pre b then blk.body <- List.concat_map (rewrite r b) blk.body
       end)
     (blocks f);
   !changed
@@ -352,24 +357,18 @@ let zero_check = function Check { code = 200; rel = NE; b = Imm 0L; _ } -> true 
 
 (** J: division-by-zero checks whose divisor cannot be zero. *)
 let divchecks (f : function_) : bool =
-  (* the ranges, computed the first time a block needs them *)
-  let rg = ref None in
-  let ranges_once () =
-    match !rg with
-    | Some r -> r
-    | None ->
-      let r = ranges f in
-      rg := Some r;
-      r
-  in
+  let ranges = lazy_ranges f in
   let changed = ref false in
   List.iter
     (fun blk ->
       let b = blk.id in
       if List.exists zero_check blk.body then begin
-        let r = ranges_once () in
+        let r = Lazy.force ranges in
+        let redundant q =
+          zero_check q && match q with Check { a; _ } -> nonzero r a b | _ -> false
+        in
         if Hashtbl.mem r.d.Dom.pre b then begin
-          let keep = List.filter (fun q -> not (zero_check q && match q with Check { a; _ } -> nonzero r a b | _ -> false)) blk.body in
+          let keep = List.filter (fun q -> not (redundant q)) blk.body in
           if List.length keep <> List.length blk.body then begin
             changed := true;
             blk.body <- keep
