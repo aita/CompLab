@@ -17,10 +17,10 @@ let recase st s =
 
 let name st =
   let t = recase st (pick st pool) in
-  { npos = pos0; id = String.lowercase_ascii t; text = t }
+  { pos = pos0; id = String.lowercase_ascii t; text = t }
 
-let mk d = { eid = 0; epos = pos0; e = d }
-let mks d = { sid = 0; spos = pos0; s = d }
+let mk d = { uid = 0; pos = pos0; e = d }
+let mks d = { uid = 0; pos = pos0; s = d }
 
 let int_lit st =
   match rint st 4 with
@@ -43,7 +43,7 @@ let rec designator st d rc : expr =
     | 2 -> mk (Deref (b, rc))
     | _ -> mk (Call (b, List.init (1 + rint st 3) (fun _ -> arg st (d - 1) rc), rc))
 
-and arg st d rc = { apos = pos0; aexpr = expr st d rc; width = (if chance st 4 then Some (expr st d rc) else None); decimals = None }
+and arg st d rc = { pos = pos0; expr = expr st d rc; width = (if chance st 4 then Some (expr st d rc) else None); decimals = None }
 
 and expr st d rc : expr =
   if d <= 0 then
@@ -68,7 +68,7 @@ and expr st d rc : expr =
     | _ -> expr st 0 rc
 
 (* A subrange's bound must not print starting with "(" (that is an enumeration). *)
-let printed e = let p = { Ast_print.b = Buffer.create 16; hex = (fun _ -> false) } in Ast_print.expr ~at:1 p e; Buffer.contents p.b
+let printed e = let p : Ast_print.printer = { buf = Buffer.create 16; hex = (fun _ -> false) } in Ast_print.expr ~at:1 p e; Buffer.contents p.buf
 let bound st d =
   let e = expr st d false in
   let s = printed e in
@@ -82,7 +82,7 @@ let rec simple_type st d : type_expr =
     | 2 -> TName ((name st).id, Some (name st).id)
     | _ -> TName ((name st).id, None)
   in
-  { tpos = pos0; t }
+  { pos = pos0; t }
 
 and type_ st d : type_expr =
   if d <= 0 then simple_type st 0
@@ -98,10 +98,10 @@ and type_ st d : type_expr =
       | 4 -> TPointer ((name st).id, if chance st 3 then Some (name st).id else None)
       | _ -> (simple_type st (d - 1)).t
     in
-    { tpos = pos0; t }
+    { pos = pos0; t }
 
 let type_ref st =
-  { tpos = pos0;
+  { pos = pos0;
     t = (match rint st 3 with 0 -> TString None | 1 -> TName ((name st).id, Some (name st).id) | _ -> TName ((name st).id, None)) }
 
 (* A statement that ends in an "if" without "else" would take an else meant for an outer if. *)
@@ -136,7 +136,7 @@ let rec stmt ?(empty = true) st d : stmt =
     | 5 ->
         let arms =
           List.init (1 + rint st 3) (fun _ ->
-              { cpos = pos0; labels = List.init (1 + rint st 2) (fun _ -> (e (), if chance st 3 then Some (e ()) else None));
+              { pos = pos0; labels = List.init (1 + rint st 2) (fun _ -> (e (), if chance st 3 then Some (e ()) else None));
                 body = sub () })
         in
         mks (Case (e (), arms, if chance st 2 then Some (list ()) else None))
@@ -145,32 +145,32 @@ let rec stmt ?(empty = true) st d : stmt =
 
 let compound st d = mks (Compound (List.init (rint st 4) (fun _ -> stmt ~empty:false st d)))
 
-let param st = { ppos = pos0; mode = pick st [ Val; Var; Const ]; pnames = List.init (1 + rint st 2) (fun _ -> name st); ptype = type_ref st }
+let param st = { pos = pos0; mode = pick st [ Val; Var; Const ]; names = List.init (1 + rint st 2) (fun _ -> name st); ty = type_ref st }
 
 let rec decl ?(iface = false) st d : decl =
   match rint st (if d > 0 then 5 else 3) with
   | 0 ->
-      let cname = name st in
-      if chance st 2 then ConstDecl { cdpos = pos0; cname; ctype = None; value = expr st 2 false }
-      else ConstDecl { cdpos = pos0; cname; ctype = Some (type_ st 2); value = expr st 2 false }
-  | 1 -> TypeDecl { tdpos = pos0; tname = name st; ty = type_ st 2 }
-  | 2 -> VarDecl { vdpos = pos0; vnames = List.init (1 + rint st 2) (fun _ -> name st); vtype = type_ st 2 }
+      let name = name st in
+      if chance st 2 then ConstDecl { pos = pos0; name; ty = None; value = expr st 2 false }
+      else ConstDecl { pos = pos0; name; ty = Some (type_ st 2); value = expr st 2 false }
+  | 1 -> TypeDecl { pos = pos0; name = name st; ty = type_ st 2 }
+  | 2 -> VarDecl { pos = pos0; names = List.init (1 + rint st 2) (fun _ -> name st); ty = type_ st 2 }
   | _ ->
       let is_fn = chance st 2 in
       Routine
-        { rpos = pos0; rname = name st;
+        { pos = pos0; name = name st;
           params = (if chance st 2 then [] else List.init (1 + rint st 2) (fun _ -> param st));
           result = (if is_fn then Some (type_ref st) else None);
-          rbody = (if iface || chance st 4 then None else Some (block st (d - 1))); is_fn }
+          body = (if iface || chance st 4 then None else Some (block st (d - 1))); is_fn }
 
 and block st d : block =
-  { bpos = pos0; decls = List.init (rint st 4) (fun _ -> decl st d); body = compound st (d + 1) }
+  { pos = pos0; decls = List.init (rint st 4) (fun _ -> decl st d); body = compound st (d + 1) }
 
 let program st : program =
-  { ppos_ = pos0; pname = (name st).text; uses = List.init (rint st 3) (fun _ -> name st); block = block st 2 }
+  { pos = pos0; name = (name st).text; uses = List.init (rint st 3) (fun _ -> name st); block = block st 2 }
 
 let unit_ st : unit_ =
-  { upos = pos0; uname = name st; iuses = List.init (rint st 2) (fun _ -> name st);
+  { pos = pos0; name = name st; uses = List.init (rint st 2) (fun _ -> name st);
     intf = List.init (rint st 4) (fun _ -> decl ~iface:true st 1);
     impl = List.init (rint st 4) (fun _ -> decl st 1);
     init = (if chance st 2 then Some (compound st 2) else None) }
@@ -184,7 +184,7 @@ let rec ne (e : expr) : expr =
     | Field (b, f, t) -> Field (ne b, f, t)
     | Index (b, i, rc) -> Index (ne b, ne i, rc)
     | Deref (b, rc) -> Deref (ne b, rc)
-    | Call (f, args, rc) -> Call (ne f, List.map (fun a -> { apos = pos0; aexpr = ne a.aexpr; width = Option.map ne a.width; decimals = Option.map ne a.decimals }) args, rc)
+    | Call (f, args, rc) -> Call (ne f, List.map (fun a -> { pos = pos0; expr = ne a.expr; width = Option.map ne a.width; decimals = Option.map ne a.decimals }) args, rc)
     | Unary (op, x) -> Unary (op, ne x)
     | Binary (op, l, r) -> Binary (op, ne l, ne r)
     | SetCons el -> SetCons (List.map (fun (a, b) -> (ne a, Option.map ne b)) el)
@@ -192,9 +192,9 @@ let rec ne (e : expr) : expr =
     | InitList l -> InitList (List.map ne l)
     | d -> d
   in
-  { eid = 0; epos = pos0; e = d }
+  { uid = 0; pos = pos0; e = d }
 
-and nn (n : name) = { n with npos = pos0 }
+and nn (n : name) = { n with pos = pos0 }
 
 let rec ns (s : stmt) : stmt =
   let d =
@@ -206,7 +206,7 @@ let rec ns (s : stmt) : stmt =
     | Case (e, arms, el) ->
         Case
           ( ne e,
-            List.map (fun a -> { cpos = pos0; labels = List.map (fun (x, y) -> (ne x, Option.map ne y)) a.labels; body = ns a.body }) arms,
+            List.map (fun a -> { pos = pos0; labels = List.map (fun (x, y) -> (ne x, Option.map ne y)) a.labels; body = ns a.body }) arms,
             Option.map (List.map ns) el )
     | While (c, b) -> While (ne c, ns b)
     | Repeat (b, c) -> Repeat (List.map ns b, ne c)
@@ -214,7 +214,7 @@ let rec ns (s : stmt) : stmt =
     | With (r, b) -> With (List.map ne r, ns b)
     | Empty -> Empty
   in
-  { sid = 0; spos = pos0; s = d }
+  { uid = 0; pos = pos0; s = d }
 
 let rec nt (t : type_expr) : type_expr =
   let d =
@@ -227,23 +227,23 @@ let rec nt (t : type_expr) : type_expr =
     | TSet b -> TSet (nt b)
     | d -> d
   in
-  { tpos = pos0; t = d }
+  { pos = pos0; t = d }
 
 let rec nd (d : decl) : decl =
   match d with
-  | ConstDecl c -> ConstDecl { cdpos = pos0; cname = nn c.cname; ctype = Option.map nt c.ctype; value = ne c.value }
-  | TypeDecl t -> TypeDecl { tdpos = pos0; tname = nn t.tname; ty = nt t.ty }
-  | VarDecl v -> VarDecl { vdpos = pos0; vnames = List.map nn v.vnames; vtype = nt v.vtype }
+  | ConstDecl c -> ConstDecl { pos = pos0; name = nn c.name; ty = Option.map nt c.ty; value = ne c.value }
+  | TypeDecl t -> TypeDecl { pos = pos0; name = nn t.name; ty = nt t.ty }
+  | VarDecl v -> VarDecl { pos = pos0; names = List.map nn v.names; ty = nt v.ty }
   | Routine r ->
       Routine
-        { rpos = pos0; rname = nn r.rname;
-          params = List.map (fun g -> { ppos = pos0; mode = g.mode; pnames = List.map nn g.pnames; ptype = nt g.ptype }) r.params;
-          result = Option.map nt r.result; rbody = Option.map nb r.rbody; is_fn = r.is_fn }
+        { pos = pos0; name = nn r.name;
+          params = List.map (fun g -> { pos = pos0; mode = g.mode; names = List.map nn g.names; ty = nt g.ty }) r.params;
+          result = Option.map nt r.result; body = Option.map nb r.body; is_fn = r.is_fn }
 
-and nb (b : block) = { bpos = pos0; decls = List.map nd b.decls; body = ns b.body }
+and nb (b : block) = { pos = pos0; decls = List.map nd b.decls; body = ns b.body }
 
-let norm_program (p : program) = { ppos_ = pos0; pname = p.pname; uses = List.map nn p.uses; block = nb p.block }
+let norm_program (p : program) = { pos = pos0; name = p.name; uses = List.map nn p.uses; block = nb p.block }
 
 let norm_unit (u : unit_) =
-  { upos = pos0; uname = nn u.uname; iuses = List.map nn u.iuses; intf = List.map nd u.intf;
+  { pos = pos0; name = nn u.name; uses = List.map nn u.uses; intf = List.map nd u.intf;
     impl = List.map nd u.impl; init = Option.map ns u.init }

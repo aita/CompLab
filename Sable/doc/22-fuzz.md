@@ -165,7 +165,7 @@ fuzz: 40 inputs (1 accepted, 1 of them run, 39 rejected), seed 0, py, ml, lean: 
 レコードの整列 `align_of` が、使うたびに全ての欄の整列を再帰で求めていたためです（欄の型も
 レコードなら、またその欄を全部）。宣言で 1 回、欄を 1 つ足すたびに 1 回、下降で変数ごとに 1 回
 呼ばれ、どれも葉の数（8^8）に比例しました。直し方：レコードの型に整列を持たせ（Python の
-`RecordT.align`、OCaml の `ralign`、Lean の `.record` の 4 つ目の引数）、宣言のときに直下の欄から
+`RecordT.align`、OCaml の `align`、Lean の `.record` の 4 つ目の引数）、宣言のときに直下の欄から
 1 回だけ求めます。
 
 ### 4.4 2^63 バイトを超えるレコード — `cases/bigrecord.pas`

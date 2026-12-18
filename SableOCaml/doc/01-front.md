@@ -79,11 +79,11 @@ Python と違うところ（意図した差）：
 構文木は OCaml のレコードとヴァリアントです。
 
 ```ocaml
-type expr = { eid : int; epos : pos; e : edesc }
+type expr = { uid : int; pos : pos; e : edesc }
 and edesc = Name of name | IntLit of int64 option | Field of expr * string * string
           | Index of expr * expr * bool | Call of expr * arg list
           | Unary of unop * expr | Binary of binop * expr * expr | ...
-type stmt = { sid : int; spos : pos; s : sdesc }
+type stmt = { uid : int; pos : pos; s : sdesc }
 ```
 
 演算子は文字列ではなくヴァリアント（`unop = Neg | Pos | Not`、`binop = Eq | Ne | ... | Shl | Shr`）で、
@@ -94,8 +94,10 @@ type stmt = { sid : int; spos : pos; s : sdesc }
 
 Python の意味解析は、構文木の節を**同一性**（`id()`）で引く辞書（`info.types[e]` など）に結果を書きます。
 OCaml の構造的な等しさでは同じ形の 2 つの式を区別できないので、式と文には構文解析のときに一意な番号
-（`eid`・`sid`、`Parser.fresh` で振る）を付け、副表は `(int, _) Hashtbl.t` にしています。
-名前（`Ast.name`）は綴り `text` と小文字の `id` を持ちます。
+（どちらも `uid`、`Parser.fresh` で振る）を付け、副表は `(int, _) Hashtbl.t` にしています。
+名前（`Ast.name`）は綴り `text` と小文字の `id` を持ちます。どの節の記録も位置を `pos` と呼び、
+`name`・`ty`・`body`・`uses` などの欄は、いくつかの記録で同じ名前です（OCaml の型による欄の選択に任せ、
+関数の引数に型を書いて、どの記録かを示します）。
 
 `Ast_print` は構文木をソースに戻します。優先順位に応じて括弧を付け、`{$R±}` の指令も戻すので、
 「構文木 → テキスト → 構文木」の往復をテストできます。
@@ -120,8 +122,8 @@ OCaml では `(0, 0)` を返して処理を続けます。
 ## 1.5 意味解析
 
 `Semant.checker` が 1 つのモジュールの解析状態、`Semant.info` が結果です。`info` は Python の `Info` と
-同じ欄（`types`・`consts`・`refs`・`calls`・`routines`・`globals`・`exports` など）を持ち、鍵は
-`eid`/`sid` です。
+同じ欄を持ちます。節ごとの表（`types`・`consts`・`refs`・`calls` など）は `info.tables` に、モジュールごとの
+一覧（`routines`・`globals`・`exports` など）は `info` に直接あります。表の鍵は `uid` です。
 
 - **辞書の順序**。Python の `dict` は挿入順で、スコープの名前の順がそのまま `exports` などの順になります。
   OCaml ではスコープの名前の表（`names`）を `Ordered_table`（2.1 節）にしています。
@@ -142,7 +144,7 @@ OCaml では `(0, 0)` を返して処理を続けます。
 - **表の共有**。全てのモジュールの `info` は副表を共有します（`Semant.share`）。あるユニットの interface
   の式の型や定数を、使う側の解析や変換からも引けるようにするためです。
 - **`U.x`**。修飾名は構文上 `Field` です。意味解析で `U` がユニットだと分かったら、その `Field` の節に
-  対して合成した `Name` の式を別表（`alias`）に登録し、型・定数・呼び出しの情報を `Field` の `eid` にも
+  対して合成した `Name` の式を別表（`alias`）に登録し、型・定数・呼び出しの情報を `Field` の `uid` にも
   写します。`U` を値として使うと `unit 'U' used as a value` です。ユニット自身の中で `U.x` とは書けません。
 - **スコープ**。`uses` で入る名前は、プログラム（またはユニット）の大域スコープの外側の層に入ります。
   後から使ったユニットの名前が前のものを隠し、ユニットが使うユニットの名前は使う側には見えません。
