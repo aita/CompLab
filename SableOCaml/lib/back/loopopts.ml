@@ -125,16 +125,18 @@ module Wide = struct
     match Int64.compare a.hi b.hi with 0 -> Int64.unsigned_compare a.lo b.lo <= 0 | c -> c < 0
 end
 
+(* A basic induction variable of a loop (Python's BasicIV): found by [basic_ivs]; the ranges
+   are filled in later. *)
 type basic_iv = {
-  phi : phi;
-  init : operand;
-  step : int64;
-  inc : temp;
-  inc_block : block_id;
+  phi : phi;  (** the header's φ that defines it *)
+  init : operand;  (** its value on entry, from the preheader *)
+  step : int64;  (** what each iteration adds (±1 here) *)
+  inc : temp;  (** the temp the increment defines: the φ's value from the latch *)
+  inc_block : block_id;  (** the block of the increment *)
   loop : loop;
   mutable whole : (Wide.t * Wide.t) option;  (* the range everywhere in the loop *)
   mutable after : (Wide.t * Wide.t) option;  (* where the test was passed *)
-  mutable test_ok : block_id option;
+  mutable test_ok : block_id option;  (** the block the test's passing leads to *)
 }
 
 (* The ranges of a ±1 variable from [start] in the loop and after an exit

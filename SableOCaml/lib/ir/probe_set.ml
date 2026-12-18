@@ -8,7 +8,12 @@ let empty = -1
 let linear_probes = 9
 let perturb_shift = 5
 
-type t = { mutable table : int array; mutable mask : int; mutable fill : int; mutable used : int }
+type t = {
+  mutable table : int array;  (** the slots: a key or [empty] *)
+  mutable mask : int;  (** the table's size minus 1 (a power of two minus 1) *)
+  mutable fill : int;  (** the slots in use: what triggers a resize *)
+  mutable used : int;  (** the keys in the set *)
+}
 
 let create () = { table = Array.make 8 empty; mask = 7; fill = 0; used = 0 }
 let length s = s.used

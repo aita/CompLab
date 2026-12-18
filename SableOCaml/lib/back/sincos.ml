@@ -22,7 +22,11 @@ let sincos = "SysReal$SinCos"
 let other fn = if fn = sin_ then Some cos_ else if fn = cos_ then Some sin_ else None
 
 (* A call of Sin or Cos of one argument with a result. *)
-type trig_call = { routine : string; arg : operand; result : temp }
+type trig_call = {
+  routine : string;  (** the label of Sin or Cos *)
+  arg : operand;
+  result : temp;  (** the call's destination *)
+}
 
 let trig = function
   | Call { dst = Some d; fn; args = [ x ]; _ } when other fn <> None ->

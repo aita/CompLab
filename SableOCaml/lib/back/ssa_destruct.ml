@@ -57,8 +57,8 @@ module IS = Layout.IS
 
 (* The facts [merge_latch_copies] asks about, for one round. *)
 type latch_facts = {
-  dinfo : Dom.t;
-  live_out : (block_id, IS.t) Hashtbl.t;
+  dinfo : Dom.t;  (** the dominators *)
+  live_out : (block_id, IS.t) Hashtbl.t;  (** the temps live at the end of each block *)
   def_sites : (temp, (block_id * int) list) Hashtbl.t;  (** (block, index), last first *)
 }
 

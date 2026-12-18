@@ -178,47 +178,64 @@ let loop_depth ?(recursion = false) (code : instr array) : int array =
 
 (* The interference graph and the worklists of one round, for one register class *)
 
+(* The worklists of Simplify, Freeze and SelectSpill (Appel's simplifyWorklist...). *)
+type worklists = {
+  mutable simplify : IS.t;  (** low-degree nodes not move-related *)
+  mutable freeze : IS.t;  (** low-degree nodes that are move-related *)
+  mutable spill : IS.t;  (** high-degree nodes *)
+  mutable heap : PQ.t;  (** the same nodes, by spill priority (the least is chosen) *)
+}
+
+(* Where every node is in the algorithm (Appel's initial, coalescedNodes...). *)
+type node_sets = {
+  mutable initial : IS.t;  (** the virtual temps, before MakeWorklist *)
+  mutable coalesced : IS.t;  (** merged into another node: see [alias] *)
+  mutable colored : IS.t;
+  mutable stack : int list;  (** the nodes simplify removed, the last one first *)
+  mutable on_stack : IS.t;  (** the same, as a set *)
+  mutable spilled : int list;  (** the nodes AssignColors found no colour for, reversed *)
+}
+
+(* The moves (indices into [all]) by their state, and the moves of every node. *)
+type move_sets = {
+  mutable all : (int * int) array;  (** (dst, src) of each move of the code *)
+  of_node : (int, IS.t) Hashtbl.t;  (** node -> the moves it takes part in *)
+  mutable coalesced : IS.t;
+  mutable constrained : IS.t;
+  mutable frozen : IS.t;
+  mutable worklist : IS.t;  (** the moves that may still be coalesced *)
+  mutable active : IS.t;  (** the moves not yet ready to be coalesced *)
+}
+
+(* The state of one graph: built by [create] for the code of one round and one
+   register class, then filled in and mutated by [build] and the steps of [run]. *)
 type irc = {
   code : instr array;
-  k : int;
-  no_spill : (int, unit) Hashtbl.t;  (* temps made by an earlier round's spill code *)
-  mergeable : int list;  (* the registers a move may be coalesced with *)
-  precolored : (int, unit) Hashtbl.t;
-  mutable initial : IS.t;
-  mutable simplify_wl : IS.t;
-  mutable freeze_wl : IS.t;
-  mutable spill_wl : IS.t;
-  mutable spill_heap : PQ.t;
-  mutable spilled : int list;  (* reversed *)
-  mutable coalesced : IS.t;
-  mutable colored : IS.t;
-  mutable stack : int list;
-  mutable on_stack : IS.t;
-  mutable coalesced_moves : IS.t;
-  mutable constrained_moves : IS.t;
-  mutable frozen_moves : IS.t;
-  mutable worklist_moves : IS.t;
-  mutable active_moves : IS.t;
-  adj_set : (int * int, unit) Hashtbl.t;
-  adj_list : (int, IS.t) Hashtbl.t;
+  k : int;  (** the number of colours *)
+  no_spill : (int, unit) Hashtbl.t;  (** temps made by an earlier round's spill code *)
+  mergeable : int list;  (** the registers a move may be coalesced with *)
+  precolored : (int, unit) Hashtbl.t;  (** the machine registers that occur in the code *)
+  wl : worklists;
+  nodes : node_sets;
+  moves : move_sets;
+  adj_set : (int * int, unit) Hashtbl.t;  (** the edges, both ways *)
+  adj_list : (int, IS.t) Hashtbl.t;  (** node -> its neighbours *)
   degree : (int, int) Hashtbl.t;
-  move_list : (int, IS.t) Hashtbl.t;
-  mutable moves : (int * int) array;  (* (dst, src) of each move *)
-  alias : (int, int) Hashtbl.t;
-  color : (int, int) Hashtbl.t;
-  cost : (int, float) Hashtbl.t;
-  tuned : bool;  (* -O *)
+  alias : (int, int) Hashtbl.t;  (** coalesced node -> the node it was merged into *)
+  color : (int, int) Hashtbl.t;  (** node -> its register *)
+  cost : (int, float) Hashtbl.t;  (** node -> the weighted number of its uses and definitions *)
+  tuned : bool;  (** -O *)
   saves : (int * int) list;
       (* callee-saved register -> the temp that keeps it, in the code's order *)
-  order : int list;  (* the colours in the order AssignColors tries them *)
+  order : int list;  (** the colours in the order AssignColors tries them *)
   remat : (int, int) Hashtbl.t;
       (* -O: temps that can be computed again at each use -> how many instructions that
          takes (doc/08-regalloc.md §12) *)
-  mutable cheap : IS.t;  (* those for which that costs no more than a slot *)
+  mutable cheap : IS.t;  (** those for which that costs no more than a slot *)
   member : IS.t option;
       (* several register classes (doc/23-real.md §5): this graph has only these temps
          (None: all of them) *)
-  phys : int;  (* the temps below it are registers *)
+  phys : int;  (** the temps below it are registers *)
 }
 
 (** A fresh graph.  [opened] are the callee-saved registers an earlier round's
@@ -234,18 +251,20 @@ let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.creat
   in
   { tuned; saves; order; remat; cheap = IS.empty; member; phys;
     code; k = List.length colours; no_spill; mergeable = colours; precolored = Hashtbl.create 32;
-    initial = IS.empty; simplify_wl = IS.empty; freeze_wl = IS.empty; spill_wl = IS.empty;
-    spill_heap = PQ.empty; spilled = []; coalesced = IS.empty; colored = IS.empty; stack = [];
-    on_stack = IS.empty; coalesced_moves = IS.empty; constrained_moves = IS.empty;
-    frozen_moves = IS.empty; worklist_moves = IS.empty; active_moves = IS.empty;
+    wl = { simplify = IS.empty; freeze = IS.empty; spill = IS.empty; heap = PQ.empty };
+    nodes =
+      { initial = IS.empty; coalesced = IS.empty; colored = IS.empty; stack = [];
+        on_stack = IS.empty; spilled = [] };
+    moves =
+      { all = [||]; of_node = Hashtbl.create 256; coalesced = IS.empty; constrained = IS.empty;
+        frozen = IS.empty; worklist = IS.empty; active = IS.empty };
     adj_set = Hashtbl.create 1024; adj_list = Hashtbl.create 256; degree = Hashtbl.create 256;
-    move_list = Hashtbl.create 256; moves = [||]; alias = Hashtbl.create 64;
-    color = Hashtbl.create 256; cost = Hashtbl.create 256 }
+    alias = Hashtbl.create 64; color = Hashtbl.create 256; cost = Hashtbl.create 256 }
 
 let is_pre g n = Hashtbl.mem g.precolored n
 let degree g n = Hashtbl.find g.degree n
 let adj_list g n = Hashtbl.find g.adj_list n
-let move_list g n = Hashtbl.find g.move_list n
+let move_list g n = Hashtbl.find g.moves.of_node n
 let in_class g n = match g.member with None -> true | Some m -> IS.mem n m
 
 (* Build *)
@@ -253,13 +272,13 @@ let in_class g n = match g.member with None -> true | Some m -> IS.mem n m
 let node g n =
   if not (Hashtbl.mem g.degree n) then begin
     Hashtbl.replace g.adj_list n IS.empty;
-    Hashtbl.replace g.move_list n IS.empty;
+    Hashtbl.replace g.moves.of_node n IS.empty;
     if n < g.phys then begin
       Hashtbl.replace g.precolored n ();
       Hashtbl.replace g.degree n infinite_degree;
       Hashtbl.replace g.color n n
     end else begin
-      g.initial <- IS.add n g.initial;
+      g.nodes.initial <- IS.add n g.nodes.initial;
       Hashtbl.replace g.degree n 0;
       Hashtbl.replace g.cost n 0.0
     end
@@ -356,9 +375,9 @@ let add_interference g (live_out : IS.t array) =
             in
             let m = !nmoves in
             if mergeable && src <> dst then begin
-              Hashtbl.replace g.move_list src (IS.add m (move_list g src));
-              Hashtbl.replace g.move_list dst (IS.add m (move_list g dst));
-              g.worklist_moves <- IS.add m g.worklist_moves
+              Hashtbl.replace g.moves.of_node src (IS.add m (move_list g src));
+              Hashtbl.replace g.moves.of_node dst (IS.add m (move_list g dst));
+              g.moves.worklist <- IS.add m g.moves.worklist
             end;
             incr nmoves;
             moves := (dst, src) :: !moves;
@@ -367,7 +386,7 @@ let add_interference g (live_out : IS.t array) =
         in
         List.iter (fun x -> IS.iter (add_edge g x) live; List.iter (add_edge g x) d) d)
     g.code;
-  g.moves <- Array.of_list (List.rev !moves)
+  g.moves.all <- Array.of_list (List.rev !moves)
 
 (** Build: the nodes, their spill costs, the interference edges and the moves. *)
 let build ?depth g (live_out : IS.t array) =
@@ -378,9 +397,9 @@ let build ?depth g (live_out : IS.t array) =
 (* The worklists *)
 
 (** n's neighbours that are still in the graph. *)
-let adjacent g n = IS.diff (IS.diff (adj_list g n) g.on_stack) g.coalesced
+let adjacent g n = IS.diff (IS.diff (adj_list g n) g.nodes.on_stack) g.nodes.coalesced
 
-let node_moves g n = IS.inter (move_list g n) (IS.union g.active_moves g.worklist_moves)
+let node_moves g n = IS.inter (move_list g n) (IS.union g.moves.active g.moves.worklist)
 let move_related g n = not (IS.is_empty (node_moves g n))
 
 (** Spill the cheapest per edge removed; a temp made by an earlier spill only
@@ -389,26 +408,26 @@ let priority g n =
   (Hashtbl.mem g.no_spill n, Hashtbl.find g.cost n /. Float.of_int (max (degree g n) 1))
 
 let to_spill_wl g n =
-  g.spill_wl <- IS.add n g.spill_wl;
-  g.spill_heap <- PQ.add (priority g n, n) g.spill_heap
+  g.wl.spill <- IS.add n g.wl.spill;
+  g.wl.heap <- PQ.add (priority g n, n) g.wl.heap
 
 let make_worklist g =
   IS.iter
     (fun n ->
       if degree g n >= g.k then to_spill_wl g n
-      else if move_related g n then g.freeze_wl <- IS.add n g.freeze_wl
-      else g.simplify_wl <- IS.add n g.simplify_wl)
-    g.initial;
-  g.initial <- IS.empty
+      else if move_related g n then g.wl.freeze <- IS.add n g.wl.freeze
+      else g.wl.simplify <- IS.add n g.wl.simplify)
+    g.nodes.initial;
+  g.nodes.initial <- IS.empty
 
 let enable_moves g nodes =
   IS.iter
     (fun n ->
       IS.iter
         (fun m ->
-          if IS.mem m g.active_moves then begin
-            g.active_moves <- IS.remove m g.active_moves;
-            g.worklist_moves <- IS.add m g.worklist_moves
+          if IS.mem m g.moves.active then begin
+            g.moves.active <- IS.remove m g.moves.active;
+            g.moves.worklist <- IS.add m g.moves.worklist
           end)
         (node_moves g n))
     nodes
@@ -419,9 +438,9 @@ let decrement_degree g m =
     Hashtbl.replace g.degree m (d - 1);
     if d = g.k then begin
       enable_moves g (IS.add m (adjacent g m));
-      g.spill_wl <- IS.remove m g.spill_wl;
-      if move_related g m then g.freeze_wl <- IS.add m g.freeze_wl
-      else g.simplify_wl <- IS.add m g.simplify_wl
+      g.wl.spill <- IS.remove m g.wl.spill;
+      if move_related g m then g.wl.freeze <- IS.add m g.wl.freeze
+      else g.wl.simplify <- IS.add m g.wl.simplify
     end
   end
 
@@ -429,20 +448,21 @@ let decrement_degree g m =
 
 (** Remove the smallest node of insignificant degree and push it on the stack. *)
 let simplify g =
-  let n = IS.min_elt g.simplify_wl in
-  g.simplify_wl <- IS.remove n g.simplify_wl;
-  g.stack <- n :: g.stack;
-  g.on_stack <- IS.add n g.on_stack;
+  let n = IS.min_elt g.wl.simplify in
+  g.wl.simplify <- IS.remove n g.wl.simplify;
+  g.nodes.stack <- n :: g.nodes.stack;
+  g.nodes.on_stack <- IS.add n g.nodes.on_stack;
   IS.iter (decrement_degree g) (adjacent g n)
 
 (* Coalesce *)
 
-let rec get_alias g n = if IS.mem n g.coalesced then get_alias g (Hashtbl.find g.alias n) else n
+let rec get_alias g n =
+  if IS.mem n g.nodes.coalesced then get_alias g (Hashtbl.find g.alias n) else n
 
 let add_worklist g u =
   if (not (is_pre g u)) && (not (move_related g u)) && degree g u < g.k then begin
-    g.freeze_wl <- IS.remove u g.freeze_wl;
-    g.simplify_wl <- IS.add u g.simplify_wl
+    g.wl.freeze <- IS.remove u g.wl.freeze;
+    g.wl.simplify <- IS.add u g.wl.simplify
   end
 
 (** George's test for one neighbour [t] of the virtual end, [r] the register. *)
@@ -458,11 +478,11 @@ let can_merge g u v =
 
 (** Merge [v] into [u]: v's edges, moves and cost become u's. *)
 let combine g u v =
-  if IS.mem v g.freeze_wl then g.freeze_wl <- IS.remove v g.freeze_wl
-  else g.spill_wl <- IS.remove v g.spill_wl;
-  g.coalesced <- IS.add v g.coalesced;
+  if IS.mem v g.wl.freeze then g.wl.freeze <- IS.remove v g.wl.freeze
+  else g.wl.spill <- IS.remove v g.wl.spill;
+  g.nodes.coalesced <- IS.add v g.nodes.coalesced;
   Hashtbl.replace g.alias v u;
-  Hashtbl.replace g.move_list u (IS.union (move_list g u) (move_list g v));
+  Hashtbl.replace g.moves.of_node u (IS.union (move_list g u) (move_list g v));
   enable_moves g (IS.singleton v);
   let c x = Option.value ~default:0.0 (Hashtbl.find_opt g.cost x) in
   Hashtbl.replace g.cost u (c u +. c v);
@@ -473,53 +493,53 @@ let combine g u v =
       decrement_degree g t)
     (adjacent g v);
   (* u's degree may have grown *)
-  if IS.mem u g.spill_wl then g.spill_heap <- PQ.add (priority g u, u) g.spill_heap;
-  if (not (is_pre g u)) && degree g u >= g.k && IS.mem u g.freeze_wl then begin
-    g.freeze_wl <- IS.remove u g.freeze_wl;
+  if IS.mem u g.wl.spill then g.wl.heap <- PQ.add (priority g u, u) g.wl.heap;
+  if (not (is_pre g u)) && degree g u >= g.k && IS.mem u g.wl.freeze then begin
+    g.wl.freeze <- IS.remove u g.wl.freeze;
     to_spill_wl g u
   end
 
 (** Try the smallest move of the worklist: merge its ends, give it up as
     constrained, or set it aside until a degree falls. *)
 let coalesce g =
-  let m = IS.min_elt g.worklist_moves in
-  g.worklist_moves <- IS.remove m g.worklist_moves;
-  let dst, src = g.moves.(m) in
+  let m = IS.min_elt g.moves.worklist in
+  g.moves.worklist <- IS.remove m g.moves.worklist;
+  let dst, src = g.moves.all.(m) in
   let x = get_alias g dst and y = get_alias g src in
   let u, v = if is_pre g y then (y, x) else (x, y) (* a register end is u *) in
   if u = v then begin
-    g.coalesced_moves <- IS.add m g.coalesced_moves;
+    g.moves.coalesced <- IS.add m g.moves.coalesced;
     add_worklist g u
   end else if is_pre g v || Hashtbl.mem g.adj_set (u, v) then begin
-    g.constrained_moves <- IS.add m g.constrained_moves;
+    g.moves.constrained <- IS.add m g.moves.constrained;
     add_worklist g u;
     add_worklist g v
   end else if can_merge g u v then begin
-    g.coalesced_moves <- IS.add m g.coalesced_moves;
+    g.moves.coalesced <- IS.add m g.moves.coalesced;
     combine g u v;
     add_worklist g u
-  end else g.active_moves <- IS.add m g.active_moves
+  end else g.moves.active <- IS.add m g.moves.active
 
 (* Freeze *)
 
 let freeze_moves g u =
   IS.iter
     (fun m ->
-      let x, y = g.moves.(m) in
+      let x, y = g.moves.all.(m) in
       let v = if get_alias g y = get_alias g u then get_alias g x else get_alias g y in
-      g.active_moves <- IS.remove m g.active_moves;
-      g.frozen_moves <- IS.add m g.frozen_moves;
+      g.moves.active <- IS.remove m g.moves.active;
+      g.moves.frozen <- IS.add m g.moves.frozen;
       if (not (is_pre g v)) && IS.is_empty (node_moves g v) && degree g v < g.k then begin
-        g.freeze_wl <- IS.remove v g.freeze_wl;
-        g.simplify_wl <- IS.add v g.simplify_wl
+        g.wl.freeze <- IS.remove v g.wl.freeze;
+        g.wl.simplify <- IS.add v g.wl.simplify
       end)
     (node_moves g u)
 
 (** Give up the moves of the smallest low-degree move-related node. *)
 let freeze g =
-  let u = IS.min_elt g.freeze_wl in
-  g.freeze_wl <- IS.remove u g.freeze_wl;
-  g.simplify_wl <- IS.add u g.simplify_wl;
+  let u = IS.min_elt g.wl.freeze in
+  g.wl.freeze <- IS.remove u g.wl.freeze;
+  g.wl.simplify <- IS.add u g.wl.simplify;
   freeze_moves g u
 
 (* SelectSpill *)
@@ -529,20 +549,20 @@ let freeze g =
     back with its current one. *)
 let select_spill g =
   let rec pick () =
-    let ((p, m) as e) = PQ.min_elt g.spill_heap in
-    g.spill_heap <- PQ.remove e g.spill_heap;
-    if not (IS.mem m g.spill_wl) then pick ()
+    let ((p, m) as e) = PQ.min_elt g.wl.heap in
+    g.wl.heap <- PQ.remove e g.wl.heap;
+    if not (IS.mem m g.wl.spill) then pick ()
     else
       let q = priority g m in
       if q = p then m
       else begin
-        g.spill_heap <- PQ.add (q, m) g.spill_heap;
+        g.wl.heap <- PQ.add (q, m) g.wl.heap;
         pick ()
       end
   in
   let m = pick () in
-  g.spill_wl <- IS.remove m g.spill_wl;
-  g.simplify_wl <- IS.add m g.simplify_wl;
+  g.wl.spill <- IS.remove m g.wl.spill;
+  g.wl.simplify <- IS.add m g.wl.simplify;
   freeze_moves g m
 
 (* AssignColors *)
@@ -554,8 +574,8 @@ let select_spill g =
     the first colour [c0]. *)
 let biased g n ok c0 =
   let usable c = List.mem c ok && not (List.mem_assoc c g.saves) in
-  let coloured a = IS.mem a g.colored || is_pre g a in
-  let ends m = let d, s = g.moves.(m) in [ d; s ] in
+  let coloured a = IS.mem a g.nodes.colored || is_pre g a in
+  let ends m = let d, s = g.moves.all.(m) in [ d; s ] in
   let exception Found of int in
   try
     (* the uncoloured other ends, in the order first met *)
@@ -595,27 +615,27 @@ let biased g n ok c0 =
 
 (** Pop the stack and colour (Select, the first half of AssignColors). *)
 let rec paint g bias =
-  match g.stack with
+  match g.nodes.stack with
   | [] -> ()
   | n :: rest ->
-    g.stack <- rest;
-    g.on_stack <- IS.remove n g.on_stack;
+    g.nodes.stack <- rest;
+    g.nodes.on_stack <- IS.remove n g.nodes.on_stack;
     let taken w ok =
       let a = get_alias g w in
-      if IS.mem a g.colored || is_pre g a then
+      if IS.mem a g.nodes.colored || is_pre g a then
         let c = Hashtbl.find g.color a in
         List.filter (fun x -> x <> c) ok
       else ok
     in
     (match IS.fold taken (adj_list g n) g.order with
-     | [] -> g.spilled <- n :: g.spilled
+     | [] -> g.nodes.spilled <- n :: g.nodes.spilled
      | c0 :: _ as ok ->
        (* a temp that keeps a callee-saved register takes that register when it is free *)
        let c = match List.find_opt (fun (_, t) -> t = n) g.saves with
          | Some (r, _) when List.mem r ok -> r
          | _ -> if bias then biased g n ok c0 else c0
        in
-       g.colored <- IS.add n g.colored;
+       g.nodes.colored <- IS.add n g.nodes.colored;
        Hashtbl.replace g.color n c);
     paint g bias
 
@@ -627,25 +647,26 @@ let replace_table dst src =
     colour that the first free colour would have coloured: keep it only when
     its spills cost no more. *)
 let paint_biased_if_no_worse g =
-  let stack, on_stack, colored, color = g.stack, g.on_stack, g.colored, Hashtbl.copy g.color in
+  let ns = g.nodes in
+  let stack, on_stack, colored, color = (ns.stack, ns.on_stack, ns.colored, Hashtbl.copy g.color) in
   paint g true;
-  if g.spilled <> [] then begin
+  if ns.spilled <> [] then begin
     let cost l = List.fold_left (fun acc n -> acc +. Hashtbl.find g.cost n) 0.0 (List.rev l) in
-    let lost = cost g.spilled in
-    let b_colored, b_color, b_spilled = g.colored, Hashtbl.copy g.color, g.spilled in
+    let lost = cost ns.spilled in
+    let b_colored, b_color, b_spilled = (ns.colored, Hashtbl.copy g.color, ns.spilled) in
 
     (* colour again, from the same stack, with the first free colour every time *)
-    g.stack <- stack;
-    g.on_stack <- on_stack;
-    g.colored <- colored;
+    ns.stack <- stack;
+    ns.on_stack <- on_stack;
+    ns.colored <- colored;
     replace_table g.color color;
-    g.spilled <- [];
+    ns.spilled <- [];
     paint g false;
 
-    if not (cost g.spilled < lost) then begin
-      g.colored <- b_colored;
+    if not (cost ns.spilled < lost) then begin
+      ns.colored <- b_colored;
       replace_table g.color b_color;
-      g.spilled <- b_spilled
+      ns.spilled <- b_spilled
     end
   end
 
@@ -654,19 +675,21 @@ let paint_biased_if_no_worse g =
     more: the save and restore are the spill of the temp that keeps the
     register's value ([saves]). *)
 let weigh_callee_saved g =
+  let ns = g.nodes in
   List.iter
     (fun (r, keep) ->
-      if List.mem keep g.spilled && not (Hashtbl.mem g.no_spill keep) then begin
+      if List.mem keep ns.spilled && not (Hashtbl.mem g.no_spill keep) then begin
         let users =
-          let users_of_r n = Hashtbl.find g.color n = r && not (IS.mem n g.coalesced) in
-          IS.elements (IS.filter users_of_r g.colored)
+          let users_of_r n = Hashtbl.find g.color n = r && not (IS.mem n ns.coalesced) in
+          IS.elements (IS.filter users_of_r ns.colored)
         in
         if users <> [] && not (List.exists (fun n -> Hashtbl.mem g.no_spill n) users) then begin
           let total = List.fold_left (fun acc n -> acc +. Hashtbl.find g.cost n) 0.0 users in
           if total <= Hashtbl.find g.cost keep then begin
             (* Python's order: the spills but keep, then the users *)
-            g.spilled <- List.rev (List.filter (fun n -> n <> keep) (List.rev g.spilled) @ users);
-            List.iter (fun n -> g.colored <- IS.remove n g.colored) users
+            let others = List.filter (fun n -> n <> keep) (List.rev ns.spilled) in
+            ns.spilled <- List.rev (others @ users);
+            List.iter (fun n -> ns.colored <- IS.remove n ns.colored) users
           end
         end
       end)
@@ -678,7 +701,7 @@ let assign_colors g =
   if g.tuned then paint_biased_if_no_worse g else paint g false;
   IS.iter
     (fun n -> Option.iter (Hashtbl.replace g.color n) (Hashtbl.find_opt g.color (get_alias g n)))
-    g.coalesced;
+    g.nodes.coalesced;
   weigh_callee_saved g
 
 (** One round: Build, MakeWorklist, the loop of the four steps, AssignColors. *)
@@ -686,10 +709,10 @@ let run ?live ?depth g =
   build ?depth g (match live with Some l -> l | None -> Liveness.liveness g.code);
   make_worklist g;
   let rec loop () =
-    if not (IS.is_empty g.simplify_wl) then (simplify g; loop ())
-    else if not (IS.is_empty g.worklist_moves) then (coalesce g; loop ())
-    else if not (IS.is_empty g.freeze_wl) then (freeze g; loop ())
-    else if not (IS.is_empty g.spill_wl) then (select_spill g; loop ())
+    if not (IS.is_empty g.wl.simplify) then (simplify g; loop ())
+    else if not (IS.is_empty g.moves.worklist) then (coalesce g; loop ())
+    else if not (IS.is_empty g.wl.freeze) then (freeze g; loop ())
+    else if not (IS.is_empty g.wl.spill) then (select_spill g; loop ())
   in
   loop ();
   assign_colors g
@@ -759,7 +782,7 @@ let dead_defs (code : instr array) spilled remat =
   go (List.rev (List.filter (fun t -> Hashtbl.mem remat t) spilled));
   gone
 
-(* What [rewrite] knows of the spilled temps. *)
+(* What [rewrite] knows of the spilled temps; built by [spill_plan] for one round. *)
 type spill_plan = {
   rebuild : (int, instr) Hashtbl.t;  (** spilled temp -> the instruction that computes it again *)
   gone : (int, unit) Hashtbl.t;  (** the positions of the definitions that go *)
@@ -972,15 +995,16 @@ let callee_saves ~tuned ~phys callee fresh code =
 
 let all_temps code = List.concat_map (fun i -> defs i @ uses i) code
 
-(* What every round of [allocate] colours with. *)
+(* What every round of [allocate] colours with: made once per routine, read-only except
+   [fresh], which the spill code of each round adds to. *)
 type classes = {
   target : Target.t;
-  tuned : bool;
-  phys : int;
+  tuned : bool;  (** -O *)
+  phys : int;  (** the temps below this are registers *)
   real : bool;  (** the routine has reals: one graph per register class *)
-  colours : int list;
-  fcolours : int list;
-  callee : int list;
+  colours : int list;  (** the integer registers allowed, in the order they are tried *)
+  fcolours : int list;  (** the same for reals (empty without them) *)
+  callee : int list;  (** the callee-saved registers among them, both classes *)
   fresh : (int, unit) Hashtbl.t;  (** temps made by spill code *)
 }
 
@@ -1024,7 +1048,7 @@ let finished ~phys code graphs rounds spilled_all =
     (fun (g : irc) ->
       Hashtbl.iter (fun t c -> if t >= phys then Hashtbl.replace colour t c) g.color)
     graphs;
-  let coalesced = List.fold_left (fun n (g : irc) -> n + IS.cardinal g.coalesced_moves) 0 graphs in
+  let coalesced = List.fold_left (fun n (g : irc) -> n + IS.cardinal g.moves.coalesced) 0 graphs in
   { code; colour; rounds; spilled = spilled_all; coalesced }
 
 (** Colour [code] with [k] registers of [target] (RISC-V by default),
@@ -1046,7 +1070,7 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
   let code = if tuned && real then split_around_calls f code target else code in
   let rec round code rounds spilled_all =
     let graphs, remat = colour_classes f c code in
-    let spilled = List.concat_map (fun (g : irc) -> List.rev g.spilled) graphs in
+    let spilled = List.concat_map (fun (g : irc) -> List.rev g.nodes.spilled) graphs in
     if spilled = [] then finished ~phys code graphs rounds spilled_all
     else begin
       if rounds > 20 then failwith (f.name ^ ": register allocation does not converge");

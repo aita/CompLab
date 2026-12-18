@@ -89,10 +89,11 @@ let magic (d : int64) : int64 * int * int =
 let imin a b = if Int64.compare a b <= 0 then a else b
 let imax a b = if Int64.compare a b >= 0 then a else b
 
+(* The interval of each temp of one routine (Python's Ranges): made by [ranges], read-only. *)
 type ranges = {
   f : function_;
-  d : Dom.t;
-  iv : (temp, interval) Hashtbl.t;
+  d : Dom.t;  (** the routine's dominators *)
+  iv : (temp, interval) Hashtbl.t;  (** the interval of every temp whose range is known *)
   ors : (temp, unit) Hashtbl.t;  (* x or c, c <> 0: never 0 *)
 }
 
@@ -184,7 +185,7 @@ let ranges (f : function_) : ranges =
            | _ -> ());
           match transfer r q with Some i -> Hashtbl.replace r.iv (List.hd (defs q)) i | None -> ())
         blk.body)
-    r.d.Dom.rpo;
+    r.d.rpo;
   r
 
 (* The conditions that hold in [block]: one for each block on its way up the
@@ -200,7 +201,7 @@ let conditions r block =
         | _ -> acc)
       | _ -> acc
     in
-    if b = r.d.Dom.entry then List.rev acc else go (Hashtbl.find r.d.Dom.idom b) acc
+    if b = r.d.entry then List.rev acc else go (Hashtbl.find r.d.idom b) acc
   in
   go block []
 
@@ -366,7 +367,7 @@ let divconst (f : function_) : bool =
       let b = blk.id in
       if List.exists (fun q -> candidate q <> None) blk.body then begin
         let r = Lazy.force ranges in
-        if Hashtbl.mem r.d.Dom.pre b then blk.body <- List.concat_map (rewrite r b) blk.body
+        if Hashtbl.mem r.d.pre b then blk.body <- List.concat_map (rewrite r b) blk.body
       end)
     (blocks f);
   !changed
@@ -385,7 +386,7 @@ let divchecks (f : function_) : bool =
         let redundant q =
           zero_check q && match q with Check { a; _ } -> nonzero r a b | _ -> false
         in
-        if Hashtbl.mem r.d.Dom.pre b then begin
+        if Hashtbl.mem r.d.pre b then begin
           let keep = List.filter (fun q -> not (redundant q)) blk.body in
           if List.length keep <> List.length blk.body then begin
             changed := true;

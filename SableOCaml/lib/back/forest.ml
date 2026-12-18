@@ -9,13 +9,14 @@
 open Sable_ir
 open Quad
 
+(* A natural loop, built by [find_loops] and extended by [insert_preheader]. *)
 type loop = {
   header : block_id;
-  blocks : Probe_set.t;
-  mutable latches : block_id list;
-  mutable parent : loop option;
-  mutable children : loop list;
-  mutable preheader : block_id option;
+  blocks : Probe_set.t;  (** every block of the loop, the header included *)
+  mutable latches : block_id list;  (** the sources of its back edges *)
+  mutable parent : loop option;  (** the loop that contains it *)
+  mutable children : loop list;  (** the loops directly inside it *)
+  mutable preheader : block_id option;  (** the block that alone enters the header from outside *)
 }
 
 let depth l =

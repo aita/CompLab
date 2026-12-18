@@ -22,8 +22,12 @@ let error fmt = Printf.ksprintf (fun s -> raise (Error s)) fmt
 
 (* Reading: a recursive-descent parser of the JSON text. *)
 
-(* The text being read, and the position of the next character in it. *)
-type reader = { text : string; mutable pos : int }
+(* The text being read, and the position of the next character in it; made by [parse],
+   advanced by the readers. *)
+type reader = {
+  text : string;
+  mutable pos : int;  (** the index of the next character *)
+}
 
 let at_end input = input.pos >= String.length input.text
 
