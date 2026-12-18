@@ -1,0 +1,8 @@
+bad/b288.pas:4:17: cannot assign to the const parameter 'r'
+bad/b288.pas:4:37: cannot modify the const parameter 'r'
+bad/b288.pas:4:55: cannot modify the const parameter 'r'
+bad/b288.pas:4:74: cannot modify the const parameter 'r'
+bad/b288.pas:4:95: cannot modify the const parameter 'r'
+bad/b288.pas:5:13: cannot assign to the const parameter 'r'
+bad/b288.pas:5:34: cannot assign to the const parameter 'r'
+bad/b288.pas:5:62: cannot assign to the const parameter 'r'

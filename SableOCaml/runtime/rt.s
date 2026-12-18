@@ -236,29 +236,45 @@ __rt_writeln:
     li a0, 10
     j __rt_putc
 
-__rt_int_str:                   # a0 = value, a1 = destination string, a2 = its max length
-    addi sp, sp, -48
-    sd ra, 40(sp)
-    sd s1, 32(sp)
-    sd s2, 24(sp)
+__rt_int_str:                   # a0 = value, a1 = destination string, a2 = its max length, a3 = field width
+    addi sp, sp, -64
+    sd ra, 56(sp)
+    sd s1, 48(sp)
+    sd s2, 40(sp)
+    sd s3, 32(sp)
     mv s1, a1
     mv s2, a2
+    mv s3, a3
     mv a1, sp
     call __rt_digits            # a0 = digits, a1 = count
-    ble a1, s2, 1f
-    mv a1, s2
-1:  sb a1, 0(s1)
-2:  beqz a1, 3f
+    li t1, 0                    # spaces: width - count, if positive
+    bge a1, s3, 1f              # compare, as width - count may overflow
+    sub t1, s3, a1
+1:  ble t1, s2, 2f              # at most the max length
+    mv t1, s2
+2:  add t2, t1, a1              # the length: at most the max length
+    ble t2, s2, 3f
+    mv t2, s2
+3:  sb t2, 0(s1)
+    sub t2, t2, t1              # the digits that fit
+    li t3, 32
+4:  beqz t1, 5f
+    sb t3, 1(s1)
+    addi s1, s1, 1
+    addi t1, t1, -1
+    j 4b
+5:  beqz t2, 6f
     lbu t0, 0(a0)
     sb t0, 1(s1)
     addi a0, a0, 1
     addi s1, s1, 1
-    addi a1, a1, -1
-    j 2b
-3:  ld s2, 24(sp)
-    ld s1, 32(sp)
-    ld ra, 40(sp)
-    addi sp, sp, 48
+    addi t2, t2, -1
+    j 5b
+6:  ld s3, 32(sp)
+    ld s2, 40(sp)
+    ld s1, 48(sp)
+    ld ra, 56(sp)
+    addi sp, sp, 64
     ret
 
 # ---------------------------------------------------------------------- input

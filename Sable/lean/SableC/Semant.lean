@@ -293,6 +293,7 @@ structure CState where
   loops : Nat := 0
   scope : Scope := []
   pending : Array (Ty × String × Pos) := #[]    -- 行き先が未解決のポインタ型
+  withRecords : HashMap Nat (List A.Expr) := {} -- with の番号 → その記録（constRoot が辿る）
 
 /-- 意味解析のモナド。誤りは投げずに `CState.errors` に集める。 -/
 abbrev CheckM := StateM CState
@@ -421,21 +422,31 @@ private def constParam? (e : Expr) (nm : Name) : CheckM (Option Name) := do
     if s.kind == .param && s.mode == .const then return some nm
   return none
 
-/-- 指示子が含まれる const 引数（cs[1]、cr.f）。ポインタの先（cp^.f）なら引数は変わらない。 -/
-private def constRoot (e : Expr) : CheckM (Option Name) := do
+/-- 指示子が含まれる const 引数（cs[1]、cr.f、`with cr do` の欄の名前）と、誤りを報告する位置。
+ポインタの先（cp^.f）なら引数は変わらない。`via` は通った with の欄の名前の位置。 -/
+private partial def constRootAt (via : Option Pos) (e : Expr) : CheckM (Option (String × Pos)) := do
+  let found (o : Option Name) : Option (String × Pos) := o.map fun c => (c.text, via.getD c.pos)
   match e with
-  | .name _ _ nm => constParam? e nm
+  | .name _ _ nm =>
+    match ← refOf? e with
+    | some (.withField w k _ _) =>
+      match (← get).withRecords[w]? >>= (·[k]?) with
+      | some r => constRootAt (some (via.getD nm.pos)) r
+      | none => return none
+    | _ => return found (← constParam? e nm)
   | .field n _ b .. =>
     match ← aliasOf? n with
-    | some a@(.name _ _ nm) => constParam? a nm
-    | _ => constRoot b
-  | .index _ _ b _ _ => constRoot b
+    | some a@(.name _ _ nm) => return found (← constParam? a nm)
+    | _ => constRootAt via b
+  | .index _ _ b _ _ => constRootAt via b
   | _ => return none
+
+private def constRoot (e : Expr) : CheckM (Option (String × Pos)) := constRootAt none e
 
 /-- e を変える（Inc、Read、var 引数など）：const 引数ではいけない。 -/
 private def noConst (e : Expr) : CheckM Unit := do
-  if let some c ← constRoot e then
-    err_ c.pos s!"cannot modify the const parameter '{c.text}'"
+  if let some (text, pos) ← constRoot e then
+    err_ pos s!"cannot modify the const parameter '{text}'"
 
 /-- 名前の節の変数のアドレスが要る。 -/
 private def nameAddressTaken (e : Expr) : CheckM Unit := do
@@ -1155,8 +1166,8 @@ private def lvalue (e : Expr) : CheckM Ty := do
     | _ => pure ()
   let t ← expr e
   if !(← isDesignator e) then return ← err e.pos "cannot assign to this expression"
-  if let some c ← constRoot e then
-    return ← err c.pos s!"cannot assign to the const parameter '{c.text}'"
+  if let some (text, pos) ← constRoot e then
+    return ← err pos s!"cannot assign to the const parameter '{text}'"
   return t
 
 private partial def stmt (s : Stmt) : CheckM Unit := do
@@ -1237,6 +1248,7 @@ private partial def stmt (s : Stmt) : CheckM Unit := do
   | .with_ n _ recs b =>
     let outer := (← get).scope
     pushScope
+    modify fun st => { st with withRecords := st.withRecords.insert n recs }
     for (r, k) in recs.zip (List.range recs.length) do
       let rt ← expr r
       let ts ← tys

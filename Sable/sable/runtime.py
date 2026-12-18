@@ -185,8 +185,10 @@ class Runtime:
             return 0
         return y.find(x) + 1
 
-    def rt_int_str(self, v: int, dst: int, maxlen: int) -> None:
-        self.mem.set_pstr(dst, str(v).encode(), maxlen)
+    def rt_int_str(self, v: int, dst: int, maxlen: int, w: int) -> None:
+        """Str(v:w, dst): right-aligned in w columns, as Write does, then cut to maxlen."""
+        d = str(v).encode()
+        self.mem.set_pstr(dst, b" " * min(max(w - len(d), 0), 255) + d, maxlen)
 
     def rt_upcase(self, c: int) -> int:
         return c - 32 if ord("a") <= c <= ord("z") else c
