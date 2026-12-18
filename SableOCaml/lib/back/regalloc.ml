@@ -147,7 +147,11 @@ let loop_depth ?(recursion = false) (code : instr array) : int array =
   Array.iteri (fun k ss -> List.iter (fun m -> pred.(m) <- k :: pred.(m)) ss) succ;
   let pred = Array.map List.rev pred in
   let retreating = retreating_edges succ in
-  let me = if recursion && n > 0 then (match code.(0) with Label { label; _ } -> Some label | _ -> None) else None in
+  let me =
+    if recursion && n > 0 then
+      (match code.(0) with Label { label; _ } -> Some label | _ -> None)
+    else None
+  in
 
   let depth = Array.make n 0 in
   let outside = Hashtbl.create 16 (* header -> what the entry reaches without it *) in
@@ -204,7 +208,8 @@ type irc = {
   color : (int, int) Hashtbl.t;
   cost : (int, float) Hashtbl.t;
   tuned : bool;  (* -O *)
-  saves : (int * int) list;  (* callee-saved register -> the temp that keeps it, in the code's order *)
+  saves : (int * int) list;
+      (* callee-saved register -> the temp that keeps it, in the code's order *)
   order : int list;  (* the colours in the order AssignColors tries them *)
   remat : (int, int) Hashtbl.t;
       (* -O: temps that can be computed again at each use -> how many instructions that
@@ -219,8 +224,8 @@ type irc = {
 (** A fresh graph.  [opened] are the callee-saved registers an earlier round's
     spill already saves: they cost no more, so they are tried before the
     registers still unsaved but after the ones that need no save. *)
-let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.create 1) ?member ?(phys = 32) code colours
-    no_spill =
+let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.create 1) ?member
+    ?(phys = 32) code colours no_spill =
   let saved r = List.mem_assoc r saves in
   let order =
     List.filter (fun c -> (not (saved c)) && not (List.mem c opened)) colours
@@ -229,11 +234,12 @@ let create ?(tuned = false) ?(saves = []) ?(opened = []) ?(remat = Hashtbl.creat
   in
   { tuned; saves; order; remat; cheap = IS.empty; member; phys;
     code; k = List.length colours; no_spill; mergeable = colours; precolored = Hashtbl.create 32;
-    initial = IS.empty; simplify_wl = IS.empty; freeze_wl = IS.empty; spill_wl = IS.empty; spill_heap = PQ.empty;
-    spilled = []; coalesced = IS.empty; colored = IS.empty; stack = []; on_stack = IS.empty;
-    coalesced_moves = IS.empty; constrained_moves = IS.empty; frozen_moves = IS.empty; worklist_moves = IS.empty;
-    active_moves = IS.empty; adj_set = Hashtbl.create 1024; adj_list = Hashtbl.create 256;
-    degree = Hashtbl.create 256; move_list = Hashtbl.create 256; moves = [||]; alias = Hashtbl.create 64;
+    initial = IS.empty; simplify_wl = IS.empty; freeze_wl = IS.empty; spill_wl = IS.empty;
+    spill_heap = PQ.empty; spilled = []; coalesced = IS.empty; colored = IS.empty; stack = [];
+    on_stack = IS.empty; coalesced_moves = IS.empty; constrained_moves = IS.empty;
+    frozen_moves = IS.empty; worklist_moves = IS.empty; active_moves = IS.empty;
+    adj_set = Hashtbl.create 1024; adj_list = Hashtbl.create 256; degree = Hashtbl.create 256;
+    move_list = Hashtbl.create 256; moves = [||]; alias = Hashtbl.create 64;
     color = Hashtbl.create 256; cost = Hashtbl.create 256 }
 
 let is_pre g n = Hashtbl.mem g.precolored n
@@ -297,7 +303,8 @@ let cost_rematerialisation g used count made =
   Hashtbl.iter
     (fun n size ->
       if in_class g n then begin
-        let x = (Option.value ~default:0.0 (Hashtbl.find_opt used n) *. Float.of_int size) -. saved n in
+        let uses = Option.value ~default:0.0 (Hashtbl.find_opt used n) in
+        let x = (uses *. Float.of_int size) -. saved n in
         let again = if 0.0 > x then 0.0 else x (* Python's max(x, 0.0) *) in
         if again <= Hashtbl.find g.cost n then begin
           Hashtbl.replace g.cost n again;
@@ -344,7 +351,9 @@ let add_interference g (live_out : IS.t array) =
         let live =
           match i with
           | Move { dst; src; _ } ->
-            let mergeable = List.for_all (fun t -> t >= g.phys || List.mem t g.mergeable) [ src; dst ] in
+            let mergeable =
+              List.for_all (fun t -> t >= g.phys || List.mem t g.mergeable) [ src; dst ]
+            in
             let m = !nmoves in
             if mergeable && src <> dst then begin
               Hashtbl.replace g.move_list src (IS.add m (move_list g src));
@@ -376,7 +385,8 @@ let move_related g n = not (IS.is_empty (node_moves g n))
 
 (** Spill the cheapest per edge removed; a temp made by an earlier spill only
     last (compared first). *)
-let priority g n = (Hashtbl.mem g.no_spill n, Hashtbl.find g.cost n /. Float.of_int (max (degree g n) 1))
+let priority g n =
+  (Hashtbl.mem g.no_spill n, Hashtbl.find g.cost n /. Float.of_int (max (degree g n) 1))
 
 let to_spill_wl g n =
   g.spill_wl <- IS.add n g.spill_wl;
@@ -448,7 +458,8 @@ let can_merge g u v =
 
 (** Merge [v] into [u]: v's edges, moves and cost become u's. *)
 let combine g u v =
-  if IS.mem v g.freeze_wl then g.freeze_wl <- IS.remove v g.freeze_wl else g.spill_wl <- IS.remove v g.spill_wl;
+  if IS.mem v g.freeze_wl then g.freeze_wl <- IS.remove v g.freeze_wl
+  else g.spill_wl <- IS.remove v g.spill_wl;
   g.coalesced <- IS.add v g.coalesced;
   Hashtbl.replace g.alias v u;
   Hashtbl.replace g.move_list u (IS.union (move_list g u) (move_list g v));
@@ -647,7 +658,8 @@ let weigh_callee_saved g =
     (fun (r, keep) ->
       if List.mem keep g.spilled && not (Hashtbl.mem g.no_spill keep) then begin
         let users =
-          IS.elements (IS.filter (fun n -> Hashtbl.find g.color n = r && not (IS.mem n g.coalesced)) g.colored)
+          let users_of_r n = Hashtbl.find g.color n = r && not (IS.mem n g.coalesced) in
+          IS.elements (IS.filter users_of_r g.colored)
         in
         if users <> [] && not (List.exists (fun n -> Hashtbl.mem g.no_spill n) users) then begin
           let total = List.fold_left (fun acc n -> acc +. Hashtbl.find g.cost n) 0.0 users in
@@ -699,13 +711,16 @@ let remat_values ?(phys = 32) (tg : Target.t) (code : instr list) =
         (defs i))
     code;
   let values = Hashtbl.create 16 in
-  Hashtbl.iter (fun t i -> if Hashtbl.find count t = 1 && tg.remat phys i then Hashtbl.replace values t i) where;
+  Hashtbl.iter
+    (fun t i -> if Hashtbl.find count t = 1 && tg.remat phys i then Hashtbl.replace values t i)
+    where;
   let rec fix () =
     let changed = ref false in
     List.iter
       (function
         | Move { dst; src; _ }
-          when dst >= phys && Hashtbl.find count dst = 1 && (not (Hashtbl.mem values dst)) && Hashtbl.mem values src ->
+          when dst >= phys && Hashtbl.find count dst = 1 && (not (Hashtbl.mem values dst))
+               && Hashtbl.mem values src ->
           Hashtbl.replace values dst (Hashtbl.find values src);
           changed := true
         | _ -> ())
@@ -800,7 +815,8 @@ let spill_code (tg : Target.t) (f : Quad.function_) plan fresh i =
     | Label _ -> i
   in
   let store t =
-    Option.map (fun s -> tg.spill_store (Hashtbl.find renamed t) s (real t)) (Hashtbl.find_opt plan.slot t)
+    Option.map (fun s -> tg.spill_store (Hashtbl.find renamed t) s (real t))
+      (Hashtbl.find_opt plan.slot t)
   in
   let stores = List.filter_map store (defs i) in
   loads @ (i' :: stores)
@@ -873,7 +889,9 @@ let plan_splits (f : Quad.function_) (tg : Target.t) (code : instr array) calls 
   let cost = real_spill_costs code ~real ~weight in
   let across = live_across_calls code calls ~real ~remat in
   let before = Hashtbl.create 16 and after = Hashtbl.create 16 in
-  let push tbl k i = Hashtbl.replace tbl k (Option.value ~default:[] (Hashtbl.find_opt tbl k) @ [ i ]) in
+  let push tbl k i =
+    Hashtbl.replace tbl k (Option.value ~default:[] (Hashtbl.find_opt tbl k) @ [ i ])
+  in
   let split t =
     let groups = call_groups code t (List.rev (Hashtbl.find across t)) in
     let split_cost = List.fold_left (fun c g -> c +. (2.0 *. weight (List.hd g))) 0.0 groups in
@@ -883,7 +901,8 @@ let plan_splits (f : Quad.function_) (tg : Target.t) (code : instr array) calls 
       List.iter
         (fun g ->
           push before (List.hd g) (Move { asm = tg.fmove_asm; dst = s; src = t });
-          push after (List.nth g (List.length g - 1)) (Move { asm = tg.fmove_asm; dst = t; src = s }))
+          let last = List.nth g (List.length g - 1) in
+          push after last (Move { asm = tg.fmove_asm; dst = t; src = s }))
         groups
     end
   in
@@ -937,13 +956,17 @@ let callee_saves ~tuned ~phys callee fresh code =
       (fun acc i ->
         match callee_move i with
         | Some (r, t) when t >= phys && not (Hashtbl.mem fresh t) ->
-          if List.mem_assoc r acc then List.map (fun (r', t') -> if r' = r then (r, t) else (r', t')) acc
+          if List.mem_assoc r acc then
+            List.map (fun (r', t') -> if r' = r then (r, t) else (r', t')) acc
           else acc @ [ (r, t) ]
         | _ -> acc)
       [] code
   in
   let opened =
-    List.filter_map (fun i -> match callee_move i with Some (r, t) when Hashtbl.mem fresh t -> Some r | _ -> None) code
+    List.filter_map
+      (fun i ->
+        match callee_move i with Some (r, t) when Hashtbl.mem fresh t -> Some r | _ -> None)
+      code
   in
   (saves, opened)
 
@@ -998,7 +1021,8 @@ let colour_classes (f : Quad.function_) c code =
 let finished ~phys code graphs rounds spilled_all =
   let colour = Hashtbl.create 256 in
   List.iter
-    (fun (g : irc) -> Hashtbl.iter (fun t c -> if t >= phys then Hashtbl.replace colour t c) g.color)
+    (fun (g : irc) ->
+      Hashtbl.iter (fun t c -> if t >= phys then Hashtbl.replace colour t c) g.color)
     graphs;
   let coalesced = List.fold_left (fun n (g : irc) -> n + IS.cardinal g.coalesced_moves) 0 graphs in
   { code; colour; rounds; spilled = spilled_all; coalesced }
@@ -1027,7 +1051,8 @@ let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (c
     else begin
       if rounds > 20 then failwith (f.Quad.name ^ ": register allocation does not converge");
       let cheap = List.fold_left (fun c (g : irc) -> IS.union c g.cheap) IS.empty graphs in
-      round (rewrite ~remat ~cheap target f code spilled c.fresh) (rounds + 1) (spilled_all @ spilled)
+      let code = rewrite ~remat ~cheap target f code spilled c.fresh in
+      round code (rounds + 1) (spilled_all @ spilled)
     end
   in
   round code 1 []

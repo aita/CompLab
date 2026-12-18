@@ -33,7 +33,8 @@ type stat = Int of int | Pair of int * int
 
 type output = {
   program : string;  (** the module's assembly, without the runtime *)
-  dumps : (Stage.t * string) list;  (** stage -> text, for the stages that ran, in [Stage.all] order *)
+  dumps : (Stage.t * string) list;
+      (** stage -> text, for the stages that ran, in [Stage.all] order *)
   stats : (string * (string * stat) list) list;  (** per function, as Python's --stats *)
 }
 
@@ -63,7 +64,8 @@ let show_dumps outs (wanted : Stage.t list) =
 type regalloc = Irc | Naive
 
 let count_quads (f : Quad.function_) =
-  List.fold_left (fun n (b : Quad.block) -> n + List.length b.body + List.length b.phis) 0 (Quad.blocks f)
+  List.fold_left (fun n (b : Quad.block) -> n + List.length b.body + List.length b.phis) 0
+    (Quad.blocks f)
 
 (** The routines a RISC-V call reaches with jal at -O (compiler.py's
     near_routines): the module's own, not exported, while its code is surely
@@ -74,13 +76,17 @@ let near_routines (m : Quad.module_) : string list =
       (fun n (f : Quad.function_) ->
         List.fold_left
           (fun n (b : Quad.block) ->
-            let n = List.fold_left (fun n q -> n + (64 * (List.length (Quad.operands q) + 1))) n b.body in
+            let quad_size n q = n + (64 * (List.length (Quad.operands q) + 1)) in
+            let n = List.fold_left quad_size n b.body in
             n + (64 * (List.length (Quad.term_operands b.term) + 1)))
           n (Quad.blocks f))
       0 m.functions
   in
   if size >= 1 lsl 20 then []
-  else List.filter_map (fun (f : Quad.function_) -> if List.mem f.name m.exports then None else Some f.name) m.functions
+  else
+    List.filter_map
+      (fun (f : Quad.function_) -> if List.mem f.name m.exports then None else Some f.name)
+      m.functions
 
 (** Whether nothing before the frame label of a shrink-wrapped routine uses
     the frame: no frame pointer, no slot (compiler.py's wrap_ok). *)
@@ -90,7 +96,8 @@ let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
     | [] -> true
     | Assem.Label { label; _ } :: rest -> label = fl || go rest
     | Assem.Move { dst; src; _ } :: rest -> not (dst = fp || src = fp) && go rest
-    | Assem.Oper { slot; dst; src; _ } :: rest -> slot = None && not (List.mem fp src || List.mem fp dst) && go rest
+    | Assem.Oper { slot; dst; src; _ } :: rest ->
+      slot = None && not (List.mem fp src || List.mem fp dst) && go rest
   in
   go code
 
@@ -131,16 +138,23 @@ let create ~target ~optimize ~regalloc ~k (m : Quad.module_) =
   let promotion = if optimize then Some (Promote.analyse m) else None in
   let callee =
     let colours_k = Target.colours target k in
-    match regalloc with Irc -> List.filter (fun r -> List.mem r colours_k) target.Target.callee | Naive -> []
+    match regalloc with
+    | Irc -> List.filter (fun r -> List.mem r colours_k) target.Target.callee
+    | Naive -> []
   in
   let fcallee =
     let fcolours_k = Target.fcolours target k in
-    match regalloc with Irc -> List.filter (fun r -> List.mem r fcolours_k) target.fcallee | Naive -> []
+    match regalloc with
+    | Irc -> List.filter (fun r -> List.mem r fcolours_k) target.fcallee
+    | Naive -> []
   in
   let tune =
-    if optimize then Some { Target.default_tuning with near = near_routines m; saved = List.length callee } else None
+    if optimize then
+      Some { Target.default_tuning with near = near_routines m; saved = List.length callee }
+    else None
   in
-  { target; optimize; regalloc; k; m; dumps = Hashtbl.create 8; places; calls; promotion; tune; callee; fcallee }
+  { target; optimize; regalloc; k; m; dumps = Hashtbl.create 8; places; calls; promotion; tune;
+    callee; fcallee }
 
 (** -O: promotion, SSA, the optimisations and SSA destruction.  Gives the
     stats so far and the shrink-wrapping plan: the block that sets up the
@@ -151,7 +165,9 @@ let optimise mc (f : Quad.function_) =
   dump mc Stage.Ssa (show mc f);
   let before = count_quads f in
   let tail, inlined = List.assoc f.name mc.calls in
-  let head = [ ("inplace", Int (List.assoc f.name mc.places)); ("tail", Int tail); ("inlined", Int inlined) ] in
+  let head =
+    [ ("inplace", Int (List.assoc f.name mc.places)); ("tail", Int tail); ("inlined", Int inlined) ]
+  in
   let passes = List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f) in
   let quads = ("quads", Pair (before, count_quads f)) in
   dump mc Stage.Opt (show mc f);
@@ -184,8 +200,11 @@ let select_and_allocate mc (f : Quad.function_) ~wrap ~saved =
     List.iter (fun (s, v) -> Ordered_table.replace f.slots s v) saved
   in
   let rec attempt ~long ~wrap =
-    let ftune = Option.map (fun (t : Target.tuning) -> { t with wrap = Option.map fst wrap }) mc.tune in
-    let instrs = target.select mc.m.fsig f (if f.fregs then mc.callee @ mc.fcallee else mc.callee) long ftune in
+    let ftune =
+      Option.map (fun (t : Target.tuning) -> { t with wrap = Option.map fst wrap }) mc.tune
+    in
+    let callee = if f.fregs then mc.callee @ mc.fcallee else mc.callee in
+    let instrs = target.select mc.m.fsig f callee long ftune in
     let final, colour, irc =
       match mc.regalloc with
       | Naive -> (Naive.allocate ~target f instrs, Hashtbl.create 1, None)
@@ -197,7 +216,8 @@ let select_and_allocate mc (f : Quad.function_) ~wrap ~saved =
     | Some (_, unwrapped) when not (wrap_ok f final target.fp) ->
       restore ();
       Layout.restore f unwrapped;
-      Hashtbl.replace mc.dumps Stage.Dessa (Quad.show_function f :: List.tl (Hashtbl.find mc.dumps Stage.Dessa));
+      Hashtbl.replace mc.dumps Stage.Dessa
+        (Quad.show_function f :: List.tl (Hashtbl.find mc.dumps Stage.Dessa));
       attempt ~long ~wrap:None
     | _ when long || not (target.out_of_reach f final colour) -> (instrs, final, colour, irc)
     | _ ->
@@ -211,9 +231,13 @@ let select_and_allocate mc (f : Quad.function_) ~wrap ~saved =
 let peephole_and_schedule mc (f : Quad.function_) final colour ~saved =
   let target = mc.target in
   let phys = Quad.phys f in
-  let show code = String.concat "\n" (List.map (fun i -> Target.format_instr ~colour ~phys target i) code) in
+  let show code =
+    String.concat "\n" (List.map (fun i -> Target.format_instr ~colour ~phys target i) code)
+  in
   let spills =
-    List.filter_map (fun (s, _) -> if List.mem_assoc s saved then None else Some s) (Ordered_table.bindings f.slots)
+    List.filter_map
+      (fun (s, _) -> if List.mem_assoc s saved then None else Some s)
+      (Ordered_table.bindings f.slots)
   in
   let code, peeps = Peephole.peephole final colour target spills in
   dump mc Stage.Peep (show code);
@@ -232,18 +256,24 @@ let routine mc (f : Quad.function_) =
   let alloc_stats =
     match irc with
     | Some (r : Regalloc.result) ->
-      [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled)); ("coalesced", Int r.coalesced) ]
+      [ ("rounds", Int r.rounds); ("spilled", Int (List.length r.spilled));
+        ("coalesced", Int r.coalesced) ]
     | None -> []
   in
   let phys = Quad.phys f in
-  dump mc Stage.Asm (String.concat "\n" (List.map (fun i -> Target.format_instr ~phys target i) instrs));
-  dump mc Stage.Alloc (String.concat "\n" (List.map (fun i -> Target.format_instr ~colour ~phys target i) final));
+  let show ?colour code =
+    String.concat "\n" (List.map (fun i -> Target.format_instr ?colour ~phys target i) code)
+  in
+  dump mc Stage.Asm (show instrs);
+  dump mc Stage.Alloc (show ~colour final);
   let final, post_stats =
-    if mc.optimize && mc.regalloc = Irc then peephole_and_schedule mc f final colour ~saved else (final, [])
+    if mc.optimize && mc.regalloc = Irc then peephole_and_schedule mc f final colour ~saved
+    else (final, [])
   in
   (final, colour, st @ alloc_stats @ post_stats)
 
-let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : Quad.module_) : output =
+let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : Quad.module_) :
+    output =
   let mc = create ~target ~optimize ~regalloc ~k m in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
   let stats =
@@ -258,7 +288,8 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
   let program = Emit.emit_module ~light:optimize ~target m code colours in
   let dumps =
     List.filter_map
-      (fun s -> Option.map (fun l -> (s, String.concat "\n\n" (List.rev l))) (Hashtbl.find_opt mc.dumps s))
+      (fun s ->
+        Option.map (fun l -> (s, String.concat "\n\n" (List.rev l))) (Hashtbl.find_opt mc.dumps s))
       Stage.all
   in
   { program; dumps; stats }

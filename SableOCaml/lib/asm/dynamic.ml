@@ -470,6 +470,64 @@ let section_order shared =
   @ List.map (fun s -> Place s) Section.[ Dynsym; Dynstr; Hash; Rela_dyn; Rela_plt; Plt; Text; Rodata ]
   @ New_page :: List.map (fun s -> Place s) Section.[ Dynamic; Got; Data; Bss ]
 
+(* A shared object exports every symbol it defines, ordered by address and then name. *)
+let exported_names exported =
+  Hashtbl.fold (fun n a acc -> (n, a) :: acc) exported []
+  |> List.sort (fun (n1, a1) (n2, a2) -> compare (a1, n1) (a2, n2))
+  |> List.map fst
+
+(* Step 2's strings: their sizes are known before the final layout. *)
+type dynamic_strings = {
+  dynsyms : string list;  (** the external symbols, then the exported ones *)
+  dynstr : Elfbuf.strtab;
+  tags : (int * int) list;  (** [file_tags] *)
+  dynstr_bytes : string;
+}
+
+let dynamic_strings dyn ext ~defined =
+  let dynsyms = Ordered.keys ext.undefined @ defined in
+  let dynstr = Elfbuf.strtab () in
+  List.iter (fun s -> ignore (Elfbuf.intern dynstr s)) dynsyms;
+  let tags = file_tags dyn dynstr in
+  { dynsyms; dynstr; tags; dynstr_bytes = Elfbuf.contents dynstr }
+
+(* The ABS64 relocations the loader must fill: all of them in a shared object. *)
+let loader_abs64_count objs dyn ~elsewhere =
+  let n = ref 0 in
+  iter_relocs (fun i _ r -> if r.kind = Abs64 && (dyn.shared || elsewhere i r) then incr n) objs;
+  !n
+
+(* Step 4: the bytes of every loaded section, the linker's own ones included. *)
+let section_contents objs dyn lay strings exported ext ind ~interp ~nbucket ~rela ~n_dynamic =
+  let plt_l = Ordered.keys ext.plt in
+  let nplt = List.length plt_l and ngot = List.length (Ordered.keys ext.got) in
+  let jmprel =
+    List.map
+      (fun s -> { dplace = ind.slot s; dkind = r_riscv_jump_slot; dsym = s; daddend = 0 }) plt_l
+  in
+  let symidx = Hashtbl.create 64 in
+  List.iteri (fun k s -> Hashtbl.replace symidx s (k + 1)) strings.dynsyms;
+  let dynamic_s =
+    dynamic_section strings.tags lay ~strsz:(String.length strings.dynstr_bytes)
+      ~n_rela:(List.length rela) ~nplt
+  in
+  assert (String.length dynamic_s = 16 * n_dynamic);
+  (if dyn.shared then [] else [ (Section.Interp, interp) ])
+  @ Section.
+      [ (Dynstr, strings.dynstr_bytes);
+        (Dynsym,
+         dynsym_section objs strings.dynsyms strings.dynstr exported
+           (section_indices dyn.shared));
+        (Hash, hash_section strings.dynsyms nbucket);
+        (Rela_dyn, rela_section rela symidx);
+        (Rela_plt, rela_section jmprel symidx);
+        (Plt, plt_section plt_l ind);
+        (Got, String.make (8 * (nplt + ngot)) '\000');
+        (Dynamic, dynamic_s);
+        (Text, Bytes.to_string (out lay text));
+        (Rodata, Bytes.to_string (out lay rodata));
+        (Data, Bytes.to_string (out lay data)) ]
+
 (** A dynamic executable or a shared library, in the four steps above. *)
 let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
   let objs = Array.of_list objs in
@@ -479,32 +537,18 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
   let exported, _ = symbols objs (part probe) in
   let elsewhere i r = lookup objs (part probe) exported i r.sym = None in
   let ext = external_references objs dyn ~elsewhere in
-  let plt_l = Ordered.keys ext.plt and got_l = Ordered.keys ext.got in
-  let nplt = List.length plt_l and ngot = List.length got_l in
-  let defined =
-    if dyn.shared then
-      Hashtbl.fold (fun n a acc -> (n, a) :: acc) exported []
-      |> List.sort (fun (n1, a1) (n2, a2) -> compare (a1, n1) (a2, n2))
-      |> List.map fst
-    else []
-  in
-  (* Step 2: the dynamic symbol table, its strings, the hash table: their sizes are known now. *)
-  let dynsyms = Ordered.keys ext.undefined @ defined in
-  let dynstr = Elfbuf.strtab () in
-  List.iter (fun s -> ignore (Elfbuf.intern dynstr s)) dynsyms;
-  let names = file_tags dyn dynstr in
-  let dynstr_s = Elfbuf.contents dynstr in
-  let nchain = 1 + List.length dynsyms in
+  let nplt = List.length (Ordered.keys ext.plt) and ngot = List.length (Ordered.keys ext.got) in
+  let defined = if dyn.shared then exported_names exported else [] in
+  let strings = dynamic_strings dyn ext ~defined in
+  let nchain = 1 + List.length strings.dynsyms in
   let nbucket = nbucket_for nchain in
   (* .rela.dyn: one per GOT address slot, one per ABS64 that the loader must fill *)
-  let n_abs = ref 0 in
-  iter_relocs (fun i _ r -> if r.kind = Abs64 && (dyn.shared || elsewhere i r) then incr n_abs) objs;
-  let n_rela = ngot + !n_abs in
-  let n_dynamic = List.length names + fixed_tags in
+  let n_rela = ngot + loader_abs64_count objs dyn ~elsewhere in
+  let n_dynamic = List.length strings.tags + fixed_tags in
   let interp = dyn.interp ^ "\000" in
   let synth =
-    synthetic_sizes ~interp ~nchain ~dynstr_size:(String.length dynstr_s) ~nbucket ~n_rela ~nplt
-      ~n_dynamic ~ngot
+    synthetic_sizes ~interp ~nchain ~dynstr_size:(String.length strings.dynstr_bytes) ~nbucket
+      ~n_rela ~nplt ~n_dynamic ~ngot
   in
   let phnum = if dyn.shared then 3 else 5 in
   let lay = place objs ~start:(base + 64 + (56 * phnum)) ~synth (section_order dyn.shared) in
@@ -518,28 +562,8 @@ let link_dynamic ?(entry = "_start") (objs : obj list) (dyn : dynamic) =
   (* Step 3: relocation. *)
   let rela = relocate objs lay exported ~shared:dyn.shared ext ind in
   assert (List.length rela = n_rela);
-  let jmprel =
-    List.map (fun s -> { dplace = ind.slot s; dkind = r_riscv_jump_slot; dsym = s; daddend = 0 }) plt_l
-  in
-  (* Step 4: the linker's own sections. *)
-  let symidx = Hashtbl.create 64 in
-  List.iteri (fun k s -> Hashtbl.replace symidx s (k + 1)) dynsyms;
-  let dynamic_s = dynamic_section names lay ~strsz:(String.length dynstr_s) ~n_rela ~nplt in
-  assert (String.length dynamic_s = 16 * n_dynamic);
   let content =
-    (if dyn.shared then [] else [ (Section.Interp, interp) ])
-    @ Section.
-        [ (Dynstr, dynstr_s);
-          (Dynsym, dynsym_section objs dynsyms dynstr exported (section_indices dyn.shared));
-          (Hash, hash_section dynsyms nbucket);
-          (Rela_dyn, rela_section rela symidx);
-          (Rela_plt, rela_section jmprel symidx);
-          (Plt, plt_section plt_l ind);
-          (Got, String.make (8 * (nplt + ngot)) '\000');
-          (Dynamic, dynamic_s);
-          (Text, Bytes.to_string (out lay text));
-          (Rodata, Bytes.to_string (out lay rodata));
-          (Data, Bytes.to_string (out lay data)) ]
+    section_contents objs dyn lay strings exported ext ind ~interp ~nbucket ~rela ~n_dynamic
   in
   List.iter (fun (s, b) -> assert (String.length b = size_of lay s)) content;
   let e_entry =
