@@ -1,0 +1,4 @@
+bad/b289.pas:2:10: the function 'F' needs a result type
+bad/b289.pas:5:10: 'P' does not match its forward declaration
+bad/b289.pas:6:10: the function 'K' needs a result type
+bad/b289.pas:6:10: forward routine 'K' is never defined

@@ -1,0 +1,4 @@
+bad/b290.pas:1:58: operator '+' on Char and Integer
+bad/b290.pas:1:58: constant expression expected
+bad/b290.pas:1:69: cannot assign string to Integer
+bad/b290.pas:1:88: operator '-' on Char and Char

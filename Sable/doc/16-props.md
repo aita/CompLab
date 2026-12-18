@@ -425,6 +425,12 @@ end.
 | 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas`、`lftrtrap.pas`、`lftrne.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
 | 15 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
 | 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
+| 23 | `forward` の関数の本体が結果の型を省けない | （バグ探しで、コードを読んで） | `fwdresult.pas`、`test_front_errors.py` の `fwdresult` | `parser.heading`・`semant.check_heading_again`、Lean と OCaml も |
+| 24 | `Char` どうしの `+` が、片方がリテラルでないと誤り | （バグ探しで、コードを読んで） | `charconcat.pas` | `semant.binary`、Lean と OCaml も |
+| 25 | `SizeOf(String)`・`SizeOf(string[5])` が構文の誤り | （バグ探しで、コードを読んで） | `sizeofstr.pas`、`test_front_errors.py` の `stringtype` | `parser.designator`・`semant.type_or_expr`、Lean と OCaml も |
+| 26 | `^String` が構文の誤り | （バグ探しで、コードを読んで） | `ptrstring.pas` | `parser.type_`・`semant`（一番外の `string`）、Lean と OCaml も |
+| 27 | 集合とポインタの型付き定数が「constant expression expected」 | （バグ探しで、コードを読んで） | `typedsetconst.pas`、`test_front_errors.py` の `setconstexpr` | `semant.check_init`・`lower.encode_init`、Lean と OCaml も |
+| 28 | 集合の定数式（`L - ['q']`）が書けない | （バグ探しで、コードを読んで） | `setconstexpr.pas` | `semant.const_decl`・`set_value`、Lean と OCaml も |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -640,6 +646,47 @@ OCaml の `lftr_safe` も同じ規則です。
 OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）にしてから 0..255 に切っていたので、
 2^62 以上の端が負に折り返り、`i := 0; j := MaxInt; b := [i..j]` が空の集合になりました。直し方：
 `Int64` のまま切ってから `int` にします。
+
+バグ 23 から 28 は、本（付録 A と 1・2 章）や Turbo Pascal が書けるとしているのに、フロントエンドが
+拒んでいたものです。
+
+**バグ 23 — `forward` の関数の本体が結果の型を省けない**（`examples/fwdresult.pas`）。
+`function F(n: Integer): Integer; forward;` の後の `function F; begin ... end;` が
+「':' expected but ';' found」でした。付録 A は引数の並びと結果の型を省けると書き、1 章の文法は `":"`
+を必ず求めていて、本の中で食い違っていました。Turbo Pascal に合わせ、省けるほうに揃えました。
+**直し方：** `Parser.heading` は関数でも `;` が来れば結果の型なしで読み、関数だったこと
+（`Routine.function`）を覚えます。省いてよいかは意味解析が決めます。`forward` の宣言の本体なら
+`check_heading_again` が結果の型も省いた見出しと突き合わせ、そうでなければ
+「the function 'F' needs a result type」です。手続きの `forward` に `function P;` の本体を書くと、
+見出しが合わないことになります。
+
+**バグ 24 — `Char` どうしの `+`**（`examples/charconcat.pas`）。`c + c`、`c + Chr(66)`、
+`const A = 'a'; B = A + A` が「operator '+' on Char and Char」でした。`Checker.binary` は、片方が
+文字列の型かリテラルのときだけ連結にしていたからです（`A + #66` は `#66` がリテラルなので通って
+いました）。**直し方：** 両方が `Char` か文字列なら連結にします。両方が定数なら畳みます。
+
+**バグ 25 — `SizeOf(String)`**（`examples/sizeofstr.pas`）。`string` は予約語なので、式の中に書けません
+でした。**直し方：** `factor` と `designator` が予約語 `string` を名前 `string` として読み、一番外の
+有効範囲に型 `string` を置きました。`SizeOf`・`Low`・`High` の引数が `string[n]` なら、その文字列型を
+使います（`type_or_expr`）。ほかの場所の `string` は「type 'string' used as a value」です。
+
+**バグ 26 — `^String`**（`examples/ptrstring.pas`）。`^` の後には名前しか読めませんでした。
+**直し方：** `^string` を、行き先が型 `string` の `TPointer` にします。
+
+**バグ 27 — 集合とポインタの型付き定数**（`examples/typedsetconst.pas`）。`check_init` が値を
+`Info.consts` にだけ探し、集合の構築子と `nil` はそこにないので、「constant expression expected」でした。
+**直し方：** 集合の型なら集合の定数式（バグ 28）を、ポインタの型なら `nil` を受け付けます。
+`encode_init` は集合の要素のビットと 8 バイトの 0 を `.data` に書きます。
+
+**バグ 28 — 集合の定数式**（`examples/setconstexpr.pas`）。集合の定数は構築子しか書けず、
+`const M = L - ['q']` も `N = L` も「constant expression expected」でした。**直し方：** `set_value` が、
+定数だけの構築子・集合の定数の名前・それらの `+`・`-`・`*` の要素を計算します（どの集合も 0..255 の
+外は持たないので、その中だけ）。定数の宣言では、その要素から構築子を作り直して `ConstSym` に持つので、
+下降は前と同じ形のままです。
+
+この 6 つを直すついでに、2 つの小さな食い違いも直しました。定義のない `forward` の手続きの誤り
+「forward routine 'k' is never defined」が名前を小文字で出していたのを書いたとおりの綴りに、
+`High(x)` の `x` が誤りのときに続けて出ていた `high of <error>` を出さないようにしました。
 
 ---
 

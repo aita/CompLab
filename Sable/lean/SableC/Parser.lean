@@ -211,7 +211,7 @@ partial def factor : ParseM Expr := do
     skip
     setH 1
     return .nilLit (← fresh) p
-  | .ident _ => designator
+  | .ident _ | .kw .string => designator     -- string は型の名前（SizeOf(string) など）
   | .sym .lparen =>
     -- factor = "(" expr {"," expr} ")"：式が一つなら括弧、二つ以上なら集成体
     skip
@@ -255,7 +255,10 @@ partial def setElem : ParseM (Expr × Option Expr) := do
 
 /-- 指示子：名前の後に `.f`、`[i, j]`、`^`、`(引数)` が続く。 -/
 partial def designator : ParseM Expr := do
-  let nm ← ident
+  let nm ← if ← atKw [.string] then do
+      let t ← advance
+      pure ({ pos := t.pos, id := "string", text := t.text } : Name)
+    else ident
   let mut e : Expr := .name (← fresh) nm.pos nm
   let mut h := 1
   repeat
@@ -371,6 +374,9 @@ partial def typeInner : ParseM TypeExpr := do
     return .tset p (← simpleType)
   | .sym .caret =>
     skip
+    if ← atKw [.string] then                 -- ^string
+      skip
+      return .tpointer p "string" none
     let n ← ident
     if ← atSym .dot then                     -- ^U.T
       skip
@@ -553,7 +559,7 @@ private def paramGroup : ParseM Param := do
   return decls
 
 /-- 手続きの見出し `procedure P(...);`・`function F(...): T;`（最後の `;` まで）。 -/
-private def heading : ParseM (Name × List Param × Option TypeExpr) := do
+private def heading : ParseM (Name × List Param × Option TypeExpr × Bool) := do
   let isFn := (← advance).isKw .function
   let name ← ident
   let mut params := #[]
@@ -562,11 +568,11 @@ private def heading : ParseM (Name × List Param × Option TypeExpr) := do
     params ← sepBy1 paramGroup .semi
     let _ ← sym .rparen
   let mut result := none
-  if isFn then
+  if isFn && !(← atSym .semi) then         -- forward の関数の本体は結果の型を省いてよい
     let _ ← sym .colon
     result := some (← typeRef)
   let _ ← sym .semi
-  return (name, params.toList, result)
+  return (name, params.toList, result, isFn)
 
 mutual
 
@@ -581,8 +587,8 @@ partial def decls (headings : Bool := false) : ParseM (List Decl) := do
     | .kw .var => decls ← declSection varDecl decls
     | .kw .procedure | .kw .function =>
       if headings then
-        let (name, params, result) ← heading
-        decls := decls.push (.routine name.pos name params result none)
+        let (name, params, result, isFn) ← heading
+        decls := decls.push (.routine name.pos name params result none isFn)
       else decls := decls.push (← routine)
     | _ => break
   return decls.toList
@@ -596,11 +602,11 @@ partial def block : ParseM Block := do
 
 /-- 手続き・関数の宣言（`forward` なら本体なし）。 -/
 partial def routine : ParseM Decl := do
-  let (name, params, result) ← heading
+  let (name, params, result, isFn) ← heading
   let body ← if ← atKw [.forward] then do skip; pure none
     else some <$> nested block
   let _ ← sym .semi
-  return .routine name.pos name params result body
+  return .routine name.pos name params result body isFn
 
 end
 

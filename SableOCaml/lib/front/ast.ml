@@ -93,8 +93,9 @@ and routine = {
   rpos : pos;
   rname : name;
   params : param list;
-  result : type_expr option;      (* None for a procedure *)
+  result : type_expr option;      (* None for a procedure, or a function's body that leaves it out *)
   rbody : block option;           (* None for a forward declaration (or a heading) *)
+  is_fn : bool;
 }
 
 and block = { bpos : pos; decls : decl list; body : stmt (* a Compound *) }

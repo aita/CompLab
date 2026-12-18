@@ -170,8 +170,10 @@ inductive Decl where
   | const (pos : Pos) (name : Name) (type : Option TypeExpr) (value : Expr)
   | type (pos : Pos) (name : Name) (type : TypeExpr)
   | var (pos : Pos) (names : List Name) (type : TypeExpr)
-  /-- `body = none` は forward 宣言。 -/
+  /-- `body = none` は forward 宣言。`result = none` は手続きか、結果の型を省いた関数の本体
+      （`isFn` で見分ける）。 -/
   | routine (pos : Pos) (name : Name) (params : List Param) (result : Option TypeExpr) (body : Option Block)
+      (isFn : Bool)
 /-- ブロック：宣言の並びと本体（複文の中の文の並び）。 -/
 inductive Block where
   | mk (pos : Pos) (decls : List Decl) (body : List Stmt)

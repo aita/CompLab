@@ -302,6 +302,9 @@ class Parser:
             return A.TSet(p, self.simple_type())
         if self.at_sym("^"):
             self.advance()
+            if self.at_kw("string"):             # ^string
+                self.advance()
+                return A.TPointer(p, "string")
             n = self.ident()
             if self.at_sym("."):                 # ^U.T
                 self.advance()
@@ -391,7 +394,7 @@ class Parser:
             body = self.block()
             self.depth -= 1
         self.sym(";")
-        return A.Routine(h.pos, h.name, h.params, h.result, body)
+        return A.Routine(h.pos, h.name, h.params, h.result, body, h.function)
 
     def heading(self) -> A.Routine:
         """heading ";" — a routine without a body."""
@@ -406,11 +409,11 @@ class Parser:
                 params.append(self.param_group())
             self.sym(")")
         result: A.TypeExpr | None = None
-        if is_fn:
+        if is_fn and not self.at_sym(";"):      # the body of a forward function may leave it out
             self.sym(":")
             result = self.type_ref()
         self.sym(";")
-        return A.Routine(name.pos, name, tuple(params), result, None)
+        return A.Routine(name.pos, name, tuple(params), result, None, is_fn)
 
     def param_group(self) -> A.Param:
         """paramGroup = [ "var" | "const" ] identList ":" typeRef."""
@@ -626,7 +629,7 @@ class Parser:
             self.advance()
             self.h = 1
             return A.NilLit(p)
-        if t.kind is K.IDENT:
+        if t.kind is K.IDENT or self.at_kw("string"):     # string names its type, as in SizeOf(string)
             return self.designator()
         if self.at_sym("("):
             return self.paren()
@@ -693,8 +696,13 @@ class Parser:
         return (lo, None)
 
     def designator(self) -> A.Expr:
-        """designator = ident { "." ident | "[" expr { "," expr } "]" | "^" | "(" args ")" }."""
-        e: A.Expr = self.ident()
+        """designator = ( ident | "string" ) { "." ident | "[" expr { "," expr } "]" | "^" | "(" args ")" }."""
+        e: A.Expr
+        if self.at_kw("string"):
+            t = self.advance()
+            e = A.Name(t.pos, "string", t.text)
+        else:
+            e = self.ident()
         h = 1
         while True:
             p = self.tok.pos

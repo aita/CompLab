@@ -42,7 +42,9 @@
 辞書を順に引きます。有効範囲は 4 層に重なります。
 
 1. **一番外**：`Checker.__init__` が作ります。型 `Integer`、`LongInt`、`Byte`、`Char`、`Boolean`、
-   定数 `False`、`True`、`MaxInt`、`MaxLongInt`、そして組み込み手続き（`BUILTINS` の 27 個）。
+   `Real`、`Double`、`string`、定数 `False`、`True`、`MaxInt`、`MaxLongInt`、そして組み込み手続き
+   （`BUILTINS` の 27 個）。`string` は予約語なので、構文が `SizeOf(string)` や `^string` で名前
+   `string` を作ったときだけ引かれます（[1 章](01-syntax.md)）。
 2. **主プログラム**：`program` の宣言部。
 3. **手続きごと**：引数と、その手続きの宣言部。入れ子の手続きは外側の上に重なります。
 4. **`with` 文**：レコードのフィールド名を `WithField` として入れた、文 1 つぶんの有効範囲。
@@ -241,7 +243,13 @@ B0:
 
 `Char` と文字列は互いに混ぜられます（`is_stringish`）。1 文字の文字列リテラル `'a'` は `Char` 型に
 なり、文字列を期待する場所では 1 文字の文字列として扱われます。`+` は連結で、結果は `String`
-（最大 255 文字）です。2 つの定数の連結はここで畳みます（`'ab' + 'cd'` は `'abcd'`）。
+（最大 255 文字）です。2 つの定数の連結はここで畳みます（`'ab' + 'cd'` は `'abcd'`）。`Char` どうしの
+`+` も連結です（`c + c`、`Chr(66) + A`）。以前は片方が文字列の型かリテラルのときだけ連結にしていたので、
+`c + c` が「operator '+' on Char and Char」になっていました（[16 章](16-props.md)のバグ 24）。
+
+`SizeOf`・`Low`・`High` は、引数が型の名前ならその型を、`string[n]` ならその文字列型を使います
+（`Checker.type_or_expr`。バグ 25）。`string[n]` は構文の上では名前 `string` への添字ですが、`string` と
+綴る名前は宣言できないので、予約語の `string` だと分かります。
 
 関数は文字列を返せます。その場合、呼ぶ側が 256 バイトの領域を用意し、その番地を**隠れた第 1 引数**と
 して渡します（`RoutineSym.returns_string`）。
@@ -453,7 +461,10 @@ P.Demo.Inner  level=2 has_link=True
 
 型付き定数（`const T: Integer = 5`）は、手続きの中で宣言しても、初期値付きの静的な変数として
 `.data` に置かれます（`kind == "typedconst"`）。Turbo Pascal と同じく、書き換えられて、値は呼び出しを
-またいで残ります。
+またいで残ります。初期値のバイト列は `lower.encode_init` が作ります。集合の型付き定数は集合の定数式の
+要素のビット（小さい集合は 8 バイト、メモリの集合は 32 バイト。その大きさの集合が持てない要素は代入と
+同じく落とします）、ポインタの型付き定数は `nil` だけで、8 バイトの 0 です。以前はどちらも
+「constant expression expected」でした（[16 章](16-props.md)のバグ 27）。
 
 ---
 
@@ -467,6 +478,11 @@ P.Demo.Inner  level=2 has_link=True
 
 - **定数の宣言** `const K = ...` と、型の中の式（部分範囲の上下限、`String[n]` の n）、`case` のラベル。
   定数でなければ誤りです。
+
+  集合の定数は値を `Info.consts` に入れず、構築子のまま `ConstSym.value` に持ちます（`c in K` を比較の
+  連なりにするため。[3 章](03-quad.md)）。`const M = L - ['q']` のように集合の定数と構築子を `+`・`-`・`*`
+  でつないだ式は、`set_value` が要素の集合を計算し、`Checker.set_constructor` がそれを `[lo..hi, ...]` の
+  形の構築子に作り直して持ちます。以前は構築子しか書けませんでした（バグ 28）。
 
   ```
   cd.pas:3:13: constant expression expected        （const K = n + 1; で n が変数）
