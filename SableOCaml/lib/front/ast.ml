@@ -6,12 +6,16 @@
    Nodes carry syntax and a position and nothing else. What the semantic
    analysis learns about a node goes into side tables keyed by the node.
    Python keys them by object identity; here every expression and statement
-   carries a number [id], unique within one parse, and the tables are keyed
-   by it. Two nodes are the same key only if they are the same node. *)
+   carries a number [uid], unique within one parse, and the tables are keyed
+   by it. Two nodes are the same key only if they are the same node.
+
+   Every record has a [pos] field. Several have [name], [names], [ty], [body],
+   [params] or [uses] too, with the same meaning, so a function that reads one
+   of them says which record it takes: [fun (r : routine) -> r.name]. *)
 
 open Source
 
-type name = { npos : pos; id : string (* lower case *); text : string (* as written *) }
+type name = { pos : pos; id : string (* lower case *); text : string (* as written *) }
 
 (* Operators, by precedence: relational, adding, multiplying. *)
 type unop = Neg | Pos | Not
@@ -32,7 +36,7 @@ let binop_text = function
 (* The comparisons =, <>, <, <=, >, >= (not "in"). *)
 let is_rel = function Eq | Ne | Lt | Le | Gt | Ge -> true | _ -> false
 
-type expr = { eid : int; epos : pos; e : edesc }
+type expr = { uid : int; pos : pos; e : edesc }
 
 and edesc =
   | IntLit of int64 option          (* None: above Integer's maximum *)
@@ -52,9 +56,9 @@ and edesc =
   | InitList of expr list           (* an aggregate (1, 2, 3) *)
 
 (* width and decimals: Write(x:8:3) *)
-and arg = { apos : pos; aexpr : expr; width : expr option; decimals : expr option }
+and arg = { pos : pos; expr : expr; width : expr option; decimals : expr option }
 
-type stmt = { sid : int; spos : pos; s : sdesc }
+type stmt = { uid : int; pos : pos; s : sdesc }
 
 and sdesc =
   | Assign of expr * expr * bool
@@ -68,9 +72,9 @@ and sdesc =
   | With of expr list * stmt
   | Empty
 
-and case_arm = { cpos : pos; labels : (expr * expr option) list; body : stmt }
+and case_arm = { pos : pos; labels : (expr * expr option) list; body : stmt }
 
-type type_expr = { tpos : pos; t : tdesc }
+type type_expr = { pos : pos; t : tdesc }
 
 and tdesc =
   | TName of string * string option   (* name; U.T: the unit's name, lower case *)
@@ -84,34 +88,34 @@ and tdesc =
 
 type mode = Val | Var | Const
 
-type param = { ppos : pos; mode : mode; pnames : name list; ptype : type_expr }
+type param = { pos : pos; mode : mode; names : name list; ty : type_expr }
 
 type decl =
-  | ConstDecl of { cdpos : pos; cname : name; ctype : type_expr option; value : expr }
-  | TypeDecl of { tdpos : pos; tname : name; ty : type_expr }
-  | VarDecl of { vdpos : pos; vnames : name list; vtype : type_expr }
+  | ConstDecl of { pos : pos; name : name; ty : type_expr option; value : expr }
+  | TypeDecl of { pos : pos; name : name; ty : type_expr }
+  | VarDecl of { pos : pos; names : name list; ty : type_expr }
   | Routine of routine
 
 and routine = {
-  rpos : pos;
-  rname : name;
+  pos : pos;
+  name : name;
   params : param list;
   (* None for a procedure, or a function's body that leaves it out *)
   result : type_expr option;
-  rbody : block option;           (* None for a forward declaration (or a heading) *)
+  body : block option;            (* None for a forward declaration (or a heading) *)
   is_fn : bool;
 }
 
-and block = { bpos : pos; decls : decl list; body : stmt (* a Compound *) }
+and block = { pos : pos; decls : decl list; body : stmt (* a Compound *) }
 
-type program = { ppos_ : pos; pname : string; uses : name list; block : block }
+type program = { pos : pos; name : string; uses : name list; block : block }
 
 (* A unit (Appendix B §1). The interface has no bodies: its routines are
-   headings ([rbody = None]). *)
+   headings ([body = None]). *)
 type unit_ = {
-  upos : pos;
-  uname : name;
-  iuses : name list;
+  pos : pos;
+  name : name;
+  uses : name list;               (* the interface's uses clause *)
   intf : decl list;
   impl : decl list;
   init : stmt option;             (* the initialisation part, a Compound *)

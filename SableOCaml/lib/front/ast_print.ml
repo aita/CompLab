@@ -125,7 +125,7 @@ and expr_ out (e : expr) =
 
 (* x, x:w or x:w:d *)
 and argument out a =
-  expr out a.aexpr;
+  expr out a.expr;
   option out ":" (expr out) a.width;
   option out ":" (expr out) a.decimals
 
@@ -306,12 +306,12 @@ and compound out ind ss =
 
 let heading out (r : routine) =
   add out (if r.is_fn then "function " else "procedure ");
-  add out r.rname.text;
+  add out r.name.text;
   let group g =
     (match g.mode with Val -> () | Var -> add out "var " | Const -> add out "const ");
-    names out g.pnames;
+    names out g.names;
     add out ": ";
-    type_ out g.ptype
+    type_ out g.ty
   in
   if r.params <> [] then begin
     add out "(";
@@ -325,27 +325,27 @@ let rec decl out ind ~iface (d : decl) =
   nl out ind;
   directive out false;
   match d with
-  | ConstDecl { cname; ctype; value; _ } ->
+  | ConstDecl { name; ty; value; _ } ->
       add out "const ";
-      add out cname.text;
-      option out ": " (type_ out) ctype;
+      add out name.text;
+      option out ": " (type_ out) ty;
       add out " = ";
       expr out value;
       add out ";"
-  | TypeDecl { tname; ty; _ } ->
-      add out ("type " ^ tname.text ^ " = ");
+  | TypeDecl { name; ty; _ } ->
+      add out ("type " ^ name.text ^ " = ");
       type_ out ty;
       add out ";"
-  | VarDecl { vnames; vtype; _ } ->
+  | VarDecl { names = ns; ty; _ } ->
       add out "var ";
-      names out vnames;
+      names out ns;
       add out ": ";
-      type_ out vtype;
+      type_ out ty;
       add out ";"
   | Routine r -> (
       heading out r;
       if not iface then
-        match r.rbody with
+        match r.body with
         | None -> add out " forward;"
         | Some b ->
             block out (ind + 1) b;
@@ -365,7 +365,7 @@ let uses out (ns : name list) =
 
 let program ?(hex = fun _ -> false) (prog : program) =
   let out = { b = Buffer.create 1024; hex } in
-  add out ("program " ^ prog.pname ^ ";");
+  add out ("program " ^ prog.name ^ ";");
   uses out prog.uses;
   block out 0 prog.block;
   add out ".\n";
@@ -373,8 +373,8 @@ let program ?(hex = fun _ -> false) (prog : program) =
 
 let unit_ ?(hex = fun _ -> false) (u : unit_) =
   let out = { b = Buffer.create 1024; hex } in
-  add out ("unit " ^ u.uname.text ^ ";\ninterface");
-  uses out u.iuses;
+  add out ("unit " ^ u.name.text ^ ";\ninterface");
+  uses out u.uses;
   List.iter (decl out 0 ~iface:true) u.intf;
   add out "\nimplementation";
   List.iter (decl out 0 ~iface:false) u.impl;

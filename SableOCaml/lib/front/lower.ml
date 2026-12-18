@@ -78,8 +78,8 @@ type module_state = {
   mutable nstrings : int;
   slots : (int, Q.slot) Hashtbl.t;
   mutable slot_owner : (int * routine_sym) list;   (* reversed *)
-  var_slot : (int, int) Hashtbl.t;                  (* vid -> slot *)
-  link_slot : (int, int) Hashtbl.t;                 (* rid -> slot *)
+  var_slot : (int, int) Hashtbl.t;                  (* id -> slot *)
+  link_slot : (int, int) Hashtbl.t;                 (* id -> slot *)
   mutable next_slot : int;
   prefix : string;                                  (* "U$" in unit U *)
   mutable fsig : (string * Q.fsig) list;            (* in order of first note *)
@@ -97,7 +97,7 @@ let sign mstate label args result =
    function first), and whether its result is one. *)
 let signature (r : routine_sym) =
   ((if returns_string r then [ false ] else [])
-   @ List.map (fun (p : var_sym) -> p.vty == TReal && not (is_ref p)) r.params,
+   @ List.map (fun (p : var_sym) -> p.ty == TReal && not (is_ref p)) r.params,
    match r.result_ty with Some TReal -> true | _ -> false)
 
 (* The routines of SysReal (runtime/sysreal.pas) that compiled code calls. *)
@@ -175,20 +175,20 @@ let string_label ?(size = 0) mstate (s : string) =
 
 (* G.x and C.k in the main program; U$x and U$.C.k in unit U. *)
 let global_label (v : var_sym) =
-  let unit = match v.vowner with Some o -> o.runit | None -> "" in
+  let unit = match v.owner with Some o -> o.unit | None -> "" in
   let pre = if unit <> "" then unit ^ "$" else "" in
-  if v.vkind <> Typedconst then (if unit <> "" then pre ^ v.vname else "G." ^ v.vname)
+  if v.kind <> Typedconst then (if unit <> "" then pre ^ v.name else "G." ^ v.name)
   else
     (* a typed constant belongs to its routine: two routines may each have
        their own k; in a unit under the compiler's own U$. names *)
     let cpre = if unit <> "" then pre ^ ".C." else "C." in
-    match v.vowner with
-    | None -> cpre ^ v.vname
-    | Some o when o.level = 0 -> cpre ^ v.vname
+    match v.owner with
+    | None -> cpre ^ v.name
+    | Some o when o.level = 0 -> cpre ^ v.name
     | Some o ->
         let skip = if unit <> "" then String.length pre else 2 in
         let rest = String.sub o.label skip (String.length o.label - skip) in
-        Printf.sprintf "%s%s.%s" cpre rest v.vname
+        Printf.sprintf "%s%s.%s" cpre rest v.name
 
 (* The 8 bytes of n, little-endian. *)
 let le64 (n : int64) =
@@ -238,7 +238,7 @@ type func = {
   ir : Q.function_;                               (* the function being built *)
   mutable current : Q.block;                      (* where code is emitted *)
   bodies : (int, Q.quad list) Hashtbl.t;          (* reversed bodies, by block *)
-  locations : (int, loc) Hashtbl.t;               (* vid -> loc *)
+  locations : (int, loc) Hashtbl.t;               (* id -> loc *)
   mutable loops : loop list;                      (* innermost first *)
   exit : Q.block;
   with_bases : (int * int, Q.temp) Hashtbl.t;     (* (with, record) -> its address *)
@@ -357,18 +357,18 @@ let tw t = Q.Temp t
 (* Where each variable lives: a temp, a frame slot, or a global. *)
 
 let var_loc func (v : var_sym) : loc =
-  match Hashtbl.find_opt func.locations v.vid with
+  match Hashtbl.find_opt func.locations v.id with
   | Some l -> l
   | None ->
-      if v.vkind = Typedconst || (match v.vowner with Some o -> o.level = 0 | None -> false) then
+      if v.kind = Typedconst || (match v.owner with Some o -> o.level = 0 | None -> false) then
         Global (global_label v)
       else (
-        match Hashtbl.find_opt func.mstate.var_slot v.vid, v.vowner with
+        match Hashtbl.find_opt func.mstate.var_slot v.id, v.owner with
         | Some s, Some o ->
-            if is_ref v || (v.vkind = Result && returns_string o) then
+            if is_ref v || (v.kind = Result && returns_string o) then
               Ref (Frame { slot = s; level = o.level })
             else Frame { slot = s; level = o.level }
-        | _ -> failwith ("no location for " ^ v.vname))
+        | _ -> failwith ("no location for " ^ v.name))
 
 (* The frame pointer of the enclosing routine at [level] (None: our own). *)
 let frame_of func level : Q.temp option =
@@ -379,7 +379,7 @@ let frame_of func level : Q.temp option =
     let rec up fp (r : routine_sym) =
       if r.level > level then begin
         let d = tmp func in
-        let a = slot_addr ~base:fp func (Hashtbl.find func.mstate.link_slot r.rid) in
+        let a = slot_addr ~base:fp func (Hashtbl.find func.mstate.link_slot r.id) in
         emit func (Q.Load { dst = d; base = a; off = 0L; width = 8 });
         up d (parent r)
       end
@@ -415,7 +415,7 @@ let ref_ptr func (l : loc) : Q.temp =
 let var_place func (v : var_sym) : Q.temp * int64 =
   match var_loc func v with
   | Ref _ as l -> (ref_ptr func l, 0L)
-  | Reg _ -> failwith (v.vname ^ " lives in a register and has no address")
+  | Reg _ -> failwith (v.name ^ " lives in a register and has no address")
   | l -> (loc_addr func l, 0L)
 
 (* A variable's value (for an aggregate, its address). *)
@@ -424,10 +424,10 @@ let read_var func (v : var_sym) : Q.operand =
   | Reg t -> Q.Temp t
   | _ ->
       let b, o = var_place func v in
-      if not (is_scalar v.vty) then Q.Temp b
+      if not (is_scalar v.ty) then Q.Temp b
       else begin
         let d = tmp func in
-        emit func (Q.Load { dst = d; base = b; off = o; width = width v.vty });
+        emit func (Q.Load { dst = d; base = b; off = o; width = width v.ty });
         Q.Temp d
       end
 
@@ -524,7 +524,7 @@ let var_string_param func (e : expr) =
   match e.e with
   | Name _ -> (
       match Node.symbol_opt (info func) e with
-      | Some (SVar v) -> v.vkind = Param && v.vmode = Var
+      | Some (SVar v) -> v.kind = Param && v.mode = Var
       | _ -> false)
   | _ -> false
 
@@ -719,7 +719,7 @@ and in_ func l r t f =
     match r.e with
     | Name _ -> (
         match Node.symbol_opt (info func) r with
-        | Some (SConst { cvalue = CSet cons; _ }) -> cons
+        | Some (SConst { value = CSet cons; _ }) -> cons
         | _ -> r)
     | _ -> r
   in
@@ -773,7 +773,7 @@ and value ?(want_result = true) func (e : expr) : Q.operand =
             match sym with
             | SVar v -> read_var func v
             | SWithField _ -> load_place func e
-            | SConst { cvalue = CSet cons; _ } -> set_cons func cons
+            | SConst { value = CSet cons; _ } -> set_cons func cons
             | _ -> failwith ("unexpected name " ^ n.id))
       | Field _ | Index _ | Deref _ -> load_place func e
       | Call (_, args, _) -> call_expr func e args want_result
@@ -846,7 +846,7 @@ and real_compare func op l r : Q.operand =
 and real_format func (a : arg) : Q.operand list =
   let w = match a.width with Some w -> value func w | None -> imm 17L in
   let d = match a.decimals with Some d -> value func d | None -> imm (-1L) in
-  [ real_value func a.aexpr; w; d ]
+  [ real_value func a.expr; w; d ]
 
 (* A binary operator's value: Boolean results that need branches go through
    [as_bool]; strings and sets in memory use the runtime. *)
@@ -993,22 +993,22 @@ and call_expr func (e : expr) (args : arg list) want_result : Q.operand =
    aggregate, a value otherwise. Under {$R+} (rc) a value for a subrange or
    enumeration is checked, as in an assignment. *)
 and argument func (a : arg) (p : var_sym) rc : Q.operand =
-  if p.vmode = Var then tw (address func a.aexpr)
-  else if is_string p.vty then begin
-    match p.vmode, p.vty with
-    | Const, TString { maxlen } -> tw (const_string_arg func a.aexpr maxlen)
-    | _ -> tw (string_addr func a.aexpr)
+  if p.mode = Var then tw (address func a.expr)
+  else if is_string p.ty then begin
+    match p.mode, p.ty with
+    | Const, TString { maxlen } -> tw (const_string_arg func a.expr maxlen)
+    | _ -> tw (string_addr func a.expr)
   end
-  else if (match p.vty with TSet _ -> true | _ -> false) then begin
-    let v = set_value func a.aexpr p.vty in
-    if is_small_set p.vty then v else tw (as_temp func v)
+  else if (match p.ty with TSet _ -> true | _ -> false) then begin
+    let v = set_value func a.expr p.ty in
+    if is_small_set p.ty then v else tw (as_temp func v)
   end
-  else if not (is_scalar p.vty) then tw (as_temp func (value func a.aexpr))
-  else if p.vty == TReal then real_value func a.aexpr
+  else if not (is_scalar p.ty) then tw (as_temp func (value func a.expr))
+  else if p.ty == TReal then real_value func a.expr
   else begin
-    let v = value func a.aexpr in
-    if rc then range_check func v p.vty;
-    if width p.vty = 1 && size_of (ty func a.aexpr) <> 1 then
+    let v = value func a.expr in
+    if rc then range_check func v p.ty;
+    if width p.ty = 1 && size_of (ty func a.expr) <> 1 then
       (* passing a value parameter is an assignment: a wider value wraps to the byte *)
       match v with
       | Q.Imm n -> imm (Int64.logand n 255L)
@@ -1055,9 +1055,9 @@ and builtin func (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
 (* Write, Read, Inc, Break, Exit, Halt, New, Str, ...: called for their effect;
    rc: {$R+} was in force at the call *)
 and builtin_procedure func (name : Builtin.t) (args : arg list) rc : unit =
-  let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
+  let first_arg = match args with a :: _ -> Some a.expr | [] -> None in
   let first () = match first_arg with Some x -> x | None -> assert false in
-  let argn k = (List.nth args k).aexpr in
+  let argn k = (List.nth args k).expr in
   match name with
   | Write | Writeln ->
       write func args;
@@ -1099,7 +1099,7 @@ and str func (x : arg) (s : expr) =
   match ty func s with
   | TString { maxlen } ->
       let ad () = address func s in
-      if ty func x.aexpr == TReal then begin
+      if ty func x.expr == TReal then begin
         (* the format before the string's address, as Python evaluates them *)
         let format = real_format func x in
         ignore (lib func Str_real (format @ [ tw (ad ()); imm_i maxlen ]))
@@ -1107,14 +1107,14 @@ and str func (x : arg) (s : expr) =
       else begin
         (* the width first, as in Write *)
         let w = match x.width with Some w -> value func w | None -> imm 0L in
-        let v = value func x.aexpr in
+        let v = value func x.expr in
         rt_proc func Rt.Int_str [ v; tw (ad ()); imm_i maxlen; w ]
       end
   | _ -> assert false
 
 (* Ord, Chr, Abs, Sqrt, Length, Copy, ...: called for their value *)
 and builtin_function func (e : expr) (name : Builtin.t) (args : arg list) : Q.operand =
-  let first_arg = match args with a :: _ -> Some a.aexpr | [] -> None in
+  let first_arg = match args with a :: _ -> Some a.expr | [] -> None in
   let first () = match first_arg with Some x -> x | None -> assert false in
   match name with
   | Realbits -> fbin func Q.F2B (real_value func (first ()))
@@ -1148,10 +1148,10 @@ and builtin_function func (e : expr) (name : Builtin.t) (args : arg list) : Q.op
   | Upcase ->
       let v = value func (first ()) in
       tw (rt func Rt.Upcase [ v ])
-  | Length | Copy | Pos -> string_function func name (List.map (fun a -> a.aexpr) args)
+  | Length | Copy | Pos -> string_function func name (List.map (fun a -> a.expr) args)
   | _ ->
       let msg = Printf.sprintf "builtin %s not lowered" (Builtin.to_string name) in
-      raise (Source.error e.epos msg)
+      raise (Source.error e.pos msg)
 
 (* Length(s), Copy(s, index, count) and Pos(sub, s). *)
 and string_function func (name : Builtin.t) args : Q.operand =
@@ -1181,13 +1181,13 @@ and string_function func (name : Builtin.t) args : Q.operand =
 and write func (args : arg list) =
   List.iter
     (fun a ->
-      let t = ty func a.aexpr in
+      let t = ty func a.expr in
       if t == TReal then ignore (lib func Write_real (real_format func a))
       else begin
         let w = match a.width with Some w -> value func w | None -> imm 0L in
         match t with
         | TString _ ->
-            let s = string_addr func a.aexpr in
+            let s = string_addr func a.expr in
             rt_proc func Rt.Write_str [ tw s; w ]
         | _ ->
             let routine =
@@ -1196,7 +1196,7 @@ and write func (args : arg list) =
               | TBool -> Rt.Write_bool
               | _ -> Rt.Write_int
             in
-            let v = value func a.aexpr in
+            let v = value func a.expr in
             rt_proc func routine [ v; w ]
       end)
     args
@@ -1206,16 +1206,16 @@ and write func (args : arg list) =
 and read func (args : arg list) rc =
   List.iter
     (fun a ->
-      let t = ty func a.aexpr in
+      let t = ty func a.expr in
       match t with
       | TString { maxlen } ->
-          let ad = address func a.aexpr in
+          let ad = address func a.expr in
           rt_proc func Rt.Read_str [ tw ad; imm_i maxlen ]
       | _ ->
           let routine = match base_of t with TChar -> Rt.Read_char | _ -> Rt.Read_int in
           let v = rt func routine [] in
           if rc then range_check func (tw v) t;
-          store func a.aexpr (tw v) t)
+          store func a.expr (tw v) t)
     args
 
 (* Inc and Dec: x := x op step, loading and storing x once if it is in memory. *)
@@ -1265,7 +1265,7 @@ let in_loop func ~break_to ~continue_to body =
 let for_bound func (v : var_sym) hi_e =
   let hi = value func hi_e in
   match hi with
-  | _ when width v.vty = 1 && size_of (ty func hi_e) <> 1 -> (
+  | _ when width v.ty = 1 && size_of (ty func hi_e) <> 1 -> (
       (* The bound is converted to the control variable's type, as Turbo Pascal does. *)
       match hi with
       | Q.Imm n -> imm (Int64.logand n 255L)
@@ -1294,7 +1294,7 @@ let rec stmt func (s : stmt) =
           let a = address func r in
           let d = tmp func in
           emit func (Q.Copy { dst = d; src = tw a });
-          Hashtbl.replace func.with_bases (s.sid, k) d)
+          Hashtbl.replace func.with_bases (s.uid, k) d)
         recs;
       stmt func b
   | Empty -> ()
@@ -1342,10 +1342,10 @@ and repeat func b c =
      body: <body>;  step: if v = hi then goto done;  incr: v := v + 1; goto body
    so that v never passes hi (no overflow at the type's last value). *)
 and for_ func s var lo hi down body =
-  let v = Hashtbl.find (info func).for_vars s.sid in
+  let v = Hashtbl.find (info func).for_vars s.uid in
   let lo = value func lo in
   let hi = for_bound func v hi in
-  store func var lo v.vty;
+  store func var lo v.ty;
   let bbody = new_block func in
   let step = new_block func in
   let incr = new_block func in
@@ -1360,7 +1360,7 @@ and for_ func s var lo hi down body =
   let i = value func var in
   func.current.term <- Q.Branch { rel = Q.EQ; a = i; b = hi; then_ = done_.id; else_ = incr.id };
   start func incr;
-  store func var (tw (bin func (if down then Q.SUB else Q.ADD) i (imm 1L))) v.vty;
+  store func var (tw (bin func (if down then Q.SUB else Q.ADD) i (imm 1L))) v.ty;
   func.current.term <- Q.Jump { target = bbody.id };
   start func done_
 
@@ -1428,25 +1428,25 @@ let bind_params func =
       let pt = tmp func in
       func.ir.params <- func.ir.params @ [ pt ];
       if is_ref p then begin
-        match Hashtbl.find_opt mstate.var_slot p.vid with
+        match Hashtbl.find_opt mstate.var_slot p.id with
         | Some s ->
             let a = slot_addr func s in
             emit func (Q.Store { base = a; off = 0L; src = tw pt; width = 8 });
-            Hashtbl.replace func.locations p.vid (Ref (Frame { slot = s; level = r.level }))
-        | None -> Hashtbl.replace func.locations p.vid (Ref (Reg pt))
+            Hashtbl.replace func.locations p.id (Ref (Frame { slot = s; level = r.level }))
+        | None -> Hashtbl.replace func.locations p.id (Ref (Reg pt))
       end
       else
-        match Hashtbl.find_opt mstate.var_slot p.vid with
+        match Hashtbl.find_opt mstate.var_slot p.id with
         | Some s ->
-            Hashtbl.replace func.locations p.vid (Frame { slot = s; level = r.level });
+            Hashtbl.replace func.locations p.id (Frame { slot = s; level = r.level });
             let dst = slot_addr func s in
-            if is_scalar p.vty then
-              emit func (Q.Store { base = dst; off = 0L; src = tw pt; width = width p.vty })
+            if is_scalar p.ty then
+              emit func (Q.Store { base = dst; off = 0L; src = tw pt; width = width p.ty })
             else (
-              match p.vty with
+              match p.ty with
               | TString { maxlen } -> rt_proc func Rt.Str_assign [ tw dst; imm_i maxlen; tw pt ]
-              | _ -> copy_block func dst pt p.vty)
-        | None -> Hashtbl.replace func.locations p.vid (Reg pt))
+              | _ -> copy_block func dst pt p.ty)
+        | None -> Hashtbl.replace func.locations p.id (Reg pt))
     r.params
 
 (* Locals start as zero (a Sable rule), in a temp, a frame slot or static data.
@@ -1456,35 +1456,35 @@ let init_locals func =
   let locals = r.locals @ (match r.result_var with Some v -> [ v ] | None -> []) in
   List.iter
     (fun (v : var_sym) ->
-      if v.vkind = Result && returns_string r then begin
-        let s = Hashtbl.find mstate.var_slot v.vid in
+      if v.kind = Result && returns_string r then begin
+        let s = Hashtbl.find mstate.var_slot v.id in
         let rp = match func.result_ptr with Some p -> p | None -> assert false in
         let a = slot_addr func s in
         emit func (Q.Store { base = a; off = 0L; src = tw rp; width = 8 });
-        Hashtbl.replace func.locations v.vid (Ref (Frame { slot = s; level = r.level }));
+        Hashtbl.replace func.locations v.id (Ref (Frame { slot = s; level = r.level }));
         (* the caller's buffer starts as the empty string *)
         emit func (Q.Store { base = rp; off = 0L; src = imm 0L; width = 1 })
       end
       else if r.level = 0 && v.escapes then
-        Hashtbl.replace func.locations v.vid (Global (global_label v))
+        Hashtbl.replace func.locations v.id (Global (global_label v))
       else
-        match Hashtbl.find_opt mstate.var_slot v.vid with
+        match Hashtbl.find_opt mstate.var_slot v.id with
         | Some s ->
-            Hashtbl.replace func.locations v.vid (Frame { slot = s; level = r.level });
+            Hashtbl.replace func.locations v.id (Frame { slot = s; level = r.level });
             let a = slot_addr func s in
-            if size_of v.vty <= 8 && is_scalar v.vty then
-              emit func (Q.Store { base = a; off = 0L; src = imm 0L; width = width v.vty })
+            if size_of v.ty <= 8 && is_scalar v.ty then
+              emit func (Q.Store { base = a; off = 0L; src = imm 0L; width = width v.ty })
             else (
-              match inline_words v.vty with
+              match inline_words v.ty with
               | Some n ->
                   for k = 0 to n - 1 do
                     let off = Int64.of_int (8 * k) in
                     emit func (Q.Store { base = a; off; src = imm 0L; width = 8 })
                   done
-              | None -> rt_proc func Rt.Memzero [ tw a; imm_i (size_of v.vty) ])
+              | None -> rt_proc func Rt.Memzero [ tw a; imm_i (size_of v.ty) ])
         | None ->
             let t = tmp func in
-            Hashtbl.replace func.locations v.vid (Reg t);
+            Hashtbl.replace func.locations v.id (Reg t);
             (* locals start as zero (a Sable rule) *)
             emit func (Q.Copy { dst = t; src = imm 0L }))
     locals
@@ -1516,7 +1516,7 @@ let receive_link_and_result func =
   if has_link r then begin
     let l = tmp func in
     f.link <- Some l;
-    match Hashtbl.find_opt mstate.link_slot r.rid with
+    match Hashtbl.find_opt mstate.link_slot r.id with
     | Some s ->
         let a = slot_addr func s in
         emit func (Q.Store { base = a; off = 0L; src = tw l; width = 8 })
@@ -1549,10 +1549,10 @@ let run mstate (r : routine_sym) : Q.function_ =
   bind_params func;
   init_locals func;
   List.iter
-    (fun g -> Hashtbl.replace func.locations g.vid (Global (global_label g)))
+    (fun g -> Hashtbl.replace func.locations g.id (Global (global_label g)))
     mstate.info.globals;
   (match mstate.info.main with Some m when m == r -> init_units func | _ -> ());
-  (match r.body with Some b -> stmt func b | None -> assert false);
+  (match r.syntax.body with Some b -> stmt func b | None -> assert false);
   jump_to func func.exit;
   finish func;
   func.ir
@@ -1570,32 +1570,32 @@ let allocate_storage mstate =
     (fun (r : routine_sym) ->
       List.iter
         (fun (v : var_sym) ->
-          if v.vkind = Param && is_ref v then begin
-            if v.escapes then Hashtbl.replace mstate.var_slot v.vid (new_slot mstate r 8 8 v.vname)
+          if v.kind = Param && is_ref v then begin
+            if v.escapes then Hashtbl.replace mstate.var_slot v.id (new_slot mstate r 8 8 v.name)
           end
           else if r.level = 0 then begin
             if v.escapes then
               add_data mstate
-                { Q.label = global_label v; dsize = size_of v.vty;
-                  dalign = max (align_of v.vty) 8; init = None; readonly = false }
+                { Q.label = global_label v; dsize = size_of v.ty;
+                  dalign = max (align_of v.ty) 8; init = None; readonly = false }
           end
-          else if v.escapes || (v.vkind = Result && returns_string r) then begin
-            if v.vkind = Result && returns_string r then
-              Hashtbl.replace mstate.var_slot v.vid (new_slot mstate r 8 8 "result")
+          else if v.escapes || (v.kind = Result && returns_string r) then begin
+            if v.kind = Result && returns_string r then
+              Hashtbl.replace mstate.var_slot v.id (new_slot mstate r 8 8 "result")
             else
-              let slot = new_slot mstate r (size_of v.vty) (align_of v.vty) v.vname in
-              Hashtbl.replace mstate.var_slot v.vid slot
+              let slot = new_slot mstate r (size_of v.ty) (align_of v.ty) v.name in
+              Hashtbl.replace mstate.var_slot v.id slot
           end)
         (r.locals @ r.params @ (match r.result_var with Some v -> [ v ] | None -> []));
       if has_link r && r.nested <> [] then
-        Hashtbl.replace mstate.link_slot r.rid (new_slot mstate r 8 8 "link"))
+        Hashtbl.replace mstate.link_slot r.id (new_slot mstate r 8 8 "link"))
     info.routines;
   List.iter
     (fun (v : var_sym) ->
-      let init = match v.vinit with Some i -> i | None -> assert false in
+      let init = match v.init with Some i -> i | None -> assert false in
       add_data mstate
-        { Q.label = global_label v; dsize = size_of v.vty; dalign = max (align_of v.vty) 8;
-          init = Some (encode_init info init v.vty); readonly = false })
+        { Q.label = global_label v; dsize = size_of v.ty; dalign = max (align_of v.ty) 8;
+          init = Some (encode_init info init v.ty); readonly = false })
     info.globals
 
 (* Lower a checked module: storage for the escaping variables and typed
