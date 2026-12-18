@@ -44,8 +44,8 @@ let decode_utf8 (s : string) : int array =
       else if c land 0xF0 = 0xE0 && cont (i + 1) && cont (i + 2) then
         go (i + 3) ((((c land 0x0F) lsl 12) lor (low (i + 1) lsl 6) lor low (i + 2)) :: acc)
       else if c land 0xF8 = 0xF0 && cont (i + 1) && cont (i + 2) && cont (i + 3) then
-        go (i + 4)
-          ((((c land 0x07) lsl 18) lor (low (i + 1) lsl 12) lor (low (i + 2) lsl 6) lor low (i + 3)) :: acc)
+        let high = ((c land 0x07) lsl 18) lor (low (i + 1) lsl 12) in
+        go (i + 4) ((high lor (low (i + 2) lsl 6) lor low (i + 3)) :: acc)
       else go (i + 1) (c :: acc)
   in
   (* universal newlines: "\r\n" and "\r" become "\n" *)

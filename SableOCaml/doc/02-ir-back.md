@@ -213,8 +213,9 @@ OCaml で書いています。メモリの `Bytes` は倍々に取り直し、�
 動きます）。結果は `{ output; steps; ending }` で、`ending` は `Exited of int | Fault of string | Out_of_fuel`
 です。スタックを越えたとき（`stack overflow`）と不正な番地は `Fault` に理由が入り、終了コード
 （`Quadinterp.exit_code`）は SIGSEGV（-11）です。燃料が尽きても例外は投げず `Out_of_fuel`（124）です。
-ランタイム呼び出しは名前の文字列ではなく `routine` のヴァリアント（`routine_of_name` で 1 度だけ引く）で
-振り分けます。
+ランタイム呼び出しは名前の文字列ではなく `routine` のヴァリアント（`Runtime.of_name` で 1 度だけ引く）で
+振り分けます。`rt_call` は出力・入力・文字列・メモリ・集合の種類ごとに `write_call`・`read_call`・
+`string_call`・`memory_call`・`set_call` へ回します。
 `sablec --interp` はどちらも Python と同じに扱います：出力の後に `sable: --interp: <理由>` で終了コード 245、
 `sable: --interp: stopped after 50000000 steps` で 124。`Read` で整数を読むとき入力が尽きていれば
 `Runtime error 106` です（Python の `runtime.py` も同じに直しました）。

@@ -425,7 +425,7 @@ end.
 | 13 | `Str(i:w, s)` が整数の幅を無視する | （バグ探しで、コードを読んで） | `strwidth.pas` | `lower`（`Str`）、`__rt_int_str`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean と OCaml も |
 | 14 | LFTR の終わりの番地が 2⁶⁴ で回り、`Break` のあるループが早く終わる | 機械語と解釈実行器（帰納変数の形の生成） | `lftrbreak.pas`、`lftrtrap.pas`、`lftrne.pas` | `loop/opts._lftr_safe`、Lean と OCaml も |
 | 15 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
-| 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
+| 16 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.set_call`（`Set_range`） |
 | 17 | `{$R+}` でも部分範囲の値引数と `Read` を検査しない | （バグ探し） | `rcheckarg.pas`、`rcheckread.pas` | `parser`（`Call` の `rcheck`）・`lower.argument`・`lower.read`、Lean と OCaml も |
 | 18 | 選択子の型に入らない `case` ラベル、関数と同じ名前の引数・局所、同じ名前の 2 つの引数、2 度目の `forward` を通す | （バグ探し） | `test_front_errors.py` の `caseconst`・`funcname`・`forward2` | `semant.case_label`・`declare`・`new_routine`・`routine_decl`、Lean と OCaml も |
 | 19 | 64 ビットに入らない整数の `Read` が黙って回る | （バグ探し） | `readbig.pas` | `__rt_read_int`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean の `Runtime.lean` |
