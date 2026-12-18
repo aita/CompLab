@@ -255,29 +255,45 @@ __rt_writeln:\n\
 \x20   li a0, 10\n\
 \x20   j __rt_putc\n\
 \n\
-__rt_int_str:                   # a0 = value, a1 = destination string, a2 = its max length\n\
-\x20   addi sp, sp, -48\n\
-\x20   sd ra, 40(sp)\n\
-\x20   sd s1, 32(sp)\n\
-\x20   sd s2, 24(sp)\n\
+__rt_int_str:                   # a0 = value, a1 = destination string, a2 = its max length, a3 = field width\n\
+\x20   addi sp, sp, -64\n\
+\x20   sd ra, 56(sp)\n\
+\x20   sd s1, 48(sp)\n\
+\x20   sd s2, 40(sp)\n\
+\x20   sd s3, 32(sp)\n\
 \x20   mv s1, a1\n\
 \x20   mv s2, a2\n\
+\x20   mv s3, a3\n\
 \x20   mv a1, sp\n\
 \x20   call __rt_digits            # a0 = digits, a1 = count\n\
-\x20   ble a1, s2, 1f\n\
-\x20   mv a1, s2\n\
-1:  sb a1, 0(s1)\n\
-2:  beqz a1, 3f\n\
+\x20   li t1, 0                    # spaces: width - count, if positive\n\
+\x20   bge a1, s3, 1f              # compare, as width - count may overflow\n\
+\x20   sub t1, s3, a1\n\
+1:  ble t1, s2, 2f              # at most the max length\n\
+\x20   mv t1, s2\n\
+2:  add t2, t1, a1              # the length: at most the max length\n\
+\x20   ble t2, s2, 3f\n\
+\x20   mv t2, s2\n\
+3:  sb t2, 0(s1)\n\
+\x20   sub t2, t2, t1              # the digits that fit\n\
+\x20   li t3, 32\n\
+4:  beqz t1, 5f\n\
+\x20   sb t3, 1(s1)\n\
+\x20   addi s1, s1, 1\n\
+\x20   addi t1, t1, -1\n\
+\x20   j 4b\n\
+5:  beqz t2, 6f\n\
 \x20   lbu t0, 0(a0)\n\
 \x20   sb t0, 1(s1)\n\
 \x20   addi a0, a0, 1\n\
 \x20   addi s1, s1, 1\n\
-\x20   addi a1, a1, -1\n\
-\x20   j 2b\n\
-3:  ld s2, 24(sp)\n\
-\x20   ld s1, 32(sp)\n\
-\x20   ld ra, 40(sp)\n\
-\x20   addi sp, sp, 48\n\
+\x20   addi t2, t2, -1\n\
+\x20   j 5b\n\
+6:  ld s3, 32(sp)\n\
+\x20   ld s2, 40(sp)\n\
+\x20   ld s1, 48(sp)\n\
+\x20   ld ra, 56(sp)\n\
+\x20   addi sp, sp, 64\n\
 \x20   ret\n\
 \n\
 # ---------------------------------------------------------------------- input\n\

@@ -419,6 +419,9 @@ end.
 | 8 | メモリの集合が左、レジスタの集合が右の比較 | 機械語と解釈実行器 | `setleft.pas`、`setmix.pas` | `lower.set_value`・`semant`（集合の演算の型）、Lean と OCaml も |
 | 9 | Lean の `sablec -O0` が `tidy` を 2 回掛け、ブロックのラベルが 1 つ消える | 3 つの実装の同一性 | `whilefalse.pas`（`test_sablec.py`） | Lean の `Back.compileFunction`（`tidied`） |
 | 10 | 左の `[]` が右の `[k]` を小さい集合にし、k = 255 が落ちる | 畳み込みと実行時の計算 | `emptyleft.pas` | `semant.set_cons`、Lean と OCaml も |
+| 11 | 文字列の定数や引数のない文字列関数に添字を付けると下降が落ちる | （バグ探しで、コードを読んで） | `strconstidx.pas` | `lower.place`、Lean と OCaml も |
+| 12 | `with` を通すと `const` 引数を書き換えられる | （バグ探しで、コードを読んで） | `constwith.pas`、`test_front_errors.py` の `constwith` | `semant.const_root`、Lean と OCaml も |
+| 13 | `Str(i:w, s)` が整数の幅を無視する | （バグ探しで、コードを読んで） | `strwidth.pas` | `lower`（`Str`）、`__rt_int_str`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean と OCaml も |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -574,6 +577,35 @@ Python に合わせました）。
 0..255 の集合になり、左の `[]` はその型をもらい直します。その副作用として、`[] = [300]` と
 `[] <= [k, 300]` も、`[300] = []` が前からそうだったのと同じく「constant set element out of range」で
 拒まれるようになりました。
+
+バグ 11 から後は、性質の試験ではなく、フロントエンドを読んで小さなプログラムを試すバグ探しで
+見つけたものです。
+
+**バグ 11 — 文字列の定数への添字で下降が落ちる**（`examples/strconstidx.pas`）。
+`const C = 'abc'` の `C[i]`、`Ord(C[0])`、ユニットの定数 `U.s[1]`、`function G: string` の `G[3]` は
+意味解析を通るのに、`lower.place` が名前を変数と決めつけて（`assert isinstance(sym, VarSym)`）落ちて
+いました。**直し方：** 変数でも `with` のフィールドでもない名前は、関数の結果や文字列リテラルと同じく
+値を作業領域に作り、その番地に添字を付けます（[3 章](03-quad.md)）。関数の本体の中の `G[3]` は、
+`G` だけを書いたときと同じく `G` の再帰呼び出しです。`C[1] := 'x'`・`G[1] := 'x'` は前と同じく
+「cannot assign to this expression」です。
+
+**バグ 12 — `with` を通すと `const` 引数を書き換えられる**（`examples/constwith.pas`）。
+
+```
+procedure P(const r: TR); begin with r do a := 5 end;
+```
+
+は通り、呼び出し側の変数が 5 になっていました。`with r do V(a)`（`var` 引数）、`Inc(a)`、`Read(a)`、
+`Str(1, s)` も同じです。`Checker.const_root` は指示子を根の名前までたどりますが、根が `WithField`
+だと「const 引数ではない」と答えていたからです。**直し方：** `WithField` なら、その `with` 文の
+レコードの式へ続けてたどります（[2 章](02-semant.md)）。誤りの位置はフィールドの名前の位置です。
+
+**バグ 13 — `Str(i:w, s)` が整数の幅を無視する**（`examples/strwidth.pas`）。`Str(12:10, s)` が
+`'12'` で、`Write(12:10)` と違っていました。実数の `Str(x:w:d, s)` は幅と桁を SysReal の `StrReal` に
+渡していましたが、整数の `__rt_int_str` は幅の引数を持っていませんでした。**直し方：** `__rt_int_str` に
+第 4 引数として幅を足し（3 つのターゲットの `rt.s`、Python の `runtime.py`、OCaml の解釈実行器）、
+`Write` と同じく空白を詰めてから最大長で切ります（[9 章](09-emit.md)）。幅の式は `Write` と同じく値より
+先に評価します。`Str` の畳み込みはないので、他に合わせる所はありません。
 
 ---
 

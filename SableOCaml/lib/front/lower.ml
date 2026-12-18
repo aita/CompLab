@@ -421,7 +421,9 @@ let rec place fl (e : expr) : Q.temp * int64 =
       match Hashtbl.find (info fl).refs e.eid with
       | SWithField { with_id; windex; woffset; _ } -> (Hashtbl.find fl.withs (with_id, windex), Int64.of_int woffset)
       | SVar v -> var_place fl v
-      | _ -> failwith "place of a name that is not a variable")
+      | _ ->
+          (* a string constant or a parameterless function: a value *)
+          (as_temp fl (value fl e), 0L))
   | Field (b, n, _) -> (
       match ty fl b with
       | TRecord { fields; _ } ->
@@ -994,8 +996,10 @@ and builtin_procedure fl (name : Builtin.t) (args : arg list) : unit =
             ignore (lib fl Str_real (format @ [ tw (ad ()); imm_i maxlen ]))
           end
           else begin
+            (* the width first, as in Write *)
+            let w = match (List.hd args).width with Some w -> value fl w | None -> imm 0L in
             let v = value fl x in
-            rt_proc fl Rt.Int_str [ v; tw (ad ()); imm_i maxlen ]
+            rt_proc fl Rt.Int_str [ v; tw (ad ()); imm_i maxlen; w ]
           end
       | _ -> assert false)
   | _ -> assert false

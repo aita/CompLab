@@ -316,6 +316,11 @@ __rt_pad:                       # a0 = length of the text, a1 = field width
 なり、空白を出し続けてしまうからです（以前はそうなっていました。試験は `tests/test_targets.py` の `test_write_width_far_below_the_length`）。
 長さ < 幅なら長さは 0 以上なので、引き算はあふれません。
 
+`Str(i:w, s)` の `__rt_int_str` も、第 4 引数に幅を取ります（幅のない `Str(i, s)` では 0）。
+`__rt_digits` で数字を作り、「幅 − 長さ」の空白（同じく比べてから引く）と数字を、合わせて最大長までだけ
+書きます。`Str(12:10, s)` は `Write(12:10)` と同じ `'        12'` で、`string[5]` なら空白 5 個に
+切り詰めます。以前は幅を渡しておらず、`'12'` になっていました（[16 章](16-props.md)のバグ 13）。
+
 ### 入力
 
 `__rt_peekc` と `__rt_getc` が 4096 バイトの `__rt_inbuf` を `read` で満たしながら 1 バイトずつ返します。
