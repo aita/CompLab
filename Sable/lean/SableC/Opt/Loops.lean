@@ -440,6 +440,10 @@ private def lftrSafe (f : Fn) (loops : Array Loop) (l : Loop) (d : DomInfo) (bb 
   if let (.imm nv, .imm iv) := (n, init) then
     let k := ((nv - iv) * s) % (2 ^ 64 : Int)
     return k.toNat * c.natAbs < 2 ^ 64
+  -- i = n のときちょうど抜けること：ポインタの検査が早く成り立つのは、元のループが回らない回だけになる
+  let .branch rel _ _ thn els := (f.blk bb).term | return false
+  let (onEq, onNe) := if rel == .eq then (thn, els) else (els, thn)
+  if l.blocks.contains onEq || !l.blocks.contains onNe then return false
   if loops.any (fun m => m.header != l.header && l.blocks.contains m.header) then return false
   for b in l.blocks.toArray do
     let blk := f.blk b
