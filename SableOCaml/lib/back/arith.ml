@@ -167,10 +167,10 @@ let ranges (f : function_) : ranges =
       let blk = block f b in
       List.iter
         (fun p ->
-          let parts = List.map (fun (_, a) -> of_ r a) p.pargs in
+          let parts = List.map (fun (_, a) -> of_ r a) p.args in
           if parts <> [] && List.for_all Option.is_some parts then begin
             let parts = List.filter_map Fun.id parts in
-            Hashtbl.replace r.iv p.pdst
+            Hashtbl.replace r.iv p.dst
               ( List.fold_left (fun m (l, _) -> imin m l) hi64 parts,
                 List.fold_left (fun m (_, h) -> imax m h) lo64 parts )
           end)

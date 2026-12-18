@@ -340,7 +340,7 @@ type snapshot = {
 
 let snapshot (f : function_) : snapshot =
   let copy (b : block) =
-    { id = b.id; phis = List.map (fun phi -> { phi with pdst = phi.pdst }) b.phis;
+    { id = b.id; phis = List.map (fun phi -> { phi with dst = phi.dst }) b.phis;
       body = List.map copy_quad b.body; term = copy_term b.term }
   in
   { saved_blocks = List.map (fun (i, b) -> (i, copy b)) (Ordered_table.bindings f.blocks);

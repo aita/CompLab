@@ -110,7 +110,7 @@ let insert_preheader (f : function_) (l : loop) (d : Dom.t) : block_id =
       | [ v ] -> phi_set phi pre.id v
       | _ ->
         let t = new_temp f in
-        let np = { pdst = t; pargs = [] } in
+        let np = { dst = t; args = [] } in
         List.iter (fun (k, v) -> phi_set np k v) args;
         pre.phis <- pre.phis @ [ np ];
         phi_set phi pre.id (Temp t))

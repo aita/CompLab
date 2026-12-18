@@ -37,7 +37,7 @@ let quad_json (q : quad) : Json.t =
       kind "check" [ ("code", int code); ("rel", str (spelling rel)); ("a", o a); ("b", o b) ]
   | Phi p ->
       let arg (b, v) = Json.List [ int b; o v ] in
-      kind "phi" [ ("dst", int p.pdst); ("args", Json.List (List.map arg p.pargs)) ]
+      kind "phi" [ ("dst", int p.dst); ("args", Json.List (List.map arg p.args)) ]
 
 let term_json (t : term) : Json.t =
   match t with
@@ -53,7 +53,7 @@ let bytes_json s = Json.List (List.init (String.length s) (fun i -> int (Char.co
 
 let data_json d =
   Json.Assoc
-    [ ("label", str d.label); ("size", int d.dsize); ("align", int d.dalign);
+    [ ("label", str d.label); ("size", int d.size); ("align", int d.align);
       ("init", opt bytes_json d.init); ("readonly", Json.Bool d.readonly) ]
 
 let slot_json (sid, (s : slot)) = Json.List [ int sid; int s.size; int s.align; str s.name ]
@@ -142,7 +142,7 @@ let read_item (j : Json.t) : item =
   | "phi" ->
       let args = read_phi_args (m "args") in
       (* like a Python dict: a repeated key keeps its first position, last value *)
-      let p = { pdst = i "dst"; pargs = [] } in
+      let p = { dst = i "dst"; args = [] } in
       List.iter (fun (b, v) -> phi_set p b v) args;
       Q (Phi p)
   | "branch" ->
@@ -167,8 +167,8 @@ let read_bytes l =
 
 let read_data d =
   let m k = Json.member k d in
-  { label = Json.to_string_v (m "label"); dsize = Json.to_int (m "size");
-    dalign = Json.to_int (m "align"); init = Json.to_option read_bytes (m "init");
+  { label = Json.to_string_v (m "label"); size = Json.to_int (m "size");
+    align = Json.to_int (m "align"); init = Json.to_option read_bytes (m "init");
     readonly = flag "readonly" d }
 
 let read_block f bj =

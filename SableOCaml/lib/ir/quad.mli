@@ -91,7 +91,7 @@ val show_real : int64 -> string
 (** {1 Instructions and functions} *)
 
 (** A φ: its arguments are ordered like a Python dict (predecessor -> value). *)
-type phi = { mutable pdst : temp; mutable pargs : (block_id * operand) list }
+type phi = { mutable dst : temp; mutable args : (block_id * operand) list }
 
 type quad =
   | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
@@ -157,8 +157,8 @@ type fsig = bool list * bool
 (** Static data: a variable of the program or a unit, or a constant. *)
 type data = {
   label : string;
-  dsize : int;
-  dalign : int;
+  size : int;
+  align : int;
   init : string option;  (** None: zero-initialised (.bss) *)
   readonly : bool;
 }

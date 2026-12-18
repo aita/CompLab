@@ -19,25 +19,25 @@ let new_spill_slot (f : Quad.function_) =
   Ordered_table.replace f.slots s { Quad.size = 8; align = 8; name = "spill" };
   s
 
-(* The scratch registers and the frame slot of every temp. *)
+(* What allocating one routine needs; built by [allocate], mutated only through [slot]. *)
 type frame = {
-  tg : Target.t;
-  scratch : int array;
-  fscratch : int array;  (** for reals *)
-  phys : int;
-  slots : (int, int) Hashtbl.t;
-  f : Quad.function_;
+  target : Target.t;
+  scratch : int array;  (** the integer scratch registers, in the order sources use them *)
+  fscratch : int array;  (** the same for reals *)
+  phys : int;  (** the temps below this are machine registers *)
+  slots : (int, int) Hashtbl.t;  (** temp -> its spill slot, made when first needed *)
+  func : Quad.function_;
 }
 
 let slot fr t =
   match Hashtbl.find_opt fr.slots t with
   | Some s -> s
   | None ->
-    let s = new_spill_slot fr.f in
+    let s = new_spill_slot fr.func in
     Hashtbl.replace fr.slots t s;
     s
 
-let real fr t = Hashtbl.mem fr.f.freal t
+let real fr t = Hashtbl.mem fr.func.freal t
 
 (* The loads of the virtual sources of an instruction: the k-th integer
    source goes to the k-th scratch register, the k-th real to the k-th
@@ -49,10 +49,10 @@ let load_sources fr srcs =
         if t < fr.phys then ((k, kf, loads), t)
         else if real fr t then
           let r = fr.fscratch.(kf) in
-          ((k, kf + 1, fr.tg.spill_load r (slot fr t) true :: loads), r)
+          ((k, kf + 1, fr.target.spill_load r (slot fr t) true :: loads), r)
         else
           let r = fr.scratch.(k) in
-          ((k + 1, kf, fr.tg.spill_load r (slot fr t) false :: loads), r))
+          ((k + 1, kf, fr.target.spill_load r (slot fr t) false :: loads), r))
       (0, 0, []) srcs
   in
   (loads, new_src)
@@ -60,8 +60,8 @@ let load_sources fr srcs =
 (* Each temp written goes to its slot from the first scratch register of its class. *)
 let store_dest fr d =
   if d < fr.phys then None
-  else if real fr d then Some (fr.tg.spill_store fr.fscratch.(0) (slot fr d) true)
-  else Some (fr.tg.spill_store fr.scratch.(0) (slot fr d) false)
+  else if real fr d then Some (fr.target.spill_store fr.fscratch.(0) (slot fr d) true)
+  else Some (fr.target.spill_store fr.scratch.(0) (slot fr d) false)
 
 (* An instruction with its virtual temps in scratch registers, with the
    loads before it and the stores after it. *)
@@ -83,15 +83,16 @@ let through_scratch fr i =
 let allocate ?(target = Riscv64.target) (f : Quad.function_) (code : instr list) : instr list =
   let tg : Target.t = target in
   let fr =
-    { tg; scratch = Array.of_list tg.naive_scratch; fscratch = Array.of_list tg.fnaive_scratch;
-      phys = Quad.phys f; slots = Hashtbl.create 64; f }
+    { target = tg; scratch = Array.of_list tg.int.naive_scratch;
+      fscratch = Array.of_list tg.float.naive_scratch; phys = Quad.phys f;
+      slots = Hashtbl.create 64; func = f }
   in
   (* Scratch registers the caller expects back (x86-64's) are saved at entry
      and restored before every return; RISC-V's and AArch64's are caller-saved. *)
   let keep =
     List.filter_map
-      (fun r -> if List.mem r tg.callee then Some (r, new_spill_slot f) else None)
-      tg.naive_scratch
+      (fun r -> if List.mem r tg.int.callee then Some (r, new_spill_slot f) else None)
+      tg.int.naive_scratch
   in
   let rewrite i =
     match i with

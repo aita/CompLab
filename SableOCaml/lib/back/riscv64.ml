@@ -72,33 +72,26 @@ let remat_size i =
     li_size v + List.length lines - 1
   | _ -> 1
 
-let target : Target.t =
+let rec target : Target.t =
   { machine = Riscv64;
-    regs = names;
+    int =
+      { names; args; ret = List.hd args; temps; callee; move_asm = "mv `d0, `s0";
+        naive_scratch = [ num "t0"; num "t1"; num "t2" ] };
+    float =
+      { names = fnames; args = fargs; ret = List.hd fargs; temps = ftemps; callee = fcallee;
+        move_asm = "fmv.d `d0, `s0"; naive_scratch = [ fnum "ft0"; fnum "ft1"; fnum "ft2" ] };
     wide = [];
     zero = Some zero;
     fp;
-    args;
-    ret = List.hd args;
     link = t2;
-    temps;
-    callee;
     kmin = 9;
     k_reason = "a0..a7 are needed for every call";
-    naive_scratch = [ num "t0"; num "t1"; num "t2" ];
-    move_asm = "mv `d0, `s0";
-    fnames;
-    fargs;
-    ftemps;
-    fcallee;
-    fmove_asm = "fmv.d `d0, `s0";
-    fnaive_scratch = [ fnum "ft0"; fnum "ft1"; fnum "ft2" ];
     prelude = [ "    .text" ];
     format = (fun phys colour i -> format_instr ?colour ~phys i);
     select =
       (fun fsig f callee_saved long tune ->
-        if long then Select.select_long ~fsig f callee_saved tune
-        else Select.select ~fsig f callee_saved tune);
+        if long then Select.select_long ~fsig target f callee_saved tune
+        else Select.select ~fsig target f callee_saved tune);
     out_of_reach;
     remat = Target.remat_with ~fp ~remat_ops:[ "li"; "la" ] ~frame_ops:[ "addi" ];
     remat_size;

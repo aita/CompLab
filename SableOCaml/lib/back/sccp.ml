@@ -74,9 +74,9 @@ let visit s b item =
     let v =
       List.fold_left
         (fun v (pr, a) -> if Hashtbl.mem s.exec_edges (pr, b) then meet v (get s a) else v)
-        Top p.pargs
+        Top p.args
     in
-    set s p.pdst v
+    set s p.dst v
   | IQuad q -> (
     match q with
     | Bin { dst; op; a; b = y } -> (
@@ -171,11 +171,11 @@ let rewrite s =
       if Hashtbl.mem s.reached b.id then begin
         List.iter
           (fun p ->
-            p.pargs <-
+            p.args <-
               List.filter_map
                 (fun (k, a) ->
                   if Hashtbl.mem s.exec_edges (k, b.id) then Some (k, sub s a) else None)
-                p.pargs)
+                p.args)
           b.phis;
         b.body <- rewrite_body s b changed;
         map_term_operands (sub s) b.term;
