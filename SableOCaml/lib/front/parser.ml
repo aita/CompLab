@@ -287,11 +287,12 @@ and designator st =
         let e = mk_e p (Deref (e, st.rcheck)) in
         go e (grow st (h + 1) p)
     | SYM Sym.Lparen ->
+        let rc = st.rcheck in
         ignore (advance st);
         let first = arg st in
         let args, ha = sep_by_h st Sym.Comma arg first in
         ignore (sym st Sym.Rparen);
-        let e = mk_e p (Call (e, args)) in
+        let e = mk_e p (Call (e, args, rc)) in
         go e (grow st (max h ha + 1) p)
     | _ -> st.h <- h; e
   in

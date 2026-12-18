@@ -339,8 +339,16 @@ __rt_read_int:
     lea rcx, [rax - 48]
     cmp rcx, 10
     jae 7f
+    movabs rax, 922337203685477580
+    cmp rbx, rax
+    ja 9f                       # rbx * 10 would pass 2^63: too big for 64 bits
     imul rbx, rbx, 10
     add rbx, rcx
+    mov rax, -1
+    shr rax, 1
+    add rax, r12                # the largest magnitude: 2^63 - 1, or 2^63 after a minus
+    cmp rbx, rax
+    ja 9f
     call __rt_getc
     jmp 6b
 7:  mov rax, rbx

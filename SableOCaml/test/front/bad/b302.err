@@ -1,0 +1,2 @@
+bad/b302.pas:1:44: 'r' is already declared in this scope
+bad/b302.pas:2:52: 's' is already declared in this scope

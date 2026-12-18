@@ -384,9 +384,13 @@ class Checker:
     def declare(self, name: A.Name, sym: Symbol) -> None:
         """Add a name to the current scope; declaring it twice is an error."""
         prev = self.scope.names.get(name.id)
+        r = self.scope.routine
         # A routine may follow its own heading (forward, or in a unit's interface), not a body.
         if prev is not None and not (
                 isinstance(sym, RoutineSym) and isinstance(prev, RoutineSym) and not prev.defined):
+            self.err(name.pos, f"'{name.text}' is already declared in this scope")
+        elif prev is None and r is not None and r.result is not None and name.id == r.name:
+            # In a function's own scope its name is the result, as in Turbo Pascal.
             self.err(name.pos, f"'{name.text}' is already declared in this scope")
         self.scope.names[name.id] = sym
 
@@ -442,6 +446,10 @@ class Checker:
         """A routine's heading, and its body if it has one."""
         prev = self.scope.names.get(d.name.id)
         if isinstance(prev, RoutineSym) and not prev.defined and prev.level == parent.level + 1:
+            if d.body is None:
+                # A second forward heading (or a forward one after the interface's).
+                self.err(d.name.pos, f"'{d.name.text}' is already declared in this scope")
+                return
             r = prev                  # the body of a forward declaration
             self.check_heading_again(r, d)
         else:
@@ -484,9 +492,13 @@ class Checker:
         parent.nested.append(r)
         self.info.routines.append(r)
 
+        seen = {d.name.id} if d.result is not None else set()   # a function's name is its result
         for g in d.params:
             t = self.type_expr(g.type, "", [])
             for n in g.names:
+                if n.id in seen:
+                    self.err(n.pos, f"'{n.text}' is already declared in this scope")
+                seen.add(n.id)
                 v = VarSym(n.id, t, r.level, VarKind.PARAM, g.mode, owner=r)
                 v.escapes = not v.is_ref and not T.is_scalar(t)   # copied into the frame
                 r.params.append(v)
@@ -758,6 +770,11 @@ class Checker:
         if not T.same_ordinal_family(t, sel) and not isinstance(sel, T.ErrorT):
             self.err(e.pos, f"case label of type {T.show(t)} for a {T.show(sel)} selector")
         if not T.is_ordinal(t):
+            return None
+        if T.is_ordinal(sel) and T.same_ordinal_family(t, sel) and not (
+                T.bounds(sel)[0] <= ordinal_value(v) <= T.bounds(sel)[1]):
+            # As in Turbo Pascal: a label the selector's type cannot hold.
+            self.err(e.pos, "constant out of range")
             return None
         return ordinal_value(v)
 

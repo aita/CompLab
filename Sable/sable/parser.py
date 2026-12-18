@@ -718,6 +718,7 @@ class Parser:
                 e = A.Deref(p, e, self.rcheck)
                 h = self.grow(h + 1, p)
             elif self.at_sym("("):
+                rc = self.rcheck
                 self.advance()
                 args = [self.arg()]
                 ha = self.h
@@ -726,7 +727,7 @@ class Parser:
                     args.append(self.arg())
                     ha = max(ha, self.h)
                 self.sym(")")
-                e = A.Call(p, e, tuple(args))
+                e = A.Call(p, e, tuple(args), rc)
                 h = self.grow(max(h, ha) + 1, p)
             else:
                 self.h = h

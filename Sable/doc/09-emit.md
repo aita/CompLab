@@ -325,7 +325,10 @@ __rt_pad:                       # a0 = length of the text, a1 = field width
 
 `__rt_peekc` と `__rt_getc` が 4096 バイトの `__rt_inbuf` を `read` で満たしながら 1 バイトずつ返します。
 `__rt_read_int` は空白を読み飛ばし、符号と数字を読みます。数字が 1 つもなければ実行時エラー 106
-（Invalid numeric format）です。`__rt_read_str`、`__rt_read_char`、`__rt_readln` もあります。
+（Invalid numeric format）です。64 ビットに入らない数も 106 です。数字ごとに、掛ける前に「今の値が
+上限 ÷ 10 以下」を、足した後に「上限以下」を符号なしで比べます。上限は 2⁶³ − 1、`-` の後なら 2⁶³
+なので、ちょうど `-9223372036854775808` は読めます。以前は黙って回り、`18446744073709551617` が 1 に
+なっていました（[16 章](16-props.md)のバグ 19）。`__rt_read_str`、`__rt_read_char`、`__rt_readln` もあります。
 
 ### 文字列と集合
 

@@ -121,6 +121,12 @@ CASES = {
      "4:55: cannot modify the const parameter 'r'\n4:74: cannot modify the const parameter 'r'\n"
      "4:95: cannot modify the const parameter 'r'\n5:13: cannot assign to the const parameter 'r'\n"
      "5:34: cannot assign to the const parameter 'r'\n5:62: cannot assign to the const parameter 'r'"),
+ 'caseconst': ('program p; type E = (ea, eb, ec); TS = eb..ec; var b: Byte; s: 1..10; c: Char; x: TS;\nbegin case b of 1: ; 300: ; 255: end; case s of 0..5: ; 11: ; 7..12: end;\ncase c of #0..#255: end; case x of ea: ; ec: end; case b of -1: end end.',
+     '2:22: constant out of range\n2:49: constant out of range\n2:57: constant out of range\n2:66: constant out of range\n3:36: constant out of range\n3:61: constant out of range'),
+ 'funcname': ('program p;\nfunction f(f: Integer): Integer; begin f := 1 end;\nfunction g: Integer; var g: Integer; begin g := 1 end;\nfunction h: Integer; const h = 3; procedure h; begin end; begin end;\nfunction k(a: Integer): Integer; procedure n; var k: Integer; begin k := 2 end; begin k := a end;\nprocedure q(q: Integer); begin end;\nprocedure d(a: Integer; var b, a: Char); begin end;\nbegin end.',
+     "2:12: 'f' is already declared in this scope\n3:26: 'g' is already declared in this scope\n4:28: 'h' is already declared in this scope\n4:45: 'h' is already declared in this scope\n7:32: 'a' is already declared in this scope"),
+ 'forward2': ('program p; procedure r; forward; procedure r; forward;\nfunction s(x: Integer): Integer; forward; function s(x: Integer): Integer; forward;\nprocedure r; begin end; function s(x: Integer): Integer; begin s := x end; begin end.',
+     "1:44: 'r' is already declared in this scope\n2:52: 's' is already declared in this scope"),
 }
 
 

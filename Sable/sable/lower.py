@@ -1173,8 +1173,9 @@ class FnLower:
             # The caller provides the buffer for a string result, as a hidden first argument.
             result = self.temp_slot(T.STRING_BUFFER_SIZE, 1, "result")
             argv.append(result)
+        rc = isinstance(e, A.Call) and e.rcheck
         for a, p in zip(args, r.params):
-            argv.append(self.argument(a, p))
+            argv.append(self.argument(a, p, rc))
 
         # A nested routine gets the frame of its parent as the static link.
         link: Operand | None = None
@@ -1193,13 +1194,21 @@ class FnLower:
         d = self.call(r.label, argv, result=r.result is not None, link=link)
         return d if d is not None else Imm(0)
 
-    def argument(self, a: A.Arg, p: VarSym) -> Operand:
+    def argument(self, a: A.Arg, p: VarSym, rc: bool) -> Operand:
         """The operand passed for parameter p: an address for a var parameter
-        or an aggregate, a value otherwise."""
+        or an aggregate, a value otherwise. Under {$R+} (rc) a value for a
+        subrange or enumeration is checked, as in an assignment."""
         if p.mode == "var":
             return self.address(a.expr)
         if isinstance(p.type, T.StringT):
-            return self.string_addr(a.expr)
+            src = self.string_addr(a.expr)
+            at = self.ty(a.expr)
+            if p.mode == "const" and isinstance(at, T.StringT) and at.maxlen > p.type.maxlen:
+                # const means a value parameter: a longer actual is passed as a cut copy.
+                d = self.temp_slot(p.type.maxlen + 1, 1, "const")
+                self.rt_proc("str_assign", d, Imm(p.type.maxlen), src)
+                return d
+            return src
         if isinstance(p.type, T.SetT):
             v = self.set_value(a.expr, p.type)
             return v if T.is_small_set(p.type) else self.as_temp(v)
@@ -1207,16 +1216,19 @@ class FnLower:
             return self.as_temp(self.value(a.expr))
         if isinstance(p.type, T.RealT):
             return self.real_value(a.expr)
+        v = self.value(a.expr)
+        if rc:
+            self.range_check(v, p.type)
         if width(p.type) == 1 and T.size_of(self.ty(a.expr)) != 1:
             # Passing a value parameter is an assignment: a wider value wraps to the byte.
-            return self.to_byte(self.value(a.expr))
-        return self.value(a.expr)
+            return self.to_byte(v)
+        return v
 
     def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> Operand:
         """A call of a builtin: inline code or a call of the runtime. A procedure gives Imm(0)."""
         x = args[0].expr if args else None
         if name in BUILTIN_STATEMENTS:
-            self.builtin_statement(name, args)
+            self.builtin_statement(name, args, isinstance(e, A.Call) and e.rcheck)
             return Imm(0)
         if x is None:
             raise error(e.pos if hasattr(e, "pos") else Pos(0, 0), f"builtin {name} not lowered")
@@ -1231,9 +1243,10 @@ class FnLower:
             return self.string_builtin(name, args, x)
         raise error(e.pos if hasattr(e, "pos") else Pos(0, 0), f"builtin {name} not lowered")
 
-    def builtin_statement(self, name: str, args: tuple[A.Arg, ...]) -> None:
+    def builtin_statement(self, name: str, args: tuple[A.Arg, ...], rc: bool) -> None:
         """The builtin procedures: input and output, Inc and Dec, the jumps
-        (Break, Continue, Exit), the run-time errors and the heap."""
+        (Break, Continue, Exit), the run-time errors and the heap. rc: {$R+}
+        was in force at the call."""
         x = args[0].expr if args else None
         match name:
             case "write" | "writeln":
@@ -1241,7 +1254,7 @@ class FnLower:
                 if name == "writeln":
                     self.rt_proc("writeln")
             case "read" | "readln":
-                self.read(args)
+                self.read(args, rc)
                 if name == "readln":
                     self.rt_proc("readln")
             case "inc" | "dec":
@@ -1355,14 +1368,17 @@ class FnLower:
             else:
                 self.rt_proc("write_int", self.value(a.expr), w)
 
-    def read(self, args: tuple[A.Arg, ...]) -> None:
-        """Read each argument: a string, a Char or an integer."""
+    def read(self, args: tuple[A.Arg, ...], rc: bool) -> None:
+        """Read each argument: a string, a Char or an integer; under {$R+} (rc)
+        a value for a subrange is checked, as in an assignment."""
         for a in args:
             t = self.ty(a.expr)
             if isinstance(t, T.StringT):
                 self.rt_proc("read_str", self.address(a.expr), Imm(t.maxlen))
             else:
                 v = self.rt("read_char" if isinstance(T.base_of(t), T.CharT) else "read_int")
+                if rc:
+                    self.range_check(v, t)
                 self.store(a.expr, v, t)
 
     def increment(self, x: A.Expr, op: Op, step: Operand) -> None:

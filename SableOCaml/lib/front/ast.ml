@@ -42,7 +42,7 @@ and edesc =
   | Field of expr * string * string (* base, field name (lower case), as written *)
   | Index of expr * expr * bool     (* base, index, {$R+} in force; a[i, j] = a[i][j] *)
   | Deref of expr * bool
-  | Call of expr * arg list
+  | Call of expr * arg list * bool  (* {$R+} in force at "(": value arguments and Read are checked *)
   | Unary of unop * expr
   | Binary of binop * expr * expr
   | SetCons of (expr * expr option) list

@@ -67,7 +67,7 @@ and expr_ p (e : expr) =
   | Field (b, _, text) -> designator p b; add p "."; add p text
   | Index (b, i, _) -> designator p b; add p "["; expr p i; add p "]"
   | Deref (b, _) -> designator p b; add p "^"
-  | Call (f, args) ->
+  | Call (f, args, _) ->
       designator p f;
       add p "(";
       List.iteri
@@ -132,19 +132,7 @@ let rec stmt_rc (s : stmt) =
     match e.e with
     | Index (_, _, rc) | Deref (_, rc) -> Some rc
     | Field (b, _, _) -> e_rc b
-    | Call (f, args) -> (
-        match e_rc f with
-        | Some _ as r -> r
-        | None ->
-            (* the first of each argument's value, width and decimals that has one *)
-            let in_arg a =
-              match e_rc a.aexpr with
-              | Some _ as r -> r
-              | None -> (
-                  match Option.bind a.width e_rc with
-                  | Some _ as r -> r
-                  | None -> Option.bind a.decimals e_rc) in
-            List.find_map in_arg args)
+    | Call (f, _, rc) -> ( match e_rc f with Some _ as r -> r | None -> Some rc)
     | Unary (_, x) | AddrOf x -> e_rc x
     | Binary (_, l, r) -> (match e_rc l with Some _ as x -> x | None -> e_rc r)
     | SetCons el ->
