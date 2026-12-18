@@ -144,8 +144,10 @@ let big_decimal (base : int) (ds : int list) : string =
 
 (* The lexer proper: a cursor over the code points of the text. *)
 
+(* Made by [lex_cps] for one text; [index], [line] and [col] move as tokens
+   are read. *)
 type cursor = {
-  cps : int array;       (* the text, as code points *)
+  points : int array;    (* the text, as code points *)
   mutable index : int;   (* the index of the next code point *)
   mutable line : int;    (* its position, for messages *)
   mutable col : int;
@@ -153,14 +155,14 @@ type cursor = {
 
 let peek cur k =
   let j = cur.index + k in
-  if j < Array.length cur.cps then cur.cps.(j) else -1
+  if j < Array.length cur.points then cur.points.(j) else -1
 
 let cur_pos cur = { line = cur.line; col = cur.col }
 
 let advance cur n =
   for _ = 1 to n do
-    if cur.index < Array.length cur.cps then begin
-      if cur.cps.(cur.index) = newline then begin
+    if cur.index < Array.length cur.points then begin
+      if cur.points.(cur.index) = newline then begin
         cur.line <- cur.line + 1;
         cur.col <- 1
       end
@@ -188,12 +190,12 @@ let is_blank c = c = code ' ' || c = code '\t' || c = code '\r' || c = newline |
 
 let starts_with cur (sym : string) =
   let n = String.length sym in
-  cur.index + n <= Array.length cur.cps
+  cur.index + n <= Array.length cur.points
   &&
-  let rec from k = k = n || (cur.cps.(cur.index + k) = Char.code sym.[k] && from (k + 1)) in
+  let rec from k = k = n || (cur.points.(cur.index + k) = Char.code sym.[k] && from (k + 1)) in
   from 0
 
-let text cur a b = utf8_of_cps cur.cps a b
+let text cur a b = utf8_of_cps cur.points a b
 
 let skip_space cur = skip_while cur is_blank
 
@@ -216,7 +218,7 @@ let comment cur : string option =
   let body = cur.index in
   let rec skip () =
     if not (starts_with cur close) then begin
-      if cur.index >= Array.length cur.cps then raise (error pos "unterminated comment");
+      if cur.index >= Array.length cur.points then raise (error pos "unterminated comment");
       advance cur 1;
       skip ()
     end
@@ -241,7 +243,7 @@ let char_code cur pos : int =
     advance cur 1;
     skip_while cur is_hex;
     if start + 1 = cur.index then raise (error pos "hexadecimal digits expected after '#$'");
-    let digits = Array.to_list (Array.sub cur.cps (start + 1) (cur.index - start - 1)) in
+    let digits = Array.to_list (Array.sub cur.points (start + 1) (cur.index - start - 1)) in
     match hex_value digits with
     | Some v when Int64.compare v 255L <= 0 -> Int64.to_int v
     | _ -> raise (code_out_of_range pos 16 digits)
@@ -249,7 +251,7 @@ let char_code cur pos : int =
   else begin
     skip_while cur is_digit;
     if start = cur.index then raise (error pos "character code expected after '#'");
-    let digits = Array.to_list (Array.sub cur.cps start (cur.index - start)) in
+    let digits = Array.to_list (Array.sub cur.points start (cur.index - start)) in
     match dec_value digits with
     | Some v when Int64.compare v 255L <= 0 -> Int64.to_int v
     | _ -> raise (code_out_of_range pos 10 digits)
@@ -301,7 +303,7 @@ let string_lit cur pos : string =
 (* A number: an integer, or a real with a fraction or an exponent (or both). *)
 let number cur pos start =
   skip_while cur is_digit;
-  let digits = Array.to_list (Array.sub cur.cps start (cur.index - start)) in
+  let digits = Array.to_list (Array.sub cur.points start (cur.index - start)) in
 
   (* "1..10" must not swallow the first dot: a real has a digit after it *)
   let real = ref false in
@@ -358,7 +360,7 @@ let rec next cur : token =
     let h = cur.index in
     skip_while cur is_hex;
     if h = cur.index then raise (error pos "hexadecimal digits expected after '$'");
-    let digits = Array.to_list (Array.sub cur.cps h (cur.index - h)) in
+    let digits = Array.to_list (Array.sub cur.points h (cur.index - h)) in
     token (INT (hex_value digits))
   end
   else if c = quote || c = hash then begin
@@ -375,7 +377,7 @@ let rec next cur : token =
     | None -> raise (error pos ("unexpected character " ^ show_char c))
 
 let lex_cps (s : int array) : token list =
-  let cur = { cps = s; index = 0; line = 1; col = 1 } in
+  let cur = { points = s; index = 0; line = 1; col = 1 } in
   let rec go acc =
     let t = next cur in
     if t.tok = EOF then List.rev (t :: acc) else go (t :: acc)

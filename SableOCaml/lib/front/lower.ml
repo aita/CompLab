@@ -71,19 +71,41 @@ let width t = if size_of t = 1 then 1 else 8
 
 (* The state shared by the whole module being lowered. *)
 
+(* The read-only strings of the module, each stored once ([string_label]). *)
+type string_pool = {
+  by_text : (string * int, string) Hashtbl.t;      (* (text, size in bytes) -> label *)
+  mutable count : int;                              (* numbers the next label *)
+}
+
+(* The frame slots of every routine of the module. [allocate_storage] fills
+   it before any routine is lowered, because a nested routine addresses the
+   slots of its parents; each routine then copies its own into its function. *)
+type slot_table = {
+  table : (int, Q.slot) Hashtbl.t;                  (* by slot number *)
+  mutable owners : (int * routine_sym) list;        (* reversed: slot, the routine that owns it *)
+  of_var : (int, int) Hashtbl.t;                    (* variable id -> its slot *)
+  of_link : (int, int) Hashtbl.t;                   (* routine id -> the slot of its static link *)
+  mutable next : int;                               (* the number of the next slot *)
+}
+
+(* Made by [new_module_state] for one [lower_ex]; [data] and [fsig] grow while
+   routines are lowered. *)
 type module_state = {
   info : info;
-  mutable data : Q.data list;                       (* reversed *)
-  strings : (string * int, string) Hashtbl.t;     (* (text, size in bytes) *)
-  mutable nstrings : int;
-  slots : (int, Q.slot) Hashtbl.t;
-  mutable slot_owner : (int * routine_sym) list;   (* reversed *)
-  var_slot : (int, int) Hashtbl.t;                  (* id -> slot *)
-  link_slot : (int, int) Hashtbl.t;                 (* id -> slot *)
-  mutable next_slot : int;
   prefix : string;                                  (* "U$" in unit U *)
+  mutable data : Q.data list;                       (* reversed *)
+  strings : string_pool;
+  slots : slot_table;
   mutable fsig : (string * Q.fsig) list;            (* in order of first note *)
 }
+
+let new_module_state (info : info) =
+  { info; prefix = (if info.unit <> "" then info.unit ^ "$" else ""); data = [];
+    strings = { by_text = Hashtbl.create 16; count = 0 };
+    slots =
+      { table = Hashtbl.create 32; owners = []; of_var = Hashtbl.create 32;
+        of_link = Hashtbl.create 8; next = 1 };
+    fsig = [] }
 
 (* Note a routine with a real argument or result (Module.fsig). *)
 let sign mstate label args result =
@@ -149,10 +171,11 @@ let const_string = function
   | CReal _ -> assert false
 
 let new_slot mstate (owner : routine_sym) size align name =
-  let s = mstate.next_slot in
-  mstate.next_slot <- s + 1;
-  Hashtbl.replace mstate.slots s { Q.size; align; name };
-  mstate.slot_owner <- (s, owner) :: mstate.slot_owner;
+  let t = mstate.slots in
+  let s = t.next in
+  t.next <- s + 1;
+  Hashtbl.replace t.table s { Q.size; align; name };
+  t.owners <- (s, owner) :: t.owners;
   s
 
 let add_data mstate d = mstate.data <- d :: mstate.data
@@ -162,12 +185,13 @@ let add_data mstate d = mstate.data <- d :: mstate.data
 let string_label ?(size = 0) mstate (s : string) =
   let n = String.length s in
   let size = max size (n + 1) in
-  match Hashtbl.find_opt mstate.strings (s, size) with
+  let pool = mstate.strings in
+  match Hashtbl.find_opt pool.by_text (s, size) with
   | Some l -> l
   | None ->
-      let label = Printf.sprintf "%sS.%d" mstate.prefix mstate.nstrings in
-      mstate.nstrings <- mstate.nstrings + 1;
-      Hashtbl.replace mstate.strings (s, size) label;
+      let label = Printf.sprintf "%sS.%d" mstate.prefix pool.count in
+      pool.count <- pool.count + 1;
+      Hashtbl.replace pool.by_text (s, size) label;
       add_data mstate
         { Q.label; dsize = size; dalign = 1;
           init = Some (String.make 1 (Char.chr (n land 255)) ^ s); readonly = true };
@@ -232,17 +256,19 @@ let rec encode_init (info : info) (init : expr) (t : ty) : string =
 (* The blocks that Break and Continue jump to in the innermost loop. *)
 type loop = { break_to : int; continue_to : int }
 
+(* One routine being lowered: made by [new_func], mutated by every function
+   that emits code, dropped when [run] returns the finished [ir]. *)
 type func = {
   mstate : module_state;
   routine : routine_sym;
   ir : Q.function_;                               (* the function being built *)
   mutable current : Q.block;                      (* where code is emitted *)
   bodies : (int, Q.quad list) Hashtbl.t;          (* reversed bodies, by block *)
-  locations : (int, loc) Hashtbl.t;               (* id -> loc *)
+  locations : (int, loc) Hashtbl.t;               (* variable id -> where it lives *)
   mutable loops : loop list;                      (* innermost first *)
-  exit : Q.block;
+  exit : Q.block;                                 (* where a result is returned from *)
   with_bases : (int * int, Q.temp) Hashtbl.t;     (* (with, record) -> its address *)
-  mutable result_ptr : Q.temp option;
+  mutable result_ptr : Q.temp option;             (* a string function's hidden result buffer *)
 }
 
 let info func = func.mstate.info
@@ -341,7 +367,7 @@ let slot_addr ?base func slot =
 (* A new frame slot for a temporary aggregate, and its address. *)
 let temp_slot func size align name =
   let s = new_slot func.mstate func.routine size align name in
-  Ordered_table.replace func.ir.slots s (Hashtbl.find func.mstate.slots s);
+  Ordered_table.replace func.ir.slots s (Hashtbl.find func.mstate.slots.table s);
   slot_addr func s
 
 let ty func (e : expr) = Node.type_ (info func) e
@@ -363,7 +389,7 @@ let var_loc func (v : var_sym) : loc =
       if v.kind = Typedconst || (match v.owner with Some o -> o.level = 0 | None -> false) then
         Global (global_label v)
       else (
-        match Hashtbl.find_opt func.mstate.var_slot v.id, v.owner with
+        match Hashtbl.find_opt func.mstate.slots.of_var v.id, v.owner with
         | Some s, Some o ->
             if is_ref v || (v.kind = Result && returns_string o) then
               Ref (Frame { slot = s; level = o.level })
@@ -379,7 +405,7 @@ let frame_of func level : Q.temp option =
     let rec up fp (r : routine_sym) =
       if r.level > level then begin
         let d = tmp func in
-        let a = slot_addr ~base:fp func (Hashtbl.find func.mstate.link_slot r.id) in
+        let a = slot_addr ~base:fp func (Hashtbl.find func.mstate.slots.of_link r.id) in
         emit func (Q.Load { dst = d; base = a; off = 0L; width = 8 });
         up d (parent r)
       end
@@ -566,8 +592,8 @@ let rec place func (e : expr) : Q.temp * int64 =
   match e.e with
   | Name _ -> (
       match Node.symbol (info func) e with
-      | SWithField { with_id; windex; woffset; _ } ->
-          (Hashtbl.find func.with_bases (with_id, windex), Int64.of_int woffset)
+      | SWithField { stmt; record; offset; _ } ->
+          (Hashtbl.find func.with_bases (stmt, record), Int64.of_int offset)
       | SVar v -> var_place func v
       | _ ->
           (* a string constant or a parameterless function: a value *)
@@ -1342,7 +1368,7 @@ and repeat func b c =
      body: <body>;  step: if v = hi then goto done;  incr: v := v + 1; goto body
    so that v never passes hi (no overflow at the type's last value). *)
 and for_ func s var lo hi down body =
-  let v = Hashtbl.find (info func).for_vars s.uid in
+  let v = Hashtbl.find (info func).tables.for_vars s.uid in
   let lo = value func lo in
   let hi = for_bound func v hi in
   store func var lo v.ty;
@@ -1428,7 +1454,7 @@ let bind_params func =
       let pt = tmp func in
       func.ir.params <- func.ir.params @ [ pt ];
       if is_ref p then begin
-        match Hashtbl.find_opt mstate.var_slot p.id with
+        match Hashtbl.find_opt mstate.slots.of_var p.id with
         | Some s ->
             let a = slot_addr func s in
             emit func (Q.Store { base = a; off = 0L; src = tw pt; width = 8 });
@@ -1436,7 +1462,7 @@ let bind_params func =
         | None -> Hashtbl.replace func.locations p.id (Ref (Reg pt))
       end
       else
-        match Hashtbl.find_opt mstate.var_slot p.id with
+        match Hashtbl.find_opt mstate.slots.of_var p.id with
         | Some s ->
             Hashtbl.replace func.locations p.id (Frame { slot = s; level = r.level });
             let dst = slot_addr func s in
@@ -1457,7 +1483,7 @@ let init_locals func =
   List.iter
     (fun (v : var_sym) ->
       if v.kind = Result && returns_string r then begin
-        let s = Hashtbl.find mstate.var_slot v.id in
+        let s = Hashtbl.find mstate.slots.of_var v.id in
         let rp = match func.result_ptr with Some p -> p | None -> assert false in
         let a = slot_addr func s in
         emit func (Q.Store { base = a; off = 0L; src = tw rp; width = 8 });
@@ -1468,7 +1494,7 @@ let init_locals func =
       else if r.level = 0 && v.escapes then
         Hashtbl.replace func.locations v.id (Global (global_label v))
       else
-        match Hashtbl.find_opt mstate.var_slot v.id with
+        match Hashtbl.find_opt mstate.slots.of_var v.id with
         | Some s ->
             Hashtbl.replace func.locations v.id (Frame { slot = s; level = r.level });
             let a = slot_addr func s in
@@ -1511,12 +1537,12 @@ let receive_link_and_result func =
   let mstate = func.mstate and r = func.routine and f = func.ir in
   List.iter
     (fun (s, owner) ->
-      if owner == r then Ordered_table.replace f.slots s (Hashtbl.find mstate.slots s))
-    (List.rev mstate.slot_owner);
+      if owner == r then Ordered_table.replace f.slots s (Hashtbl.find mstate.slots.table s))
+    (List.rev mstate.slots.owners);
   if has_link r then begin
     let l = tmp func in
     f.link <- Some l;
-    match Hashtbl.find_opt mstate.link_slot r.id with
+    match Hashtbl.find_opt mstate.slots.of_link r.id with
     | Some s ->
         let a = slot_addr func s in
         emit func (Q.Store { base = a; off = 0L; src = tw l; width = 8 })
@@ -1559,7 +1585,7 @@ let run mstate (r : routine_sym) : Q.function_ =
 
 (* The module: every routine and the global data. *)
 
-type lowered = { m : Q.module_; exports : string list }
+type lowered = { quad : Q.module_; exports : string list }
 
 (* A frame slot or a data label for every variable that lives in memory, and
    a slot for the static link of each routine that has nested ones; then the
@@ -1571,7 +1597,8 @@ let allocate_storage mstate =
       List.iter
         (fun (v : var_sym) ->
           if v.kind = Param && is_ref v then begin
-            if v.escapes then Hashtbl.replace mstate.var_slot v.id (new_slot mstate r 8 8 v.name)
+            if v.escapes then
+              Hashtbl.replace mstate.slots.of_var v.id (new_slot mstate r 8 8 v.name)
           end
           else if r.level = 0 then begin
             if v.escapes then
@@ -1581,14 +1608,14 @@ let allocate_storage mstate =
           end
           else if v.escapes || (v.kind = Result && returns_string r) then begin
             if v.kind = Result && returns_string r then
-              Hashtbl.replace mstate.var_slot v.id (new_slot mstate r 8 8 "result")
+              Hashtbl.replace mstate.slots.of_var v.id (new_slot mstate r 8 8 "result")
             else
               let slot = new_slot mstate r (size_of v.ty) (align_of v.ty) v.name in
-              Hashtbl.replace mstate.var_slot v.id slot
+              Hashtbl.replace mstate.slots.of_var v.id slot
           end)
         (r.locals @ r.params @ (match r.result_var with Some v -> [ v ] | None -> []));
       if has_link r && r.nested <> [] then
-        Hashtbl.replace mstate.link_slot r.id (new_slot mstate r 8 8 "link"))
+        Hashtbl.replace mstate.slots.of_link r.id (new_slot mstate r 8 8 "link"))
     info.routines;
   List.iter
     (fun (v : var_sym) ->
@@ -1601,12 +1628,7 @@ let allocate_storage mstate =
 (* Lower a checked module: storage for the escaping variables and typed
    constants first, then one function per routine. *)
 let lower_ex (info : info) : lowered =
-  let mstate =
-    { info; data = []; strings = Hashtbl.create 16; nstrings = 0; slots = Hashtbl.create 32;
-      slot_owner = [];
-      var_slot = Hashtbl.create 32; link_slot = Hashtbl.create 8; next_slot = 1;
-      prefix = (if info.unit <> "" then info.unit ^ "$" else ""); fsig = [] }
-  in
+  let mstate = new_module_state info in
   (* Every escaping variable gets its storage before any routine is lowered,
      because nested routines must know the slots of their parents. *)
   allocate_storage mstate;
@@ -1624,6 +1646,6 @@ let lower_ex (info : info) : lowered =
   List.iter (fun r -> let a, res = signature r in sign mstate r.label a res) info.routines;
   let funcs = List.map (run mstate) info.routines in
   let data = List.rev mstate.data in
-  { m = { Q.functions = funcs; data; main = main.label; exports; fsig = mstate.fsig }; exports }
+  { quad = { Q.functions = funcs; data; main = main.label; exports; fsig = mstate.fsig }; exports }
 
-let lower info = (lower_ex info).m
+let lower info = (lower_ex info).quad

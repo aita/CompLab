@@ -20,8 +20,8 @@ open Ast
 let counter = ref 0
 let fresh () = incr counter; !counter
 
-let mk_e pos d = { uid = fresh (); pos = pos; e = d }
-let mk_s pos d = { uid = fresh (); pos = pos; s = d }
+let mk_e pos d = { uid = fresh (); pos; e = d }
+let mk_s pos d = { uid = fresh (); pos; s = d }
 
 (* Limits that keep every recursive pass well inside its stack (Python's
    MAX_DEPTH and MAX_HEIGHT): the nesting of statements, expressions, types
@@ -30,6 +30,8 @@ let mk_s pos d = { uid = fresh (); pos = pos; s = d }
 let max_depth = 256
 let max_height = 1000
 
+(* Made by [make] (below) for one token array; the mutable fields move as
+   the parse goes. *)
 type parser = {
   toks : token array;
   mutable index : int;   (* of the current token *)
@@ -345,7 +347,7 @@ and arg parser =
     end
     else (None, None)
   in
-  { pos = pos; expr = e; width; decimals }
+  { pos; expr = e; width; decimals }
 
 (* Type expressions. *)
 
@@ -356,17 +358,17 @@ let simple_type parser =
     skip parser;
     let names = ident_list parser in
     skip_sym parser Sym.Rparen;
-    { pos = pos; t = TEnum names }
+    { pos; t = TEnum names }
   end
   else begin
     let lo = simple_expr parser in
     if accept_sym parser Sym.Dotdot then begin
-      { pos = pos; t = TSubrange (lo, simple_expr parser) }
+      { pos; t = TSubrange (lo, simple_expr parser) }
     end
     else
       match lo.e with
-      | Name n -> { pos = pos; t = TName (n.id, None) }
-      | Field ({ e = Name b; _ }, f, _) -> { pos = pos; t = TName (f, Some b.id) }   (* U.T *)
+      | Name n -> { pos; t = TName (n.id, None) }
+      | Field ({ e = Name b; _ }, f, _) -> { pos; t = TName (f, Some b.id) }   (* U.T *)
       | _ -> raise (fail ~pos parser "type expected")
   end
 
@@ -388,7 +390,7 @@ and type_inner parser : type_expr =
     else if accept_kw parser Kw.Record then record_type parser pos
     else if accept_kw parser Kw.Set then begin
       skip_kw parser Kw.Of;
-      { pos = pos; t = TSet (simple_type parser) }
+      { pos; t = TSet (simple_type parser) }
     end
     else if accept_sym parser Sym.Caret then pointer_type parser pos
     else simple_type parser
@@ -399,9 +401,9 @@ and string_type parser pos =
   if accept_sym parser Sym.Lbrack then begin
     let n = expr parser in
     skip_sym parser Sym.Rbrack;
-    { pos = pos; t = TString (Some n) }
+    { pos; t = TString (Some n) }
   end
-  else { pos = pos; t = TString None }
+  else { pos; t = TString None }
 
 (* array [I, J] of T is array [I] of array [J] of T. *)
 and array_type parser pos =
@@ -410,7 +412,7 @@ and array_type parser pos =
   skip_sym parser Sym.Rbrack;
   skip_kw parser Kw.Of;
   let elem = type_ parser in
-  List.fold_right (fun index el -> { pos = pos; t = TArray (index, el) }) indices elem
+  List.fold_right (fun index el -> { pos; t = TArray (index, el) }) indices elem
 
 and record_type parser pos =
   let field parser =
@@ -424,26 +426,26 @@ and record_type parser pos =
     if at_ident parser then more_opt parser Sym.Semi at_ident field [ field parser ] else []
   in
   skip_kw parser Kw.End;
-  { pos = pos; t = TRecord fields }
+  { pos; t = TRecord fields }
 
 (* ^T, ^U.T or ^string *)
 and pointer_type parser pos =
-  if accept_kw parser Kw.String then { pos = pos; t = TPointer ("string", None) }
+  if accept_kw parser Kw.String then { pos; t = TPointer ("string", None) }
   else begin
     let n = ident parser in
     (* ^U.T *)
-    if accept_sym parser Sym.Dot then { pos = pos; t = TPointer ((ident parser).id, Some n.id) }
-    else { pos = pos; t = TPointer (n.id, None) }
+    if accept_sym parser Sym.Dot then { pos; t = TPointer ((ident parser).id, Some n.id) }
+    else { pos; t = TPointer (n.id, None) }
   end
 
 let type_ref parser =
   let pos = (tok parser).pos in
-  if accept_kw parser Kw.String then { pos = pos; t = TString None }
+  if accept_kw parser Kw.String then { pos; t = TString None }
   else begin
     let n = ident parser in
     (* U.T *)
-    if accept_sym parser Sym.Dot then { pos = pos; t = TName ((ident parser).id, Some n.id) }
-    else { pos = pos; t = TName (n.id, None) }
+    if accept_sym parser Sym.Dot then { pos; t = TName ((ident parser).id, Some n.id) }
+    else { pos; t = TName (n.id, None) }
   end
 
 (* Statements. *)
@@ -538,7 +540,7 @@ and case_arm parser =
   let pos = (tok parser).pos in
   let labels = sep_by parser Sym.Comma case_label in
   skip_sym parser Sym.Colon;
-  { pos = pos; labels; body = stmt parser }
+  { pos; labels; body = stmt parser }
 
 (* Declarations, blocks, programs and units. *)
 
@@ -550,13 +552,13 @@ let const_decl parser =
     (* typedConst = expr: an aggregate (1, 2, 3) is a factor *)
     let init = expr parser in
     skip_sym parser Sym.Semi;
-    ConstDecl { pos = name.pos; name = name; ty = Some ty; value = init }
+    ConstDecl { pos = name.pos; name; ty = Some ty; value = init }
   end
   else begin
     skip_sym parser Sym.Eq;
     let value = expr parser in
     skip_sym parser Sym.Semi;
-    ConstDecl { pos = name.pos; name = name; ty = None; value }
+    ConstDecl { pos = name.pos; name; ty = None; value }
   end
 
 let type_decl parser =
@@ -564,14 +566,14 @@ let type_decl parser =
   skip_sym parser Sym.Eq;
   let ty = type_ parser in
   skip_sym parser Sym.Semi;
-  TypeDecl { pos = name.pos; name = name; ty }
+  TypeDecl { pos = name.pos; name; ty }
 
 let var_decl parser =
   let names = ident_list parser in
   skip_sym parser Sym.Colon;
   let ty = type_ parser in
   skip_sym parser Sym.Semi;
-  VarDecl { pos = (List.hd names).pos; names = names; ty = ty }
+  VarDecl { pos = (List.hd names).pos; names = names; ty }
 
 let param_group parser =
   let pos = (tok parser).pos in
@@ -582,7 +584,7 @@ let param_group parser =
   in
   let names = ident_list parser in
   skip_sym parser Sym.Colon;
-  { pos = pos; mode; names = names; ty = type_ref parser }
+  { pos; mode; names = names; ty = type_ref parser }
 
 (* "procedure" ident [params] | "function" ident [params] ":" typeRef *)
 let heading parser =
@@ -635,14 +637,14 @@ let rec routine parser =
     end
   in
   skip_sym parser Sym.Semi;
-  Routine { pos = name.pos; name = name; params; result; body = body; is_fn }
+  Routine { pos = name.pos; name; params; result; body; is_fn }
 
 and decls parser = decl_part parser routine
 
 and block parser : block =
   let pos = (tok parser).pos in
   let ds = decls parser in
-  { pos = pos; decls = ds; body = compound parser }
+  { pos; decls = ds; body = compound parser }
 
 (* Nothing may follow the final '.'. *)
 let eof parser =
@@ -668,14 +670,14 @@ let program parser : program =
   let b = block parser in
   skip_sym parser Sym.Dot;
   eof parser;
-  { pos = pos; name = name.text; uses; block = b }
+  { pos; name = name.text; uses; block = b }
 
 (* The interface: constants, types, variables and routine headings. *)
 let interface_decls parser =
   decl_part parser (fun parser ->
       let name, params, result, is_fn = heading parser in
       skip_sym parser Sym.Semi;
-      Routine { pos = name.pos; name = name; params; result; body = None; is_fn })
+      Routine { pos = name.pos; name; params; result; body = None; is_fn })
 
 (* With [iface_only] the parse stops at "implementation": a user of the
    unit reads no further (Python's iface_only). *)
@@ -687,7 +689,7 @@ let unit_ ?(iface_only = false) parser : unit_ =
   let uses = if at_kw parser [ Kw.Uses ] then uses_clause parser else [] in
   let intf = interface_decls parser in
   skip_kw parser Kw.Implementation;
-  if iface_only then { pos = pos; name = name; uses; intf; impl = []; init = None }
+  if iface_only then { pos; name; uses; intf; impl = []; init = None }
   else begin
     let impl = decls parser in
     let init =
@@ -696,7 +698,7 @@ let unit_ ?(iface_only = false) parser : unit_ =
     in
     skip_sym parser Sym.Dot;
     eof parser;
-    { pos = pos; name = name; uses; intf; impl; init }
+    { pos; name; uses; intf; impl; init }
   end
 
 let make text =
