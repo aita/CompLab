@@ -429,7 +429,7 @@ end.
 | 17 | `{$R+}` でも部分範囲の値引数と `Read` を検査しない | （バグ探し） | `rcheckarg.pas`、`rcheckread.pas` | `parser`（`Call` の `rcheck`）・`lower.argument`・`lower.read`、Lean と OCaml も |
 | 18 | 選択子の型に入らない `case` ラベル、関数と同じ名前の引数・局所、同じ名前の 2 つの引数、2 度目の `forward` を通す | （バグ探し） | `test_front_errors.py` の `caseconst`・`funcname`・`forward2` | `semant.case_label`・`declare`・`new_routine`・`routine_decl`、Lean と OCaml も |
 | 19 | 64 ビットに入らない整数の `Read` が黙って回る | （バグ探し） | `readbig.pas` | `__rt_read_int`（3 つのターゲット）、`runtime.py`、OCaml の解釈実行器、Lean の `Runtime.lean` |
-| 20 | `const` の文字列引数が仮引数の最大長で切られない | （バグ探し） | `conststr.pas` | `lower.argument`、Lean と OCaml も |
+| 20 | `const` の文字列引数が仮引数の最大長で切られず、短い実引数では `s[High(s)]` が隣のデータを読む | （バグ探し） | `conststr.pas` | `lower.argument`、Lean と OCaml も |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -673,10 +673,13 @@ OCaml の `bad/b137.pas`（8 つの引数の 1 つが関数と同じ名前 `f`�
 **バグ 20 — `const` の文字列引数が切られない**（`examples/conststr.pas`）。`procedure P(const s: S5)` に
 `string[10]` を渡すと、`s` は 10 文字のままで、`Length(s) = 10` なのに `High(s) = 5`、`{$R+}` では
 `s[7]` が Runtime error 201 でした。値引数なら呼ばれた側が 5 文字に切って写します。付録 A §4 は
-`const` を「値渡しと同じ意味」と定めているので、値引数に合わせます。**直し方：** 実引数の最大長が
-仮引数の最大長より長いときだけ、呼ぶ側が切った写しをフレームの作業領域に作って、その番地を渡します。
-短い実引数は前と同じく写さずに番地で渡します（[3 章 §10](03-quad.md)）。下降で決まるので `-O` と
-`-O0` で同じです。
+`const` を「値渡しと同じ意味」と定めているので、値引数に合わせます。逆に実引数が短いと、`{$R+}` が
+許す `s[High(s)]` が実引数の領域の外を読みました。`procedure P(const s: S7)` の `P('ab')` の `s[7]` は
+リテラルの隣の読み出し専用のデータで、解釈実行器では 0、機械語では 110 や 116 でした（機械語と解釈
+実行器を比べる性質の試験で見つかったもの）。**直し方：** 呼ばれた側がいつも、最大長で切られ `s[High(s)]`
+まで定まった自分の `High(s) + 1` バイトを見られるようにします。最大長が仮引数と同じ文字列は前と同じく
+番地で渡し、定数は 0 で埋めて読み出し専用の領域に置き、他は 0 にしたフレームの作業領域に写します
+（[3 章 §10](03-quad.md)）。下降で決まるので `-O` と `-O0` で同じです。
 
 ---
 

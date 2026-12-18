@@ -95,7 +95,7 @@ class ModuleState:
     name a slot in the frame of the routine that encloses it."""
     info: Info
     data: list[Q.Data] = field(default_factory=list)
-    strings: dict[str, str] = field(default_factory=dict)
+    strings: dict[tuple[str, int], str] = field(default_factory=dict)
     slots: dict[int, Q.Slot] = field(default_factory=dict)
     slot_owner: dict[int, RoutineSym] = field(default_factory=dict)
     var_slot: dict[VarSym, int] = field(default_factory=dict)
@@ -117,14 +117,16 @@ class ModuleState:
         self.slot_owner[s] = owner
         return s
 
-    def string(self, s: str) -> str:
-        """The label of a string literal, added to the read-only data once."""
-        if s not in self.strings:
+    def string(self, s: str, size: int = 0) -> str:
+        """The label of a string literal, added to the read-only data once;
+        padded with zeros to size bytes if that is more than it needs."""
+        size = max(size, len(s) + 1)
+        if (s, size) not in self.strings:
             label = f"{self.prefix}S.{len(self.strings)}"
-            self.strings[s] = label
+            self.strings[(s, size)] = label
             raw = s.encode("latin-1")
-            self.data.append(Q.Data(label, len(raw) + 1, 1, bytes([len(raw)]) + raw, readonly=True))
-        return self.strings[s]
+            self.data.append(Q.Data(label, size, 1, bytes([len(raw)]) + raw, readonly=True))
+        return self.strings[(s, size)]
 
 
 def global_label(v: VarSym) -> str:
@@ -1200,15 +1202,10 @@ class FnLower:
         subrange or enumeration is checked, as in an assignment."""
         if p.mode == "var":
             return self.address(a.expr)
+        if isinstance(p.type, T.StringT) and p.mode == "const":
+            return self.const_string(a.expr, p.type.maxlen)
         if isinstance(p.type, T.StringT):
-            src = self.string_addr(a.expr)
-            at = self.ty(a.expr)
-            if p.mode == "const" and isinstance(at, T.StringT) and at.maxlen > p.type.maxlen:
-                # const means a value parameter: a longer actual is passed as a cut copy.
-                d = self.temp_slot(p.type.maxlen + 1, 1, "const")
-                self.rt_proc("str_assign", d, Imm(p.type.maxlen), src)
-                return d
-            return src
+            return self.string_addr(a.expr)
         if isinstance(p.type, T.SetT):
             v = self.set_value(a.expr, p.type)
             return v if T.is_small_set(p.type) else self.as_temp(v)
@@ -1223,6 +1220,27 @@ class FnLower:
             # Passing a value parameter is an assignment: a wider value wraps to the byte.
             return self.to_byte(v)
         return v
+
+    def const_string(self, e: A.Expr, n: int) -> Temp:
+        """The address passed for a const string parameter of maximum length n.
+        const means a value parameter, so the callee must see n + 1 bytes of
+        its own, cut to n characters and defined up to s[n]: a constant is
+        put in the read-only data padded with zeros; a string of maximum
+        length n is passed by address; any other is copied into a zeroed slot."""
+        v = self.info.consts.get(e)
+        if isinstance(v, (str, int)) and not isinstance(v, bool):
+            text = v if isinstance(v, str) else chr(v)
+            a = self.tmp()
+            self.emit(Q.Addr(a, self.ms.string(text[:n], n + 1)))
+            return a
+        src = self.string_addr(e)
+        t = self.ty(e)
+        if (t.maxlen if isinstance(t, T.StringT) else 1) == n:
+            return src
+        d = self.temp_slot(n + 1, 1, "const")
+        self.rt_proc("memzero", d, Imm(n + 1))
+        self.rt_proc("str_assign", d, Imm(n), src)
+        return d
 
     def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> Operand:
         """A call of a builtin: inline code or a call of the runtime. A procedure gives Imm(0)."""

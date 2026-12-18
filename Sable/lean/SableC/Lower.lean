@@ -90,7 +90,7 @@ structure LState where
   info : Info
   -- モジュール全体
   data : Array Data := #[]
-  strings : HashMap String String := {}
+  strings : HashMap (String × Nat) String := {}   -- （文字列, バイト数）→ ラベル
   slots : HashMap SlotId Slot := {}
   slotOwner : Array (SlotId × RId) := #[]     -- 作った順
   varSlot : HashMap VId SlotId := {}
@@ -129,15 +129,16 @@ private def newSlot (owner : RId) (size align : Nat) (name : String := "") : Low
                 slotOwner := st.slotOwner.push (s, owner) }
   return s
 
-/-- 文字列定数のラベル（同じ文字列は一つにまとめる）。 -/
-private def string (s : String) : LowerM String := do
+/-- 文字列定数のラベル（同じ文字列は一つにまとめる）。size が要る大きさより大きければ 0 で埋める。 -/
+private def string (s : String) (size : Nat := 0) : LowerM String := do
   let st ← get
-  if let some l := st.strings[s]? then return l
-  let label := s!"{st.info.unit}{if st.info.unit != "" then "$" else ""}S.{st.strings.size}"
   let raw := latin1 s
+  let size := max size (raw.length + 1)
+  if let some l := st.strings[(s, size)]? then return l
+  let label := s!"{st.info.unit}{if st.info.unit != "" then "$" else ""}S.{st.strings.size}"
   let init := ByteArray.mk ((raw.length.toUInt8 :: raw).toArray)
-  let d : Data := { label, size := raw.length + 1, align := 1, init := some init, readonly := true }
-  set { st with strings := st.strings.insert s label, data := st.data.push d }
+  let d : Data := { label, size, align := 1, init := some init, readonly := true }
+  set { st with strings := st.strings.insert (s, size) label, data := st.data.push d }
   return label
 
 /-- 実数の引数か結果を持つ手続きを覚える（`Module.fsig`、Python の `ModuleState.sign`）。 -/
@@ -783,16 +784,33 @@ private partial def callExpr (e : A.Expr) (args : List A.Arg) : LowerM Operand :
       let P := I.var pv
       if P.mode == .var then
         argv := argv.push (.temp (← address a.expr))
+      else if ts.isString P.type && P.mode == .const then
+        -- const は値引数と同じ意味：呼ばれた側は最大長 n で切った n + 1 バイトを s[n] まで読める。
+        -- 定数は 0 で埋めて読み出し専用の領域に置き、最大長が n の文字列は番地で渡し、
+        -- 他は 0 にした作業領域に写す
+        let n := ts.maxlen P.type
+        match I.consts[a.expr.nid]? with
+        | some (.str s) =>
+          let t ← tmp
+          emit (.addr t (← string (s.take n) (n + 1)))
+          argv := argv.push (.temp t)
+        | some (.int c) =>
+          let t ← tmp
+          emit (.addr t (← string ((String.singleton (Char.ofNat c.toNat)).take n) (n + 1)))
+          argv := argv.push (.temp t)
+        | _ =>
+          let src ← stringAddr a.expr
+          let aty ← ty a.expr
+          let m := if ts.isString aty then ts.maxlen aty else 1
+          if m == n then
+            argv := argv.push (.temp src)
+          else
+            let d ← tempSlot (n + 1) 1 "const"
+            rtProc "memzero" [.temp d, imm (n + 1)]
+            rtProc "str_assign" [.temp d, imm n, .temp src]
+            argv := argv.push (.temp d)
       else if ts.isString P.type then
-        let src ← stringAddr a.expr
-        let aty ← ty a.expr
-        if P.mode == .const && ts.isString aty && ts.maxlen aty > ts.maxlen P.type then
-          -- const は値引数と同じ意味：長い実引数は切った写しを渡す
-          let d ← tempSlot (ts.maxlen P.type + 1) 1 "const"
-          rtProc "str_assign" [.temp d, imm (ts.maxlen P.type), .temp src]
-          argv := argv.push (.temp d)
-        else
-          argv := argv.push (.temp src)
+        argv := argv.push (.temp (← stringAddr a.expr))
       else if ts.isSet P.type then
         let v ← setValue a.expr P.type
         argv := argv.push (← if ts.isSmallSet P.type then pure v else do pure (.temp (← asTemp v)))

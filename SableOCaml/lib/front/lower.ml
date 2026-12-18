@@ -70,7 +70,7 @@ let width t = if size_of t = 1 then 1 else 8
 type ms = {
   info : info;
   mutable data : Q.data list;                       (* reversed *)
-  strings : (string, string) Hashtbl.t;
+  strings : (string * int, string) Hashtbl.t;     (* (text, size in bytes) *)
   mutable nstrings : int;
   slots : (int, Q.slot) Hashtbl.t;
   mutable slot_owner : (int * routine_sym) list;   (* reversed *)
@@ -152,16 +152,19 @@ let new_slot ms (owner : routine_sym) size align name =
 
 let add_data ms d = ms.data <- d :: ms.data
 
-let string_label ms (s : string) =
-  match Hashtbl.find_opt ms.strings s with
+(* The label of a string literal, added to the read-only data once; padded
+   with zeros to [size] bytes if that is more than it needs. *)
+let string_label ?(size = 0) ms (s : string) =
+  let n = String.length s in
+  let size = max size (n + 1) in
+  match Hashtbl.find_opt ms.strings (s, size) with
   | Some l -> l
   | None ->
       let label = Printf.sprintf "%sS.%d" ms.prefix ms.nstrings in
       ms.nstrings <- ms.nstrings + 1;
-      Hashtbl.replace ms.strings s label;
-      let n = String.length s in
+      Hashtbl.replace ms.strings (s, size) label;
       add_data ms
-        { Q.label; dsize = n + 1; dalign = 1;
+        { Q.label; dsize = size; dalign = 1;
           init = Some (String.make 1 (Char.chr (n land 255)) ^ s); readonly = true };
       label
 
@@ -922,14 +925,9 @@ and call_rcheck (e : expr) = match e.e with Call (_, _, rc) -> rc | _ -> false
 and argument fl (a : arg) (p : var_sym) rc : Q.operand =
   if p.vmode = Var then tw (address fl a.aexpr)
   else if is_string p.vty then begin
-    let src = string_addr fl a.aexpr in
-    match p.vmode, p.vty, ty fl a.aexpr with
-    | Const, TString { maxlen }, TString { maxlen = am } when am > maxlen ->
-        (* const means a value parameter: a longer actual is passed as a cut copy *)
-        let d = temp_slot fl (maxlen + 1) 1 "const" in
-        rt_proc fl Rt.Str_assign [ tw d; imm_i maxlen; tw src ];
-        tw d
-    | _ -> tw src
+    match p.vmode, p.vty with
+    | Const, TString { maxlen } -> tw (const_string_arg fl a.aexpr maxlen)
+    | _ -> tw (string_addr fl a.aexpr)
   end
   else if (match p.vty with TSet _ -> true | _ -> false) then begin
     let v = set_value fl a.aexpr p.vty in
@@ -947,6 +945,30 @@ and argument fl (a : arg) (p : var_sym) rc : Q.operand =
       | v -> tw (bin fl Q.AND v (imm 255L))
     else v
   end
+
+(* The address passed for a const string parameter of maximum length n.
+   const means a value parameter, so the callee must see n + 1 bytes of its
+   own, cut to n characters and defined up to s[n]: a constant is put in the
+   read-only data padded with zeros; a string of maximum length n is passed
+   by address; any other is copied into a zeroed slot. *)
+and const_string_arg fl (e : expr) n : Q.temp =
+  match const_opt fl e with
+  | Some ((CStr _ | CInt _) as v) ->
+      let s = const_string v in
+      let s = if String.length s > n then String.sub s 0 n else s in
+      let a = tmp fl in
+      emit fl (Q.Addr { dst = a; sym = string_label ~size:(n + 1) fl.ms s });
+      a
+  | _ ->
+      let src = string_addr fl e in
+      let m = match ty fl e with TString { maxlen } -> maxlen | _ -> 1 in
+      if m = n then src
+      else begin
+        let d = temp_slot fl (n + 1) 1 "const" in
+        rt_proc fl Rt.Memzero [ tw d; imm_i (n + 1) ];
+        rt_proc fl Rt.Str_assign [ tw d; imm_i n; tw src ];
+        d
+      end
 
 (* A nested routine gets the frame of its parent as the static link. *)
 and static_link fl (r : routine_sym) : Q.operand =
