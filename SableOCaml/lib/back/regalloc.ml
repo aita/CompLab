@@ -744,59 +744,79 @@ let dead_defs (code : instr array) spilled remat =
   go (List.rev (List.filter (fun t -> Hashtbl.mem remat t) spilled));
   gone
 
+(* What [rewrite] knows of the spilled temps. *)
+type spill_plan = {
+  rebuild : (int, instr) Hashtbl.t;  (** spilled temp -> the instruction that computes it again *)
+  gone : (int, unit) Hashtbl.t;  (** the positions of the definitions that go *)
+  slot : (int, int) Hashtbl.t;  (** spilled temp -> its frame slot *)
+}
+
+let spill_plan remat cheap (f : Quad.function_) code spilled =
+  let rebuild = Hashtbl.create 16 in
+  let rebuilt_spills = List.filter (fun t -> IS.mem t cheap && Hashtbl.mem remat t) spilled in
+  List.iter (fun t -> Hashtbl.replace rebuild t (Hashtbl.find remat t)) rebuilt_spills;
+  let gone =
+    if rebuilt_spills <> [] then dead_defs (Array.of_list code) rebuilt_spills remat
+    else Hashtbl.create 1
+  in
+  let slot = Hashtbl.create 16 in
+  let give_slot t =
+    if not (Hashtbl.mem slot t || Hashtbl.mem rebuild t) then
+      Hashtbl.replace slot t (Naive.new_spill_slot f)
+  in
+  List.iter give_slot spilled;
+  { rebuild; gone; slot }
+
+(* Instruction [i] with its spilled temps in fresh temps, live only around
+   it: the loads (or the instructions computed again) before it and the
+   stores after it. *)
+let spill_code (tg : Target.t) (f : Quad.function_) plan fresh i =
+  let renamed = Hashtbl.create 4 in
+  let fresh_for t =
+    match Hashtbl.find_opt renamed t with
+    | Some r -> r
+    | None ->
+      let r = Quad.new_temp f in
+      Hashtbl.replace renamed t r;
+      Hashtbl.replace fresh r ();
+      if Hashtbl.mem f.freal t then Hashtbl.replace f.freal r ();
+      r
+  in
+  let real t = Hashtbl.mem f.freal t in
+  let spilled_use t = Hashtbl.mem plan.slot t || Hashtbl.mem plan.rebuild t in
+  let src = List.map (fun t -> if spilled_use t then fresh_for t else t) (uses i) in
+  let load t =
+    match (Hashtbl.find_opt plan.slot t, Hashtbl.find_opt plan.rebuild t) with
+    | Some s, _ -> Some (tg.spill_load (Hashtbl.find renamed t) s (real t))
+    | None, Some (Oper o) -> Some (Oper { o with dst = [ Hashtbl.find renamed t ]; jumps = None })
+    | _ -> None
+  in
+  let loads = List.filter_map load (uses i) in
+  let dst = List.map (fun t -> if Hashtbl.mem plan.slot t then fresh_for t else t) (defs i) in
+  let i' =
+    match i with
+    | Move m -> Move { m with dst = List.hd dst; src = List.hd src }
+    | Oper o -> Oper { o with dst; src }
+    | Label _ -> i
+  in
+  let store t =
+    Option.map (fun s -> tg.spill_store (Hashtbl.find renamed t) s (real t)) (Hashtbl.find_opt plan.slot t)
+  in
+  let stores = List.filter_map store (defs i) in
+  loads @ (i' :: stores)
+
 (** Spill code: a load before each use and a store after each definition, in
     fresh temps.  A spilled temp in [cheap] (-O; [remat] gives its
     instruction) has no slot: its definition goes, and the instruction that
     computes it is done again before each use. *)
-let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f : Quad.function_) (code : instr list)
-    (spilled : int list) (fresh : (int, unit) Hashtbl.t) =
-  let rebuild = Hashtbl.create 16 (* spilled temp -> its instruction *) in
-  let rebuilt_spills = List.filter (fun t -> IS.mem t cheap && Hashtbl.mem remat t) spilled in
-  List.iter (fun t -> Hashtbl.replace rebuild t (Hashtbl.find remat t)) rebuilt_spills;
-  let gone = if rebuilt_spills <> [] then dead_defs (Array.of_list code) rebuilt_spills remat else Hashtbl.create 1 in
-  let slot = Hashtbl.create 16 in
-  List.iter
-    (fun t -> if not (Hashtbl.mem slot t || Hashtbl.mem rebuild t) then Hashtbl.replace slot t (Naive.new_spill_slot f))
-    spilled;
-
+let rewrite ?(remat = Hashtbl.create 1) ?(cheap = IS.empty) (tg : Target.t) (f : Quad.function_)
+    (code : instr list) (spilled : int list) (fresh : (int, unit) Hashtbl.t) =
+  let plan = spill_plan remat cheap f code spilled in
   let rewrite_instr k i =
     match i with
     | Label _ -> [ i ]
-    | _ when Hashtbl.mem gone k -> []
-    | Oper _ | Move _ ->
-      (* each spilled temp of this instruction gets a fresh temp, live only around it *)
-      let renamed = Hashtbl.create 4 in
-      let fresh_for t =
-        match Hashtbl.find_opt renamed t with
-        | Some r -> r
-        | None ->
-          let r = Quad.new_temp f in
-          Hashtbl.replace renamed t r;
-          Hashtbl.replace fresh r ();
-          if Hashtbl.mem f.freal t then Hashtbl.replace f.freal r ();
-          r
-      in
-      let real t = Hashtbl.mem f.freal t in
-      let src = List.map (fun t -> if Hashtbl.mem slot t || Hashtbl.mem rebuild t then fresh_for t else t) (uses i) in
-      let loads =
-        List.filter_map
-          (fun t ->
-            match Hashtbl.find_opt slot t, Hashtbl.find_opt rebuild t with
-            | Some s, _ -> Some (tg.spill_load (Hashtbl.find renamed t) s (real t))
-            | None, Some (Oper o) -> Some (Oper { o with dst = [ Hashtbl.find renamed t ]; jumps = None })
-            | _ -> None)
-          (uses i)
-      in
-      let dst = List.map (fun t -> if Hashtbl.mem slot t then fresh_for t else t) (defs i) in
-      let i' =
-        match i with
-        | Move m -> Move { m with dst = List.hd dst; src = List.hd src }
-        | Oper o -> Oper { o with dst; src }
-        | Label _ -> i
-      in
-      let store t = Option.map (fun s -> tg.spill_store (Hashtbl.find renamed t) s (real t)) (Hashtbl.find_opt slot t) in
-      let stores = List.filter_map store (defs i) in
-      loads @ (i' :: stores)
+    | _ when Hashtbl.mem plan.gone k -> []
+    | Oper _ | Move _ -> spill_code tg f plan fresh i
   in
   List.concat (List.mapi rewrite_instr code)
 
@@ -823,6 +843,53 @@ let call_groups code t (calls : int list) : int list list =
     [] calls
   |> List.rev_map List.rev
 
+(* The spill cost of each real temp: the weights of its definitions and uses. *)
+let real_spill_costs (code : instr array) ~real ~weight =
+  let cost = Hashtbl.create 64 in
+  Array.iteri
+    (fun k i -> List.iter (fun n -> if real n then add_in cost n (weight k)) (defs i @ uses i))
+    code;
+  cost
+
+(* The calls each real temp (not rematerialisable) is live across, latest first. *)
+let live_across_calls (code : instr array) calls ~real ~remat =
+  let live = Liveness.liveness code in
+  let across = Hashtbl.create 16 in
+  let note k t =
+    if real t && (not (Hashtbl.mem remat t)) && not (List.mem t (defs code.(k))) then
+      Hashtbl.replace across t (k :: Option.value ~default:[] (Hashtbl.find_opt across t))
+  in
+  List.iter (fun k -> IS.iter (note k) live.(k)) calls;
+  across
+
+(* The moves to put before and after each call of [code], by position, for
+   the temps whose split costs less than their spill code. *)
+let plan_splits (f : Quad.function_) (tg : Target.t) (code : instr array) calls =
+  let phys = Quad.phys f in
+  let real t = t >= phys && Hashtbl.mem f.freal t in
+  let depth = loop_depth ~recursion:true code in
+  let remat = remat_values ~phys tg (Array.to_list code) in
+  let weight k = depth_weight depth.(k) in
+  let cost = real_spill_costs code ~real ~weight in
+  let across = live_across_calls code calls ~real ~remat in
+  let before = Hashtbl.create 16 and after = Hashtbl.create 16 in
+  let push tbl k i = Hashtbl.replace tbl k (Option.value ~default:[] (Hashtbl.find_opt tbl k) @ [ i ]) in
+  let split t =
+    let groups = call_groups code t (List.rev (Hashtbl.find across t)) in
+    let split_cost = List.fold_left (fun c g -> c +. (2.0 *. weight (List.hd g))) 0.0 groups in
+    if split_cost < Hashtbl.find cost t then begin
+      let s = Quad.new_temp f in
+      Hashtbl.replace f.freal s ();
+      List.iter
+        (fun g ->
+          push before (List.hd g) (Move { asm = tg.fmove_asm; dst = s; src = t });
+          push after (List.nth g (List.length g - 1)) (Move { asm = tg.fmove_asm; dst = t; src = s }))
+        groups
+    end
+  in
+  List.iter split (List.sort compare (Hashtbl.fold (fun t _ acc -> t :: acc) across []));
+  (before, after)
+
 (** (advanced: -O only) On a machine with no callee-saved floating-point
     register (x86-64): a real temp live across calls whose spill code (a load
     at every use, a store at every definition) would cost more than a store
@@ -840,44 +907,7 @@ let split_around_calls (f : Quad.function_) (code : instr list) (tg : Target.t) 
   let calls = List.filter (fun k -> is_call arr.(k)) (List.init (Array.length arr) Fun.id) in
   if tg.fcallee <> [] || Hashtbl.length f.freal = 0 || calls = [] then code
   else begin
-    let phys = Quad.phys f in
-    let real t = t >= phys && Hashtbl.mem f.freal t in
-    let live = Liveness.liveness arr in
-    let depth = loop_depth ~recursion:true arr in
-    let remat = remat_values ~phys tg code in
-    let weight k = depth_weight depth.(k) in
-
-    let cost = Hashtbl.create 64 (* real temp -> its spill cost *) in
-    Array.iteri (fun k i -> List.iter (fun n -> if real n then add_in cost n (weight k)) (defs i @ uses i)) arr;
-
-    let across = Hashtbl.create 16 (* real temp -> the calls it is live across, latest first *) in
-    List.iter
-      (fun k ->
-        IS.iter
-          (fun t ->
-            if real t && (not (Hashtbl.mem remat t)) && not (List.mem t (defs arr.(k))) then
-              Hashtbl.replace across t (k :: Option.value ~default:[] (Hashtbl.find_opt across t)))
-          live.(k))
-      calls;
-
-    let before = Hashtbl.create 16 and after = Hashtbl.create 16 in
-    let push tbl k i = Hashtbl.replace tbl k (Option.value ~default:[] (Hashtbl.find_opt tbl k) @ [ i ]) in
-    let temps = List.sort compare (Hashtbl.fold (fun t _ acc -> t :: acc) across []) in
-    List.iter
-      (fun t ->
-        let groups = call_groups arr t (List.rev (Hashtbl.find across t)) in
-        let split_cost = List.fold_left (fun c g -> c +. (2.0 *. weight (List.hd g))) 0.0 groups in
-        if split_cost < Hashtbl.find cost t then begin
-          let s = Quad.new_temp f in
-          Hashtbl.replace f.freal s ();
-          List.iter
-            (fun g ->
-              push before (List.hd g) (Move { asm = tg.fmove_asm; dst = s; src = t });
-              push after (List.nth g (List.length g - 1)) (Move { asm = tg.fmove_asm; dst = t; src = s }))
-            groups
-        end)
-      temps;
-
+    let before, after = plan_splits f tg arr calls in
     if Hashtbl.length before = 0 then code
     else
       let get tbl k = Option.value ~default:[] (Hashtbl.find_opt tbl k) in
@@ -919,60 +949,85 @@ let callee_saves ~tuned ~phys callee fresh code =
 
 let all_temps code = List.concat_map (fun i -> defs i @ uses i) code
 
+(* What every round of [allocate] colours with. *)
+type classes = {
+  target : Target.t;
+  tuned : bool;
+  phys : int;
+  real : bool;  (** the routine has reals: one graph per register class *)
+  colours : int list;
+  fcolours : int list;
+  callee : int list;
+  fresh : (int, unit) Hashtbl.t;  (** temps made by spill code *)
+}
+
+(* Colour [code], one graph per register class; the graphs, and the temps
+   that can be computed again. *)
+let colour_classes (f : Quad.function_) c code =
+  let saves, opened = callee_saves ~tuned:c.tuned ~phys:c.phys c.callee c.fresh code in
+  let remat = if c.tuned then remat_values ~phys:c.phys c.target code else Hashtbl.create 1 in
+  let sizes = Hashtbl.create 16 in
+  Hashtbl.iter (fun t i -> Hashtbl.replace sizes t (c.target.Target.remat_size i)) remat;
+  let arr = Array.of_list code in
+  let graph ?member cs =
+    create ~tuned:c.tuned ~saves ~opened ~remat:sizes ?member ~phys:c.phys arr cs
+      (Hashtbl.copy c.fresh)
+  in
+  let graphs =
+    if not c.real then begin
+      let g = graph c.colours in
+      run g;
+      [ g ]
+    end
+    else begin
+      let temps = IS.of_list (all_temps code) in
+      let freg = IS.filter (fun t -> (32 <= t && t < 64) || Hashtbl.mem f.freal t) temps in
+      let live = Liveness.liveness arr in
+      let depth = loop_depth ~recursion:c.tuned arr in
+      List.map
+        (fun (cs, member) ->
+          let g = graph ~member cs in
+          run ~live ~depth g;
+          g)
+        [ (c.colours, IS.diff temps freg); (c.fcolours, freg) ]
+    end
+  in
+  (graphs, remat)
+
+(* The result once nothing spills: the colours of the virtual temps. *)
+let finished ~phys code graphs rounds spilled_all =
+  let colour = Hashtbl.create 256 in
+  List.iter
+    (fun (g : irc) -> Hashtbl.iter (fun t c -> if t >= phys then Hashtbl.replace colour t c) g.color)
+    graphs;
+  let coalesced = List.fold_left (fun n (g : irc) -> n + IS.cardinal g.coalesced_moves) 0 graphs in
+  { code; colour; rounds; spilled = spilled_all; coalesced }
+
 (** Colour [code] with [k] registers of [target] (RISC-V by default),
     spilling and starting again until nothing spills.  With reals, one graph
     per register class, each coloured on its own (doc/23-real.md §5). *)
-let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (code : instr list) (k : int) : result =
-  let colours = Target.colours target k in
+let allocate ?(target = Riscv64.target) ?(tuned = false) (f : Quad.function_) (code : instr list)
+    (k : int) : result =
   let phys = Quad.phys f in
   let real =
-    f.fregs && (Hashtbl.length f.freal > 0 || List.exists (fun t -> 32 <= t && t < 64) (all_temps code))
+    f.fregs
+    && (Hashtbl.length f.freal > 0 || List.exists (fun t -> 32 <= t && t < 64) (all_temps code))
   in
-  let fcolours = if real then Target.fcolours target k else [] in
-  let callee = target.Target.callee @ if real then target.fcallee else [] in
+  let c =
+    { target; tuned; phys; real; colours = Target.colours target k;
+      fcolours = (if real then Target.fcolours target k else []);
+      callee = (target.Target.callee @ if real then target.fcallee else []);
+      fresh = Hashtbl.create 16 }
+  in
   let code = if tuned && real then split_around_calls f code target else code in
-  let fresh = Hashtbl.create 16 (* temps made by spill code *) in
-
-  let colour_classes code =
-    let saves, opened = callee_saves ~tuned ~phys callee fresh code in
-    let remat = if tuned then remat_values ~phys target code else Hashtbl.create 1 in
-    let sizes = Hashtbl.create 16 in
-    Hashtbl.iter (fun t i -> Hashtbl.replace sizes t (target.Target.remat_size i)) remat;
-    let arr = Array.of_list code in
-    let graph ?member cs = create ~tuned ~saves ~opened ~remat:sizes ?member ~phys arr cs (Hashtbl.copy fresh) in
-    let graphs =
-      if not real then begin
-        let g = graph colours in
-        run g;
-        [ g ]
-      end else begin
-        let temps = IS.of_list (all_temps code) in
-        let freg = IS.filter (fun t -> (32 <= t && t < 64) || Hashtbl.mem f.freal t) temps in
-        let live = Liveness.liveness arr in
-        let depth = loop_depth ~recursion:tuned arr in
-        List.map
-          (fun (cs, member) ->
-            let g = graph ~member cs in
-            run ~live ~depth g;
-            g)
-          [ (colours, IS.diff temps freg); (fcolours, freg) ]
-      end
-    in
-    (graphs, remat)
-  in
-
   let rec round code rounds spilled_all =
-    let graphs, remat = colour_classes code in
+    let graphs, remat = colour_classes f c code in
     let spilled = List.concat_map (fun (g : irc) -> List.rev g.spilled) graphs in
-    if spilled = [] then begin
-      let colour = Hashtbl.create 256 in
-      List.iter (fun (g : irc) -> Hashtbl.iter (fun t c -> if t >= phys then Hashtbl.replace colour t c) g.color) graphs;
-      { code; colour; rounds; spilled = spilled_all;
-        coalesced = List.fold_left (fun n (g : irc) -> n + IS.cardinal g.coalesced_moves) 0 graphs }
-    end else begin
+    if spilled = [] then finished ~phys code graphs rounds spilled_all
+    else begin
       if rounds > 20 then failwith (f.Quad.name ^ ": register allocation does not converge");
       let cheap = List.fold_left (fun c (g : irc) -> IS.union c g.cheap) IS.empty graphs in
-      round (rewrite ~remat ~cheap target f code spilled fresh) (rounds + 1) (spilled_all @ spilled)
+      round (rewrite ~remat ~cheap target f code spilled c.fresh) (rounds + 1) (spilled_all @ spilled)
     end
   in
   round code 1 []
