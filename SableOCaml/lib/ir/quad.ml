@@ -198,7 +198,12 @@ type quad =
   | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
   | Copy of { mutable dst : temp; mutable src : operand }
   | Load of { mutable dst : temp; mutable base : temp; mutable off : int64; mutable width : int }
-  | Store of { mutable base : temp; mutable off : int64; mutable src : operand; mutable width : int }
+  | Store of {
+      mutable base : temp;
+      mutable off : int64;
+      mutable src : operand;
+      mutable width : int;
+    }
   (** The address of a frame slot.  With [base] None, of the current frame;
       otherwise [base] holds the frame pointer of an enclosing routine.
       With [slot] None, the frame pointer itself. *)
@@ -269,10 +274,11 @@ type module_ = {
 
 let mk_block id = { id; phis = []; body = []; term = Ret { value = None } }
 
-let mk_function ?(link = None) ?(has_calls = false) ?(fregs = false) ~name ~params ~entry ~next_temp ~next_block
-    () =
-  { name; params; link; entry; blocks = Ordered_table.create (); slots = Ordered_table.create ();
-    next_temp; next_block; has_calls; loop_depth = Hashtbl.create 16; fregs; freal = Hashtbl.create 1 }
+let mk_function ?(link = None) ?(has_calls = false) ?(fregs = false) ~name ~params ~entry
+    ~next_temp ~next_block () =
+  { name; params; link; entry; blocks = Ordered_table.create ();
+    slots = Ordered_table.create (); next_temp; next_block; has_calls;
+    loop_depth = Hashtbl.create 16; fregs; freal = Hashtbl.create 1 }
 
 let new_temp f =
   let t = f.next_temp in
@@ -399,7 +405,8 @@ let is_pure = function
 let phi_get p k = List.assoc k p.pargs
 
 let phi_set p k v =
-  if List.mem_assoc k p.pargs then p.pargs <- List.map (fun (k', v') -> (k', if k' = k then v else v')) p.pargs
+  if List.mem_assoc k p.pargs then
+    p.pargs <- List.map (fun (k', v') -> (k', if k' = k then v else v')) p.pargs
   else p.pargs <- p.pargs @ [ (k, v) ]
 
 let phi_remove p k = p.pargs <- List.remove_assoc k p.pargs
@@ -408,57 +415,65 @@ let phi_remove p k = p.pargs <- List.remove_assoc k p.pargs
 
 let show_operand = function Imm v -> Int64.to_string v | Temp t -> "%" ^ string_of_int t
 
+let show_phi show_arg pdst pargs =
+  let arg (k, v) = Printf.sprintf "B%d: %s" k (show_arg v) in
+  Printf.sprintf "%%%d = \xcf\x86(%s)" pdst (String.concat ", " (List.map arg pargs))
+
+let show_call show_args dst fn link =
+  let lk = match link with None -> "" | Some l -> " link " ^ show_operand l in
+  let call = Printf.sprintf "call %s(%s)%s" fn (String.concat ", " show_args) lk in
+  match dst with None -> call | Some d -> Printf.sprintf "%%%d = %s" d call
+
+(* A constant that is a real, shown as a real. *)
+let show_real_operand o = match o with Imm v -> show_real v | Temp t -> "%" ^ string_of_int t
+
+(* The quads whose constants are reals ([show_quad]); None for the others. *)
+let show_real_quad is_real fsig q =
+  let r = show_real_operand in
+  let has_signature fn = match fsig with Some l -> List.mem_assoc fn l | None -> false in
+  match q with
+  | Copy { dst; src = Imm _ as x } when is_real dst -> Some (Printf.sprintf "%%%d = %s" dst (r x))
+  | Call { dst; fn; args; link } when has_signature fn ->
+      let sg, _ = List.assoc fn (Option.get fsig) in
+      let rec zip a b = match a, b with x :: a, y :: b -> (x, y) :: zip a b | _ -> [] in
+      let shown = List.map (fun (a, real) -> if real then r a else show_operand a) (zip args sg) in
+      Some (show_call shown dst fn link)
+  | Phi { pdst; pargs } when is_real pdst -> Some (show_phi r pdst pargs)
+  | _ -> None
+
 (* [reals] (the temps that hold reals, [Fclass]) and [fsig] show the
    constants that are reals as reals: copied into a real temp, passed as a
    real argument, returned as a real result. *)
 let show_quad ?reals ?fsig q =
   let s = show_operand in
-  let r o = match o with Imm v -> show_real v | Temp t -> "%" ^ string_of_int t in
-  let is_real d = match reals with Some f -> f d | None -> false in
+  let r = show_real_operand in
   let real_quad =
-    match reals with
-    | None -> None
-    | Some _ -> (
-        match q with
-        | Copy { dst; src = Imm _ as x } when is_real dst -> Some (Printf.sprintf "%%%d = %s" dst (r x))
-        | Call { dst; fn; args; link } when (match fsig with Some l -> List.mem_assoc fn l | None -> false) ->
-            let sg, _ = List.assoc fn (Option.get fsig) in
-            let lk = match link with None -> "" | Some l -> " link " ^ s l in
-            let rec zip a b = match a, b with x :: a, y :: b -> (x, y) :: zip a b | _ -> [] in
-            let shown = List.map (fun (a, real) -> if real then r a else s a) (zip args sg) in
-            let call = Printf.sprintf "call %s(%s)%s" fn (String.concat ", " shown) lk in
-            Some (match dst with None -> call | Some d -> Printf.sprintf "%%%d = %s" d call)
-        | Phi { pdst; pargs } when is_real pdst ->
-            Some (Printf.sprintf "%%%d = \xcf\x86(%s)" pdst
-                    (String.concat ", " (List.map (fun (k, v) -> Printf.sprintf "B%d: %s" k (r v)) pargs)))
-        | _ -> None)
+    match reals with None -> None | Some is_real -> show_real_quad is_real fsig q
   in
   match real_quad with
   | Some x -> x
-  | None ->
-  match q with
-  | Bin { dst; op; a; _ } when is_unary op ->
-    Printf.sprintf "%%%d = %s %s" dst (spelling op)
-      (match a with Imm _ when real_operands op -> r a | _ -> s a)
-  | Bin { dst; op; a; b } when real_operands op ->
-    Printf.sprintf "%%%d = %s %s %s" dst (r a) (spelling op) (r b)
-  | Bin { dst; op; a; b } -> Printf.sprintf "%%%d = %s %s %s" dst (s a) (spelling op) (s b)
-  | Copy { dst; src } -> Printf.sprintf "%%%d = %s" dst (s src)
-  | Load { dst; base; off; width } -> Printf.sprintf "%%%d = load%d [%%%d + %Ld]" dst width base off
-  | Store { base; off; src; width } -> Printf.sprintf "store%d [%%%d + %Ld] = %s" width base off (s src)
-  | FrameAddr { dst; slot; base } ->
-    let where = match base with None -> "fp" | Some b -> "%" ^ string_of_int b in
-    Printf.sprintf "%%%d = frameaddr %s" dst where
-    ^ (match slot with None -> "" | Some sl -> Printf.sprintf " slot%d" sl)
-  | Addr { dst; sym } -> Printf.sprintf "%%%d = addr %s" dst sym
-  | Call { dst; fn; args; link } ->
-    let lk = match link with None -> "" | Some l -> " link " ^ s l in
-    let call = Printf.sprintf "call %s(%s)%s" fn (String.concat ", " (List.map s args)) lk in
-    (match dst with None -> call | Some d -> Printf.sprintf "%%%d = %s" d call)
-  | Check { code; rel; a; b } -> Printf.sprintf "check%d %s %s %s" code (s a) (spelling rel) (s b)
-  | Phi { pdst; pargs } ->
-    Printf.sprintf "%%%d = \xcf\x86(%s)" pdst
-      (String.concat ", " (List.map (fun (k, v) -> Printf.sprintf "B%d: %s" k (s v)) pargs))
+  | None -> (
+      match q with
+      | Bin { dst; op; a; _ } when is_unary op ->
+          Printf.sprintf "%%%d = %s %s" dst (spelling op)
+            (match a with Imm _ when real_operands op -> r a | _ -> s a)
+      | Bin { dst; op; a; b } when real_operands op ->
+          Printf.sprintf "%%%d = %s %s %s" dst (r a) (spelling op) (r b)
+      | Bin { dst; op; a; b } -> Printf.sprintf "%%%d = %s %s %s" dst (s a) (spelling op) (s b)
+      | Copy { dst; src } -> Printf.sprintf "%%%d = %s" dst (s src)
+      | Load { dst; base; off; width } ->
+          Printf.sprintf "%%%d = load%d [%%%d + %Ld]" dst width base off
+      | Store { base; off; src; width } ->
+          Printf.sprintf "store%d [%%%d + %Ld] = %s" width base off (s src)
+      | FrameAddr { dst; slot; base } ->
+          let where = match base with None -> "fp" | Some b -> "%" ^ string_of_int b in
+          Printf.sprintf "%%%d = frameaddr %s" dst where
+          ^ (match slot with None -> "" | Some sl -> Printf.sprintf " slot%d" sl)
+      | Addr { dst; sym } -> Printf.sprintf "%%%d = addr %s" dst sym
+      | Call { dst; fn; args; link } -> show_call (List.map s args) dst fn link
+      | Check { code; rel; a; b } ->
+          Printf.sprintf "check%d %s %s %s" code (s a) (spelling rel) (s b)
+      | Phi { pdst; pargs } -> show_phi s pdst pargs)
 
 let show_term ?(real_ret = false) t =
   let s = show_operand in

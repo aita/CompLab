@@ -97,7 +97,12 @@ type quad =
   | Bin of { mutable dst : temp; mutable op : op; mutable a : operand; mutable b : operand }
   | Copy of { mutable dst : temp; mutable src : operand }
   | Load of { mutable dst : temp; mutable base : temp; mutable off : int64; mutable width : int }
-  | Store of { mutable base : temp; mutable off : int64; mutable src : operand; mutable width : int }
+  | Store of {
+      mutable base : temp;
+      mutable off : int64;
+      mutable src : operand;
+      mutable width : int;
+    }
   (** The address of a frame slot.  With [base] None, of the current frame;
       otherwise [base] holds the frame pointer of an enclosing routine.
       With [slot] None, the frame pointer itself. *)
@@ -171,8 +176,8 @@ type module_ = {
 
 (** A function with no blocks and no slots yet. *)
 val mk_function :
-  ?link:temp option -> ?has_calls:bool -> ?fregs:bool -> name:string -> params:temp list -> entry:block_id ->
-  next_temp:int -> next_block:int -> unit -> function_
+  ?link:temp option -> ?has_calls:bool -> ?fregs:bool -> name:string -> params:temp list ->
+  entry:block_id -> next_temp:int -> next_block:int -> unit -> function_
 
 (** A temp not used in the function yet. *)
 val new_temp : function_ -> temp

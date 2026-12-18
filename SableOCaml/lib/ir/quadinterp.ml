@@ -57,13 +57,13 @@ let frame_layout (f : function_) : (slot_id * int) list * int =
 
 (* [mem] holds the bytes below [mapped] (and maybe more: it grows by
    doubling); the memory grows with the heap ([grow]). *)
-type rt = {
+type guest = {
   mutable mem : Bytes.t;
   mutable mapped : int;
   mutable heap : int;
   out : Buffer.t;
-  inp : string;
-  mutable ip : int;
+  input : string;
+  mutable input_pos : int;
 }
 
 (* Python's f"{a:#x}": a negative address as -0x... *)
@@ -72,47 +72,51 @@ let bad_address a =
     (if Int64.compare a 0L < 0 then Printf.sprintf "bad address -%#Lx" (Int64.neg a)
      else Printf.sprintf "bad address %#Lx" a)
 
-let check rt a n = if a < 0x1000 || a + n > rt.mapped then raise (bad_address (Int64.of_int a))
+(* Fail unless the n bytes at address a are mapped (the first page never is). *)
+let check guest a n =
+  if a < 0x1000 || a + n > guest.mapped then raise (bad_address (Int64.of_int a))
 
 (* Map the memory up to [end_] (zero bytes, as brk gives). *)
-let grow rt end_ =
-  if end_ > rt.mapped then begin
-    if end_ > Bytes.length rt.mem then begin
-      let nw = Bytes.make (min mem_limit (max end_ (2 * Bytes.length rt.mem))) '\000' in
-      Bytes.blit rt.mem 0 nw 0 rt.mapped;
-      rt.mem <- nw
+let grow guest end_ =
+  if end_ > guest.mapped then begin
+    if end_ > Bytes.length guest.mem then begin
+      let nw = Bytes.make (min mem_limit (max end_ (2 * Bytes.length guest.mem))) '\000' in
+      Bytes.blit guest.mem 0 nw 0 guest.mapped;
+      guest.mem <- nw
     end;
-    rt.mapped <- end_
+    guest.mapped <- end_
   end
 
-let load rt a w =
-  check rt a w;
-  if w = 1 then Int64.of_int (Bytes.get_uint8 rt.mem a) else Bytes.get_int64_le rt.mem a
+let load guest a w =
+  check guest a w;
+  if w = 1 then Int64.of_int (Bytes.get_uint8 guest.mem a) else Bytes.get_int64_le guest.mem a
 
-let store rt a v w =
-  check rt a w;
-  if w = 1 then Bytes.set_uint8 rt.mem a (Int64.to_int v land 255) else Bytes.set_int64_le rt.mem a v
+let store guest a v w =
+  check guest a w;
+  if w = 1 then Bytes.set_uint8 guest.mem a (Int64.to_int v land 255)
+  else Bytes.set_int64_le guest.mem a v
 
-let pstr rt a =
-  let n = Int64.to_int (load rt a 1) in
-  check rt a (n + 1);
-  Bytes.sub_string rt.mem (a + 1) n
+let pstr guest a =
+  let n = Int64.to_int (load guest a 1) in
+  check guest a (n + 1);
+  Bytes.sub_string guest.mem (a + 1) n
 
-let set_pstr rt a s maxlen =
+let set_pstr guest a s maxlen =
   let s = if String.length s > maxlen then String.sub s 0 (max 0 maxlen) else s in
-  check rt a (String.length s + 1);
-  Bytes.set_uint8 rt.mem a (String.length s);
-  Bytes.blit_string s 0 rt.mem (a + 1) (String.length s)
+  check guest a (String.length s + 1);
+  Bytes.set_uint8 guest.mem a (String.length s);
+  Bytes.blit_string s 0 guest.mem (a + 1) (String.length s)
 
-let fail rt code =
-  Printf.bprintf rt.out "Runtime error %d\n" code;
+let fail guest code =
+  Printf.bprintf guest.out "Runtime error %d\n" code;
   raise (Exit code)
 
-let pad rt s w =
+let pad guest s w =
   (* compare as int64: [Int64.to_int] of a width near min_int64 would wrap to a large one *)
   let len = Int64.of_int (String.length s) in
-  if Int64.compare w len > 0 then Buffer.add_string rt.out (String.make (Int64.to_int (Int64.sub w len)) ' ');
-  Buffer.add_string rt.out s
+  if Int64.compare w len > 0 then
+    Buffer.add_string guest.out (String.make (Int64.to_int (Int64.sub w len)) ' ');
+  Buffer.add_string guest.out s
 
 (* The run-time library, carried out by the interpreter. *)
 
@@ -120,39 +124,44 @@ let pad rt s w =
 let strip_rt name =
   let p = Runtime.prefix in
   let n = String.length p in
-  if String.length name > n && String.sub name 0 n = p then String.sub name n (String.length name - n) else name
+  if String.length name > n && String.sub name 0 n = p then
+    String.sub name n (String.length name - n)
+  else name
 
 (* The run-time errors the library itself reports. *)
 let invalid_numeric_format = 106
 let heap_overflow = 203
 
 (* The input, one byte at a time: -1 at its end. *)
-let peek rt = if rt.ip < String.length rt.inp then Char.code rt.inp.[rt.ip] else -1
-let advance rt = rt.ip <- rt.ip + 1
+let peek guest =
+  if guest.input_pos < String.length guest.input then Char.code guest.input.[guest.input_pos]
+  else -1
+let advance guest = guest.input_pos <- guest.input_pos + 1
 let is_digit c = c >= Char.code '0' && c <= Char.code '9'
 let newline = Char.code '\n'
 
-let rec skip_while rt p =
-  if p (peek rt) then begin
-    advance rt;
-    skip_while rt p
+let rec skip_while guest p =
+  if p (peek guest) then begin
+    advance guest;
+    skip_while guest p
   end
 
 (* Read(i): blanks, an optional sign, then at least one digit. *)
-let read_int rt =
+let read_int guest =
   let is_blank c = c = Char.code ' ' || c = Char.code '\t' || c = Char.code '\r' || c = newline in
-  skip_while rt is_blank;
-  let neg = peek rt = Char.code '-' in
-  if neg || peek rt = Char.code '+' then advance rt;
-  if not (is_digit (peek rt)) then fail rt invalid_numeric_format;
+  skip_while guest is_blank;
+  let neg = peek guest = Char.code '-' in
+  if neg || peek guest = Char.code '+' then advance guest;
+  if not (is_digit (peek guest)) then fail guest invalid_numeric_format;
   (* the largest magnitude, unsigned: 2^63 - 1, or 2^63 after a minus; more is error 106 *)
   let limit = if neg then Int64.min_int else Int64.max_int in
   let rec digits v =
-    if is_digit (peek rt) then begin
-      if Int64.unsigned_compare v (Int64.unsigned_div limit 10L) > 0 then fail rt invalid_numeric_format;
-      let v = Int64.add (Int64.mul v 10L) (Int64.of_int (peek rt - Char.code '0')) in
-      if Int64.unsigned_compare v limit > 0 then fail rt invalid_numeric_format;
-      advance rt;
+    if is_digit (peek guest) then begin
+      if Int64.unsigned_compare v (Int64.unsigned_div limit 10L) > 0 then
+        fail guest invalid_numeric_format;
+      let v = Int64.add (Int64.mul v 10L) (Int64.of_int (peek guest - Char.code '0')) in
+      if Int64.unsigned_compare v limit > 0 then fail guest invalid_numeric_format;
+      advance guest;
       digits v
     end else v
   in
@@ -160,12 +169,13 @@ let read_int rt =
   if neg then Int64.neg v else v
 
 (* Read(s): up to the end of the line, at most [maxlen] characters. *)
-let read_str rt maxlen =
+let read_str guest maxlen =
   let b = Buffer.create 16 in
   let rec go () =
-    if peek rt <> -1 && peek rt <> newline && Int64.of_int (Buffer.length b) < maxlen then begin
-      Buffer.add_char b (Char.chr (peek rt));
-      advance rt;
+    let room = Int64.of_int (Buffer.length b) < maxlen in
+    if peek guest <> -1 && peek guest <> newline && room then begin
+      Buffer.add_char b (Char.chr (peek guest));
+      advance guest;
       go ()
     end
   in
@@ -173,11 +183,11 @@ let read_str rt maxlen =
   Buffer.contents b
 
 (* up to and past the next newline *)
-let rec readln rt =
-  let c = peek rt in
+let rec readln guest =
+  let c = peek guest in
   if c <> -1 then begin
-    advance rt;
-    if c <> newline then readln rt
+    advance guest;
+    if c <> newline then readln guest
   end
 
 (* Copy(src, ix, n): Python's slicing, with the index from 1. *)
@@ -202,114 +212,159 @@ let str_pos x y =
 
 let set_bytes = 32
 
-(* Carry out a call of the run-time library; the result is 0 for a procedure. *)
-let rt_call rt name (args : int64 list) : int64 =
-  let name = strip_rt name in
-  let i = Int64.to_int in
-  let byte a k = Bytes.get_uint8 rt.mem (i a + k) in
-  let set_op f dst a b =
-    for k = 0 to set_bytes - 1 do
-      Bytes.set_uint8 rt.mem (i dst + k) (f (byte a k) (byte b k) land 255)
-    done;
-    0L
-  in
-  match Runtime.of_name name, args with
-  | Some Write_int, [ v; w ] ->
-      pad rt (Int64.to_string v) w;
-      0L
-  | Some Write_char, [ c; w ] ->
-      pad rt (String.make 1 (Char.chr (i c land 255))) w;
-      0L
-  | Some Write_bool, [ b; w ] ->
-      pad rt (if i b land 255 <> 0 then "TRUE" else "FALSE") w;
-      0L
-  | Some Write_str, [ a; w ] ->
-      pad rt (pstr rt (i a)) w;
-      0L
-  | Some Writeln, [] ->
-      Buffer.add_char rt.out '\n';
-      0L
-  | Some Read_int, [] -> read_int rt
-  | Some Read_char, [] ->
+let no_routine name args =
+  failwith (Printf.sprintf "no runtime routine %s/%d" name (List.length args))
+
+let to_int = Int64.to_int
+
+(* Write and Writeln: each value right-aligned in its width w. *)
+let write_call guest name (routine : Runtime.t) args =
+  (match routine, args with
+   | Write_int, [ v; w ] -> pad guest (Int64.to_string v) w
+   | Write_char, [ c; w ] -> pad guest (String.make 1 (Char.chr (to_int c land 255))) w
+   | Write_bool, [ b; w ] -> pad guest (if to_int b land 255 <> 0 then "TRUE" else "FALSE") w
+   | Write_str, [ a; w ] -> pad guest (pstr guest (to_int a)) w
+   | Writeln, [] -> Buffer.add_char guest.out '\n'
+   | _ -> no_routine name args);
+  0L
+
+(* Read and Readln. *)
+let read_call guest name (routine : Runtime.t) args =
+  match routine, args with
+  | Read_int, [] -> read_int guest
+  | Read_char, [] ->
       (* at the end of the input, Ctrl-Z (26), as Turbo Pascal *)
-      let c = peek rt in
+      let c = peek guest in
       if c = -1 then 26L
       else begin
-        advance rt;
+        advance guest;
         Int64.of_int c
       end
-  | Some Read_str, [ a; maxlen ] ->
-      set_pstr rt (i a) (read_str rt maxlen) (i maxlen);
+  | Read_str, [ a; maxlen ] ->
+      set_pstr guest (to_int a) (read_str guest maxlen) (to_int maxlen);
       0L
-  | Some Readln, [] ->
-      readln rt;
+  | Readln, [] ->
+      readln guest;
       0L
-  | Some Str_assign, [ dst; maxlen; src ] ->
-      set_pstr rt (i dst) (pstr rt (i src)) (i maxlen);
+  | _ -> no_routine name args
+
+(* Str(v:w, s): v right-aligned in w columns, as Write does, then cut to maxlen. *)
+let int_str guest v dst maxlen w =
+  let digits = Int64.to_string v in
+  let len = Int64.of_int (String.length digits) in
+  let pad = if w > len then min (Int64.sub w len) 255L else 0L in
+  set_pstr guest (to_int dst) (String.make (to_int pad) ' ' ^ digits) (to_int maxlen)
+
+(* The string routines: assignment, +, comparison, Copy, Pos, Str, UpCase. *)
+let string_call guest name (routine : Runtime.t) args =
+  let str a = pstr guest (to_int a) in
+  match routine, args with
+  | Str_assign, [ dst; maxlen; src ] ->
+      set_pstr guest (to_int dst) (str src) (to_int maxlen);
       0L
-  | Some Str_concat, [ dst; a; b ] ->
-      set_pstr rt (i dst) (pstr rt (i a) ^ pstr rt (i b)) 255;
+  | Str_concat, [ dst; a; b ] ->
+      set_pstr guest (to_int dst) (str a ^ str b) 255;
       0L
-  | Some Str_cmp, [ a; b ] -> Int64.of_int (compare (pstr rt (i a)) (pstr rt (i b)))
-  | Some Str_copy, [ dst; s; ix; n ] ->
-      set_pstr rt (i dst) (str_copy (pstr rt (i s)) ix n) 255;
+  | Str_cmp, [ a; b ] -> Int64.of_int (compare (str a) (str b))
+  | Str_copy, [ dst; s; ix; n ] ->
+      set_pstr guest (to_int dst) (str_copy (str s) ix n) 255;
       0L
-  | Some Str_pos, [ sub; s ] ->
-      let x = pstr rt (i sub) and y = pstr rt (i s) in
+  | Str_pos, [ sub; s ] ->
+      let x = str sub and y = str s in
       if x = "" then 0L else Int64.of_int (str_pos x y)
-  | Some Int_str, [ v; dst; maxlen; w ] ->
-      (* right-aligned in w columns, as Write does, then cut to maxlen *)
-      let d = Int64.to_string v in
-      let pad = if w > Int64.of_int (String.length d) then min (Int64.sub w (Int64.of_int (String.length d))) 255L else 0L in
-      set_pstr rt (i dst) (String.make (i pad) ' ' ^ d) (i maxlen);
+  | Int_str, [ v; dst; maxlen; w ] ->
+      int_str guest v dst maxlen w;
       0L
-  | Some Upcase, [ c ] ->
+  | Upcase, [ c ] ->
       let lower_a = Int64.of_int (Char.code 'a') and lower_z = Int64.of_int (Char.code 'z') in
       if c >= lower_a && c <= lower_z then Int64.sub c 32L else c
-  | Some Memcpy, [ dst; src; n ] ->
-      let n = i n in
-      check rt (i dst) n;
-      check rt (i src) n;
-      if n > 0 then Bytes.blit rt.mem (i src) rt.mem (i dst) n;
+  | _ -> no_routine name args
+
+(* New(n): the heap grows up from the end of the data, 8 bytes at a time. *)
+let new_block guest n =
+  let a = guest.heap in
+  guest.heap <- guest.heap + ((max n 1 + 7) land lnot 7);
+  if guest.heap > mem_limit then fail guest heap_overflow;
+  if guest.heap > guest.mapped then grow guest (min (guest.heap + brk_slack) mem_limit);
+  check guest a n;
+  if n > 0 then Bytes.fill guest.mem a n '\000';
+  Int64.of_int a
+
+(* Memcpy, Memzero, New and Halt. *)
+let memory_call guest name (routine : Runtime.t) args =
+  match routine, args with
+  | Memcpy, [ dst; src; n ] ->
+      let n = to_int n in
+      check guest (to_int dst) n;
+      check guest (to_int src) n;
+      if n > 0 then Bytes.blit guest.mem (to_int src) guest.mem (to_int dst) n;
       0L
-  | Some Memzero, [ dst; n ] ->
-      let n = i n in
-      check rt (i dst) n;
-      if n > 0 then Bytes.fill rt.mem (i dst) n '\000';
+  | Memzero, [ dst; n ] ->
+      let n = to_int n in
+      check guest (to_int dst) n;
+      if n > 0 then Bytes.fill guest.mem (to_int dst) n '\000';
       0L
-  | Some New, [ n ] ->
-      (* the heap grows up from the end of the data, 8 bytes at a time *)
-      let a = rt.heap in
-      rt.heap <- rt.heap + ((max (i n) 1 + 7) land lnot 7);
-      if rt.heap > mem_limit then fail rt heap_overflow;
-      if rt.heap > rt.mapped then grow rt (min (rt.heap + brk_slack) mem_limit);
-      check rt a (i n);
-      if i n > 0 then Bytes.fill rt.mem a (i n) '\000';
-      Int64.of_int a
-  | Some Set_in, [ x; s ] ->
+  | New, [ n ] -> new_block guest (to_int n)
+  | Halt, [ n ] -> raise (Exit (to_int n))
+  | _ -> no_routine name args
+
+let set_byte guest s k = Bytes.get_uint8 guest.mem (to_int s + k)
+
+(* dst := op a b, byte by byte over the 32 bytes of a set. *)
+let set_op guest op dst a b =
+  for k = 0 to set_bytes - 1 do
+    let byte = op (set_byte guest a k) (set_byte guest b k) land 255 in
+    Bytes.set_uint8 guest.mem (to_int dst + k) byte
+  done;
+  0L
+
+(* s := s + [a..b] *)
+let set_range guest s a b =
+  (* clamp as int64 first: [Int64.to_int] of a bound past 2^62 wraps *)
+  let lo = to_int (min (max a 0L) 256L) and hi = to_int (max (min b 255L) (-1L)) in
+  for x = lo to hi do
+    let p = to_int s + (x lsr 3) in
+    Bytes.set_uint8 guest.mem p (Bytes.get_uint8 guest.mem p lor (1 lsl (x land 7)))
+  done
+
+(* The routines of sets in memory (32 bytes, a bit per element 0..255). *)
+let set_call guest name (routine : Runtime.t) args =
+  match routine, args with
+  | Set_in, [ x; s ] ->
       if x >= 0L && x <= 255L then begin
-        let x = i x in
-        Int64.of_int ((byte s (x lsr 3) lsr (x land 7)) land 1)
+        let x = to_int x in
+        Int64.of_int ((set_byte guest s (x lsr 3) lsr (x land 7)) land 1)
       end
       else 0L
-  | Some Set_range, [ s; a; b ] ->
-      (* clamp as int64 first: [Int64.to_int] of a bound past 2^62 wraps *)
-      let lo = Int64.to_int (min (max a 0L) 256L) and hi = Int64.to_int (max (min b 255L) (-1L)) in
-      for x = lo to hi do
-        let p = i s + (x lsr 3) in
-        Bytes.set_uint8 rt.mem p (Bytes.get_uint8 rt.mem p lor (1 lsl (x land 7)))
-      done;
+  | Set_range, [ s; a; b ] ->
+      set_range guest s a b;
       0L
-  | Some Set_union, [ dst; a; b ] -> set_op ( lor ) dst a b
-  | Some Set_inter, [ dst; a; b ] -> set_op ( land ) dst a b
-  | Some Set_diff, [ dst; a; b ] -> set_op (fun x y -> x land lnot y) dst a b
-  | Some Set_eq, [ a; b ] -> of_bool (Bytes.sub rt.mem (i a) set_bytes = Bytes.sub rt.mem (i b) set_bytes)
-  | Some Set_le, [ a; b ] ->
+  | Set_union, [ dst; a; b ] -> set_op guest ( lor ) dst a b
+  | Set_inter, [ dst; a; b ] -> set_op guest ( land ) dst a b
+  | Set_diff, [ dst; a; b ] -> set_op guest (fun x y -> x land lnot y) dst a b
+  | Set_eq, [ a; b ] ->
+      of_bool (Bytes.sub guest.mem (to_int a) set_bytes = Bytes.sub guest.mem (to_int b) set_bytes)
+  | Set_le, [ a; b ] ->
       (* every byte is read, as Python does: a bad address fails the same way *)
-      let subset ok k = byte a k land lnot (byte b k) = 0 && ok in
+      let subset ok k = set_byte guest a k land lnot (set_byte guest b k) = 0 && ok in
       of_bool (List.fold_left subset true (List.init set_bytes Fun.id))
-  | Some Halt, [ n ] -> raise (Exit (i n))
-  | _ -> failwith (Printf.sprintf "no runtime routine %s/%d" name (List.length args))
+  | _ -> no_routine name args
+
+(* Carry out a call of the run-time library; the result is 0 for a procedure. *)
+let rt_call guest name (args : int64 list) : int64 =
+  let name = strip_rt name in
+  match Runtime.of_name name with
+  | None -> no_routine name args
+  | Some routine -> (
+      match routine with
+      | Write_int | Write_char | Write_bool | Write_str | Writeln ->
+          write_call guest name routine args
+      | Read_int | Read_char | Read_str | Readln -> read_call guest name routine args
+      | Str_assign | Str_concat | Str_cmp | Str_copy | Str_pos | Int_str | Upcase ->
+          string_call guest name routine args
+      | Memcpy | Memzero | New | Halt -> memory_call guest name routine args
+      | Set_in | Set_range | Set_union | Set_inter | Set_diff | Set_eq | Set_le ->
+          set_call guest name routine args)
 
 (* Running a module: frames, one instruction at a time. *)
 
@@ -320,7 +375,7 @@ type frame = {
   fn : function_;
   env : (temp, int64) Hashtbl.t;
   fp : int;
-  mutable blk : block;
+  mutable current : block;
   mutable rest : quad list;          (* what is left of the block's body *)
   ret_dst : temp option;             (* the caller's destination for the result *)
 }
@@ -328,7 +383,7 @@ type frame = {
 (* The machine: memory and the run-time library's state, the module's
    tables, the stack pointer and the steps taken. *)
 type machine = {
-  rt : rt;
+  guest : guest;
   funcs : (string, function_) Hashtbl.t;
   labels : (string, int) Hashtbl.t;
   frame_size : (string, int) Hashtbl.t;
@@ -355,10 +410,11 @@ let load_module ~stdin ~fuel (m : module_) : machine =
   let stack_top = align data_end page_size + stack_size in
   let heap = stack_top + page_size in
   let mem = Bytes.make heap '\000' in
-  List.iter
-    (fun d -> Option.iter (fun s -> Bytes.blit_string s 0 mem (Hashtbl.find labels d.label) (String.length s)) d.init)
-    m.data;
-  let funcs = Hashtbl.create 16 and frame_size = Hashtbl.create 16 and slot_offset = Hashtbl.create 16 in
+  let initialise d s = Bytes.blit_string s 0 mem (Hashtbl.find labels d.label) (String.length s) in
+  List.iter (fun d -> Option.iter (initialise d) d.init) m.data;
+  let funcs = Hashtbl.create 16 in
+  let frame_size = Hashtbl.create 16 in
+  let slot_offset = Hashtbl.create 16 in
   List.iter
     (fun f ->
       Hashtbl.replace funcs f.name f;
@@ -366,131 +422,138 @@ let load_module ~stdin ~fuel (m : module_) : machine =
       Hashtbl.replace frame_size f.name size;
       List.iter (fun (s, o) -> Hashtbl.replace slot_offset s o) offs)
     m.functions;
-  let rt = { mem; mapped = heap; heap; out = Buffer.create 256; inp = stdin; ip = 0 } in
-  { rt; funcs; labels; frame_size; slot_offset; sp = stack_top; stack_top; steps = 0; fuel }
+  let guest = { mem; mapped = heap; heap; out = Buffer.create 256; input = stdin; input_pos = 0 } in
+  { guest; funcs; labels; frame_size; slot_offset; sp = stack_top; stack_top; steps = 0; fuel }
 
-let tick mc =
-  mc.steps <- mc.steps + 1;
-  if mc.steps > mc.fuel then raise Fuel_spent
+let tick machine =
+  machine.steps <- machine.steps + 1;
+  if machine.steps > machine.fuel then raise Fuel_spent
 
-let get fr t =
-  match Hashtbl.find_opt fr.env t with
+let get frame t =
+  match Hashtbl.find_opt frame.env t with
   | Some v -> v
-  | None -> failwith (Printf.sprintf "%s: %%%d undefined" fr.fn.name t)
+  | None -> failwith (Printf.sprintf "%s: %%%d undefined" frame.fn.name t)
 
-let value fr = function Imm v -> v | Temp t -> get fr t
+let value frame = function Imm v -> v | Temp t -> get frame t
 
 (* past OCaml's 63 bits the address is bad anyway: say so as [check] would *)
-let addr fr t off =
-  let a = Int64.add (get fr t) off in
+let addr frame t off =
+  let a = Int64.add (get frame t) off in
   if Int64.compare a (Int64.of_int max_int) > 0 || Int64.compare a (Int64.of_int min_int) < 0 then
     raise (bad_address a)
   else Int64.to_int a
 
-(* enter block [b] of [fr]: its φ-functions with the values on the edge from [prev] *)
-let enter fr prev b =
+(* enter block [b] of [frame]: its φ-functions with the values on the edge from [prev] *)
+let enter frame prev b =
   if b.phis <> [] then begin
     let prev = match prev with Some p -> p | None -> failwith "φ in the entry block" in
-    let nw = List.map (fun p -> (p.pdst, value fr (phi_get p prev))) b.phis in
-    List.iter (fun (d, v) -> Hashtbl.replace fr.env d v) nw
+    let nw = List.map (fun p -> (p.pdst, value frame (phi_get p prev))) b.phis in
+    List.iter (fun (d, v) -> Hashtbl.replace frame.env d v) nw
   end;
-  fr.blk <- b;
-  fr.rest <- b.body
+  frame.current <- b;
+  frame.rest <- b.body
 
-let push mc f (args : int64 list) (link : int64 option) ret_dst =
-  let fp = mc.sp in
-  mc.sp <- mc.sp - Hashtbl.find mc.frame_size f.name;
-  if mc.sp < mc.stack_top - stack_size then raise (Memory_error "stack overflow");
+let push machine f (args : int64 list) (link : int64 option) ret_dst =
+  let fp = machine.sp in
+  machine.sp <- machine.sp - Hashtbl.find machine.frame_size f.name;
+  if machine.sp < machine.stack_top - stack_size then raise (Memory_error "stack overflow");
   let env : (temp, int64) Hashtbl.t = Hashtbl.create 64 in
   (* Python's dict(zip(params, args)): the shorter list decides (a call with
      more or fewer arguments than parameters, in hand-written Quad JSON) *)
-  let rec bind ps xs = match ps, xs with
-    | p :: ps, x :: xs -> Hashtbl.replace env p x; bind ps xs
-    | _ -> () in
+  let rec bind params args =
+    match params, args with
+    | p :: params, x :: args ->
+        Hashtbl.replace env p x;
+        bind params args
+    | _ -> ()
+  in
   bind f.params args;
   (match f.link, link with
    | Some l, Some v -> Hashtbl.replace env l v
    | Some _, None -> failwith "missing static link"
    | None, _ -> ());
   let b = block f f.entry in
-  let fr = { fn = f; env; fp; blk = b; rest = []; ret_dst } in
-  enter fr None b;
-  fr
+  let frame = { fn = f; env; fp; current = b; rest = []; ret_dst } in
+  enter frame None b;
+  frame
 
 (* One instruction of the top frame; the new stack. *)
-let exec mc fr stack q =
-  let set d v = Hashtbl.replace fr.env d v in
-  match q with
+let exec machine frame stack quad =
+  let set d v = Hashtbl.replace frame.env d v in
+  match quad with
   | Bin { dst; op; a; b } ->
-      set dst (evaluate op (value fr a) (value fr b));
+      set dst (evaluate op (value frame a) (value frame b));
       stack
   | Copy { dst; src } ->
-      set dst (value fr src);
+      set dst (value frame src);
       stack
   | Load { dst; base; off; width } ->
-      set dst (load mc.rt (addr fr base off) width);
+      set dst (load machine.guest (addr frame base off) width);
       stack
   | Store { base; off; src; width } ->
-      store mc.rt (addr fr base off) (value fr src) width;
+      store machine.guest (addr frame base off) (value frame src) width;
       stack
   | FrameAddr { dst; slot; base } ->
-      let frame = match base with None -> fr.fp | Some b -> Int64.to_int (get fr b) in
-      let offset = match slot with None -> 0 | Some s -> Hashtbl.find mc.slot_offset s in
-      set dst (Int64.of_int (frame + offset));
+      let frame_base = match base with None -> frame.fp | Some b -> Int64.to_int (get frame b) in
+      let offset = match slot with None -> 0 | Some s -> Hashtbl.find machine.slot_offset s in
+      set dst (Int64.of_int (frame_base + offset));
       stack
   | Addr { dst; sym } ->
-      set dst (Int64.of_int (Hashtbl.find mc.labels sym));
+      set dst (Int64.of_int (Hashtbl.find machine.labels sym));
       stack
   | Call { dst; fn; args; link } -> (
       (* a routine of the module gets a new frame; anything else is the runtime's *)
-      let vs = List.map (value fr) args in
-      match Hashtbl.find_opt mc.funcs fn with
-      | Some g -> push mc g vs (Option.map (value fr) link) dst :: stack
+      let vs = List.map (value frame) args in
+      match Hashtbl.find_opt machine.funcs fn with
+      | Some g -> push machine g vs (Option.map (value frame) link) dst :: stack
       | None ->
-          let r = rt_call mc.rt fn vs in
+          let r = rt_call machine.guest fn vs in
           Option.iter (fun d -> set d r) dst;
           stack)
   | Check { code; rel; a; b } ->
-      if evaluate rel (value fr a) (value fr b) = 0L then fail mc.rt code else stack
+      if evaluate rel (value frame a) (value frame b) = 0L then fail machine.guest code else stack
   | Phi _ -> failwith "φ inside a block body"
 
+(* The terminator of the top frame's block, whose body is done; the new stack. *)
+let terminate machine frame callers stack =
+  let current = frame.current in
+  match current.term with
+  | Branch { rel; a; b; then_; else_ } ->
+      let next = if evaluate rel (value frame a) (value frame b) <> 0L then then_ else else_ in
+      enter frame (Some current.id) (block frame.fn next);
+      stack
+  | Jump { target } ->
+      enter frame (Some current.id) (block frame.fn target);
+      stack
+  | Ret { value = result } ->
+      let r = match result with None -> 0L | Some v -> value frame v in
+      machine.sp <- frame.fp;
+      (match callers, frame.ret_dst with
+       | caller :: _, Some d -> Hashtbl.replace caller.env d r
+       | _ -> ());
+      callers
+
 (* Run until the main routine returns. *)
-let rec loop mc = function
+let rec loop machine = function
   | [] -> ()
-  | fr :: callers as stack ->
-    tick mc;
-    (match fr.rest with
-     | q :: rest ->
-       fr.rest <- rest;
-       loop mc (exec mc fr stack q)
-     | [] ->
-       let b = fr.blk in
-       (match b.term with
-        | Branch { rel; a; b = y; then_; else_ } ->
-          let nxt = if evaluate rel (value fr a) (value fr y) <> 0L then then_ else else_ in
-          enter fr (Some b.id) (block fr.fn nxt);
-          loop mc stack
-        | Jump { target } ->
-          enter fr (Some b.id) (block fr.fn target);
-          loop mc stack
-        | Ret { value = v } ->
-          let r = match v with None -> 0L | Some v -> value fr v in
-          mc.sp <- fr.fp;
-          (match callers, fr.ret_dst with
-           | caller :: _, Some d -> Hashtbl.replace caller.env d r
-           | _ -> ());
-          loop mc callers))
+  | frame :: callers as stack -> (
+      tick machine;
+      match frame.rest with
+      | quad :: rest ->
+          frame.rest <- rest;
+          loop machine (exec machine frame stack quad)
+      | [] -> loop machine (terminate machine frame callers stack))
 
 let run ?(stdin = "") ?(fuel = 50_000_000) (m : module_) : outcome =
-  let mc = load_module ~stdin ~fuel m in
+  let machine = load_module ~stdin ~fuel m in
   let ending =
-    match loop mc [ push mc (Hashtbl.find mc.funcs m.main) [] None None ] with
+    match loop machine [ push machine (Hashtbl.find machine.funcs m.main) [] None None ] with
     | () -> Exited 0
     | exception Exit c -> Exited c
     (* a bad address or a stack overflow: what the machine code does, SIGSEGV *)
     | exception Memory_error e -> Fault e
     | exception Fuel_spent -> Out_of_fuel
   in
-  { output = Buffer.contents mc.rt.out; steps = mc.steps; ending }
+  { output = Buffer.contents machine.guest.out; steps = machine.steps; ending }
 
 let exit_code = function Exited c -> c | Fault _ -> sigsegv | Out_of_fuel -> 124
