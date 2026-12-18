@@ -174,7 +174,9 @@ partial def showTy (t : Ty) : String :=
   match ts.get t with
   | .int => "Integer" | .bool => "Boolean" | .char => "Char" | .real => "Real"
   | .enum n _ => if n != "" then n else "?"
-  | .subrange _ lo hi n => if n != "" then n else s!"{lo}..{hi}"
+  | .subrange b lo hi n =>
+    -- ['a'] と ['a'..'z'] は Char の集合
+    if n != "" then n else if ts.isChar b && lo == 0 && hi == 255 then "Char" else s!"{lo}..{hi}"
   | .array ix el n => if n != "" then n else s!"array[{showTy ix}] of {showTy el}"
   | .record _ _ n _ => if n != "" then n else "record"
   | .set b n => if n != "" then n else s!"set of {showTy b}"

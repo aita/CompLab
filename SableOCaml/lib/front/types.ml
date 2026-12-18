@@ -93,6 +93,7 @@ let rec show t =
   | TRecord { rname = n; _ } when n <> "" -> n
   | TSet { setname = n; _ } when n <> "" -> n
   | TPointer { pname = n; _ } when n <> "" -> n
+  | TSub { base = TChar; lo = 0L; hi = 255L; _ } -> "Char" (* what ['a'] and ['a'..'z'] are sets of *)
   | TSub { lo; hi; _ } -> Printf.sprintf "%Ld..%Ld" lo hi
   | TArray { index; elem; _ } -> Printf.sprintf "array[%s] of %s" (show index) (show elem)
   | TRecord _ -> "record"

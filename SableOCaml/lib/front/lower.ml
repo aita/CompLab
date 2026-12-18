@@ -960,8 +960,10 @@ and argument fl (a : arg) (p : var_sym) rc : Q.operand =
 (* The address passed for a const string parameter of maximum length n.
    const means a value parameter, so the callee must see n + 1 bytes of its
    own, cut to n characters and defined up to s[n]: a constant is put in the
-   read-only data padded with zeros; a string of maximum length n is passed
-   by address; any other is copied into a zeroed slot. *)
+   read-only data padded with zeros; a string variable of maximum length n
+   is passed by address; any other is copied into a zeroed slot. A var string
+   parameter is copied too: its type's maximum length is only a lower bound,
+   as a longer string may be passed for it. *)
 and const_string_arg fl (e : expr) n : Q.temp =
   match const_opt fl e with
   | Some ((CStr _ | CInt _) as v) ->
@@ -973,13 +975,24 @@ and const_string_arg fl (e : expr) n : Q.temp =
   | _ ->
       let src = string_addr fl e in
       let m = match ty fl e with TString { maxlen } -> maxlen | _ -> 1 in
-      if m = n then src
+      if m = n && not (var_string_param fl e) then src
       else begin
         let d = temp_slot fl (n + 1) 1 "const" in
         rt_proc fl Rt.Memzero [ tw d; imm_i (n + 1) ];
         rt_proc fl Rt.Str_assign [ tw d; imm_i n; tw src ];
         d
       end
+
+(* Is e a var string parameter? It may hold more characters than its type's
+   maximum length (Semant.same_for_var lets a longer string pass). *)
+and var_string_param fl (e : expr) =
+  let e = unaliased fl e in
+  match e.e with
+  | Name _ -> (
+      match Hashtbl.find_opt (info fl).refs e.eid with
+      | Some (SVar v) -> v.vkind = Param && v.vmode = Var
+      | _ -> false)
+  | _ -> false
 
 (* A nested routine gets the frame of its parent as the static link. *)
 and static_link fl (r : routine_sym) : Q.operand =

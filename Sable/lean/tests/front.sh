@@ -169,6 +169,8 @@ check_error fwdresult $'program p;\nfunction F; begin end;\nfunction G(n: Intege
 check_error charconcat $'program p; var c: Char; i: Integer; const A = \'a\'; B = A + 1; begin i := c + c; i := c - c end.'
 check_error stringtype $'program p; var i: Integer; s: string;\nbegin i := string; s := String(65); i := SizeOf(string[300]); i := High(string[0]); s := string[3] end.'
 check_error setconstexpr $'program p; type CS = set of Char; Small = set of 0..63; PI = ^Integer;\nvar c: Char; g: CS; i: Integer;\nconst L = [\'a\'..\'z\']; M = L - [c]; K = g + L; x: CS = [c]; y: Small = L;\n  z: CS = g; p: PI = @i; q: Integer = nil; r: PI = 0; t: Small = [1, 70];\nbegin end.'
+check_error setmix $'program p; type Small = set of 0..63; CS = set of Char;\nvar v: Small; w: CS; b: Boolean; c: Char;\nconst JJ = [\'a\'] + [1]; K: CS = [1]; L: Small = [\'a\'..\'c\'];\nbegin v := [\'a\']; w := [1, 2]; v := v + [\'x\']; w := [65] * w; b := v = w; b := w <= [c, \'q\']; w := [\'a\'] + [c]; v := [] end.'
+check_error procname $'program p; type R = record Count: Integer end;\nprocedure MyProc(K: Integer); forward;\nfunction Twice(N: Integer): Integer; begin Twice := 2 * N end;\nprocedure myproc(K: Integer); var r: R; begin r.Total := Twice; myproc; K := MYPROC(1) end;\nbegin end.'
 
 # tests/fuzz/cases（ファジングの回帰。doc/22-fuzz.md）：Python が受け付けるものは出力と終了コードを、
 # 誤りになるものは診断を Python の前半と比べる

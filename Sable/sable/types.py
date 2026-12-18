@@ -236,6 +236,8 @@ def show(t: PType) -> str:
             return t.name
         case EnumT(name=n) | SubrangeT(name=n) | ArrayT(name=n) | RecordT(name=n) | SetT(name=n) | PointerT(name=n) if n:
             return n
+        case SubrangeT(base=CharT(), lo=0, hi=255):
+            return "Char"                       # what ['a'] and ['a'..'z'] are sets of
         case SubrangeT(lo=lo, hi=hi):
             return f"{lo}..{hi}"
         case ArrayT(index=ix, elem=el):

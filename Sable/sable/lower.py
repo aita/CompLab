@@ -1234,8 +1234,10 @@ class FnLower:
         """The address passed for a const string parameter of maximum length n.
         const means a value parameter, so the callee must see n + 1 bytes of
         its own, cut to n characters and defined up to s[n]: a constant is
-        put in the read-only data padded with zeros; a string of maximum
-        length n is passed by address; any other is copied into a zeroed slot."""
+        put in the read-only data padded with zeros; a string variable of
+        maximum length n is passed by address; any other is copied into a
+        zeroed slot. A var string parameter is copied too: its type's maximum
+        length is only a lower bound, as a longer string may be passed for it."""
         v = self.info.consts.get(e)
         if isinstance(v, (str, int)) and not isinstance(v, bool):
             text = v if isinstance(v, str) else chr(v)
@@ -1244,12 +1246,19 @@ class FnLower:
             return a
         src = self.string_addr(e)
         t = self.ty(e)
-        if (t.maxlen if isinstance(t, T.StringT) else 1) == n:
+        if (t.maxlen if isinstance(t, T.StringT) else 1) == n and not self.var_string_param(e):
             return src
         d = self.temp_slot(n + 1, 1, "const")
         self.rt_proc("memzero", d, Imm(n + 1))
         self.rt_proc("str_assign", d, Imm(n), src)
         return d
+
+    def var_string_param(self, e: A.Expr) -> bool:
+        """Is e a var string parameter? It may hold more characters than its
+        type's maximum length (semant.same_for_var lets a longer string pass)."""
+        e = self.info.alias.get(e, e)
+        sym = self.info.refs.get(e) if isinstance(e, A.Name) else None
+        return isinstance(sym, VarSym) and sym.kind is VarKind.PARAM and sym.mode == "var"
 
     def builtin(self, e: A.Expr, name: str, args: tuple[A.Arg, ...]) -> Operand:
         """A call of a builtin: inline code or a call of the runtime. A procedure gives Imm(0)."""

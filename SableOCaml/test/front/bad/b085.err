@@ -1,1 +1,2 @@
+bad/b085.pas:1:74: cannot compare set of 0..10 with set of Char
 bad/b085.pas:1:86: cannot compare set of 0..10 with set of 0..10

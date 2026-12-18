@@ -1,0 +1,9 @@
+bad/b310.pas:3:18: operator '+' on set of Char and set of 0..255
+bad/b310.pas:3:18: constant expression expected
+bad/b310.pas:3:33: cannot initialise CS with set of 0..255
+bad/b310.pas:3:49: cannot initialise Small with set of Char
+bad/b310.pas:4:7: cannot assign set of Char to Small
+bad/b310.pas:4:19: cannot assign set of 0..255 to CS
+bad/b310.pas:4:39: operator '+' on Small and set of Char
+bad/b310.pas:4:58: operator '*' on set of 0..255 and CS
+bad/b310.pas:4:70: cannot compare Small with CS

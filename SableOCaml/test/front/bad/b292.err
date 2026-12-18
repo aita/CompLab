@@ -1,7 +1,7 @@
 bad/b292.pas:3:29: constant expression expected
 bad/b292.pas:3:42: constant expression expected
 bad/b292.pas:3:55: constant expression expected
-bad/b292.pas:3:71: cannot initialise Small with set of 0..255
+bad/b292.pas:3:71: cannot initialise Small with set of Char
 bad/b292.pas:4:11: constant expression expected
 bad/b292.pas:4:22: constant expression expected
 bad/b292.pas:4:39: constant expression expected
