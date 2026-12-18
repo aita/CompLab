@@ -52,7 +52,8 @@ let add s k =
     insert_clean s.table s.mask k;
     s.fill <- s.fill + 1;
     s.used <- s.used + 1;
-    if not (s.fill * 5 < s.mask * 3) then resize s (if s.used > 50000 then s.used * 2 else s.used * 4)
+    if not (s.fill * 5 < s.mask * 3) then
+      resize s (if s.used > 50000 then s.used * 2 else s.used * 4)
   end
 
 let iter f s = Array.iter (fun k -> if k <> empty then f k) s.table

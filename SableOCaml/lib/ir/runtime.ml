@@ -56,4 +56,6 @@ let of_name n = List.find_opt (fun r -> name r = n) all
 
 let of_label l =
   let n = String.length prefix in
-  if String.length l > n && String.sub l 0 n = prefix then of_name (String.sub l n (String.length l - n)) else None
+  if String.length l > n && String.sub l 0 n = prefix then
+    of_name (String.sub l n (String.length l - n))
+  else None

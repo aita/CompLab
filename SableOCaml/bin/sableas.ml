@@ -1,5 +1,5 @@
-(* sableas [--target T] a.s [b.s ...] [lib.so ...] [-o a.out] — the same as python3 -m sable.asm:
-   assemble each .s, link them (statically, or with --dynamic / --shared
+(* sableas [--target T] a.s [b.s ...] [lib.so ...] [-o a.out] — the same as
+   python3 -m sable.asm: assemble each .s, link them (statically, or with --dynamic / --shared
    against the .so files named). The command line is argparse's, as Python's
    (Pyargparse): the same arguments accepted, the same messages and exit codes.
 
@@ -44,16 +44,24 @@ let error msg =
 
 type opt = Help | Output | Target | Entry | Dynamic_ | Shared | Interp | Rpath | No_origin | Soname
 
+(* An option, its spellings, and whether it takes a value. *)
+type entry = { opt : opt; names : string list; takes_arg : bool }
+
 (* in argparse's order *)
 let table =
-  [| Help, [ "-h"; "--help" ], false; Output, [ "-o" ], true; Target, [ "--target" ], true;
-     Entry, [ "-e" ], true;
-     Dynamic_, [ "--dynamic" ], false; Shared, [ "--shared" ], false;
-     Interp, [ "--dynamic-linker" ], true; Rpath, [ "-rpath" ], true;
-     No_origin, [ "--no-origin" ], false; Soname, [ "--soname" ], true |]
+  let flag opt names = { opt; names; takes_arg = false } in
+  let valued opt names = { opt; names; takes_arg = true } in
+  [| flag Help [ "-h"; "--help" ]; valued Output [ "-o" ]; valued Target [ "--target" ];
+     valued Entry [ "-e" ]; flag Dynamic_ [ "--dynamic" ]; flag Shared [ "--shared" ];
+     valued Interp [ "--dynamic-linker" ]; valued Rpath [ "-rpath" ];
+     flag No_origin [ "--no-origin" ]; valued Soname [ "--soname" ] |]
 
-let options = Array.map (fun (_, names, takes_arg) -> { Pyargparse.names; takes_arg }) table
-let index o = Option.get (Seq.find_map (fun (i, (o', _, _)) -> if o' = o then Some i else None) (Array.to_seqi table))
+let options = Array.map (fun e -> { Pyargparse.names = e.names; takes_arg = e.takes_arg }) table
+
+(* The position of an option in [table]. *)
+let index o =
+  let at (i, e) = if e.opt = o then Some i else None in
+  Option.get (Seq.find_map at (Array.to_seqi table))
 
 (* The command line, as argparse leaves it. *)
 type args = {
@@ -70,15 +78,16 @@ type args = {
 }
 
 let defaults =
-  { srcs = []; out = "a.out"; target = Riscv64; entry = "_start"; dynamic = false; shared = false; interp = Dynamic.default_interp;
-    rpath = []; no_origin = false; soname = "" }
+  { srcs = []; out = "a.out"; target = Riscv64; entry = "_start"; dynamic = false;
+    shared = false; interp = Dynamic.default_interp; rpath = []; no_origin = false; soname = "" }
 
 (* What one option on the command line does (-h exits there and then, as argparse). *)
 let setting i v : args -> args =
   let v = Option.value v ~default:"" in
-  let opt, _, _ = table.(i) in
-  match opt with
-  | Help -> print_string help; exit 0
+  match table.(i).opt with
+  | Help ->
+      print_string help;
+      exit 0
   | Output -> fun a -> { a with out = v }
   | Target ->
       Pyargparse.choice ~options i v (List.map Machine.name Machine.all);
@@ -95,49 +104,82 @@ let setting i v : args -> args =
 (* The settings in order, folded over the defaults. *)
 let parse_args argv =
   let settings = ref [] (* newest first *) and srcs = ref [] in
-  (match Pyargparse.parse ~options ~groups:[ [ index Dynamic_; index Shared ] ] ~positional:(One_or_more, "sources")
-           ~take:(fun i v -> settings := setting i v :: !settings) ~take_positional:(fun s -> srcs := s) argv with
+  let take i v = settings := setting i v :: !settings in
+  let groups = [ [ index Dynamic_; index Shared ] ] in
+  (match
+     Pyargparse.parse ~options ~groups ~positional:(One_or_more, "sources") ~take
+       ~take_positional:(fun s -> srcs := s) argv
+   with
    | [] -> ()
    | extras -> error ("unrecognized arguments: " ^ String.concat " " extras)
    | exception Pyargparse.Arg_error msg -> error msg);
   { (List.fold_left (fun a f -> f a) defaults (List.rev !settings)) with srcs = !srcs }
 
+(* Each source in order: a .so to link against, or assembly. *)
+let read_source (a : args) (objs, libs) s =
+  let data = Toolchain.read_bytes s in
+  if Filename.check_suffix s ".so" then (objs, Dynamic.read_shared data s :: libs)
+  else begin
+    (* Path.read_text: UTF-8, or an uncaught UnicodeDecodeError *)
+    Option.iter
+      (fun m ->
+        prerr_endline m;
+        exit 1)
+      (Toolchain.utf8_error data);
+    (Toolchain.assemble ~target:a.target data :: objs, libs)
+  end
+
+(* The objects assembled and the shared libraries read, in order. *)
+let read_sources (a : args) =
+  let fail fmt =
+    Printf.ksprintf
+      (fun m ->
+        prerr_endline m;
+        exit 1)
+      fmt
+  in
+  let read acc s =
+    try read_source a acc s with
+    | Assembler.Asm_error (l, m) -> fail "%s: line %d: %s" s l m
+    | Linker.Link_error m -> fail "link: %s" m
+  in
+  let objs, libs = List.fold_left read ([], []) a.srcs in
+  (List.rev objs, List.rev libs)
+
+(* What --dynamic or --shared asks of the linker. *)
+let dynamic_options (a : args) libs =
+  if a.dynamic || a.shared then
+    Some
+      { Dynamic.shared = a.shared; needed = libs; interp = a.interp;
+        runpath = (if a.no_origin then [] else [ "$ORIGIN" ]) @ a.rpath;
+        dsoname = Some (if a.soname <> "" then a.soname else Filename.basename a.out) }
+  else if libs <> [] then error "a .so can only be linked with --dynamic or --shared"
+  else None
+
 let main () =
   let a = parse_args (List.tl (Array.to_list Sys.argv)) in
-  (* each source in order: a .so to link against, or assembly *)
-  let read (objs, libs) s =
-    let data = Toolchain.read_bytes s in
-    if Filename.check_suffix s ".so" then (objs, Dynamic.read_shared data s :: libs)
-    else begin
-      (* Path.read_text: UTF-8, or an uncaught UnicodeDecodeError *)
-      Option.iter (fun m -> prerr_endline m; exit 1) (Toolchain.utf8_error data);
-      (Toolchain.assemble ~target:a.target data :: objs, libs)
-    end in
-  let objs, libs =
-    List.fold_left (fun acc s ->
-        try read acc s with
-        | Assembler.Asm_error (l, m) -> Printf.eprintf "%s: line %d: %s\n" s l m; exit 1
-        | Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1) ([], []) a.srcs in
-  let objs = List.rev objs and libs = List.rev libs in
-  if (a.dynamic || a.shared) && a.target <> Riscv64 then error "--dynamic and --shared are riscv64 only";
-  let dyn =
-    if a.dynamic || a.shared then
-      Some { Dynamic.shared = a.shared; needed = libs; interp = a.interp;
-             runpath = (if a.no_origin then [] else [ "$ORIGIN" ]) @ a.rpath;
-             dsoname = Some (if a.soname <> "" then a.soname else Filename.basename a.out) }
-    else if libs <> [] then error "a .so can only be linked with --dynamic or --shared"
-    else None in
+  let objs, libs = read_sources a in
+  if (a.dynamic || a.shared) && a.target <> Riscv64 then
+    error "--dynamic and --shared are riscv64 only";
+  let dyn = dynamic_options a libs in
   match Dynamic.link ~entry:a.entry ?dyn objs with
   | exe ->
       Toolchain.write_file a.out exe;
       Toolchain.chmod a.out 0o755
-  | exception Linker.Link_error m -> Printf.eprintf "link: %s\n" m; exit 1
+  | exception Linker.Link_error m ->
+      Printf.eprintf "link: %s\n" m;
+      exit 1
 
 (* What Python does not catch ends in a traceback and exit code 1: its last
    line where we know it, otherwise the exception *)
 let () =
+  let traceback line =
+    prerr_endline line;
+    exit 1
+  in
   try main () with
-  | Toolchain.Os_error (e, text) -> Printf.eprintf "%s: %s\n" (Toolchain.os_error_class e) text; exit 1
-  | Sys_error m -> Printf.eprintf "OSError: %s\n" m; exit 1
-  | Out_of_memory -> prerr_endline "MemoryError"; exit 1
-  | e -> prerr_endline (Printexc.to_string e); exit 1
+  | Toolchain.Os_error (e, text) ->
+      traceback (Printf.sprintf "%s: %s" (Toolchain.os_error_class e) text)
+  | Sys_error m -> traceback ("OSError: " ^ m)
+  | Out_of_memory -> traceback "MemoryError"
+  | e -> traceback (Printexc.to_string e)
