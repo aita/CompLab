@@ -104,15 +104,15 @@ let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
 (* The state of one module's compilation (compiler.py ModuleCompiler). *)
 type module_compiler = {
   target : Target.t;
-  optimize : bool;
+  optimize : bool;  (** -O *)
   regalloc : regalloc;
-  k : int;
-  m : Quad.module_;
+  k : int;  (** the number of colours the allocator may use *)
+  m : Quad.module_;  (** rewritten in place *)
   dumps : (Stage.t, string list) Hashtbl.t;  (* stage -> texts, reversed *)
   places : (string * int) list;  (* -O: in-place updates per routine *)
   calls : (string * (int * int)) list;  (* -O: tail calls and inlined calls per routine *)
   promotion : Promote.t option;  (* -O: module-wide facts for register promotion *)
-  tune : Target.tuning option;
+  tune : Target.tuning option;  (** what -O asks of selection and the emitter *)
   callee : int list;  (* the callee-saved registers among the K colours *)
   fcallee : int list;  (* the same for reals *)
 }
@@ -133,19 +133,19 @@ let optimise_module (m : Quad.module_) =
   let calls = Inline.inline_module ~tails m in
   (places, calls)
 
-let create ~target ~optimize ~regalloc ~k (m : Quad.module_) =
+let create ~(target : Target.t) ~optimize ~regalloc ~k (m : Quad.module_) =
   let places, calls = if optimize then optimise_module m else ([], []) in
   let promotion = if optimize then Some (Promote.analyse m) else None in
   let callee =
     let colours_k = Target.colours target k in
     match regalloc with
-    | Irc -> List.filter (fun r -> List.mem r colours_k) target.Target.callee
+    | Irc -> List.filter (fun r -> List.mem r colours_k) target.int.callee
     | Naive -> []
   in
   let fcallee =
     let fcolours_k = Target.fcolours target k in
     match regalloc with
-    | Irc -> List.filter (fun r -> List.mem r fcolours_k) target.fcallee
+    | Irc -> List.filter (fun r -> List.mem r fcolours_k) target.float.callee
     | Naive -> []
   in
   let tune =

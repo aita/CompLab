@@ -27,14 +27,15 @@ let meet a b =
 (* A use of a temp: a φ, a body instruction, or the terminator of a block. *)
 type item = IPhi of phi | IQuad of quad | ITerm
 
+(* The state of one run of the analysis: made by [create], mutated until the worklists are empty. *)
 type t = {
   f : function_;
-  value : (temp, lat) Hashtbl.t;
-  exec_edges : (block_id * block_id, unit) Hashtbl.t;
-  reached : (block_id, unit) Hashtbl.t;
+  value : (temp, lat) Hashtbl.t;  (** the lattice value of every temp (absent: Top) *)
+  exec_edges : (block_id * block_id, unit) Hashtbl.t;  (** the edges found executable *)
+  reached : (block_id, unit) Hashtbl.t;  (** the blocks found reachable *)
   users : (temp, (block_id * item) list) Hashtbl.t;  (* temp -> its uses, in code order *)
-  mutable edge_work : (block_id * block_id) list;
-  mutable ssa_work : temp list;
+  mutable edge_work : (block_id * block_id) list;  (** the CFG worklist *)
+  mutable ssa_work : temp list;  (** the SSA worklist: temps whose value changed *)
 }
 
 let create (f : function_) =
@@ -74,9 +75,9 @@ let visit s b item =
     let v =
       List.fold_left
         (fun v (pr, a) -> if Hashtbl.mem s.exec_edges (pr, b) then meet v (get s a) else v)
-        Top p.pargs
+        Top p.args
     in
-    set s p.pdst v
+    set s p.dst v
   | IQuad q -> (
     match q with
     | Bin { dst; op; a; b = y } -> (
@@ -171,11 +172,11 @@ let rewrite s =
       if Hashtbl.mem s.reached b.id then begin
         List.iter
           (fun p ->
-            p.pargs <-
+            p.args <-
               List.filter_map
                 (fun (k, a) ->
                   if Hashtbl.mem s.exec_edges (k, b.id) then Some (k, sub s a) else None)
-                p.pargs)
+                p.args)
           b.phis;
         b.body <- rewrite_body s b changed;
         map_term_operands (sub s) b.term;

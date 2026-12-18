@@ -9,13 +9,14 @@
 open Sable_ir
 open Quad
 
+(* A natural loop, built by [find_loops] and extended by [insert_preheader]. *)
 type loop = {
   header : block_id;
-  blocks : Probe_set.t;
-  mutable latches : block_id list;
-  mutable parent : loop option;
-  mutable children : loop list;
-  mutable preheader : block_id option;
+  blocks : Probe_set.t;  (** every block of the loop, the header included *)
+  mutable latches : block_id list;  (** the sources of its back edges *)
+  mutable parent : loop option;  (** the loop that contains it *)
+  mutable children : loop list;  (** the loops directly inside it *)
+  mutable preheader : block_id option;  (** the block that alone enters the header from outside *)
 }
 
 let depth l =
@@ -110,7 +111,7 @@ let insert_preheader (f : function_) (l : loop) (d : Dom.t) : block_id =
       | [ v ] -> phi_set phi pre.id v
       | _ ->
         let t = new_temp f in
-        let np = { pdst = t; pargs = [] } in
+        let np = { dst = t; args = [] } in
         List.iter (fun (k, v) -> phi_set np k v) args;
         pre.phis <- pre.phis @ [ np ];
         phi_set phi pre.id (Temp t))

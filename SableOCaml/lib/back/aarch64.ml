@@ -186,6 +186,7 @@ let test s r a b =
   | _ -> None
 
 let branch s r a b target jumps =
+  let jumps = Lazy.force jumps in
   match test s r a b with
   | Some (text, src) -> C.op s ~jumps (Printf.sprintf "%s %s" text target) [] src
   | None ->
@@ -382,9 +383,9 @@ let select (target : Target.t) fsig f callee_saved tune =
   C.use_counts f counts;
   Hashtbl.reset fused;
   C.run
-    (C.make target f ~callee_saved ~tune ~fsig ~fpu ~li ~store_arg ~call_asm:(fun fn -> "bl " ^ fn)
-       ~jump_asm:(fun l -> "b " ^ l) ~quad ~branch ~fconst_asm ~cross ~fbinop ~fload ~fstore
-       ~start_block:fused_compares)
+    (C.make target f ~callee_saved ~tune ~fsig ~fpu
+       { li; store_arg; call_asm = (fun fn -> "bl " ^ fn); jump_asm = (fun l -> "b " ^ l); quad;
+         branch; fconst_asm; cross; fbinop; fload; fstore; start_block = fused_compares })
 
 (* x29 is the stack pointer at entry, the return address at fp-8, the
    caller's fp at fp-16, the slots below. *)
@@ -402,25 +403,21 @@ let epilogue = [ "    sub sp, x29, #16"; "    ldp x29, x30, [sp], #16" ]
 
 let rec target : Target.t =
   { machine = Aarch64;
-    regs;
+    int =
+      { names = regs; args = List.init 8 x; ret = x 0;
+        temps = List.init 8 (fun i -> x (i + 8)) @ [ x 18 ];
+        callee = List.init 10 (fun i -> x (i + 19)); move_asm = "mov `d0, `s0";
+        naive_scratch = [ x 9; x 10; x 11 ] };
+    float =
+      { names = Array.init 32 (Printf.sprintf "d%d"); args = List.init 8 dreg; ret = dreg 0;
+        temps = List.init 16 (fun i -> dreg (i + 16)); callee = List.init 8 (fun i -> dreg (i + 8));
+        move_asm = "fmov `d0, `s0"; naive_scratch = [ dreg 16; dreg 17; dreg 18 ] };
     wide = [ ('w', wregs) ];
     zero = Some 0;
     fp;
-    args = List.init 8 x;
-    ret = x 0;
     link = x 18;
-    temps = List.init 8 (fun i -> x (i + 8)) @ [ x 18 ];
-    callee = List.init 10 (fun i -> x (i + 19));
     kmin = 9;
     k_reason = "x0..x7 are needed for every call";
-    naive_scratch = [ x 9; x 10; x 11 ];
-    move_asm = "mov `d0, `s0";
-    fnames = Array.init 32 (Printf.sprintf "d%d");
-    fargs = List.init 8 dreg;
-    ftemps = List.init 16 (fun i -> dreg (i + 16));
-    fcallee = List.init 8 (fun i -> dreg (i + 8));
-    fmove_asm = "fmov `d0, `s0";
-    fnaive_scratch = [ dreg 16; dreg 17; dreg 18 ];
     prelude = [ "    .text" ];
     format = (fun phys colour i -> Target.generic_format target phys colour i);
     select = (fun fsig f callee_saved _long tune -> select target fsig f callee_saved tune);

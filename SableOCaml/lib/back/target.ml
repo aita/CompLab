@@ -33,32 +33,32 @@ type tuning = {
 
 let default_tuning = { rotate = true; hoist = true; near = []; saved = 0; wrap = None }
 
+(** The registers of one class, integer (temps 0..31) or floating point (temps 32..63,
+    doc/23-real.md). Written once per machine in [Riscv64], [Aarch64] and [X86_64]; read-only. *)
+type regfile = {
+  names : string array;
+      (** assembly names, indexed by the temp (integer) or by the temp minus 32 (floating point) *)
+  args : int list;  (** the argument registers, in order *)
+  ret : int;  (** the register that returns a result *)
+  temps : int list;  (** caller-saved registers that are not arguments *)
+  callee : int list;  (** callee-saved registers the allocator may use *)
+  move_asm : string;  (** the register move, as an assembly template *)
+  naive_scratch : int list;  (** the registers the naive allocator keeps for its own use *)
+}
+
+(** One machine, built once per run by [Riscv64.target] and the like; read-only. *)
 type t = {
   machine : Machine.t;
-  regs : string array;  (** 32 names: regs.(t) for temp t < 32 *)
+  int : regfile;
+  float : regfile;
   wide : (char * string array) list;
       (** other widths: 'b' byte (x86), 'd' 32-bit (x86), 'w' 32-bit (AArch64) *)
   zero : int option;  (** a register that reads 0, if the machine has one *)
-  fp : int;
-  args : int list;
-  ret : int;
+  fp : int;  (** the frame pointer *)
   link : int;  (** the static link, on a call to a nested routine *)
-  temps : int list;  (** caller-saved registers that are not arguments *)
-  callee : int list;  (** callee-saved registers the allocator may use *)
-  kmin : int;
-  k_reason : string;
-  naive_scratch : int list;
-  move_asm : string;
-  prelude : string list;
-  (* The floating-point registers, temps 32..63 (doc/23-real.md): their names,
-     the argument registers, the caller-saved ones that are not arguments, the
-     callee-saved ones, the move, and the naive allocator's scratch registers. *)
-  fnames : string array;
-  fargs : int list;
-  ftemps : int list;
-  fcallee : int list;
-  fmove_asm : string;
-  fnaive_scratch : int list;
+  kmin : int;  (** the least K the allocator accepts *)
+  k_reason : string;  (** why K cannot go below [kmin] *)
+  prelude : string list;  (** the lines that open the assembly file *)
   format : int -> colour option -> instr -> string;  (** [format phys colour i] *)
   select :
     (string * Quad.fsig) list -> Quad.function_ -> int list -> bool -> tuning option -> instr list;
@@ -83,19 +83,19 @@ type t = {
 let name t = Machine.name t.machine
 
 (** The registers a call clobbers. *)
-let caller t = t.temps @ t.args
+let caller t = t.int.temps @ t.int.args
 
 (** Caller-saved first, the arguments from the last one down, callee-saved last. *)
-let allocatable t = t.temps @ List.rev t.args @ t.callee
+let allocatable t = t.int.temps @ List.rev t.int.args @ t.int.callee
 
 let kmax t = List.length (allocatable t)
 
-let fret t = List.hd t.fargs
+let fret t = t.float.ret
 
 (** The floating-point registers a call clobbers. *)
-let fcaller t = t.ftemps @ t.fargs
+let fcaller t = t.float.temps @ t.float.args
 
-let fallocatable t = t.ftemps @ List.rev t.fargs @ t.fcallee
+let fallocatable t = t.float.temps @ List.rev t.float.args @ t.float.callee
 
 (** The floating-point colours for --k k: the same rule as [colours], with at
     most as many as there are (doc/23-real.md §5). *)
@@ -103,8 +103,9 @@ let fcolours t k =
   let alloc = fallocatable t in
   if k >= List.length alloc then alloc
   else
-    let rest = List.filteri (fun i _ -> i < k - List.length t.fargs) (t.ftemps @ t.fcallee) in
-    List.filter (fun r -> List.mem r t.fargs || List.mem r rest) alloc
+    let rf = t.float in
+    let rest = List.filteri (fun i _ -> i < k - List.length rf.args) (rf.temps @ rf.callee) in
+    List.filter (fun r -> List.mem r rf.args || List.mem r rest) alloc
 
 (** The first [k] colours: every argument register always, then the temps,
     then the callee-saved registers, in the allocatable order. *)
@@ -113,8 +114,9 @@ let colours t k =
   if k >= List.length alloc then alloc
   else if k < t.kmin then invalid_arg (Printf.sprintf "K must be at least %d: %s" t.kmin t.k_reason)
   else
-    let rest = List.filteri (fun i _ -> i < k - List.length t.args) (t.temps @ t.callee) in
-    List.filter (fun r -> List.mem r t.args || List.mem r rest) alloc
+    let rf = t.int in
+    let rest = List.filteri (fun i _ -> i < k - List.length rf.args) (rf.temps @ rf.callee) in
+    List.filter (fun r -> List.mem r rf.args || List.mem r rest) alloc
 
 (** What the command line says when --k is out of range. *)
 let k_error t =
@@ -130,9 +132,9 @@ let reg_name t ?colour ?width ?(phys = 32) r =
   match colour, width with
   | None, Some w -> Printf.sprintf "%%%d.%c" r w
   | None, None -> "%" ^ string_of_int r
-  | Some r, _ when r >= 32 -> t.fnames.(r - 32)
+  | Some r, _ when r >= 32 -> t.float.names.(r - 32)
   | Some r, Some w -> (List.assoc w t.wide).(r)
-  | Some r, None -> t.regs.(r)
+  | Some r, None -> t.int.names.(r)
 
 (** An instruction as text: `d0 and `s1 become register names; a suffix .b,
     .w names the register at another width (the regex `([sd])(\d+)(?:\.([a-z]))?). *)

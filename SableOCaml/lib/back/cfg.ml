@@ -31,7 +31,7 @@ let remove_unreachable (f : function_) : block_id list =
   List.iter (Ordered_table.remove f.blocks) gone;
   List.iter
     (fun b ->
-      List.iter (fun p -> p.pargs <- List.filter (fun (k, _) -> IS.mem k keep) p.pargs) b.phis)
+      List.iter (fun p -> p.args <- List.filter (fun (k, _) -> IS.mem k keep) p.args) b.phis)
     (blocks f);
   gone
 
@@ -72,7 +72,7 @@ let split_critical_edges (f : function_) : (block_id * block_id * block_id) list
       m.term <- Jump { target = s };
       List.iter
         (fun p ->
-          match List.assoc_opt b p.pargs with
+          match List.assoc_opt b p.args with
           | Some v ->
             phi_remove p b;
             phi_set p m.id v

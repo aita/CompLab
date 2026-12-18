@@ -32,11 +32,12 @@ let is_set_op fn =
   | Some (Set_union | Set_inter | Set_diff) -> true
   | _ -> false
 
+(* One in-place pass over a routine: made by [rewrite_function], mutated as quads are replaced. *)
 type pass = {
   f : function_;
-  refs : (int, int) Hashtbl.t;
-  aligned : string list;
-  mutable count : int;
+  refs : (int, int) Hashtbl.t;  (** slot -> how many FrameAddrs name it, in the whole module *)
+  aligned : string list;  (** the data labels aligned for 8-byte accesses *)
+  mutable count : int;  (** the rewrites made *)
   nuses : (temp, int) Hashtbl.t;  (* occurrences as an operand *)
   ndefs : (temp, int) Hashtbl.t;  (* quads of the bodies that define it *)
 }
@@ -603,7 +604,7 @@ let drop_dead_slots (m : module_) changed =
     rewrites in each. *)
 let inplace_module (m : module_) : (string * int) list =
   let refs = slot_refs m in
-  let aligned = List.filter_map (fun d -> if d.dalign >= 8 then Some d.label else None) m.data in
+  let aligned = List.filter_map (fun d -> if d.align >= 8 then Some d.label else None) m.data in
   let out = List.map (fun f -> (f.name, rewrite_function refs aligned f)) m.functions in
   drop_dead_slots m (fun f -> List.assoc f.name out > 0);
   out
