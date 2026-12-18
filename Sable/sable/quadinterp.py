@@ -15,7 +15,7 @@ from dataclasses import dataclass
 
 from . import quad as Q
 from .quad import Imm, Operand
-from .runtime import DATA_BASE, STACK_TOP, Exit, Memory, Runtime
+from .runtime import DATA_BASE, Exit, Memory, Runtime
 
 
 @dataclass(slots=True)
@@ -31,7 +31,7 @@ class Result:
 FUEL = 50_000_000
 SIGSEGV = -11
 STACK_SIZE = 1 << 23        # 8 MiB, as the machine's stack
-PAGE_SIZE = 4096            # the heap starts on a page of its own
+PAGE_SIZE = 4096            # the stack and the heap start on pages of their own
 
 
 class OutOfFuel(Exception):
@@ -69,24 +69,31 @@ class Interp:
     def __init__(self, m: Q.Module, stdin: bytes, fuel: int) -> None:
         self.m = m
         self.funcs = {f.name: f for f in m.functions}
-        self.mem = Memory()
 
-        # The static data is laid out from DATA_BASE, as the linker does; the heap follows.
+        # The static data is laid out from DATA_BASE, as the linker does; the
+        # stack (STACK_SIZE) follows on pages of its own, then the heap, which
+        # grows (runtime.Memory.grow) up to MEM_LIMIT. The machine code has the
+        # stack at the top of the address space instead; no program sees where.
         self.labels: dict[str, int] = {}
         a = DATA_BASE
         for d in m.data:
             a = (a + d.align - 1) // d.align * d.align
             self.labels[d.label] = a
-            if d.init is not None:
-                self.mem.b[a:a + len(d.init)] = d.init
             a += d.size
-        self.rt = Runtime(self.mem, (a + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE, stdin)
+        self.stack_top = (a + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE + STACK_SIZE
+        heap = self.stack_top + PAGE_SIZE
+        self.mem = Memory(heap)
+        for d in m.data:
+            if d.init is not None:
+                a = self.labels[d.label]
+                self.mem.b[a:a + len(d.init)] = d.init
+        self.rt = Runtime(self.mem, heap, stdin)
 
         self.layouts = {f.name: frame_layout(f) for f in m.functions}
         self.slot_offset: dict[int, int] = {}
         for f in m.functions:
             self.slot_offset.update(self.layouts[f.name][0])
-        self.sp = STACK_TOP
+        self.sp = self.stack_top
         self.fuel = fuel
         self.steps = 0
 
@@ -113,7 +120,7 @@ class Interp:
         size = self.layouts[f.name][1]
         fp = self.sp
         self.sp -= size
-        if self.sp < STACK_TOP - STACK_SIZE:
+        if self.sp < self.stack_top - STACK_SIZE:
             raise MemoryError("stack overflow")
         env: dict[int, int] = dict(zip(f.params, args))
         if f.link is not None:

@@ -419,6 +419,8 @@ end.
 | 8 | メモリの集合が左、レジスタの集合が右の比較 | 機械語と解釈実行器 | `setleft.pas`、`setmix.pas` | `lower.set_value`・`semant`（集合の演算の型）、Lean と OCaml も |
 | 9 | Lean の `sablec -O0` が `tidy` を 2 回掛け、ブロックのラベルが 1 つ消える | 3 つの実装の同一性 | `whilefalse.pas`（`test_sablec.py`） | Lean の `Back.compileFunction`（`tidied`） |
 | 10 | 左の `[]` が右の `[k]` を小さい集合にし、k = 255 が落ちる | 畳み込みと実行時の計算 | `emptyleft.pas` | `semant.set_cons`、Lean と OCaml も |
+| 16 | 解釈実行器のメモリが 32 MiB で、64 MiB の変数や大きな `New` が止まる | （バグ探し） | `bigmem.pas` | `runtime.Memory`・`quadinterp`、OCaml の `Quadinterp` |
+| 17 | OCaml の解釈実行器で `[0..MaxInt]` が空の集合 | （バグ探し） | `setrangemax.pas` | OCaml の `Quadinterp.rt_call`（`Set_range`） |
 
 **バグ 1 — `[] = []` で下降が落ちる**（`examples/emptyset.pas`、`KNOWN_BUGS` の `empty-set-compare`）。
 
@@ -574,6 +576,18 @@ Python に合わせました）。
 0..255 の集合になり、左の `[]` はその型をもらい直します。その副作用として、`[] = [300]` と
 `[] <= [k, 300]` も、`[300] = []` が前からそうだったのと同じく「constant set element out of range」で
 拒まれるようになりました。
+
+**バグ 16 — 解釈実行器のメモリが 32 MiB**（`examples/bigmem.pas`）。性質の試験ではなく、3 つの実装を
+大きな入力で比べるバグ探しで見つけたものです。言語は 1 つ 64 MiB までの変数を許し、機械語のヒープは
+`brk` で伸びるのに、Python と OCaml の解釈実行器はメモリを 32 MiB に固定していたので、64 MiB の
+大域変数は「bad address」、1 MiB の `New` 40 回は Runtime error 203 で止まりました。直し方：
+メモリをデータとスタックの分から始め、ヒープに合わせて伸ばします（1 GiB まで。
+[3 章 §11](03-quad.md)）。
+
+**バグ 17 — OCaml の解釈実行器で `[0..MaxInt]` が空**（`examples/setrangemax.pas`）。`__rt_set_range` の
+OCaml 版が、範囲の両端を `Int64.to_int` で `int`（63 ビット）にしてから 0..255 に切っていたので、
+2^62 以上の端が負に折り返り、`i := 0; j := MaxInt; b := [i..j]` が空の集合になりました。直し方：
+`Int64` のまま切ってから `int` にします。
 
 ---
 
