@@ -58,7 +58,14 @@ let fits32 n = -(1 lsl 31) <= n && n < 1 lsl 31
 
 (* What the rules need: the target, the colours, the registers never
    rewritten (fp, zero, sp), the spill slots and the spill instructions. *)
-type rules = { tg : Target.t; colour : colour; fixed : int list; spills : int list; load : string; store : string }
+type rules = {
+  tg : Target.t;
+  colour : colour;
+  fixed : int list;
+  spills : int list;
+  load : string;  (** the assembly of a spill load (register and slot 0) *)
+  store : string;  (** the assembly of a spill store (register and slot 0) *)
+}
 
 let plain r ts = List.for_all (fun t -> not (List.mem (reg r.colour t) r.fixed)) ts
 (* of the floating-point registers' kind if d is in one: AArch64 spills both kinds with the same asm *)
@@ -199,24 +206,39 @@ let scaled r x y live =
     else address r x y live "lsl `d0, `s0, #3" scaled_table
   | _ -> None
 
+(* The rules' view of the target and the allocation. *)
+let rules_of (tg : Target.t) colour spills =
+  (* the stack pointer, where it is an ordinary register number *)
+  let sp = match tg.machine with Riscv64 -> [ 2 ] | X86_64 -> [ 5 ] | Aarch64 -> [] in
+  let asm_of = function Oper { asm; _ } -> asm | _ -> "" in
+  { tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills;
+    load = asm_of (tg.spill_load 0 0 false); store = asm_of (tg.spill_store 0 0 false) }
+
+(* Join the last two instructions of [out] (last first) as long as a rule
+   joins them; [count] counts the rules applied. *)
+let rec join_tail r pairs here count out =
+  match out with
+  | y :: x :: rest when (match (x, y) with Label _, _ | _, Label _ -> false | _ -> true) -> (
+    match reload r x y with
+    | Some z ->
+      incr count;
+      join_tail r pairs here count (z :: x :: rest)
+    | None -> (
+      match List.find_map (fun rule -> rule x y here) pairs with
+      | Some z ->
+        incr count;
+        join_tail r pairs here count (z :: rest)
+      | None -> out))
+  | _ -> out
+
 (** The rewritten code and the number of rewrites. *)
-let peephole (code : instr list) (colour : colour) (tg : Target.t) (spills : int list) : instr list * int =
+let peephole (code : instr list) (colour : colour) (tg : Target.t) (spills : int list)
+    : instr list * int =
   let code = Array.of_list (merge_moves code colour) in
   let live = if tg.machine = Aarch64 then Liveness.liveness code else [||] in
-  (* the stack pointer, where it is an ordinary register number *)
-  let sp =
-    match tg.machine with
-    | Riscv64 -> [ 2 ]
-    | X86_64 -> [ 5 ]
-    | Aarch64 -> []
-  in
-  let asm_of = function Oper { asm; _ } -> asm | _ -> "" in
-  let r =
-    { tg; colour; fixed = (tg.fp :: Option.to_list tg.zero) @ sp; spills; load = asm_of (tg.spill_load 0 0 false);
-      store = asm_of (tg.spill_store 0 0 false) }
-  in
+  let r = rules_of tg colour spills in
   let pairs = [ fold r; lea r; index r; scaled r ] in
-  let n = ref 0 in
+  let count = ref 0 in
   (* the output, last first *)
   let out = ref [] in
   Array.iteri
@@ -224,31 +246,12 @@ let peephole (code : instr list) (colour : colour) (tg : Target.t) (spills : int
       let i =
         match identity r i with
         | Some y ->
-          incr n;
+          incr count;
           y
         | None -> i
       in
-      out := i :: !out;
       let here = if Array.length live > 0 then live.(k) else Liveness.IS.empty in
-      (* the last two of the output, as long as a rule joins them *)
-      let rec join () =
-        match !out with
-        | y :: x :: rest when (match (x, y) with Label _, _ | _, Label _ -> false | _ -> true) -> (
-          match reload r x y with
-          | Some z ->
-            incr n;
-            out := z :: x :: rest;
-            join ()
-          | None -> (
-            match List.find_map (fun rule -> rule x y here) pairs with
-            | Some z ->
-              incr n;
-              out := z :: rest;
-              join ()
-            | None -> ()))
-        | _ -> ()
-      in
-      join ())
+      out := join_tail r pairs here count (i :: !out))
     code;
   (* the moves the rules made whose ends share a register go too *)
-  (merge_moves (List.rev !out) colour, !n)
+  (merge_moves (List.rev !out) colour, !count)
