@@ -20,9 +20,9 @@ let () =
     else
       let module F = Sable_front.Front in
       match F.compile_program_ex ~search:!search src with
-      | Ok [ p ] -> Ok (F.lowered p).m
-      | Ok (p :: _) when p.is_unit -> Ok (F.lowered p).m   (* a unit alone, as Python *)
-      | Ok ps -> Ok (F.merge (List.map (fun p -> (F.lowered p).m) ps))
+      | Ok [ p ] -> Ok (F.lowered p).quad
+      | Ok (p :: _) when p.is_unit -> Ok (F.lowered p).quad   (* a unit alone, as Python *)
+      | Ok ps -> Ok (F.merge (List.map (fun p -> (F.lowered p).quad) ps))
       | Error e -> Error e
   in
   match result with

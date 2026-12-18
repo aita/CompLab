@@ -63,18 +63,19 @@ let index o =
   let at (i, e) = if e.opt = o then Some i else None in
   Option.get (Seq.find_map at (Array.to_seqi table))
 
-(* The command line, as argparse leaves it. *)
+(* The command line, as argparse leaves it: [defaults] with each option's
+   setting applied in turn ([parse_args]). *)
 type args = {
-  srcs : string list;
-  out : string;
+  srcs : string list;               (* assembly files, and .so files to link against *)
+  out : string;                     (* -o *)
   target : Machine.t;
-  entry : string;
+  entry : string;                   (* -e: the entry symbol *)
   dynamic : bool;
   shared : bool;
-  interp : string;
-  rpath : string list;
+  interp : string;                  (* --dynamic-linker: PT_INTERP with --dynamic *)
+  rpath : string list;              (* -rpath, in order *)
   no_origin : bool;
-  soname : string;
+  soname : string;                  (* --soname, with --shared *)
 }
 
 let defaults =

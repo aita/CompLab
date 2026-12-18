@@ -6,7 +6,7 @@
 val str_lit : string -> string
 
 (** Where an expression is printed, and which integers are printed in hex. *)
-type printer = { b : Buffer.t; hex : int64 -> bool }
+type printer = { buf : Buffer.t; hex : int64 -> bool }
 
 (** An expression, parenthesised when its precedence level is below [at]
     (0 relational, 1 adding, 2 multiplying, 3 a factor). *)
