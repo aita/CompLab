@@ -26,7 +26,8 @@ let unop_text = function Neg -> "-" | Pos -> "+" | Not -> "not"
 let binop_text = function
   | Eq -> "=" | Ne -> "<>" | Lt -> "<" | Le -> "<=" | Gt -> ">" | Ge -> ">=" | In -> "in"
   | Add -> "+" | Sub -> "-" | Or -> "or" | Xor -> "xor"
-  | Mul -> "*" | RDiv -> "/" | Div -> "div" | Mod -> "mod" | And -> "and" | Shl -> "shl" | Shr -> "shr"
+  | Mul -> "*" | RDiv -> "/" | Div -> "div" | Mod -> "mod" | And -> "and"
+  | Shl -> "shl" | Shr -> "shr"
 
 (* The comparisons =, <>, <, <=, >, >= (not "in"). *)
 let is_rel = function Eq | Ne | Lt | Le | Gt | Ge -> true | _ -> false
@@ -42,14 +43,16 @@ and edesc =
   | Field of expr * string * string (* base, field name (lower case), as written *)
   | Index of expr * expr * bool     (* base, index, {$R+} in force; a[i, j] = a[i][j] *)
   | Deref of expr * bool
-  | Call of expr * arg list * bool  (* {$R+} in force at "(": value arguments and Read are checked *)
+  | Call of expr * arg list * bool
+      (* the bool: {$R+} in force at "(", so value arguments and Read are checked *)
   | Unary of unop * expr
   | Binary of binop * expr * expr
   | SetCons of (expr * expr option) list
   | AddrOf of expr
   | InitList of expr list           (* an aggregate (1, 2, 3) *)
 
-and arg = { apos : pos; aexpr : expr; width : expr option; decimals : expr option (* Write(x:8:3) *) }
+(* width and decimals: Write(x:8:3) *)
+and arg = { apos : pos; aexpr : expr; width : expr option; decimals : expr option }
 
 type stmt = { sid : int; spos : pos; s : sdesc }
 
@@ -93,7 +96,8 @@ and routine = {
   rpos : pos;
   rname : name;
   params : param list;
-  result : type_expr option;      (* None for a procedure, or a function's body that leaves it out *)
+  (* None for a procedure, or a function's body that leaves it out *)
+  result : type_expr option;
   rbody : block option;           (* None for a forward declaration (or a heading) *)
   is_fn : bool;
 }

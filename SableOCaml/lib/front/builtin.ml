@@ -77,9 +77,10 @@ let to_string = function
 (* The builtins that are procedures: calling one as a function is an error,
    and so is calling any other builtin as a statement. *)
 let is_procedure = function
-  | Write | Writeln | Read | Readln | Inc | Dec | Str | Halt | New | Dispose | Break | Continue | Exit
-  | Runerror ->
+  | Write | Writeln | Read | Readln | Inc | Dec | Str | Halt | New | Dispose
+  | Break | Continue | Exit | Runerror ->
       true
   | Ord | Chr | Succ | Pred | Low | High | Length | Copy | Pos | Upcase | Abs | Sqr | Odd | Sizeof
-  | Sqrt | Sin | Cos | Arctan | Exp | Ln | Trunc | Round | Int | Frac | Pi | Realbits | Bitsreal | Cast ->
+  | Sqrt | Sin | Cos | Arctan | Exp | Ln | Trunc | Round | Int | Frac | Pi
+  | Realbits | Bitsreal | Cast ->
       false
