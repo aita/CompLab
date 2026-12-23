@@ -93,8 +93,63 @@ let report_row file =
   | Ok r -> { row with cycles = r.cycles; ok = r.text = want }
   | Error _ -> row
 
+(* ---------- the results tables (design §8) ---------- *)
+
+let scratch name =
+  let d = Filename.concat (Filename.get_temp_dir_name ()) ("tayra_tables_" ^ name) in
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote d));
+  d
+
+let main_table dir =
+  print_endline "### 主な結果\n";
+  print_endline Report.header;
+  List.iter (fun (e, sets, label) ->
+      let path = Filename.concat dir (e ^ ".c") in
+      print_endline (Report.line (Report.row ~dir:(scratch e) ~cells:true ~example:e ~label ~sets path)))
+    (Report.variants (Filename.concat dir "variants.txt"))
+
+let first = function c :: _ -> c | [] -> 0
+
+let clock_table dir =
+  print_endline "\n### クロック周期と状態数\n";
+  print_endline "| 例 | 周期（ns） | 状態 | サイクル | 実時間（ns） | 一致 |\n|---|---|---|---|---|---|";
+  List.iter (fun e ->
+      List.iter (fun ns ->
+          let r = Report.row ~dir:(scratch e) ~cells:false ~example:e ~label:""
+              ~sets:[ Printf.sprintf "func=clock ns=%d" ns ] (Filename.concat dir (e ^ ".c")) in
+          Printf.printf "| %s | %d | %d | %d | %d | %s |\n%!" e ns r.states (first r.cycles)
+            (ns * first r.cycles) (if r.ok then "○" else "×")) [ 5; 10; 20 ])
+    [ "popcount"; "crc32"; "sort8"; "isqrt"; "diffeq" ]
+
+let narrow_table dir =
+  print_endline "\n### 幅の縮小\n";
+  print_endline "| 例 | レジスタ（ビット）なし → あり | 演算器（ビット）なし → あり | セル なし → あり | 一致 |\n|---|---|---|---|---|";
+  List.iter (fun e ->
+      let path = Filename.concat dir (e ^ ".c") in
+      let measure on =
+        Compile.narrowing := on;
+        let r = Report.row ~dir:(scratch e) ~cells:true ~example:e ~label:"" ~sets:[] path in
+        let prog = Frontend.load path in
+        (r, Report.op_bits (Compile.hardware prog)) in
+      let (off, ob0), (on, ob1) = (measure false, measure true) in
+      let c = function Some n -> string_of_int n | None -> "-" in
+      Printf.printf "| %s | %d → %d | %d → %d | %s → %s | %s |\n%!" e off.reg_bits on.reg_bits ob0 ob1
+        (c off.cells) (c on.cells) (if off.ok && on.ok then "○" else "×"))
+    [ "gcd"; "gcd_sub"; "dot"; "fir"; "matmul"; "popcount"; "crc32"; "sort8"; "prefix_sum"; "isqrt"; "diffeq" ]
+
+let fds_table dir =
+  print_endline "\n### リストスケジューリングと force-directed\n";
+  print_endline "| 例 | ステップ | リスト（加算・比較・乗算） | force-directed（加算・比較・乗算） |\n|---|---|---|---|";
+  List.iter (fun e ->
+      let r = Fds.compare (Compile.cdfg (Frontend.load (Filename.concat dir (e ^ ".c")))) in
+      let show l = String.concat " / " (List.map (fun k -> string_of_int (List.assoc k l)) [ "add"; "cmp"; "mul" ]) in
+      Printf.printf "| %s | %d | %s | %s |\n%!" e r.steps (show r.list_units) (show r.fds_units))
+    [ "popcount"; "crc32"; "sort8"; "isqrt"; "gcd_sub"; "diffeq" ]
+
 let () =
   match Array.to_list Sys.argv with
+  | [ _; "tables"; dir ] ->
+      main_table dir; clock_table dir; narrow_table dir; fds_table dir
   | _ :: "report" :: files ->
       print_endline Report.header;
       List.iter (fun f ->
@@ -111,6 +166,10 @@ let () =
         | "clang" -> run_clang prog file
         | "cdfg" -> print_string (Cdfg.to_string (Compile.cdfg prog))
         | "sched" -> print_schedule prog
+        | "fds" ->
+            let r = Fds.compare (Compile.cdfg prog) in
+            let show l = String.concat " " (List.map (fun (k, n) -> Printf.sprintf "%s=%d" k n) l) in
+            Printf.printf "steps %d\nlist: %s\nfds:  %s\n" r.steps (show r.list_units) (show r.fds_units)
         | "fsmd" -> print_string (Fsmd.to_string (Compile.hardware prog).fsmd)
         | "build" -> print_string (Verilog.design (Compile.hardware prog).fsmd)
         | "sim" -> simulate prog file
