@@ -43,9 +43,37 @@ let run () =
   List.iter checker (Harness.examples ());
   List.iter simulate (Harness.examples ())
 
+(* The pipelined examples under each requested II, with the II expected. *)
+let variants = [ ("dot", "pipeline II=1", 1); ("dot", "pipeline II=2", 2); ("fir", "pipeline II=1", 1);
+                 ("fir", "pipeline II=2", 2); ("matmul", "pipeline II=1", 1);
+                 ("matmul", "pipeline II=2", 2); ("prefix_sum", "pipeline II=1", 2) ]
+
+let variant (name, loop, want_ii) =
+  let path = Printf.sprintf "../examples/%s.c" name in
+  let prog, _, tests = Harness.load_example path in
+  let prog = Directives.apply (Directives.add Directives.none ("loop=" ^ loop)) prog in
+  let hw = Compile.hardware prog in
+  let iis = Array.to_list hw.sched.blocks |> List.filter_map (fun (b : Sched.block) ->
+      Option.map (fun (p : Sched.pipe) -> p.ii) b.pipe) in
+  let dir = Harness.scratch ("var_" ^ name) in
+  let want = Harness.interp_text prog tests in
+  match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
+  | Ok r ->
+      Harness.check_detail
+        (Printf.sprintf "%s, %s: II %s, cycles %s" name loop
+           (String.concat "," (List.map string_of_int iis))
+           (String.concat " " (List.map string_of_int r.cycles)))
+        (r.text = want && iis = [ want_ii ]) (Printf.sprintf "interp:\n%siverilog:\n%s" want r.text)
+  | Error e -> Harness.check_detail (name ^ " " ^ loop) false e
+
+let pipelined = ref 0
+
 let random_sim src =
   let prog, _, tests = Test_mid.outputs_of src in
-  let hw = Compile.hardware prog in
+  let hw = try Compile.hardware prog with e ->
+    QCheck.Test.fail_reportf "saved as %s\n%s"
+      (Test_mid.save (Printf.sprintf "crash_%d.c" (Hashtbl.hash src)) src) (Printexc.to_string e) in
+  if Array.exists (fun (b : Sched.block) -> b.pipe <> None) hw.sched.blocks then incr pipelined;
   let dir = Harness.scratch "sim_random" in
   let want = Harness.interp_text prog tests in
   match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
@@ -58,5 +86,8 @@ let random_sim src =
 
 let run () =
   run ();
+  List.iter variant variants;
   let all = { Progen.arrays = true; loops = true; directives = true } in
-  Test_mid.qcheck "random programs: interp = iverilog" 100 all random_sim
+  Test_mid.qcheck "random programs: interp = iverilog" 200 all random_sim;
+  Harness.check (Printf.sprintf "random programs with a pipelined loop: %d of 200" !pipelined)
+    (!pipelined >= 20)

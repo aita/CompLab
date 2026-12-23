@@ -9,7 +9,14 @@ type t = {
   fu_of : (int * int, int) Hashtbl.t;
   regs : reg array;
   reg_of : (int, int) Hashtbl.t;
+  plans : Pipe.plan list;
 }
+
+let piped (s : Sched.t) b = s.blocks.(b).pipe <> None
+let ii_of (s : Sched.t) b = match s.blocks.(b).pipe with Some p -> p.ii | None -> max_int
+
+(* The state a step of a block runs in: a kernel slot for a pipelined block. *)
+let slot_of s b step = if piped s b then step mod ii_of s b else step
 
 let defs (f : func) (s : Sched.t) =
   let t = Hashtbl.create 256 in
@@ -32,9 +39,11 @@ let uses (f : func) (s : Sched.t) =
       let last = bs.n_steps - 1 in
       List.iteri (fun j (i : instr) -> match i.op with
           | Phi _ -> ()
-          | op -> List.iter (fun v -> add_use t v (b.bid, bs.slots.(j).step)) (operands op))
+          | op -> List.iter (fun v -> add_use t v (b.bid, slot_of s b.bid bs.slots.(j).step))
+                    (operands op))
         b.instrs;
       (match b.term with
+       | Branch (c, _, _) when piped s b.bid -> add_use t c (b.bid, ii_of s b.bid - 1)
        | Branch (c, _, _) -> add_use t c (b.bid, last)
        | Return (Some v) -> add_use t v (b.bid, last)
        | _ -> ());
@@ -48,7 +57,7 @@ let uses (f : func) (s : Sched.t) =
 let needs_reg (f : func) (s : Sched.t) =
   let defs = defs f s and uses = uses f s in
   let out = ref [] in
-  Array.iter (fun (b : block) ->
+  Array.iter (fun (b : block) -> if not (piped s b.bid) then
       List.iter (fun (i : instr) -> match (i.dst, i.op) with
           | Some _, Const _ -> ()
           | Some d, (Phi _ | Param _) -> out := d :: !out
@@ -83,7 +92,7 @@ let trivial (f : func) (s : Sched.t) =
   let reg_of = Hashtbl.create 64 in
   List.iteri (fun k (v : value) -> Hashtbl.replace reg_of v.id k) vals;
   let regs = List.map (fun (v : value) -> { rwidth = v.width; name = Printf.sprintf "v%d" v.id }) vals in
-  { fus = Array.of_list (List.rev !fus); fu_of; regs = Array.of_list regs; reg_of }
+  { fus = Array.of_list (List.rev !fus); fu_of; regs = Array.of_list regs; reg_of; plans = [] }
 
 (* ---------- sharing units ---------- *)
 
@@ -112,7 +121,7 @@ let share_units cfg (f : func) (s : Sched.t) =
       let step j = s.blocks.(b.bid).slots.(j).step in
       let ops = List.stable_sort (fun (j, _, _) (k, _, _) -> compare (step j) (step k)) ops in
       List.iter (fun (j, i, r) ->
-          let need = List.init (Cost.busy i) (fun x -> (b.bid, step j + x)) in
+          let need = List.init (Cost.busy i) (fun x -> (b.bid, slot_of s b.bid (step j + x))) in
           let free = List.filter (fun u -> u.ukind = r && u.ulat = Cost.latency i
                                            && not (List.exists (fun p -> List.mem p u.busy) need))
               !units in
@@ -149,7 +158,8 @@ let state_succs (f : func) (s : Sched.t) idx n =
       for st = 0 to last do
         let me = Hashtbl.find idx (b.bid, st) in
         succ.(me) <- (if st < last then [ Hashtbl.find idx (b.bid, st + 1) ]
-                      else List.map (fun t -> Hashtbl.find idx (t, 0)) (succs b))
+                      else List.map (fun t -> Hashtbl.find idx (t, 0)) (succs b));
+        if piped s b.bid && st = last - 1 then succ.(me) <- Hashtbl.find idx (b.bid, 0) :: succ.(me)
       done) f.blocks;
   succ
 
@@ -228,4 +238,6 @@ let left_edge lts =
 let share cfg f s =
   let fus, fu_of = share_units cfg f s in
   let regs, reg_of = left_edge (lifetimes f s) in
-  { fus; fu_of; regs; reg_of }
+  let plans, extra = Pipe.plan f s ~first:(Array.length regs) in
+  let extra = Array.of_list (List.map (fun (w, name) -> { rwidth = w; name }) extra) in
+  { fus; fu_of; regs = Array.append regs extra; reg_of; plans }

@@ -84,7 +84,9 @@ and for_loop env d =
   let i = fresh env "k" in
   let env' = { env with vars = { name = i; ty = "int"; mut = false } :: env.vars } in
   let pragma = if env.feats.directives then
-      oneofl [ ""; "#pragma tayra unroll\n"; "#pragma tayra unroll factor=2\n" ] else return "" in
+      oneofl [ ""; "#pragma tayra unroll\n"; "#pragma tayra unroll factor=2\n";
+               "#pragma tayra pipeline II=1\n"; "#pragma tayra pipeline II=2\n";
+               "#pragma tayra pipeline II=1\n" ] else return "" in
   map3 (fun n p body -> Printf.sprintf "for (int %s = 0; %s < %d; %s++) {\n%s%s\n}" i i n i p
            (indent body)) (int_range 0 4) pragma (stmts env' (d - 1))
 

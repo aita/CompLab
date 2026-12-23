@@ -10,7 +10,7 @@ type hw = { g : Cdfg.func; sched : Sched.t; bind : Bind.t; fsmd : Fsmd.t }
 let hardware ?config prog =
   let g = cdfg prog in
   let config = match config with Some c -> c | None -> Sched.default_config g in
-  let sched = Sched.schedule config g in
+  let sched = Modulo.apply config g (Sched.schedule config g) in
   let bind = Bind.share config g sched in
   (match Schedcheck.check config g sched bind with
    | [] -> ()

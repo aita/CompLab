@@ -38,21 +38,43 @@ let check_deps (cfg : Sched.config) out bid instrs (slots : Sched.slot array) is
           err out "B%d: instr %d ends at %.2f ns, past the %.1f ns clock" bid j (sj.start +. dl) cfg.clock);
       Option.iter (fun (d : value) -> Hashtbl.replace def d.id j) i.dst) instrs
 
-let check_resources cfg f out bid instrs (slots : Sched.slot array) n_steps =
+let check_resources cfg f out bid instrs (slots : Sched.slot array) n_steps pipe =
   let used = Hashtbl.create 32 in
+  let wrap t = match pipe with Some (p : Sched.pipe) -> t mod p.ii | None -> t in
+  let horizon = match pipe with Some p -> p.stages * p.ii | None -> n_steps in
   Array.iteri (fun j (i : instr) ->
       if not (is_free i) then (
         let s = slots.(j).step in
         let fin = match i.dst with Some _ -> s + Cost.latency i | None -> s in
-        if fin >= n_steps then err out "B%d: instr %d finishes in step %d of %d" bid j fin n_steps;
+        if fin >= horizon then err out "B%d: instr %d finishes in step %d of %d" bid j fin horizon;
         match Cost.resource i.op with
         | Some r -> for x = 0 to Cost.busy i - 1 do
-              let k = (r, s + x) in
+              let k = (r, wrap (s + x)) in
               Hashtbl.replace used k (1 + Option.value (Hashtbl.find_opt used k) ~default:0) done
         | None -> ())) instrs;
   Hashtbl.iter (fun (r, s) n -> match Sched.limit cfg f r with
       | Some k when n > k -> err out "B%d: step %d uses %d %s, limit %d" bid s n (Cost.res_name r) k
       | _ -> ()) used
+
+(* Across iterations: carried dependences, and the loop test ready in the
+   first II cycles. *)
+let check_pipe out (f : func) (b : block) (slots : Sched.slot array) (p : Sched.pipe) =
+  (match Modulo.edges f b with
+   | Error e -> err out "B%d: pipelined, but %s" b.bid e
+   | Ok es ->
+       List.iter (fun (e : Modulo.edge) ->
+           if e.dist > 0 && slots.(e.dst).step + (p.ii * e.dist) < slots.(e.src).step + e.delay then
+             err out "B%d: instr %d (cycle %d) reads instr %d (cycle %d) of %d iteration(s) before too \
+                      early at II=%d" b.bid e.dst slots.(e.dst).step e.src slots.(e.src).step e.dist p.ii)
+         es);
+  match b.term with
+  | Branch (c, _, _) ->
+      List.iteri (fun j (i : instr) -> match i.dst with
+          | Some d when d.id = c.id && slots.(j).step + Cost.latency i > p.ii - 1 ->
+              err out "B%d: the loop test is ready in cycle %d, after the first II=%d" b.bid
+                (slots.(j).step + Cost.latency i) p.ii
+          | _ -> ()) b.instrs
+  | _ -> ()
 
 let check_units out (f : func) (s : Sched.t) (bd : Bind.t) =
   let busy = Hashtbl.create 64 in
@@ -64,7 +86,9 @@ let check_units out (f : func) (s : Sched.t) (bd : Bind.t) =
             err out "B%d: instr %d on a unit of another kind" b.bid j;
           if fu.width < Bind.unit_width i then err out "B%d: instr %d on a unit too narrow" b.bid j;
           for x = 0 to Cost.busy i - 1 do
-            let k = (u, b.bid, s.blocks.(b.bid).slots.(j).step + x) in
+            let t = s.blocks.(b.bid).slots.(j).step + x in
+            let t = match s.blocks.(b.bid).pipe with Some p -> t mod p.ii | None -> t in
+            let k = (u, b.bid, t) in
             if Hashtbl.mem busy k then err out "B%d: unit %d runs two operations in one step" b.bid u;
             Hashtbl.replace busy k ()
           done
@@ -92,7 +116,8 @@ let check (cfg : Sched.config) (f : func) (s : Sched.t) bd =
   Array.iter (fun (b : block) ->
       let instrs = Array.of_list b.instrs and bs = s.blocks.(b.bid) in
       check_deps cfg out b.bid instrs bs.slots is_const;
-      check_resources cfg f out b.bid instrs bs.slots bs.n_steps) f.blocks;
+      check_resources cfg f out b.bid instrs bs.slots bs.n_steps bs.pipe;
+      Option.iter (check_pipe out f b bs.slots) bs.pipe) f.blocks;
   check_units out f s bd;
   check_regs out f s bd;
   List.rev !out
