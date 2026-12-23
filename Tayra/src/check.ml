@@ -131,7 +131,13 @@ and expr ?(void_ok = false) env (e : A.expr) : expr =
       let lv, ty = lvalue env lhs in
       mk (Assign (lv, implicit "assignment" (expr env rhs) ty)) ty l
   | A.Assign (Some op, lhs, rhs) -> compound env l op lhs rhs
-  | A.Incdec (pre, inc, x) -> let lv, ty = lvalue env x in mk (Incdec (pre, inc, lv)) ty l
+  | A.Incdec (pre, inc, x) ->
+      let lv, ty = lvalue env x in
+      (match lv with
+       | Lelem (_, idx) when List.exists has_effect idx ->
+           Diag.error l "the index of ++ or -- must have no side effects"
+       | _ -> ());
+      mk (Incdec (pre, inc, lv)) ty l
   | A.Cond (c, a, b) -> cond l (expr env c) (expr env a) (expr env b)
   | A.Cast (tn, x) -> conv { (expr env x) with loc = l } (tyname env l tn)
   | A.Index _ -> let a, idx = index env e in mk (Load (a, idx)) a.elt l
