@@ -12,6 +12,7 @@
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 読み出しの値番号付け | [21-backopt §10](../../Sable/doc/21-backopt.md) | `loads.ml` |
 | 定数の乗除算・0 除算検査の除去・区間 | [21-backopt §11, §12](../../Sable/doc/21-backopt.md) | `arith.ml`（x86-64 の逆数は `x86_64.ml`） |
+| 部分冗長性の除去（遅延コード移動。ビット列は `bool array`） | [24-pre](../../Sable/doc/24-pre.md) | `pre.ml` |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
 | 文字列と集合のその場の更新 | [21-backopt §6](../../Sable/doc/21-backopt.md) | `inplace.ml` |
 | 末尾再帰とインライン展開（入れ子の手続きは §8） | [21-backopt §5, §8](../../Sable/doc/21-backopt.md) | `inline.ml` |
@@ -290,7 +291,7 @@ OCaml のビルドは Python に依存しません。
 | strict SSA | SSA 構築の後、各 temp の定義は一つで、すべての使用を支配し、φ の引数が先行ブロックと一致する |
 | sequentialize | 乱数の並列コピーを順に並べた結果が並列の意味と同じで、コピーの数が「自明でないコピーの数 + 循環の数」に等しい（最小） |
 | IRC | 乱数のコードで、全仮想 temp が K 色のどれかを持ち、定義とその後に生きている temp が同じレジスタを持たない |
-| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・loadvn・divconst・divchecks・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
+| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・loadvn・divconst・divchecks・pre・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
 | JSON | 書いて読んで書くと同じ文字列になり、`show_function` も変わらない |
 | 昇格 | `Quadgen.nested_gen` の、入れ子の手続きがスロットを共有するモジュールで、`Promote.promote` の後も、その後の SSA・`optimize`・SSA 脱出の後も解釈の結果が変わらない。番地を手続きに渡したスロットは昇格しない。半数以上のモジュールで何かが昇格すること（生成器がパスを試していること）も確かめる。`P.F.G0` は静的リンクを自分のスロット 5 に置き、その中に入れ子の `P.F.G0.H` があって、`H` はスロット 5 を読む鎖で `P.F` のスロットをループの中で読み書きし、自分自身か `P.F.G1` を呼ぶ。4 分の 1 以上のモジュールで `H` が外側のスロットを昇格すること、中間部の後で `H` がスロット 5 を入口のブロックでしか名指さないこと（鎖を 1 回だけ辿る）も確かめる |
 

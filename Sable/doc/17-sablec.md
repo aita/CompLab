@@ -709,7 +709,7 @@ modulePasses（その場の更新 ─ tidy ─ 末尾再帰 ─ Sin と Cos の�
 ダンプを書けます）。`Opt/Pipeline.lean` の並び（`modulePasses`・`beforeSsa`・`ssaPasses`・`outOfSsa`・
 `selection`・`afterAllocationPasses`）は Python の `pipeline.py` の並びと同じ順で、パスの名前も説明も
 同じです（`sablec --list-passes` の表は Python と同じ）。スカラーは `sccp, copyprop, dvnt, loadvn, divconst,
-divchecks, copyprop, dce, deadslots` を、何も変わらなくなるまで（10 回まで）繰り返します。ループは LICM、
+divchecks, pre, copyprop, dce, deadslots` を、何も変わらなくなるまで（10 回まで）繰り返します。ループは LICM、
 帰納変数による範囲検査の除去、強さの低減、帰納変数のポインタと LFTR です。環境変数 `SABLE_CHECK_PASSES`
 があれば、SSA の上のパスの後ごとに、関数がまだ厳格な SSA かを検査器で確かめます。
 
@@ -721,6 +721,7 @@ divchecks, copyprop, dce, deadslots` を、何も変わらなくなるまで（1
 | `Opt/Ssa.lean` | SSA の構築（Cytron）と、そこから出ること（並列コピーの逐次化と証明書） | `ssa/build.py` `ssa/destruct.py` |
 | `Opt/Scalar.lean` | SCCP、copyprop、DVNT、DCE、addrfold | `opt/sccp.py` `opt/simple.py` |
 | `Opt/Loads.lean` `Opt/Arith.lean` | 読み出しの値番号付け（H）、定数の乗除算（I）、0 除算検査の除去（J） | `opt/loads.py` `opt/arith.py` |
+| `Opt/Pre.lean` | 部分冗長性の除去（遅延コード移動、24 章） | `opt/pre.py` |
 | `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
 | `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
 | `Opt/Backend.lean` | ラッチの写しの融合、peel_entry と shrink_wrap、定数の前出し、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
