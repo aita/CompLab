@@ -25,6 +25,7 @@ let decls (m : Fsmd.t) tests =
         let a, ce, we, d, q = Verilog.port_names mem p in
         add "  wire %s%s;\n  wire %s;\n  reg %s%s;\n" (range (Verilog.addr_width mem)) a ce
           (range mem.mwidth) q;
+        ignore (Verilog.reads m mem);
         if mem.written then add "  wire %s;\n  wire %s%s;\n" we (range mem.mwidth) d;
         add "  always @(posedge clk) if (%s) begin\n" ce;
         if mem.written then add "    if (%s) %s[%s] <= %s;\n" we (tbmem mem) a d;
@@ -60,7 +61,8 @@ let instance (m : Fsmd.t) =
   List.iter (fun (mem : C.mem) ->
       for p = 0 to mem.ports - 1 do
         let a, ce, we, d, q = Verilog.port_names mem p in
-        conns := !conns @ [ a; ce; q ] @ (if mem.written then [ we; d ] else [])
+        conns := !conns @ [ a; ce ] @ (if Verilog.reads m mem then [ q ] else [])
+                 @ (if mem.written then [ we; d ] else [])
       done) (ext_mems f);
   List.iter (fun (s : C.stream) -> let n = vname s.sname in
               conns := !conns @ [ n ^ "_data"; n ^ "_valid"; n ^ "_ready" ]) f.streams;

@@ -23,5 +23,9 @@ val ident : string -> string
 (** The names of a memory port's signals: (addr, ce, we, d, q). *)
 val port_names : Cdfg.mem -> int -> string * string * string * string * string
 
+(** Whether some state reads the memory (a write-only external memory has
+    no read-data port). *)
+val reads : Fsmd.t -> Cdfg.mem -> bool
+
 (** The address width of a memory. *)
 val addr_width : Cdfg.mem -> int

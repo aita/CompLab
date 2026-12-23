@@ -97,8 +97,18 @@ let without_narrowing path =
                   (r.text = want)
       | Error e -> Harness.check_detail ("without narrowing: " ^ path) false e)
 
+(* Verilator finds nothing to warn about in any example. *)
+let lint path =
+  let prog, _, _ = Harness.load_example path in
+  let hw = Compile.hardware prog in
+  let top = Verilog.ident hw.fsmd.name in
+  match Tools.lint ~dir:(Harness.scratch "lint") ~top (Verilog.design hw.fsmd) with
+  | Ok () -> Harness.check ("verilator -Wall: " ^ Filename.basename path) true
+  | Error e -> Harness.check_detail ("verilator -Wall: " ^ Filename.basename path) false e
+
 let run () =
   run ();
+  List.iter lint (Harness.examples ());
   List.iter without_narrowing (Harness.examples ());
   List.iter variant variants;
   let all = { Progen.arrays = true; loops = true; directives = true } in
