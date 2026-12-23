@@ -1,6 +1,6 @@
 /-
   Pipeline：-O の道筋（doc/17-sablec.md §9、各パスは doc/05・06・19・21 章）。Python の
-  `compiler.compile_module`（-O・IRC）と `pipeline.optimize`。入口は `compile`（-O）と `compileO0`。
+  `compiler.compile_module`（-O・IRC）と `pipeline.py`。入口は `compile`（-O）と `compileO0`。
 
     in-place ─ tidy ─ 末尾再帰と展開 ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー
       ─（検査器：支配木・厳格 SSA）─ SSA から出る（検査器：並列コピー）─ tidy ─ ラッチの写しの融合
@@ -11,8 +11,11 @@
   ラッチの融合、shrink-wrapping、回転、覗き穴、スケジューリング）は、それぞれのモジュールにある
   （advanced：doc/21-backopt.md）。
 
+  -O のパスは段ごとの並び（`modulePasses`・`beforeSsa`・`ssaPasses`・`outOfSsa`・`selection`・
+  `afterAllocationPasses`）にデータとして書き、`run` が走らせる（Python の `pipeline.py`。パスとは
+  何かは `Opt/Passes.lean`）。パスを足すには、パスを 1 つ書き、並びのどこかに置く（Python・OCaml と同じ場所に）。
   段ごとのダンプ（`--dump quad,ssa,opt,dessa,asm,alloc,peep,sched`）は Python と同じ形で書く。
-  `skip` に挙げたパスは飛ばす（Python 側は `lean/tests/pyopt.py --skip` が同じものを飛ばす）。
+  `skip` に挙げたパスは飛ばす（Python の `--skip` と同じ）。
 -/
 import SableC.Back
 import SableC.Opt.Ssa
@@ -26,16 +29,11 @@ import SableC.Opt.Arith
 import SableC.Opt.Backend
 import SableC.Opt.Report
 import SableC.Opt.Post
+import SableC.Opt.Passes
 
 namespace SableC.Opt
 
 open Std
-
-/-- -O のパスの名前（`--skip` に書くもの）。 -/
-def passNames : List String :=
-  ["inplace", "inline", "sincos", "promote", "sccp", "copyprop", "dvnt", "loadvn", "divconst", "divchecks", "dce", "deadslots",
-   "addrfold", "loops", "licm",
-   "checkelim", "strength", "ivpointers", "merge", "wrap", "rotate", "hoist", "near", "light", "peephole", "sched"]
 
 /-- ダンプの段（Python の `STAGES`）。 -/
 def stages : List String := ["quad", "ssa", "opt", "dessa", "asm", "alloc", "peep", "sched"]
@@ -59,6 +57,8 @@ structure Config where
       全てを書いてから `--verify` が証明書を検査する（Python と同じく `certificate REJECTED`、終了コード 3）。
       証明書に入らない検査（作ったばかりの SSA とその支配木、届く定義）はこれまで通りその場で止まる。 -/
   verify : Bool := false
+  /-- SSA の上のパスの後ごとに SSA を確かめる（sablec は環境変数 `SABLE_CHECK_PASSES` があればこれを立てる）。 -/
+  checkPasses : Bool := false
 
 /-- 関数ごとの報告（Python の `Output.stats`・`Output.cert` の 1 関数分・`Output.trace` の 1 関数分）。 -/
 structure FnReport where
@@ -87,48 +87,180 @@ private def lift {α : Type} (e : Except BackError α) : OptM α :=
   | .ok a => pure a
   | .error err => throw (toString err)
 
-/-- パスを 1 つ（`skip` にあれば何もしない）。 -/
-def Config.run (c : Config) (name : String) (p : Fn → Fn × Bool) (f : Fn) : Fn × Bool :=
-  if c.skip.contains name then (f, false) else p f
+/-- モジュールのパスの文脈：手続きと、実数の手続きの型。 -/
+structure ModuleCtx where
+  m : Module
+  fns : Array Fn
+  fsig : HashMap String FSig
 
-/-- スカラーのパスを繰り返す回数の上限（Python の `pipeline.scalar` と同じ数）：どのパスも何かを
-    変えるたびに関数を小さくするか定数に近づけるので、実際には数回で不動点に着く。上限は保険で、
-    届いても誤りではない（そこまでの結果を使う）。 -/
-def scalarRounds : Nat := 10
+/-- SSA でない 1 つの手続き（段 `quad`）と、そのパスの決めたこと。 -/
+structure Routine where
+  fn : Fn
+  promo : Promotion
+  /-- フレームを作るブロック（shrink-wrap したとき）。 -/
+  wrap : Option BlockId := none
+  /-- shrink-wrapping の前の形（割付けの後に shrink-wrap をやめるときに戻す）。 -/
+  unwrapped : Fn
 
-/-- スカラーのパスを、どれも何も変えなくなるまで（`scalarRounds` 回まで）繰り返す
-    （Python の `pipeline.scalar`、doc/05-scalar.md §6）。 -/
-def scalar (c : Config) (f0 : Fn) : Fn := Id.run do
-  let mut f := f0
-  for _ in [0:scalarRounds] do
-    let mut changed := false
-    for (n, p) in [("sccp", sccp), ("copyprop", copyprop), ("dvnt", dvnt), ("loadvn", loadvn),
-        ("divconst", divconst), ("divchecks", divchecks), ("copyprop", copyprop), ("dce", dce),
-        ("deadslots", deadslots)] do
-      let (f', ch) := c.run n p f
-      f := f'
-      changed := changed || ch
-    if !changed then break
-  return f
+/-- SSA の手続きのループの森（前ヘッダ付き）と支配木。 -/
+structure LoopCtx where
+  fn : Fn
+  loops : Array Loop
+  dom : DomInfo
 
-/-- ループの最適化（Python の `pipeline.loops`）。数えたもの（`--stats`）も、Python の dict の順に返す。 -/
-def loops (c : Config) (f : Fn) : Fn × Array (String × Nat) := Id.run do
-  let zero := #[("loops", 0), ("licm", 0), ("checks", 0), ("strength", 0), ("pointers", 0), ("lftr", 0)]
-  if c.skip.contains "loops" then return (f, zero)
-  let (f, ls, d) := loopsWithPreheaders f
-  let (f, nl) := if c.skip.contains "licm" then (f, 0) else licm f ls
-  let (f, nc) := if c.skip.contains "checkelim" then (f, 0) else checkelim f ls d
-  let (f, ns) := if c.skip.contains "strength" then (f, 0) else strengthReduce f ls d
-  let (f, np, nt) := if c.skip.contains "ivpointers" then (f, 0, 0) else ivpointers f ls d
-  return (f, #[("loops", ls.size), ("licm", nl), ("checks", nc), ("strength", ns), ("pointers", np), ("lftr", nt)])
+/-- -O が命令選択と emit に頼むこと（`Select.Tuning`）：段 `select` のパスがこれを立てる。 -/
+structure Choices where
+  fns : Array Fn
+  exports : List String
+  rotate : Bool := false
+  hoist : Bool := false
+  near : List String := []
+  light : Bool := false
 
-/-- SSA の上のパス（Python の `pipeline.optimize`）。返す数は `loops` のもの。 -/
-def optimize (c : Config) (f : Fn) : Fn × Array (String × Nat) :=
-  let f := scalar c f
-  let (f, st) := loops c f
-  let f := scalar c f
-  let f := (c.run "addrfold" addrfold f).1
-  ((c.run "dce" dce f).1, st)
+/-- 1 つの手続きの割り付けた命令と、そのパスの知ること。 -/
+structure Code where
+  code : Array Assem.Instr
+  colour : HashMap Temp Temp
+  copies : HashSet Temp
+  spills : HashSet SlotId
+
+/-- モジュールのパスの、手続きごとの数。 -/
+private def byRoutine (name : String) (counts : HashMap String Nat) : Report :=
+  .byRoutine (counts.toArray.map fun (r, n) => (r, #[(name, n)]))
+
+/-- SSA の上の、何かを変えたかを返すパス。 -/
+private def onSsa (name doc : String) (run : Fn → Fn × Bool) : Pass Fn :=
+  { info := { name, level := .ssa, doc }, run := fun f => let (f, c) := run f; (f, .changed c) }
+
+private def inplacePass : Pass ModuleCtx :=
+  { info := { name := "inplace", level := .module, doc := "strings and sets updated in place (ch. 21 §6)",
+              stats := ["inplace"] }
+    run := fun c => let (fns, places) := inplaceModule c.fns c.m.data; ({ c with fns }, byRoutine "inplace" places) }
+
+/-- 全ての手続きを tidy する（後のパスは tidy した手続きを望む）。 -/
+private def tidyPass : Pass ModuleCtx :=
+  { info := { name := "tidy", level := .module,
+              doc := "jumps to empty blocks bypassed, unreachable blocks removed (ch. 3 §12)" }
+    run := fun c => ({ c with fns := c.fns.map Fn.tidy }, .nothing) }
+
+private def tailrecPass : Pass ModuleCtx :=
+  { info := { name := "tailrec", level := .module, doc := "tail recursion made a loop (ch. 21 §5)",
+              stats := ["tail"] }
+    run := fun c => let (fns, tails) := tailrecModule c.fns; ({ c with fns }, byRoutine "tail" tails) }
+
+private def sincosPass : Pass ModuleCtx :=
+  { info := { name := "sincos", level := .module,
+              doc := "a Sin and a Cos of one value made one SinCos call (ch. 23 §6)" }
+    run := fun c => let (fns, fsig) := sincosModule c.fns c.fsig; ({ c with fns, fsig }, .nothing) }
+
+private def inlinePass : Pass ModuleCtx :=
+  { info := { name := "inline", level := .module, doc := "small and nested routines inlined (ch. 21 §5, §8)",
+              stats := ["inlined"] }
+    run := fun c =>
+      -- 末尾再帰はそれだけのパス（tailrec）
+      let tails := c.fns.foldl (fun t f => t.insert f.name 0) {}
+      let (fns, calls) := inlineModule c.fns c.m.exports c.m.main (some tails)
+      ({ c with fns }, byRoutine "inlined" (calls.fold (fun t r (_, n) => t.insert r n) {})) }
+
+/-- モジュール全体のパス（手続きをコンパイルする前）。末尾再帰が先（枠の場所がある手続きは飛ばし、
+    対を作るとその場所ができる）。Sin と Cos の対は展開の前に作る（展開した本体は 2 つの間でブロックを
+    切る。23 章 §6）。 -/
+def modulePasses : List (Step ModuleCtx) :=
+  [.pass inplacePass, .pass tidyPass, .pass tailrecPass, .pass sincosPass, .pass inlinePass]
+
+/-- SSA を作る前。 -/
+def beforeSsa : List (Step Routine) :=
+  [.pass { info := { name := "promote", level := .quad,
+                     doc := "variables shared with nested routines promoted to temps (ch. 19)" }
+           run := fun r => ({ r with fn := r.promo.rewrite r.fn }, .nothing) }]
+
+private def dcePass : Pass Fn := onSsa "dce" "dead code elimination (ch. 5 §4)" dce
+
+/-- スカラーのパスを、どれも何も変えなくなるまで（10 回まで）繰り返す。どのパスも何かを変えるたびに
+    関数を小さくするか定数に近づけるので、実際には数回で不動点に着く。上限は保険で、届いても誤りでは
+    ない（そこまでの結果を使う）。 -/
+def scalarPasses : Step Fn :=
+  let copypropPass := onSsa "copyprop" "copy propagation (ch. 5 §2)" copyprop
+  .fixpoint 10 [
+    onSsa "sccp" "sparse conditional constant propagation (ch. 5 §1)" sccp,
+    copypropPass,
+    onSsa "dvnt" "value numbering along the dominator tree (ch. 5 §3)" dvnt,
+    onSsa "loadvn" "value numbering of loads (ch. 21 §10)" loadvn,
+    onSsa "divconst" "multiplication and division by constants as shifts and multiplications (ch. 21 §11)"
+      divconst,
+    onSsa "divchecks" "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)" divchecks,
+    copypropPass,
+    dcePass,
+    onSsa "deadslots" "stores to slots never read again removed (ch. 23 §6)" deadslots]
+
+/-- ループの森の上の、数を 1 つ返すパス。 -/
+private def onLoops (name doc stat : String) (run : LoopCtx → Fn × Nat) : Pass LoopCtx :=
+  { info := { name, level := .loops, doc, stats := [stat] }
+    run := fun x => let (fn, n) := run x; ({ x with fn }, .counts #[(stat, n)]) }
+
+/-- ループのパスを、ループの森の上で 1 度ずつ。 -/
+def loopPasses : Step Fn :=
+  .nest { name := "loops", level := .ssa, stats := ["loops"],
+          doc := "the loop forest with preheaders, for the loop passes (ch. 6 §1-§3)" }
+    (fun f => let (fn, loops, dom) := loopsWithPreheaders f; ({ fn, loops, dom }, #[("loops", loops.size)]))
+    (·.fn)
+    [onLoops "licm" "loop-invariant code motion (ch. 6 §4)" "licm" fun x => licm x.fn x.loops,
+     onLoops "checkelim" "range checks an induction variable always passes removed (ch. 6 §6)" "checks"
+       fun x => checkelim x.fn x.loops x.dom,
+     onLoops "strength" "strength reduction (ch. 6 §7)" "strength" fun x => strengthReduce x.fn x.loops x.dom,
+     { info := { name := "ivpointers", level := .loops,
+                 doc := "addresses as induction variables, exit tests replaced (LFTR; ch. 21 §4)",
+                 stats := ["pointers", "lftr"] }
+       run := fun x => let (fn, p, t) := ivpointers x.fn x.loops x.dom
+         ({ x with fn }, .counts #[("pointers", p), ("lftr", t)]) }]
+
+/-- SSA の上のパス（Python の `pipeline.SSA`）。 -/
+def ssaPasses : List (Step Fn) :=
+  [scalarPasses, loopPasses, scalarPasses,
+   .pass (onSsa "addrfold" "address arithmetic folded into loads and stores (ch. 5 §5)" addrfold),
+   .pass dcePass]
+
+/-- SSA から出た後。shrink-wrapping がうまく行かなければ、peel_entry も戻す。 -/
+def outOfSsa : List (Step Routine) :=
+  [.pass { info := { name := "merge", level := .quad, doc := "the copies at a loop's latch merged (ch. 21 §7)",
+                     stats := ["merged"] }
+           run := fun r => let (fn, n) := mergeLatchCopies r.fn; ({ r with fn }, .counts #[("merged", n)]) },
+   .pass { info := { name := "wrap", level := .quad,
+                     doc := "shrink-wrapping: the frame set up only where it is needed (ch. 21 §3, §9)" }
+           run := fun r => match shrinkWrap r.fn with
+             | some (fn, w) => ({ r with fn, wrap := some w, unwrapped := r.fn }, .nothing)
+             | none => ({ r with unwrapped := r.fn }, .nothing) }]
+
+/-- 命令選択と emit の選ぶことを 1 つ立てるパス。 -/
+private def switch (name doc : String) (set : Choices → Choices) : Step Choices :=
+  .pass { info := { name, level := .select, doc }, run := fun c => (set c, .nothing) }
+
+/-- 命令選択と emit に頼むこと。 -/
+def selection : List (Step Choices) :=
+  [switch "near" "calls to the routines in reach made with jal (ch. 21 §2)"
+     fun c => { c with near := nearRoutines c.fns c.exports },
+   switch "rotate" "loops rotated in the block order (ch. 21 §1)" ({ · with rotate := true }),
+   switch "hoist" "the constants a loop uses built before it (ch. 21 §2)" ({ · with hoist := true }),
+   switch "light" "small frames set up with fewer instructions (ch. 21 §3)" ({ · with light := true })]
+
+/-- 割り付けた命令の上のパス：覗き穴の最適化、そして命令のスケジューリング。 -/
+def afterAllocationPasses : List (Step Code) :=
+  [.pass { info := { name := "peephole", level := .code,
+                     doc := "peephole optimisation of the allocated code (ch. 21 §17)", stats := ["peephole"] }
+           run := fun c => let (code, n) := Post.peephole c.code c.colour c.copies c.spills
+             ({ c with code }, .counts #[("peephole", n)]) },
+   .pass { info := { name := "sched", level := .code, doc := "instruction scheduling (ch. 21 §18)",
+                     stats := ["scheduled"] }
+           run := fun c => let (code, n) := Post.schedule c.code c.colour
+             ({ c with code }, .counts #[("scheduled", n)]) }]
+
+/-- 全てのパスと入れ子（走る順。`--list-passes`）。 -/
+def passInfos : List Info :=
+  infos modulePasses ++ infos beforeSsa ++ infos ssaPasses ++ infos outOfSsa ++ infos selection ++
+    infos afterAllocationPasses
+
+/-- -O のパスの名前（`--skip` に書くもの）。 -/
+def passNames : List String := passInfos.map (·.name)
 
 /-- φ と本体の quad の数（`--stats` の quads）。 -/
 private def quadCount (f : Fn) : Nat := f.blockList.foldl (fun n x => n + x.body.size + x.phis.size) 0
@@ -187,6 +319,14 @@ private def checkAndDestruct (c : Config) (f : Fn) :
     if !c.verify && !Sable.checkPCopy pc then throw s!"{f.name}: parallel copy rejected by the checker"
   return (f, dc, sc, pcs)
 
+/-- `SABLE_CHECK_PASSES`（`Config.checkPasses`）のとき、SSA の上のパスの後ごとに、関数がまだ厳格な
+    SSA かを検査器で確かめる（新しいパスを書くときのため）。 -/
+private def checkAfter (c : Config) (name : String) (f : Fn) : OptM Unit := do
+  if c.checkPasses then
+    let sc := ssaCert f (dominators f)
+    if !Sable.checkSSAF sc then
+      throw s!"{f.name}: not in SSA after {name}: {failedChecks (Sable.ssaChecksF sc)}"
+
 /-- 1 関数の SSA の段（Python の `compile_module` の、命令選択より前）：
     tidy → 昇格 → SSA を作る（検査）→ 最適化 → SSA から出る（検査）→ tidy → ラッチの写しの融合
     → shrink-wrapping。 -/
@@ -195,7 +335,8 @@ private def middleEnd (c : Config) (promo : Promotion) (showFn : Fn → String) 
   let f := f0.tidy
   dump c "quad" (showFn f)
   let quadShown := if c.trace then showFn f else ""
-  let f := if c.skip.contains "promote" then f else promo.rewrite f
+  let (r, _) := runPure c.skip beforeSsa { fn := f, promo, unwrapped := f }
+  let f := r.fn
 
   let (f, dBuild, renamed) := buildPre f
   checkBuiltSsa f dBuild renamed
@@ -204,22 +345,17 @@ private def middleEnd (c : Config) (promo : Promotion) (showFn : Fn → String) 
   let ssaShown := if c.trace then showFn f else ""
 
   let before := quadCount f
-  let (f, loopStats) := optimize c f
-  let stats := pre ++ loopStats.map (fun (k, n) => (k, toString n)) ++ #[("quads", s!"({before}, {quadCount f})")]
+  let (f, s, _) ← run c.skip (checkAfter c) ssaPasses f {}
+  let stats := pre ++ s.counts.map (fun (k, n) => (k, toString n)) ++ #[("quads", s!"({before}, {quadCount f})")]
   dump c "opt" (showFn f)
   let optShown := if c.trace then showFn f else ""
 
   let (f, dc, sc, pcs) ← checkAndDestruct c f
   let f := f.tidy
-  -- ラッチの末尾のコピーの融合（G）と shrink-wrapping（§3。うまく行かなければ peel_entry も戻す）
-  let (f, merged) := if c.skip.contains "merge" then (f, 0) else mergeLatchCopies f
-  let (wrapped, wrap) := if c.skip.contains "wrap" then (f, none) else
-    match shrinkWrap f with
-    | some (g, w) => (g, some w)
-    | none => (f, none)
-  dump c "dessa" (showFn wrapped)
-  return { fn := wrapped, unwrapped := f, wrap, domCert := dc, ssaCert := sc, copyCerts := pcs,
-           stats := stats.push ("merged", toString merged), quadShown, ssaShown, optShown, domTrace }
+  let (r, late) := runPure c.skip outOfSsa { fn := f, promo, unwrapped := f }
+  dump c "dessa" (showFn r.fn)
+  return { fn := r.fn, unwrapped := r.unwrapped, wrap := r.wrap, domCert := dc, ssaCert := sc, copyCerts := pcs,
+           stats := stats ++ late.map (fun (k, n) => (k, toString n)), quadShown, ssaShown, optShown, domTrace }
 
 /-- 命令選択と割付けの、最後に受け入れた 1 回。 -/
 private structure Allocated where
@@ -237,7 +373,7 @@ private def selectionTries : Nat := 4
     付けた関数が届かなければ長い形で選び直す。shrink-wrap した手続きのフレームなしの部分が（spill で）
     フレームを使えば、shrink_wrap の前の形で選び直す（Python と同じ順）。割付けは検査器にかける
     （`--verify` なら証明書で後に）。 -/
-private def selectAndAllocate (c : Config) (near : List String) (fsig : HashMap String FSig)
+private def selectAndAllocate (c : Config) (ch : Choices) (fsig : HashMap String FSig)
     (showFn : Fn → String) (m : MiddleEnd) (colours : List Temp) (nextSlot0 : Nat) : OptM Allocated := do
   let callee := Assem.CALLEE.filter colours.contains
   let fcallee := if m.fn.fregs then Assem.FCALLEE.filter (Assem.fcolours c.k).contains else []
@@ -250,11 +386,10 @@ private def selectAndAllocate (c : Config) (near : List String) (fsig : HashMap 
   for step in [0:selectionTries + 1] do
     if step == selectionTries then
       throw s!"internal error: {f.name}: selection did not settle in {selectionTries} tries"
-    let (order, flip) := if c.skip.contains "rotate" then
-        (match Cfg.layout f.toFunction with | .ok o => o | .error _ => f.reachable, {})
-      else rotatedLayout f
-    let (homes, room) := if c.skip.contains "hoist" then ({}, {}) else hoistHomes f callee.length
-    let tune : Select.Tuning := { order, flip, homes, room, near, wrap }
+    let (order, flip) := if ch.rotate then rotatedLayout f
+      else (match Cfg.layout f.toFunction with | .ok o => o | .error _ => f.reachable, {})
+    let (homes, room) := if ch.hoist then hoistHomes f callee.length else ({}, {})
+    let tune : Select.Tuning := { order, flip, homes, room, near := ch.near, wrap }
     let fn := f.toFunction
     let (instrs, nt, freal) ← lift (Select.select fn (callee ++ fcallee) long (some tune) fsig)
     let r ← lift (Regalloc.allocate fn.name instrs c.k nt nextSlot (tuned := true) (trace := c.trace)
@@ -281,20 +416,20 @@ private def selectAndAllocate (c : Config) (near : List String) (fsig : HashMap 
   let some a := last | throw s!"{f.name}: no selection"
   return a
 
-/-- 割付けの後の -O（21 章 §17、§18）：覗き穴の最適化、そして命令のスケジューリング。証明書は
+/-- 割付けの後の -O（`afterAllocation` の並び。21 章 §17、§18）：覗き穴の最適化、そして命令の
+    スケジューリング。それぞれの後にダンプを書く。証明書は
     割付けの出力のもの（検査済み）のままで、この 2 つは入らない。変形した後の命令は、色の塗り方が
     今も正しいこと（生存、干渉、`result`）だけを同じ検査器で確かめる。意味が変わらないことは
     確かめない（21 章 §19）。返すのは命令と、覗き穴・スケジューリングの数。 -/
 private def afterAllocation (c : Config) (name : String) (r0 : Regalloc.Result) (colours : List Temp)
-    (shown : Array Assem.Instr → String) : OptM (Regalloc.Result × Nat × Nat) := do
+    (shown : Array Assem.Instr → String) : OptM (Regalloc.Result × Counts) := do
   let cm : HashMap Temp Temp := r0.colour.foldl (fun m (t, x) => m.insert t x) {}
   let copies : HashSet Temp := r0.remat.foldl (fun s (_, _, cs) => cs.foldl (·.insert ·) s) {}
   let spills : HashSet SlotId := r0.newSlots.foldl (fun s x => s.insert x.id) {}
-  let (code1, peeps) := if c.skip.contains "peephole" then (r0.code, 0) else Post.peephole r0.code cm copies spills
-  dump c "peep" (shown code1)
-  let (code2, moved) := if c.skip.contains "sched" then (code1, 0) else Post.schedule code1 cm
-  dump c "sched" (shown code2)
-  let r := { r0 with code := code2 }
+  let after (pass : String) (x : Code) : OptM Unit :=
+    dump c (if pass == "peephole" then "peep" else "sched") (shown x.code)
+  let (x, s, _) ← run c.skip after afterAllocationPasses { code := r0.code, colour := cm, copies, spills } {}
+  let r := { r0 with code := x.code }
 
   -- 変形した後の命令の証明書：`remat` も `removed` も載せず、`input` はその命令列自身（作り直しはなく、
   -- (h) の対応は自明）。証明書（`--cert`、`--verify`）には入らないので、`--verify` でも止めずに確かめる
@@ -304,20 +439,20 @@ private def afterAllocation (c : Config) (name : String) (r0 : Regalloc.Result) 
   let post := Regalloc.certificate r.code r.colour colours result #[] r.code #[] r.phys r.classes
   if !c.debugBadColour && !Sable.checkRegalloc post then
     throw (toString (BackError.rejected name ((Sable.regallocChecks post).filter (!·.2) |>.map (·.1))))
-  return (r, peeps, moved)
+  return (r, s.counts)
 
 /-- 1 関数を割付けまで（Python の compile_module の、関数ごとの -O の部分）：
     `middleEnd`（SSA と最適化）→ `selectAndAllocate`（命令選択と IRC）→ `afterAllocation`
     （覗き穴とスケジューリング）。`pre` は関数より前の `--stats`（inplace・tail・inlined）。
     返すのは関数、色を塗った命令、次のスロット、報告。 -/
-def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : Fn) (nextSlot : Nat)
+def compileFunction (c : Config) (promo : Promotion) (ch : Choices) (f0 : Fn) (nextSlot : Nat)
     (pre : Array (String × String) := #[]) (fsig : HashMap String FSig := {}) :
     OptM (Function × Array Assem.Instr × Nat × FnReport) := do
   let showFn (f : Fn) := showFn f (some fsig)
   let f0 : Fn := if c.debugFuelOut then fuelOut "debug (SABLEC_DEBUG_FUEL_OUT)" else f0
   let m ← middleEnd c promo showFn pre f0
   let colours ← lift (Assem.colours c.k)
-  let a ← selectAndAllocate c near fsig showFn m colours nextSlot
+  let a ← selectAndAllocate c ch fsig showFn m colours nextSlot
 
   let phys := a.fn.phys
   let cm : HashMap Temp Temp := a.alloc.colour.foldl (fun m (t, x) => m.insert t x) {}
@@ -325,13 +460,13 @@ def compileFunction (c : Config) (promo : Promotion) (near : List String) (f0 : 
   let showPlain (code : Array Assem.Instr) := code.map fun i => Assem.formatInstr i (phys := phys)
   dump c "asm" ("\n".intercalate (showPlain a.selected).toList)
   dump c "alloc" (shown a.alloc.code)
-  let (r, peeps, moved) ← afterAllocation c a.fn.name a.alloc colours shown
+  let (r, late) ← afterAllocation c a.fn.name a.alloc colours shown
   let result := Regalloc.applyColour r.code r.colour
 
   let name := a.fn.name
   let report : FnReport := {
     name
-    stats := m.stats ++ allocStats r ++ #[("peephole", toString peeps), ("scheduled", toString moved)]
+    stats := m.stats ++ allocStats r ++ late.map fun (k, n) => (k, toString n)
     cert := if c.cert then some (.obj #[("name", .str name), ("dom", Report.dom m.domCert),
       ("ssa", Report.ssa m.ssaCert), ("pcopies", .arr (m.copyCerts.map Report.pcopy)),
       ("regalloc", Report.regallocOf a.alloc colours)]) else none
@@ -351,33 +486,21 @@ def compile (m : Module) (c : Config) : Except String Output := do
     let mut codes : Array (Array Assem.Instr) := #[]
     let mut reports : Array FnReport := #[]
     -- モジュール全体のパス：in-place の更新、tidy、末尾再帰と展開（Python の compile_module の頭）
-    let mut fns := m.functions.map Fn.ofFunction
-    let mut places : HashMap String Nat := {}
-    if !c.skip.contains "inplace" then (fns, places) := inplaceModule fns m.data
-    fns := fns.map Fn.tidy
-    -- 末尾再帰が先（枠の場所がある手続きは飛ばし、対を作るとその場所ができる）。Sin と Cos の対は
-    -- 展開の前に作る（展開した本体は 2 つの間でブロックを切る。23 章 §6）
-    let mut tails : Option (HashMap String Nat) := none
-    if !c.skip.contains "inline" then
-      let (tf, t) := tailrecModule fns
-      fns := tf
-      tails := some t
-    let mut fsig := m.fsig
-    if !c.skip.contains "sincos" then (fns, fsig) := sincosModule fns fsig
-    let mut calls : HashMap String (Nat × Nat) := {}
-    if !c.skip.contains "inline" then (fns, calls) := inlineModule fns m.exports m.main tails
-    let near := if c.skip.contains "near" then [] else nearRoutines fns m.exports.toList
+    -- モジュール全体のパス（`modulePasses`）、命令選択と emit に頼むこと（`selection`）
+    let (mc, ms, _) := Id.run (run c.skip (fun _ _ => pure ()) modulePasses
+      { m, fns := m.functions.map Fn.ofFunction, fsig := m.fsig } {})
+    let (fns, fsig) := (mc.fns, mc.fsig)
+    let (ch, _) := runPure c.skip selection { fns, exports := m.exports.toList }
     -- モジュール全体の事実（どの関数も変える前に。19 章）
     let promo := Promotion.make fns
     for f in fns do
-      let (tail, inlined) := calls.getD f.name (0, 0)
-      let pre := #[("inplace", toString (places.getD f.name 0)), ("tail", toString tail), ("inlined", toString inlined)]
-      let (f', code, ns, rep) ← compileFunction c promo near f nextSlot pre fsig
+      let pre := (zeros modulePasses).add (ms.routines.getD f.name #[]) |>.map fun (k, n) => (k, toString n)
+      let (f', code, ns, rep) ← compileFunction c promo ch f nextSlot pre fsig
       nextSlot := ns
       fs := fs.push f'
       codes := codes.push code
       reports := reports.push rep
-    return (← lift (Emit.emitModule { m with functions := fs, fsig } codes (light := !c.skip.contains "light")), reports)
+    return (← lift (Emit.emitModule { m with functions := fs, fsig } codes (light := ch.light)), reports)
   let ((asm, fns), ds) ← go.run {}
   return { asm, dumps := stages.filterMap fun s => (ds[s]?).map (s, ·), fns }
 

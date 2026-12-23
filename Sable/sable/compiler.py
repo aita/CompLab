@@ -34,6 +34,7 @@ from .emit import emit_module
 if TYPE_CHECKING:
     from .asm import Object
     from .opt.promote import Promotion
+    from .passes import Runner
     from .regalloc import Result as AllocResult
     from .target import Tuning
 
@@ -55,6 +56,7 @@ class Options:
     dumps: set[str] = field(default_factory=set)
     trace: bool = False             # record the trace for --viz
     target: TargetName = "riscv64"
+    skip: frozenset[str] = frozenset()  # -O passes to leave out (pipeline.NAMES)
 
 
 @dataclass(slots=True)
@@ -125,42 +127,38 @@ class ModuleCompiler:
     def run(self) -> Output:
         """Compile every routine, then emit the module."""
         m, opt = self.m, self.opt
-        self.calls: dict[str, tuple[int, int]] = {}
-        self.places: dict[str, int] = {}
+        self.module_stats: dict[str, Any] = {}     # the module passes' counters, by routine
         self.tune: Tuning | None = None
+        self.light = False
         self.promotion: Promotion
+        self.runner: Runner
         if opt.optimize:
             self.optimise_module()
 
         for f in m.functions:
             self.routine(f)
 
-        program = emit_module(m, self.code, self.colours, runtime=False, target=self.tg, light=opt.optimize)
+        program = emit_module(m, self.code, self.colours, runtime=False, target=self.tg, light=self.light)
         asm = program + self.tg.runtime_source()
         return Output(asm, program, {"version": 1, "functions": self.certs},
                       {k: "\n\n".join(v) for k, v in self.dumps.items() if v}, self.stats, self.trace)
 
     def optimise_module(self) -> None:
-        """(advanced: -O only) What works on the whole module before its routines
-        are compiled: in-place updates, tail recursion, Sin/Cos pairing and
-        inlining (doc/21-backopt.md §5, §6, §8), the tuning of instruction
-        selection, and the facts promotion needs (doc/19-promote.md)."""
-        from .opt.inline import inline_module, tailrec_module
-        from .opt.inplace import inplace_module
+        """(advanced: -O only) The passes over the whole module before its
+        routines are compiled (pipeline.MODULE), the choices of instruction
+        selection and the emitter (pipeline.SELECTION), and the facts promotion
+        needs (doc/19-promote.md)."""
         from .opt.promote import Promotion
-        from .opt.sincos import sincos_module
+        from .passes import Runner
+        from .pipeline import MODULE, SELECTION, Choices
         from .target import Tuning
         m = self.m
-        self.places = inplace_module(m)
-        for f in m.functions:
-            tidy(f)
-        # Tail recursion first: it skips routines with a frame slot, and pairing
-        # gives one. Sin and Cos are paired before inlining: a copied body splits
-        # the block between them (doc/23-real.md §6)
-        tails = tailrec_module(m)
-        sincos_module(m)
-        self.calls = inline_module(m, tails)
-        self.tune = Tuning(near=near_routines(m), saved=len(self.callee))
+        self.runner = Runner(self.opt.skip)
+        self.runner.run(MODULE, m, self.module_stats)
+        choices = Choices(m)
+        self.runner.run(SELECTION, choices, {})
+        self.tune = Tuning(rotate=choices.rotate, hoist=choices.hoist, near=choices.near, saved=len(self.callee))
+        self.light = choices.light
         self.promotion = Promotion(m)       # module-wide facts, before any routine changes
 
     def routine(self, f: Q.Function) -> None:
@@ -194,13 +192,16 @@ class ModuleCompiler:
         return Q.show_function(f, self.m.fsig)
 
     def optimise(self, f: Q.Function, r: _Routine) -> None:
-        """-O: promotion, SSA, the optimisations, out of SSA, and shrink-wrapping."""
-        from .pipeline import optimize
+        """-O: the passes before SSA, SSA, the passes on SSA, out of SSA, and the
+        passes after it (pipeline.py)."""
+        from .passes import zeros
+        from .pipeline import BEFORE_SSA, MODULE, OUT_OF_SSA, SSA, Routine
         from .ssa.build import build, ssa_cert
-        from .ssa.destruct import destruct, merge_latch_copies
+        from .ssa.destruct import destruct
         from .ssa.dom import dom_cert, dominators
         st = r.stats
-        self.promotion.rewrite(f)
+        routine = Routine(f, self.promotion, frame=self.opt.regalloc == "irc")
+        self.runner.run(BEFORE_SSA, routine, st)
         d = build(f)
         if self.trace is not None:
             from .trace import dom_trace
@@ -209,9 +210,8 @@ class ModuleCompiler:
         self.dumps["ssa"].append(self.show(f))
 
         before = sum(len(b.body) + len(b.phis) for b in f.blocks.values())
-        st["inplace"] = self.places[f.name]
-        st["tail"], st["inlined"] = self.calls[f.name]
-        st.update(optimize(f))
+        st.update(zeros(MODULE) | self.module_stats.get(f.name, {}))
+        self.runner.run(SSA, f, st, after=check_after if os.environ.get("SABLE_CHECK_PASSES") else None)
         st["quads"] = (before, sum(len(b.body) + len(b.phis) for b in f.blocks.values()))
         self.dumps["opt"].append(self.show(f))
         if self.trace is not None:
@@ -222,13 +222,8 @@ class ModuleCompiler:
         r.cert["ssa"] = ssa_cert(f, d)
         r.cert["pcopies"] = destruct(f)
         tidy(f)
-        st["merged"] = merge_latch_copies(f)
-        if self.opt.regalloc == "irc":
-            from .cfg import restore, shrink_wrap, snapshot
-            r.unwrapped = snapshot(f)
-            r.wrap = shrink_wrap(f)
-            if r.wrap is None:
-                restore(f, r.unwrapped)       # what peel_entry did, if it led nowhere
+        self.runner.run(OUT_OF_SSA, routine, st)
+        r.wrap, r.unwrapped = routine.wrap, routine.unwrapped
         self.dumps["dessa"].append(self.show(f))
 
     def select_and_allocate(self, f: Q.Function, r: _Routine,
@@ -303,22 +298,38 @@ class ModuleCompiler:
 
     def peephole_and_schedule(self, f: Q.Function, r: _Routine, res: AllocResult,
                               slots: dict[int, Q.Slot]) -> None:
-        """The peephole optimiser, then scheduling, over the allocated code. The
-        certificate stays the allocator's: these two are not in it (doc/21-backopt.md §19)."""
-        from .peephole import peephole
-        from .sched import schedule
+        """The passes over the allocated code (pipeline.AFTER_ALLOCATION: the
+        peephole optimiser, then scheduling), each followed by its dump. The
+        certificate stays the allocator's: these are not in it (doc/21-backopt.md §19)."""
+        from .pipeline import AFTER_ALLOCATION, Code
         tg = self.tg
         colours = self.colours[f.name]
         copies = {t for _, cs in res.rebuilt.values() for t in cs}
-        spills = set(f.slots) - set(slots)
-        self.code[f.name], r.stats["peephole"] = peephole(self.code[f.name], colours, tg, copies, spills)
-        self.dumps["peep"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
-        self.code[f.name], r.stats["scheduled"] = schedule(self.code[f.name], tg, colours)
-        self.dumps["sched"].append("\n".join(tg.format_instr(i, colours, f.phys) for i in self.code[f.name]))
+        code = Code(self.code[f.name], colours, tg, copies, set(f.slots) - set(slots))
+
+        def dump(name: str, c: Code) -> None:
+            self.dumps[DUMP_AFTER[name]].append("\n".join(tg.format_instr(i, colours, f.phys) for i in c.code))
+
+        self.runner.run(AFTER_ALLOCATION, code, r.stats, after=dump)
+        self.code[f.name] = code.code
         if self.trace is not None:
             from .regalloc import apply_colour
             allocated = apply_colour(self.code[f.name], colours)
             r.trace["sched"] = [tg.format_instr(i, None, f.phys) for i in allocated]
+
+
+# The dump stage that shows the code after each pass over allocated code.
+DUMP_AFTER = {"peephole": "peep", "sched": "sched"}
+
+
+def check_after(name: str, f: Q.Function) -> None:
+    """With SABLE_CHECK_PASSES set: check that ``f`` is still in strict SSA
+    after the pass ``name`` (for writing a new pass)."""
+    from .ssa.build import check_ssa
+    try:
+        check_ssa(f)
+    except (AssertionError, KeyError) as e:
+        raise AssertionError(f"{f.name}: not in SSA after {name}: {e}") from e
 
 
 # Assembling, linking and running.

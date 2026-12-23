@@ -37,8 +37,10 @@ type output = {
 type regalloc = Irc | Naive
 
 val compile :
-  ?target:Target.t -> optimize:bool -> regalloc:regalloc -> k:int -> Quad.module_ -> output
-(** For [target] (default RISC-V, see [Targets.get]); [k] is the number of
+  ?target:Target.t -> ?skip:string list -> optimize:bool -> regalloc:regalloc -> k:int ->
+  Quad.module_ -> output
+(** For [target] (default RISC-V, see [Targets.get]), leaving out the -O passes
+    named in [skip] (Pipeline.names); [k] is the number of
     colours, from the target's [kmin] to its [kmax] ([Invalid_argument] below).
     A function whose allocated code has a short branch that may not reach
     ([target.out_of_reach]) is selected and allocated again with long branches. *)

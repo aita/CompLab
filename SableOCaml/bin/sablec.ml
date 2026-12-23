@@ -21,7 +21,7 @@ let usage =
   \              [--target {riscv64,aarch64,x86_64}] [--k K] [--dump DUMP] [--stats]\n\
   \              [--run] [--exe FILE] [--toolchain {sable,gnu}]\n\
   \              [--dynamic] [--dynamic-linker PATH] [-rpath DIR] [--interp] [--emit-quad JSON]\n\
-  \              [source]"
+  \              [--skip PASSES] [--list-passes] [source]"
 
 let help =
   String.concat "\n"
@@ -63,6 +63,8 @@ let help =
       "  -rpath DIR            with --dynamic, add DIR to DT_RUNPATH (after $ORIGIN)";
       "  --interp              run the Quad IR in the interpreter instead";
       "  --emit-quad JSON      write the Quad IR, as lowered, as JSON";
+      "  --skip PASSES         leave these -O passes out (see --list-passes)";
+      "  --list-passes         list the -O passes, in the order they run";
       "" ]
 
 (* argparse's way out: usage and message on stderr, exit code 2 *)
@@ -77,7 +79,7 @@ let error msg =
 type opt =
   | Help | Output | Compile_only | Include | O | O0 | Regalloc | Target_ | K | Dump | Stats
   | Viz | Cert | Verify | Run | Exe | Toolchain_ | Dynamic | Dynamic_linker | Rpath | Interp
-  | Emit_quad | Serve | Port
+  | Emit_quad | Serve | Port | Skip | List_passes
 
 (* An option, its spellings, and whether it takes a value. *)
 type entry = { opt : opt; names : string list; takes_arg : bool }
@@ -93,7 +95,7 @@ let table =
      valued Toolchain_ [ "--toolchain" ]; flag Dynamic [ "--dynamic" ];
      valued Dynamic_linker [ "--dynamic-linker" ]; valued Rpath [ "-rpath" ];
      flag Interp [ "--interp" ]; valued Emit_quad [ "--emit-quad" ]; flag Serve [ "--serve" ];
-     valued Port [ "--port" ] |]
+     valued Port [ "--port" ]; valued Skip [ "--skip" ]; flag List_passes [ "--list-passes" ] |]
 
 let options : Pyargparse.option_spec array =
   Array.map (fun e -> { Pyargparse.names = e.names; takes_arg = e.takes_arg }) table
@@ -126,13 +128,15 @@ type args = {
   rpath : string list;              (* -rpath, in order *)
   interp : bool;                    (* --interp: run the Quad IR instead *)
   emit_quad : string option;        (* --emit-quad: the file for the Quad IR as JSON *)
+  skip : string;                    (* --skip: comma-separated -O passes to leave out *)
+  list_passes : bool;               (* --list-passes *)
 }
 
 let defaults =
   { source = None; output = None; compile_only = false; include_ = []; optimize = true;
     regalloc = Irc; k = None; target = Riscv64; dump = ""; stats = false; run = false; exe = None;
     toolchain = None; dynamic = false; dynamic_linker = None; rpath = []; interp = false;
-    emit_quad = None }
+    emit_quad = None; skip = ""; list_passes = false }
 
 (* What one option on the command line does. Its value is checked as
    argparse checks it, while parsing (-h exits there and then). *)
@@ -176,6 +180,8 @@ let setting i v : setting =
   | Rpath -> Set (fun a -> { a with rpath = a.rpath @ [ v' () ] })
   | Interp -> Set (fun a -> { a with interp = true })
   | Emit_quad -> Set (fun a -> { a with emit_quad = v })
+  | Skip -> Set (fun a -> { a with skip = v' () })
+  | List_passes -> Set (fun a -> { a with list_passes = true })
   | Port ->
       (* Python's --serve port: without --serve, nothing *)
       ignore (int_value i (v' ()));
@@ -278,6 +284,21 @@ let dump_stages dump =
   let bad = List.sort_uniq compare (List.filter (fun s -> Back.Stage.of_name s = None) names) in
   if bad <> [] then error ("unknown stage(s) " ^ String.concat ", " bad);
   List.filter_map Back.Stage.of_name names
+
+(* The -O passes --skip names, comma-separated; an unknown name is an error. *)
+let skip_passes skip =
+  let names = List.filter (fun s -> s <> "") (String.split_on_char ',' skip) in
+  let bad = List.filter (fun s -> not (List.mem s Sable_back.Pipeline.names)) names in
+  if bad <> [] then error ("unknown pass(es) " ^ String.concat ", " bad);
+  names
+
+(* --list-passes: each -O pass's name, level and description, in the order they run. *)
+let list_passes () =
+  let line (i : Sable_back.Passes.info) =
+    Printf.printf "%-12s%-8s%s\n" i.name (Sable_back.Passes.level_name i.level) i.doc
+  in
+  List.iter line Sable_back.Pipeline.infos;
+  exit 0
 
 (* The Quad module of a part. *)
 let quad (p : Front.part) = (Front.lowered p).quad
@@ -423,6 +444,7 @@ let check_options (a : args) =
   if a.target <> Riscv64 && a.dynamic then
     error "--dynamic is RISC-V only (ld-sable.so is RISC-V code)";
   let toolchain = Option.value a.toolchain ~default:Sable in
+  if a.list_passes then list_passes ();
   (* Path(a.source): messages name the source as pathlib prints it *)
   let src = match a.source with Some s -> pure_path s | None -> error "a source file is required" in
   if a.compile_only && (a.run || a.exe <> None || a.interp) then
@@ -448,13 +470,14 @@ let main () =
   (* the front end; --dump is checked after reading the source, as Python *)
   let text = read_source src in
   let dumps = dump_stages a.dump in
+  let skip = skip_passes a.skip in
   let parts, alone, merged = front_end a src text in
   Option.iter (fun j -> write_file j (Quadjson.to_string (Lazy.force merged))) a.emit_quad;
   if a.interp then interpret (Lazy.force merged);
 
   (* the back end: one output per module *)
   let parts = relower a src parts merged in
-  let compile m = Back.compile ~target ~optimize:a.optimize ~regalloc:a.regalloc ~k m in
+  let compile m = Back.compile ~target ~skip ~optimize:a.optimize ~regalloc:a.regalloc ~k m in
   let outs =
     if parts <> [] then List.map (fun p -> compile (quad p)) parts
     else [ compile (Lazy.force merged) ]

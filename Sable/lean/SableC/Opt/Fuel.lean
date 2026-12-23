@@ -3,7 +3,7 @@
 
   Opt/ の繰り返しは次の 4 通りで、黙って途中で止まるものはない。
   1. 集まり（ブロック、命令、関数）を 1 度ずつ回る `for x in xs`。
-  2. Python も同じ回数で打ち切る `for _ in [0:N]`：`Pipeline.scalarRounds`、`Backend.mergeRounds`、
+  2. Python も同じ回数で打ち切る `for _ in [0:N]`：`Pipeline.scalarPasses` の `fixpoint 10`、`Backend.mergeRounds`、
      `Inline.ROUNDS`、`Regalloc.maxRounds`（これだけは届けば誤り）。打ち切りは出力の一部。
   3. Python の `while` を写した `while`/`repeat`：作業リスト、不動点、書き換えのたびに数が減る
      繰り返し（`Loop.forIn` は下では `partial`）。止まることは Python と同じ論法によるので、

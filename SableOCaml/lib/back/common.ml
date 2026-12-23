@@ -357,7 +357,9 @@ let block_order s =
     match s.tune with
     | None -> Cfg.layout f
     | Some tune ->
-      let order, flip = Layout.rotated_layout f in
+      let order, flip =
+        if tune.rotate then Layout.rotated_layout f else (Cfg.layout f, Layout.IS.empty)
+      in
       s.flip <- flip;
       if tune.hoist then begin
         let homes, room = Layout.hoist_homes f tune.saved in

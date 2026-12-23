@@ -265,7 +265,7 @@ class BaseSelector:
         f = self.f
         if self.tune is None:
             return layout(f)
-        order, self.flip = rotated_layout(f)
+        order, self.flip = rotated_layout(f) if self.tune.rotate else (layout(f), set())
         if self.tune.hoist:
             from ..cfg import hoist_homes
             self.homes, self.room = hoist_homes(f, self.tune.saved)

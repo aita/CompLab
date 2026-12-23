@@ -28,8 +28,9 @@
 # Covered: the fuzzer's regression cases, a unit as the source (without
 # -c), -c, --emit-quad, --interp (output, exit code, faults, deep
 # recursion), --toolchain gnu executables,
-# RISC-V --dump with --stats, running the programs (--run) on the three
-# targets (exit codes, a signal, input), bad command lines and files, Quad
+# RISC-V --dump with --stats, --skip and --list-passes, running the programs
+# (--run) on the three targets (exit codes, a signal, input), bad command
+# lines and files, Quad
 # JSON written by hand (cases/json), and
 # malformed assembly and command lines for sableas. IDENTITY_SLOW=1 adds the
 # --run timeout (a minute on each side).
@@ -350,6 +351,12 @@ gcd.pas -1
 --int gcd.pas
 --interp=yes gcd.pas
 --dump bogus gcd.pas
+--skip bogus,licm gcd.pas
+--skip licm,sched,inline gcd.pas
+--sk dce gcd.pas
+--list-passes
+--list gcd.pas
+--l
 --dump ssa,bogus,zz gcd.pas
 --k 8 gcd.pas
 --k 26 gcd.pas

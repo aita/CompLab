@@ -8,7 +8,7 @@
   （同じ命令列とは限らない）。既定は Python と同じ -O。全体の形は doc/17-sablec.md §1。
 
   使い方: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP] [--stats] [--viz HTML]
-                 [--cert JSON] [--verify] [--emit-quad JSON] [--skip PASSES] [source]
+                 [--cert JSON] [--verify] [--emit-quad JSON] [--skip PASSES] [--list-passes] [source]
   コマンド行は Python の argparse と同じに読む（`SableC.ArgParse`：頭だけの長いオプション、`--k=9`、
   `-cO`、値は Python の `int()`、誤りは使い方と `sablec: error: …` で終了コード 2）。
   -o を省くと prog.s（Python と同じく最後の拡張子を .s に替えた名前、`defaultOut`）に書く。
@@ -48,8 +48,10 @@ structure Args where
   opt : Bool := true
   /-- `--dump` の値（読むのはソースを読んだ後。Python と同じ）。 -/
   dump : String := ""
-  /-- `--skip` で外すパス（-O の段ごとの比較のため。sablec だけのオプション）。 -/
+  /-- `--skip` で外すパス（-O の段ごとの比較のため。Python と同じオプション）。 -/
   skip : String := ""
+  /-- `--list-passes`：-O のパスを走る順に書いて終える。 -/
+  listPasses : Bool := false
   /-- `-c`：このファイルだけをコンパイルする。 -/
   compileOnly : Bool := false
   /-- `-I DIR`：ユニットを探すディレクトリ（書いた順）。 -/
@@ -69,7 +71,7 @@ structure Args where
 def usage : String :=
   "usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP]\n" ++
   "              [--stats] [--viz HTML] [--cert JSON] [--verify]\n" ++
-  "              [--emit-quad JSON] [--skip PASSES] [source]"
+  "              [--emit-quad JSON] [--skip PASSES] [--list-passes] [source]"
 
 /-- `-h`。 -/
 def help : String :=
@@ -90,16 +92,18 @@ def help : String :=
   "  --cert JSON           write the certificate for the Lean checker\n" ++
   "  --verify              check the certificate with the Lean checker\n" ++
   "  --emit-quad JSON      write the Quad IR, as lowered, as JSON\n" ++
-  "  --skip PASSES         leave these -O passes out (to compare with lean/tests/pyopt.py)\n"
+  "  --skip PASSES         leave these -O passes out (see --list-passes)\n" ++
+  "  --list-passes         list the -O passes, in the order they run\n"
 
 /-- Python の argparse が知っているオプション（その順に。頭の一致と "ambiguous option" は全てで決まるので、
-    sablec がしないもの（`--target` など）もここに置く）。最後の `--skip` は sablec だけ。 -/
+    sablec がしないもの（`--target` など）もここに置く）。 -/
 def options : Array SableC.ArgParse.OptSpec := #[
   ⟨["-h", "--help"], false⟩, ⟨["-o"], true⟩, ⟨["-c"], false⟩, ⟨["-I"], true⟩, ⟨["-O"], false⟩, ⟨["-O0"], false⟩,
   ⟨["--regalloc"], true⟩, ⟨["--target"], true⟩, ⟨["--k"], true⟩, ⟨["--dump"], true⟩, ⟨["--stats"], false⟩,
   ⟨["--viz"], true⟩, ⟨["--cert"], true⟩, ⟨["--verify"], false⟩, ⟨["--run"], false⟩, ⟨["--exe"], true⟩,
   ⟨["--toolchain"], true⟩, ⟨["--dynamic"], false⟩, ⟨["--dynamic-linker"], true⟩, ⟨["-rpath"], true⟩,
-  ⟨["--interp"], false⟩, ⟨["--emit-quad"], true⟩, ⟨["--serve"], false⟩, ⟨["--port"], true⟩, ⟨["--skip"], true⟩]
+  ⟨["--interp"], false⟩, ⟨["--emit-quad"], true⟩, ⟨["--serve"], false⟩, ⟨["--port"], true⟩, ⟨["--skip"], true⟩,
+  ⟨["--list-passes"], false⟩]
 
 /-- `choices=` の誤り（Python 3.13 の文）。 -/
 private def choice (i : Nat) (v : String) (cs : List String) : Except String Unit :=
@@ -136,6 +140,7 @@ def takeAction (a : Args) (i : Nat) (v : Option String) : Args :=
   | "--dump" => { a with dump := v' }
   | "--emit-quad" => { a with quad := v }
   | "--skip" => { a with skip := v' }
+  | "--list-passes" => { a with listPasses := true }
   | "--stats" => { a with stats := true }
   | "--viz" => { a with viz := v }
   | "--cert" => { a with cert := v }
@@ -226,6 +231,11 @@ def checkStagesAndPasses (a : Args) : Except String (List String × List String)
   if !badp.isEmpty then throw s!"unknown pass(es) {", ".intercalate badp}"
   return (dumps, skip)
 
+/-- `--list-passes`：-O のパスの名前、段、説明を 1 行ずつ（Python と同じ書き方）。 -/
+def listPasses (infos : List SableC.Opt.Info) : String :=
+  let pad (s : String) (n : Nat) := s.pushn ' ' (n - s.length)
+  String.join (infos.map fun i => s!"{pad i.name 12}{pad i.level.name 8}{i.doc}\n")
+
 /-- 段ごとのダンプを標準出力へ：段ごとに、全てのモジュールの関数をまとめて（Python と同じ）。 -/
 def printDumps (outs : Array SableC.Opt.Output) : IO Unit := do
   for s in SableC.Opt.stages do
@@ -258,6 +268,9 @@ def main (argv : List String) : IO UInt32 := do
     | .error e => return ← argError e
   let k := a.k.getD 25
   if !(9 ≤ k && k ≤ 25) then return ← argError "--k must be between 9 and 25: a0..a7 are needed for every call"
+  if a.listPasses then
+    IO.print (listPasses SableC.Opt.passInfos)
+    return 0
   let some src0 := a.src | return ← argError "a source file is required"
   -- Path(a.source)：文の中のファイル名は pathlib の綴り
   let src := SableC.Front.normPath src0
@@ -271,6 +284,7 @@ def main (argv : List String) : IO UInt32 := do
     k := k.toNat, skip, dumps,
     debugFuelOut := (← IO.getEnv "SABLEC_DEBUG_FUEL_OUT").isSome,
     debugBadColour := (← IO.getEnv "SABLEC_DEBUG_BAD_COLOUR").isSome,
+    checkPasses := (← IO.getEnv "SABLE_CHECK_PASSES").isSome,
     -- Python は --viz があれば（空でも）記録を取る。書くのは空でないときだけ
     cert := a.cert.isSome || a.verify, trace := a.viz.isSome, verify := a.verify }
 

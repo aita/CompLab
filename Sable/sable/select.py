@@ -285,7 +285,7 @@ class Selector:
         if self.tune is None:
             return layout_order(f)
         from .cfg import rotated_layout
-        order, self.flip = rotated_layout(f)
+        order, self.flip = rotated_layout(f) if self.tune.rotate else (layout_order(f), set())
         if self.tune.hoist:
             from .cfg import hoist_homes
             self.homes, self.room = hoist_homes(f, self.tune.saved)

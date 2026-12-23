@@ -67,27 +67,6 @@ let count_quads (f : Quad.function_) =
   List.fold_left (fun n (b : Quad.block) -> n + List.length b.body + List.length b.phis) 0
     (Quad.blocks f)
 
-(** The routines a RISC-V call reaches with jal at -O (compiler.py's
-    near_routines): the module's own, not exported, while its code is surely
-    shorter than 1 MiB (64 bytes for each operand of each quad, and 64). *)
-let near_routines (m : Quad.module_) : string list =
-  let size =
-    List.fold_left
-      (fun n (f : Quad.function_) ->
-        List.fold_left
-          (fun n (b : Quad.block) ->
-            let quad_size n q = n + (64 * (List.length (Quad.operands q) + 1)) in
-            let n = List.fold_left quad_size n b.body in
-            n + (64 * (List.length (Quad.term_operands b.term) + 1)))
-          n (Quad.blocks f))
-      0 m.functions
-  in
-  if size >= 1 lsl 20 then []
-  else
-    List.filter_map
-      (fun (f : Quad.function_) -> if List.mem f.name m.exports then None else Some f.name)
-      m.functions
-
 (** Whether nothing before the frame label of a shrink-wrapped routine uses
     the frame: no frame pointer, no slot (compiler.py's wrap_ok). *)
 let wrap_ok (f : Quad.function_) (code : Assem.instr list) fp =
@@ -109,32 +88,43 @@ type module_compiler = {
   k : int;  (** the number of colours the allocator may use *)
   m : Quad.module_;  (** rewritten in place *)
   dumps : (Stage.t, string list) Hashtbl.t;  (* stage -> texts, reversed *)
-  places : (string * int) list;  (* -O: in-place updates per routine *)
-  calls : (string * (int * int)) list;  (* -O: tail calls and inlined calls per routine *)
+  runner : Passes.runner;  (* -O: the passes left out (--skip) *)
+  routines : (string * Passes.counts) list;  (* -O: the module passes' counters, by routine *)
   promotion : Promote.t option;  (* -O: module-wide facts for register promotion *)
   tune : Target.tuning option;  (** what -O asks of selection and the emitter *)
+  light : bool;  (* -O: the light frame (Pipeline.selection) *)
   callee : int list;  (* the callee-saved registers among the K colours *)
   fcallee : int list;  (* the same for reals *)
 }
 
 let dump mc s text = Tbl.push mc.dumps s text
+
+(* With SABLE_CHECK_PASSES set: whether [f] is still in strict SSA after the
+   pass [name] (for writing a new pass). *)
+let check_after name (f : Quad.function_) =
+  try Ssa_build.check_ssa f
+  with e ->
+    failwith (Printf.sprintf "%s: not in SSA after %s: %s" f.name name (Printexc.to_string e))
+
 let show mc f = Fclass.show_function ~fsig:mc.m.fsig f
 
-(** (advanced: -O only) What runs on the whole module before any routine:
-    in-place updates, tail recursion, Sin/Cos pairing and inlining
-    (doc/21-backopt.md §5, §6, §8; doc/23-real.md §6).  Tail recursion goes
-    first (it skips routines with a frame slot, and pairing gives one); Sin
-    and Cos are paired before inlining, which splits blocks. *)
-let optimise_module (m : Quad.module_) =
-  let places = Inplace.inplace_module m in
-  List.iter Cfg.tidy m.functions;
-  let tails = Inline.tailrec_module m in
-  ignore (Sincos.sincos_module m);
-  let calls = Inline.inline_module ~tails m in
-  (places, calls)
+(** (advanced: -O only) The passes over the whole module before any routine
+    (Pipeline.module_passes), then the choices of instruction selection and
+    the emitter (Pipeline.selection): the module passes' counters by routine,
+    and the choices. *)
+let optimise_module runner (m : Quad.module_) =
+  let sink = Passes.sink () in
+  ignore (Passes.run runner Pipeline.module_passes m sink);
+  let choices = { Pipeline.m; rotate = false; hoist = false; near = []; light = false } in
+  ignore (Passes.run runner Pipeline.selection choices (Passes.sink ()));
+  (sink.routines, choices)
 
-let create ~(target : Target.t) ~optimize ~regalloc ~k (m : Quad.module_) =
-  let places, calls = if optimize then optimise_module m else ([], []) in
+let create ?(skip = []) ~(target : Target.t) ~optimize ~regalloc ~k (m : Quad.module_) =
+  let runner = { Passes.skip } in
+  let routines, choices =
+    if optimize then optimise_module runner m
+    else ([], { Pipeline.m; rotate = false; hoist = false; near = []; light = false })
+  in
   let promotion = if optimize then Some (Promote.analyse m) else None in
   let callee =
     let colours_k = Target.colours target k in
@@ -150,41 +140,36 @@ let create ~(target : Target.t) ~optimize ~regalloc ~k (m : Quad.module_) =
   in
   let tune =
     if optimize then
-      Some { Target.default_tuning with near = near_routines m; saved = List.length callee }
+      Some
+        { Target.default_tuning with
+          rotate = choices.rotate; hoist = choices.hoist; near = choices.near;
+          saved = List.length callee }
     else None
   in
-  { target; optimize; regalloc; k; m; dumps = Hashtbl.create 8; places; calls; promotion; tune;
-    callee; fcallee }
+  { target; optimize; regalloc; k; m; dumps = Hashtbl.create 8; runner; routines; promotion; tune;
+    light = choices.light; callee; fcallee }
 
 (** -O: promotion, SSA, the optimisations and SSA destruction.  Gives the
     stats so far and the shrink-wrapping plan: the block that sets up the
     frame, and the routine as it was before. *)
 let optimise mc (f : Quad.function_) =
-  Option.iter (fun p -> ignore (Promote.rewrite p f)) mc.promotion;
+  let r = { Pipeline.f; promotion = mc.promotion; frame = mc.regalloc = Irc; wrap = None } in
+  let ints = List.map (fun (k, v) -> (k, Int v)) in
+  ignore (Passes.counts mc.runner Pipeline.before_ssa r);
   ignore (Ssa_build.build f);
   dump mc Stage.Ssa (show mc f);
   let before = count_quads f in
-  let tail, inlined = List.assoc f.name mc.calls in
-  let head =
-    [ ("inplace", Int (List.assoc f.name mc.places)); ("tail", Int tail); ("inlined", Int inlined) ]
-  in
-  let passes = List.map (fun (k, v) -> (k, Int v)) (Pipeline.optimize f) in
+  let own = Option.value ~default:[] (List.assoc_opt f.name mc.routines) in
+  let head = Passes.add (Passes.zeros Pipeline.module_passes) own in
+  let after = if Sys.getenv_opt "SABLE_CHECK_PASSES" <> None then Some check_after else None in
+  let passes = Pipeline.optimize ~skip:mc.runner.skip ?after f in
   let quads = ("quads", Pair (before, count_quads f)) in
   dump mc Stage.Opt (show mc f);
   Ssa_destruct.destruct f;
   Cfg.tidy f;
-  let merged = ("merged", Int (Ssa_destruct.merge_latch_copies f)) in
-  let wrap =
-    if mc.regalloc = Irc then begin
-      let unwrapped = Layout.snapshot f in
-      match Layout.shrink_wrap f with
-      | Some fb -> Some (fb, unwrapped)
-      | None -> Layout.restore f unwrapped; None (* what peel_entry did, if it led nowhere *)
-    end
-    else None
-  in
+  let late = Passes.counts mc.runner Pipeline.out_of_ssa r in
   dump mc Stage.Dessa (show mc f);
-  (head @ passes @ [ quads; merged ], wrap)
+  (ints head @ ints passes @ [ quads ] @ ints late, r.wrap)
 
 (** Instruction selection and register allocation.  Short conditional
     branches unless the code, allocated, is too long for them (RISC-V's reach
@@ -226,8 +211,9 @@ let select_and_allocate mc (f : Quad.function_) ~wrap ~saved =
   in
   attempt ~long:false ~wrap
 
-(** (advanced: -O with IRC only; doc/21-backopt.md §17, §18) The peephole
-    optimiser, then scheduling, over the allocated code. *)
+(** (advanced: -O with IRC only; doc/21-backopt.md §17, §18) The passes over
+    the allocated code (Pipeline.after_allocation: the peephole optimiser,
+    then scheduling), each followed by its dump. *)
 let peephole_and_schedule mc (f : Quad.function_) final colour ~saved =
   let target = mc.target in
   let phys = Quad.phys f in
@@ -239,11 +225,12 @@ let peephole_and_schedule mc (f : Quad.function_) final colour ~saved =
       (fun (s, _) -> if List.mem_assoc s saved then None else Some s)
       (Ordered_table.bindings f.slots)
   in
-  let code, peeps = Peephole.peephole final colour target spills in
-  dump mc Stage.Peep (show code);
-  let code, moved = Sched.schedule code target colour in
-  dump mc Stage.Sched (show code);
-  (code, [ ("peephole", Int peeps); ("scheduled", Int moved) ])
+  let c = { Pipeline.code = final; colour; target; spills } in
+  let after name (c : Pipeline.code) =
+    dump mc (if name = "peephole" then Stage.Peep else Stage.Sched) (show c.code)
+  in
+  let counts = Passes.counts ~after mc.runner Pipeline.after_allocation c in
+  (c.code, List.map (fun (k, v) -> (k, Int v)) counts)
 
 (** One routine, from Quad to allocated code; its stats. *)
 let routine mc (f : Quad.function_) =
@@ -272,9 +259,9 @@ let routine mc (f : Quad.function_) =
   in
   (final, colour, st @ alloc_stats @ post_stats)
 
-let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : Quad.module_) :
-    output =
-  let mc = create ~target ~optimize ~regalloc ~k m in
+let compile ?(target = Riscv64.target) ?skip ~optimize ~(regalloc : regalloc) ~k
+    (m : Quad.module_) : output =
+  let mc = create ?skip ~target ~optimize ~regalloc ~k m in
   let code = Hashtbl.create 16 and colours = Hashtbl.create 16 in
   let stats =
     List.map
@@ -285,7 +272,7 @@ let compile ?(target = Riscv64.target) ~optimize ~(regalloc : regalloc) ~k (m : 
         (f.name, st))
       m.functions
   in
-  let program = Emit.emit_module ~light:optimize ~target m code colours in
+  let program = Emit.emit_module ~light:mc.light ~target m code colours in
   let dumps =
     List.filter_map
       (fun s ->

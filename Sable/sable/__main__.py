@@ -67,6 +67,8 @@ def argument_parser() -> argparse.ArgumentParser:
     ap.add_argument("--emit-quad", metavar="JSON", help="write the Quad IR, as lowered, as JSON (lean/QUAD.md)")
     ap.add_argument("--serve", action="store_true", help="serve the visualiser with an editor (source is optional)")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--skip", default="", metavar="PASSES", help="leave these -O passes out (see --list-passes)")
+    ap.add_argument("--list-passes", action="store_true", help="list the -O passes, in the order they run")
     return ap
 
 
@@ -80,6 +82,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.serve:
         from .viz.server import serve
         return serve(Path(a.source) if a.source else None, a.port)
+    if a.list_passes:
+        print(list_passes(), end="")
+        return 0
     if a.source is None:
         ap.error("a source file is required")
     if a.compile_only and (a.run or a.exe or a.interp):
@@ -95,6 +100,12 @@ def main(argv: list[str] | None = None) -> int:
     bad = dumps - set(STAGES)
     if bad:
         ap.error(f"unknown stage(s) {', '.join(sorted(bad))}")
+    skip = [p for p in a.skip.split(",") if p]
+    from .pipeline import NAMES
+    unknown = [p for p in skip if p not in NAMES]
+    if unknown:
+        ap.error(f"unknown pass(es) {', '.join(unknown)}")
+    a.skip = frozenset(skip)
 
     compiled = compile_file(ap, a, src, text, dumps)
     if isinstance(compiled, int):
@@ -169,7 +180,7 @@ def compile_file(ap: argparse.ArgumentParser, a: argparse.Namespace, src: Path, 
             Path(a.emit_quad).write_text(json.dumps(module_json(m)))
         if a.interp:
             return interpret(m)
-        opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None, a.target)
+        opts = Options(a.optimize, a.regalloc, a.k, dumps, a.viz is not None, a.target, a.skip)
         outs = [compile_module(p.module, opts) for p in parts] if parts else [compile_module(m, opts)]
     except CompileError as e:
         for p, msg in e.diags:
@@ -207,6 +218,13 @@ def write_certificate(a: argparse.Namespace, outs: list[Output]) -> int:
         assert cert_path is not None
         return verify(cert_path)
     return 0
+
+
+def list_passes() -> str:
+    """--list-passes: each -O pass's name, level and description, in the order they run."""
+    from .passes import passes
+    from .pipeline import PIPELINE
+    return "".join(f"{p.name:<12}{p.level.value:<8}{p.doc}\n" for steps in PIPELINE for p in passes(steps))
 
 
 def interpret(m: Q.Module) -> int:

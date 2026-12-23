@@ -5,6 +5,8 @@
 # あわせて bench/big.py の gen(140) を K = 9 で：割り付けた手続きが短い条件分岐の届く範囲を超え、
 # 長い条件分岐で選び直す道（Pipeline.lean、compiler.py）を通る。こちらは Python の -O の実行と比べる。
 # 段ごとのダンプと .s が Python の -O と違うものの数も知らせる（情報だけ。失敗にしない）。
+# --list-passes の表は Python と同じでなければ失敗。パスを 1 つずつ --skip で外したダンプと --stats も
+# 比べる（情報だけ）。
 # 使い方: bash lean/tests/sablec_opt.sh   （Sable/ から。lake build sablec 済みであること）
 set -u
 cd "$(dirname "$0")/../.."
@@ -51,5 +53,18 @@ python3 -c "from bench.big import gen; print(gen(140), end='')" > "$TMP/big140.p
 python3 -m sable "$TMP/big140.pas" -O --k 9 -o "$TMP/big140.py.s" --run </dev/null >"$TMP/big140.out" 2>/dev/null
 check big140 "$TMP/big140.pas" 9 "$TMP/big140.out" $? /dev/null
 
-echo "$pass passed, $fail failed ($differ differ from Python's dumps or .s: information only)"
+# --list-passes：Python と同じ表（名前、段、説明、走る順）でなければ失敗
+if cmp -s <("$BIN" --list-passes) <(python3 -m sable --list-passes); then pass=$((pass + 1))
+else echo "FAIL --list-passes differs from Python's"; fail=$((fail + 1))
+fi
+# --skip：パスを 1 つずつ外したダンプと --stats が Python の --skip のものと違う数（情報だけ）
+for n in $("$BIN" --list-passes | cut -d' ' -f1); do
+  "$BIN" examples/tour.pas --skip "$n" --dump "$DUMPS" --stats -o "$TMP/skip.s" </dev/null \
+    >"$TMP/l.d" 2>"$TMP/l.e"
+  python3 -m sable examples/tour.pas --skip "$n" --dump "$DUMPS" --stats -o "$TMP/skip.s" </dev/null \
+    >"$TMP/p.d" 2>"$TMP/p.e"
+  { cmp -s "$TMP/l.d" "$TMP/p.d" && cmp -s "$TMP/l.e" "$TMP/p.e"; } || differ=$((differ + 1))
+done
+
+echo "$pass passed, $fail failed ($differ differ from Python's dumps, .s or --skip: information only)"
 [ "$fail" = 0 ]
