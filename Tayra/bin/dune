@@ -1,0 +1,5 @@
+(executable
+ (name main)
+ (public_name tayra)
+ (package tayra)
+ (libraries tayra))
