@@ -63,8 +63,11 @@ type unroll = Full | Factor of int
 (** The directives of one loop. *)
 type loop_pragma = { unroll : unroll option; pipeline : int option; max_trip : int option }
 
-(** How to split an array into banks. *)
-type partition = Complete | Cyclic of int | Block of int
+(** How to split an array into banks, and along which dimension (1 is the
+    outermost; Vivado HLS counts the same way). *)
+type scheme = Complete | Cyclic of int | Block of int
+
+type partition = { scheme : scheme; dim : int }
 
 (** The directives of a function. *)
 type func_pragma = {

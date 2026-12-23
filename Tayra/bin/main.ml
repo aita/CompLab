@@ -7,7 +7,9 @@ let usage () =
      commands:\n\
     \  check   parse and check only\n\
     \  run     run the tests (//! test lines) on the reference interpreter\n\
-    \  clang   run the tests on the program compiled by clang";
+    \  clang   run the tests on the program compiled by clang\n\
+    \  cdfg    print the CDFG\n\
+    \  run-cdfg  run the tests on the CDFG interpreter";
   exit 2
 
 let rec options args top =
@@ -53,6 +55,13 @@ let () =
         | "check" -> ()
         | "run" -> run_interp prog file
         | "clang" -> run_clang prog file
+        | "cdfg" -> print_string (Cdfg.to_string (Compile.cdfg prog))
+        | "run-cdfg" ->
+            let g = Compile.cdfg prog in
+            let _, tests = tests prog file in
+            List.iteri (fun k inputs ->
+                Printf.printf "== test %d\n%s%!" k
+                  (Interp.show_output (Cdfg_interp.run g inputs))) tests
         | _ -> usage ()
       with
       | Diag.Error d -> prerr_endline (Diag.to_string d); exit 1
