@@ -58,8 +58,27 @@ let simulate prog file =
       Printf.printf "cycles: %s\n" (String.concat " " (List.map string_of_int r.cycles))
   | Error e -> prerr_string e; exit 1
 
+let report_row file =
+  let prog = Frontend.load file in
+  let hw = Compile.hardware prog in
+  let _, tests = tests prog file in
+  let name = Filename.remove_extension (Filename.basename file) in
+  let row = Report.measure ~example:name ~directives:"" hw in
+  let dir = Filename.concat (Filename.get_temp_dir_name ()) ("tayra_report_" ^ name) in
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote dir));
+  let want = String.concat "" (List.mapi (fun k inputs ->
+      Printf.sprintf "== test %d\n%s" k (Interp.show_output (Interp.run prog inputs))) tests) in
+  match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
+  | Ok r -> { row with cycles = r.cycles; ok = r.text = want }
+  | Error _ -> row
+
 let () =
   match Array.to_list Sys.argv with
+  | _ :: "report" :: files ->
+      print_endline Report.header;
+      List.iter (fun f ->
+          try print_endline (Report.line (report_row f))
+          with Diag.Error d -> prerr_endline (Diag.to_string d)) files
   | [ _; "--version" ] -> print_endline ("tayra " ^ Version.string)
   | _ :: cmd :: file :: rest -> (
       let top = options rest None in

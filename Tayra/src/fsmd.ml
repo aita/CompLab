@@ -33,7 +33,7 @@ type t = {
   entry : int;
   regs : Bind.reg array;
   fus : Bind.fu array;
-  params : (int * int) list;
+  params : (int * node) list;
   func : func;
 }
 
@@ -67,14 +67,17 @@ let rec src c blk step (v : value) =
   let i = Hashtbl.find c.instr_of v.id in
   match i.op with
   | Const k -> N_const (v.width, Hwops.norm v.width false k)
-  | Phi _ | Param _ -> N_reg (Hashtbl.find c.bd.reg_of v.id)
+  | Phi _ | Param _ -> read_reg c v (Hashtbl.find c.bd.reg_of v.id)
   | _ ->
       let d = Hashtbl.find c.defs v.id in
       if d.dblock = blk && d.avail = step then comb c d v i
       else
         match Hashtbl.find_opt c.bd.reg_of v.id with
-        | Some r -> N_reg r
+        | Some r -> read_reg c v r
         | None -> failwith (Printf.sprintf "Fsmd: %%%d has no register (used in B%d.%d)" v.id blk step)
+
+(* A register read as the value it holds (registers may be wider). *)
+and read_reg c (v : value) r = ext false c.bd.regs.(r).rwidth v.width (N_reg r)
 
 and test c blk step v =
   let n = src c blk step v in
@@ -96,6 +99,9 @@ and comb c (d : Bind.def) (v : value) (i : instr) =
   | _, Ext a -> ext a.signed a.width v.width (at a)
   | _, Mux (k, a, b) -> N_mux (v.width, test c d.dblock issue k, at a, at b)
   | _ -> failwith "Fsmd.comb"
+
+(* A value's node widened to its register. *)
+let to_reg c r (v : value) n = ext false v.width c.bd.regs.(r).rwidth n
 
 (* ---------- states ---------- *)
 
@@ -145,7 +151,7 @@ let value_sets c (b : block) step =
       | Some v, _ -> (
           let d = Hashtbl.find c.defs v.id in
           match Hashtbl.find_opt c.bd.reg_of v.id with
-          | Some r when d.dblock = b.bid && d.avail = step -> Some (r, comb c d v i, None)
+          | Some r when d.dblock = b.bid && d.avail = step -> Some (r, to_reg c r v (comb c d v i), None)
           | _ -> None)
       | None, _ -> None) b.instrs
 
@@ -154,7 +160,9 @@ let phi_copies c (b : block) step t guard =
   List.filter_map (fun (i : instr) -> match (i.op, i.dst) with
       | Phi l, Some p -> (
           match List.assoc_opt b.bid l with
-          | Some v -> Some (Hashtbl.find c.bd.reg_of p.id, src c b.bid step v, guard)
+          | Some v ->
+              let r = Hashtbl.find c.bd.reg_of p.id in
+              Some (r, to_reg c r v (src c b.bid step v), guard)
           | None -> None)
       | _ -> None) c.f.blocks.(t).instrs
 
@@ -208,7 +216,11 @@ let build (f : func) (s : Sched.t) (bd : Bind.t) =
         states.(sid) <- Some (state c b st sid)
       done) f.blocks;
   let params = List.filter_map (fun (i : instr) -> match (i.op, i.dst) with
-      | Param k, Some d -> Some (Hashtbl.find bd.reg_of d.id, k) | _ -> None) f.blocks.(f.entry).instrs in
+      | Param k, Some d -> (
+          match Hashtbl.find_opt bd.reg_of d.id with
+          | Some r -> Some (r, to_reg c r d (N_param k))
+          | None -> None)
+      | _ -> None) f.blocks.(f.entry).instrs in
   { name = f.name; states = Array.map Option.get states; entry = Hashtbl.find sid_of (f.entry, 0); regs = bd.regs; fus = bd.fus;
     params; func = f }
 

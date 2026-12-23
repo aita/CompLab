@@ -15,7 +15,33 @@ let simulate path =
         (r.text = want) (Printf.sprintf "interp:\n%siverilog:\n%s" want r.text)
   | Error e -> Harness.check_detail ("iverilog " ^ Filename.basename path) false e
 
-let run () = List.iter simulate (Harness.examples ())
+(* The checker passes the real schedules, and catches a broken one: an
+   instruction moved one step before its operand is ready. *)
+let checker path =
+  let prog, _, _ = Harness.load_example path in
+  let g = Compile.cdfg prog in
+  let cfg = Sched.default_config g in
+  let s = Sched.schedule cfg g in
+  let bd = Bind.share cfg g s in
+  let name = Filename.basename path in
+  Harness.check_detail ("schedule check: " ^ name) (Schedcheck.check cfg g s bd = [])
+    (String.concat "\n" (Schedcheck.check cfg g s bd));
+  let broken = ref false in
+  Array.iter (fun (b : Cdfg.block) ->
+      let deps = Sched.deps g b in
+      Array.iteri (fun j l -> match l with
+          | (i, d, _) :: _ when (not !broken) && d > 0 ->
+              let sl = s.blocks.(b.bid).slots in
+              sl.(j) <- { (sl.(j)) with step = sl.(i).step + d - 1 };
+              broken := true
+          | _ -> ()) deps) g.blocks;
+  if !broken then
+    Harness.check ("schedule check catches a broken schedule: " ^ name)
+      (Schedcheck.check cfg g s bd <> [])
+
+let run () =
+  List.iter checker (Harness.examples ());
+  List.iter simulate (Harness.examples ())
 
 let random_sim src =
   let prog, _, tests = Test_mid.outputs_of src in
