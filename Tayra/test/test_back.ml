@@ -84,8 +84,22 @@ let random_sim src =
   | Error e -> QCheck.Test.fail_reportf "saved as %s\n%s"
                  (Test_mid.save (Printf.sprintf "sim_%d.c" (Hashtbl.hash src)) src) e
 
+(* Every example also agrees without bit-width reduction. *)
+let without_narrowing path =
+  Compile.narrowing := false;
+  Fun.protect ~finally:(fun () -> Compile.narrowing := true) (fun () ->
+      let prog, _, tests = Harness.load_example path in
+      let hw = Compile.hardware prog in
+      let dir = Harness.scratch "wide" in
+      let want = Harness.interp_text prog tests in
+      match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
+      | Ok r -> Harness.check ("without narrowing, iverilog = interp: " ^ Filename.basename path)
+                  (r.text = want)
+      | Error e -> Harness.check_detail ("without narrowing: " ^ path) false e)
+
 let run () =
   run ();
+  List.iter without_narrowing (Harness.examples ());
   List.iter variant variants;
   let all = { Progen.arrays = true; loops = true; directives = true } in
   Test_mid.qcheck "random programs: interp = iverilog" 200 all random_sim;

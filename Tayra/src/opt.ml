@@ -56,8 +56,26 @@ let fold st (d : value) op =
       | Some k when List.for_all (fun (_, w) -> c w = Some k) rest -> Some k | _ -> None)
   | _ -> None
 
+(* ext (ext a) is one extension of [a] when the inner one keeps a's value:
+   it widens (or keeps the width and the signedness), or the outer one cuts
+   at most to the inner width. *)
+let ext_chain st defs (d : value) op =
+  match op with
+  | Ext m -> (
+      match Hashtbl.find_opt defs (find st m).id with
+      | Some (Ext a) ->
+          let keeps = (m.width > a.width && (m.signed = a.signed || not a.signed))
+                      || (m.width = a.width && m.signed = a.signed) in
+          let cuts = m.width < a.width && d.width <= m.width in
+          if keeps || cuts then Some (Ext a) else None
+      | _ -> None)
+  | _ -> None
+
 let simplify_instr st defs (i : instr) =
   let op = map_operands (find st) i.op in
+  let op = match i.dst with
+    | Some d -> (match ext_chain st defs d op with Some o -> st.changed <- true; o | None -> op)
+    | None -> op in
   match i.dst with
   | None -> Some { i with op }
   | Some d -> (

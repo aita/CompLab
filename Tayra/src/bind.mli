@@ -30,8 +30,14 @@ type t = {
 val defs : Cdfg.func -> Sched.t -> (int, def) Hashtbl.t
 
 (** Every use of every value, as (block, step); a terminator's or a phi
-    copy's use is at the predecessor's last step. *)
+    copy's use is at the predecessor's last step. A use of an extension
+    away from where it is computed is also a use of its operand there: an
+    extension is wiring, so it is recomputed rather than stored. *)
 val uses : Cdfg.func -> Sched.t -> (int, (int * int) list) Hashtbl.t
+
+(** Whether an instruction is recomputed where it is used instead of being
+    kept in a register (a widening extension outside a pipelined loop). *)
+val remat : Sched.t -> int -> Cdfg.instr -> bool
 
 (** The values that need a register. *)
 val needs_reg : Cdfg.func -> Sched.t -> Cdfg.value list

@@ -54,12 +54,36 @@ let uses (f : func) (s : Sched.t) =
               | _ -> ()) f.blocks.(sid).instrs) (succs b)) f.blocks;
   t
 
+let remat s blk (i : instr) =
+  (not (piped s blk)) && match (i.op, i.dst) with
+  | Ext a, Some d -> d.width >= a.width   (* a cut would keep the wider operand alive *)
+  | _ -> false
+
+(* Uses of an extension away from its wire become uses of its operand. *)
+let push_remat (f : func) (s : Sched.t) t =
+  let defs = defs f s in
+  let instr = Hashtbl.create 64 in
+  Array.iter (fun (b : block) -> List.iter (fun (i : instr) -> match i.dst with
+      | Some d -> Hashtbl.replace instr d.id (b.bid, i) | None -> ()) b.instrs) f.blocks;
+  let rec push (v : value) at =
+    match Hashtbl.find_opt instr v.id with
+    | Some (blk, ({ op = Ext a; _ } as i)) when remat s blk i ->
+        let d = Hashtbl.find defs v.id in
+        if at <> (d.dblock, d.avail) then (add_use t a at; push a at)
+    | _ -> () in
+  Hashtbl.iter (fun id ats -> match Hashtbl.find_opt instr id with
+      | Some (_, { dst = Some v; _ }) -> List.iter (push v) ats
+      | _ -> ()) (Hashtbl.copy t)
+
+let uses f s = let t = uses f s in push_remat f s t; t
+
 let needs_reg (f : func) (s : Sched.t) =
   let defs = defs f s and uses = uses f s in
   let out = ref [] in
   Array.iter (fun (b : block) -> if not (piped s b.bid) then
       List.iter (fun (i : instr) -> match (i.dst, i.op) with
           | Some _, Const _ -> ()
+          | Some _, _ when remat s b.bid i -> ()
           | Some d, (Phi _ | Param _) -> out := d :: !out
           | Some d, _ ->
               let df = Hashtbl.find defs d.id in

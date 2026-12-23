@@ -73,6 +73,7 @@ let roots (f : func) (b : block) =
       match List.find_opt (fun ((d : value), _, _) -> d.id = p.id) entries with
       | Some (_, Some (e : value), Some init) -> (
           match Hashtbl.find_opt pos e.id with
+          | Some (`Op j) when Sched.unscheduled instrs.(j) -> Error "a loop-carried value is a constant"
           | Some (`Op j) -> Ok { y = e; yi = j; depth = 1; init }
           | Some (`Phi _) -> Result.map (fun r -> { r with depth = r.depth + 1; init })
                                (resolve (p.id :: seen) e)

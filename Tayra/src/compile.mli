@@ -1,7 +1,10 @@
 (** The compiler's stages as single calls. *)
 
+(** Whether [cdfg] narrows bit widths ([Bitwidth]); on by default. *)
+val narrowing : bool ref
+
 (** The cleaned-up CDFG of a checked program: unroll, lower (inlining),
-    clean up. *)
+    clean up, if-convert, rotate pipelined loops, narrow. *)
 val cdfg : Tast.program -> Cdfg.func
 
 (** Everything from the CDFG to the machine. *)

@@ -3,7 +3,7 @@ open Tayra
 
 let usage () =
   prerr_endline
-    "usage: tayra COMMAND FILE.c [--top NAME] [--set loop=WORDS|func=WORDS|nopartition]...\n\
+    "usage: tayra COMMAND FILE.c [--top NAME] [--set loop=WORDS|func=WORDS|nopartition]... [--no-narrow]\n\
      commands:\n\
     \  check   parse and check only\n\
     \  run     run the tests (//! test lines) on the reference interpreter\n\
@@ -21,6 +21,7 @@ let rec options args top =
   match args with
   | "--top" :: t :: rest -> options rest (Some t)
   | "--set" :: s :: rest -> sets := Directives.add !sets s; options rest top
+  | "--no-narrow" :: rest -> Compile.narrowing := false; options rest top
   | [] -> top
   | a :: _ -> Printf.eprintf "tayra: unknown option '%s'\n" a; usage ()
 
