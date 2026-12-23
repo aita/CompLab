@@ -160,6 +160,7 @@ let passes : (string * (function_ -> unit) * bool) list =
     ("loadvn", (fun f -> ignore (Ssa_build.build f); ignore (Simple.dvnt f); ignore (Loads.loadvn f)), true);
     ("divconst", (fun f -> ignore (Ssa_build.build f); ignore (Arith.divconst f)), true);
     ("divchecks", (fun f -> ignore (Ssa_build.build f); ignore (Arith.divchecks f)), true);
+    ("pre", (fun f -> ignore (Ssa_build.build f); ignore (Simple.dvnt f); ignore (Pre.pre f)), true);
     ("scalar", (fun f -> ignore (Ssa_build.build f); Pipeline.scalar f), true);
     ("loops", (fun f -> ignore (Ssa_build.build f); Pipeline.scalar f; ignore (Pipeline.loops f)), true);
     ("addrfold", (fun f -> ignore (Ssa_build.build f); ignore (Simple.addrfold f)), true);

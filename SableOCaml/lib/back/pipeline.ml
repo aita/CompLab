@@ -106,6 +106,9 @@ let divchecks =
   on_ssa "divchecks" "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)"
     Arith.divchecks
 
+let pre =
+  on_ssa "pre" "partial redundancy elimination by lazy code motion (ch. 24)" Pre.pre
+
 let dce = on_ssa "dce" "dead code elimination (ch. 5 §4)" Simple.dce
 let deadslots =
   on_ssa "deadslots" "stores to slots never read again removed (ch. 23 §6)" Loads.deadslots
@@ -115,7 +118,8 @@ let addrfold =
 
 (* The scalar passes, repeated while any of them changes something. *)
 let scalar_passes : Quad.function_ step =
-  Fixpoint (10, [ sccp; copyprop; dvnt; loadvn; divconst; divchecks; copyprop; dce; deadslots ])
+  Fixpoint
+    (10, [ sccp; copyprop; dvnt; loadvn; divconst; divchecks; pre; copyprop; dce; deadslots ])
 
 (* The loop passes, once, over the loop forest. *)
 let loop_passes : Quad.function_ step =
