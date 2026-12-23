@@ -75,6 +75,8 @@ let rec src c blk step (v : value) =
   | Phi _, Some p -> pipe_phi c p blk step v
   | _, Some p when not (Sched.unscheduled i) -> pipe_value c p blk step v d i
   | (Phi _ | Param _), _ -> read_reg c v (Hashtbl.find c.bd.reg_of v.id)
+  | Ext a, _ when Bind.remat c.s d.dblock i && not (d.dblock = blk && d.avail = step) ->
+      ext a.signed a.width v.width (src c blk step a)
   | _ ->
       if d.dblock = blk && d.avail = step then comb c d v i
       else
