@@ -225,4 +225,8 @@ let run f =
   Array.iter (fun b -> b.instrs <- List.map (fun i -> { i with op = map_operands (find st) i.op })
                  b.instrs; fold_branch st f b) f.blocks;
   dce f;
-  renumber f
+  renumber f;
+  let used = Hashtbl.create 8 in
+  Array.iter (fun b -> List.iter (fun (i : instr) -> match i.op with
+      | Load (m, _) | Store (m, _, _, _) -> Hashtbl.replace used m () | _ -> ()) b.instrs) f.blocks;
+  f.mems <- List.filter (fun m -> m.kind = Mem_arg || Hashtbl.mem used m.mid) f.mems
