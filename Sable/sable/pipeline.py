@@ -22,9 +22,11 @@ from .cfg import Snapshot, layout, restore, shrink_wrap, snapshot, tidy
 from .loop.forest import Loop, loops_with_preheaders
 from .loop.opts import checkelim, ivpointers, licm, strength_reduce
 from .opt.arith import divchecks, divconst
+from .opt.gvn import gvn
 from .opt.inline import inline_module, tailrec_module
 from .opt.inplace import inplace_module
 from .opt.loads import deadslots, loadvn
+from .opt.reassoc import reassoc
 from .opt.sccp import sccp
 from .opt.simple import addrfold, copyprop, dce, dvnt
 from .opt.sincos import sincos_module
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
     from .opt.promote import Promotion
     from .target import Target
 
-__all__ = ["sccp", "copyprop", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "dce", "addrfold",
+__all__ = ["sccp", "copyprop", "reassoc", "gvn", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "dce", "addrfold",
            "loops", "optimize", "PIPELINE", "NAMES"]
 
 
@@ -202,7 +204,8 @@ PROMOTE = Pass("promote", QD, "variables shared with nested routines promoted to
 
 SCCP = Pass("sccp", S, "sparse conditional constant propagation (ch. 5 §1)", sccp)
 COPYPROP = Pass("copyprop", S, "copy propagation (ch. 5 §2)", copyprop)
-DVNT = Pass("dvnt", S, "value numbering along the dominator tree (ch. 5 §3)", dvnt)
+REASSOC = Pass("reassoc", S, "sums and products of integers reassociated by rank (ch. 26 §1)", reassoc)
+GVN = Pass("gvn", S, "optimistic global value numbering, through φ (ch. 26 §2)", gvn)
 LOADVN = Pass("loadvn", S, "value numbering of loads (ch. 21 §10)", loadvn)
 DIVCONST = Pass("divconst", S, "multiplication and division by constants as shifts and multiplications "
                 "(ch. 21 §11)", divconst)
@@ -231,8 +234,9 @@ PEEPHOLE = Pass("peephole", C, "peephole optimisation of the allocated code (ch.
                 ("peephole",))
 SCHED = Pass("sched", C, "instruction scheduling (ch. 21 §18)", _schedule, ("scheduled",))
 
-# The scalar passes, repeated while any of them changes something.
-SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, DEADSLOTS))
+# The scalar passes, repeated while any of them changes something. GVN finds
+# all that dvnt (ch. 5 §3) finds, and runs in its place (ch. 26 §2).
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, DEADSLOTS))
 
 # The loop passes, once, over the loop forest.
 LOOPS = Nest("loops", S, "the loop forest with preheaders, for the loop passes (ch. 6 §1-§3)", _forest,
