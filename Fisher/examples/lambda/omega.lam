@@ -1,6 +1,0 @@
--- 停止するかどうかは戦略による
-I = \x. x;
-K = \x y. x;
-omega = (\x. x x) (\x. x x);
-
-K I omega;
