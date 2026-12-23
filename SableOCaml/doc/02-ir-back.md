@@ -10,6 +10,7 @@
 | ラッチの写しの融合 | [21-backopt §7](../../Sable/doc/21-backopt.md) | `ssa_destruct.ml` `merge_latch_copies` |
 | パスとパイプライン（`--skip`、`--list-passes`） | [05-scalar §6.1](../../Sable/doc/05-scalar.md) | `passes.ml`, `pipeline.ml` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
+| 和と積の組み替え・楽観的な大域値番号付け | [26-gvn](../../Sable/doc/26-gvn.md) | `reassoc.ml`, `gvn.ml` |
 | 読み出しの値番号付け | [21-backopt §10](../../Sable/doc/21-backopt.md) | `loads.ml` |
 | 定数の乗除算・0 除算検査の除去・区間 | [21-backopt §11, §12](../../Sable/doc/21-backopt.md) | `arith.ml`（x86-64 の逆数は `x86_64.ml`） |
 | 脱出した変数のレジスタ昇格 | [19-promote](../../Sable/doc/19-promote.md) | `promote.ml` |
@@ -152,6 +153,10 @@ Python のタプルの比較と同じ順です。
   各ブロックの命令を前から見て決めます（Python の `sorted(l.blocks)`）。命令を挿入しながら走査するので、
   Python と同じく添字で進めます。
 - レジスタ割り付けのループの深さは、深さ優先探索の後退辺と支配で数えます（ブロックの並びによりません）。
+- 和と積の組み替え（`reassoc.ml`）は、葉を（順位, temp）の組の順に `List.sort` で並べるので、
+  `Hashtbl` の走査の順を出力に出しません。大域値番号付け（`gvn.ml`）の値番号は `operand`（代表の temp か
+  定数）で、鍵の中では Python の `(0, t)`・`(1, v)` と同じ順になる `KT | KI` に直して並べます（可換な演算の
+  被演算子の順）。φ の鍵の引数は前任の番号順です。除去は支配木を再帰で降り、出るときに足した項目を消します。
 - 読み出しの値番号付け（`loads.ml`）は、支配木の前順にブロックを回り、場所の表を `Hashtbl` で持ちます。
   表は引くだけで、回る順序が出力に出ることはありません（消すときも全ての項目を見ます）。場所は
   （オブジェクト, オフセット, 幅）の組で、オブジェクトは `OAddr of string | OFrame of slot_id * temp | OTemp of temp`
@@ -290,7 +295,7 @@ OCaml のビルドは Python に依存しません。
 | strict SSA | SSA 構築の後、各 temp の定義は一つで、すべての使用を支配し、φ の引数が先行ブロックと一致する |
 | sequentialize | 乱数の並列コピーを順に並べた結果が並列の意味と同じで、コピーの数が「自明でないコピーの数 + 循環の数」に等しい（最小） |
 | IRC | 乱数のコードで、全仮想 temp が K 色のどれかを持ち、定義とその後に生きている temp が同じレジスタを持たない |
-| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・loadvn・divconst・divchecks・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
+| 解釈の不変 | tidy・SSA 構築・sccp・copyprop・dvnt・reassoc・gvn・loadvn・divconst・divchecks・dce・scalar・loops・addrfold・optimize・SSA 脱出のそれぞれの後で、インタプリタの出力と終了コードが変わらず、SSA のパスの後は strict SSA のままである |
 | JSON | 書いて読んで書くと同じ文字列になり、`show_function` も変わらない |
 | 昇格 | `Quadgen.nested_gen` の、入れ子の手続きがスロットを共有するモジュールで、`Promote.promote` の後も、その後の SSA・`optimize`・SSA 脱出の後も解釈の結果が変わらない。番地を手続きに渡したスロットは昇格しない。半数以上のモジュールで何かが昇格すること（生成器がパスを試していること）も確かめる。`P.F.G0` は静的リンクを自分のスロット 5 に置き、その中に入れ子の `P.F.G0.H` があって、`H` はスロット 5 を読む鎖で `P.F` のスロットをループの中で読み書きし、自分自身か `P.F.G1` を呼ぶ。4 分の 1 以上のモジュールで `H` が外側のスロットを昇格すること、中間部の後で `H` がスロット 5 を入口のブロックでしか名指さないこと（鎖を 1 回だけ辿る）も確かめる |
 

@@ -720,6 +720,7 @@ divchecks, copyprop, dce, deadslots` を、何も変わらなくなるまで（1
 | `Opt/Dom.lean` | 支配木と支配辺境（`immediateDominators` → `treeChildren` → `dominanceFrontiers` → `numberTree`）、証明書 | `ssa/dom.py` |
 | `Opt/Ssa.lean` | SSA の構築（Cytron）と、そこから出ること（並列コピーの逐次化と証明書） | `ssa/build.py` `ssa/destruct.py` |
 | `Opt/Scalar.lean` | SCCP、copyprop、DVNT、DCE、addrfold | `opt/sccp.py` `opt/simple.py` |
+| `Opt/Reassoc.lean` `Opt/Gvn.lean` | 和と積の組み替え、楽観的な大域値番号付け（26 章。`-O` では DVNT の代わり） | `opt/reassoc.py` `opt/gvn.py` |
 | `Opt/Loads.lean` `Opt/Arith.lean` | 読み出しの値番号付け（H）、定数の乗除算（I）、0 除算検査の除去（J） | `opt/loads.py` `opt/arith.py` |
 | `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
 | `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
