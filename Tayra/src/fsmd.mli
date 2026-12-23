@@ -54,7 +54,7 @@ type t = {
   entry : int;
   regs : Bind.reg array;
   fus : Bind.fu array;
-  params : (int * int) list;             (** (register, parameter index) *)
+  params : (int * node) list;            (** (register, value loaded on start) *)
   func : Cdfg.func;
 }
 

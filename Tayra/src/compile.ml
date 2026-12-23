@@ -9,5 +9,8 @@ let hardware ?config prog =
   let g = cdfg prog in
   let config = match config with Some c -> c | None -> Sched.default_config g in
   let sched = Sched.schedule config g in
-  let bind = Bind.trivial g sched in
+  let bind = Bind.share config g sched in
+  (match Schedcheck.check config g sched bind with
+   | [] -> ()
+   | errs -> failwith ("internal error: the schedule check failed:\n" ^ String.concat "\n" errs));
   { g; sched; bind; fsmd = Fsmd.build g sched bind }

@@ -251,9 +251,8 @@ let state_body w st =
 
 let sequential w =
   let b = Buffer.create 1024 in
-  let params = String.concat "" (List.map (fun (r, k) ->
-      Printf.sprintf "            %s <= %s;\n" (reg_name r)
-        (ident (List.nth w.m.func.params k).pname)) w.m.params) in
+  let params = String.concat "" (List.map (fun (r, n) ->
+      Printf.sprintf "            %s <= %s;\n" (reg_name r) (name w n)) w.m.params) in
   Printf.bprintf b "  always @(posedge clk) begin\n    if (rst) begin\n      t_state <= S_IDLE;\n    end else if (t_en) begin\n      case (t_state)\n";
   Printf.bprintf b "        S_IDLE: if (start) begin\n%s            t_state <= %s;\n          end\n"
     params (state_name w.m w.m.entry);

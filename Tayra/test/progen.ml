@@ -108,6 +108,11 @@ let gen feats =
   let env = { vars = params @ locals; arr; feats; fresh = ref 0 } in
   list_size (int_range 1 3) (expr { env with vars = params; arr = None } 2) >>= fun inits ->
   stmts env 3 >>= fun body ->
+  (if feats.directives then
+     oneofl [ ""; "#pragma tayra resource add=1\n"; "#pragma tayra resource add=1 cmp=1\n";
+              "#pragma tayra resource mul=2 add=2\n"; "#pragma tayra clock ns=2\n";
+              "#pragma tayra clock ns=40\n"; "#pragma tayra resource cmp=1 mul=1 div=1\n" ]
+   else return "") >>= fun fpragma ->
   expr env 2 >>= fun result ->
   let decls = List.mapi (fun k v ->
       Printf.sprintf "%s %s = (%s)(%s);" v.ty v.name v.ty
@@ -116,5 +121,5 @@ let gen feats =
   let sig_ = String.concat ", " (List.map (fun v -> v.ty ^ " " ^ v.name) params @ arr_param) in
   let tests = String.concat " " (List.map (fun v -> v.name ^ "=rand") params
                                  @ (match arr with Some _ -> [ "arr=rand" ] | None -> [])) in
-  return (Printf.sprintf "#include \"tayra.h\"\n//! test %s\n//! test %s\n%s f(%s) {\n%s\n%s\n  return (%s)(%s);\n}\n"
-            tests tests rty sig_ (indent (block decls)) (indent body) rty result)
+  return (Printf.sprintf "#include \"tayra.h\"\n//! test %s\n//! test %s\n%s f(%s) {\n%s%s\n%s\n  return (%s)(%s);\n}\n"
+            tests tests rty sig_ fpragma (indent (block decls)) (indent body) rty result)

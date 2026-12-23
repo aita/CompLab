@@ -46,3 +46,28 @@ val unit_width : Cdfg.instr -> int
 (** The simplest binding: a register per value that needs one, a unit per
     multiplication and division; adders and comparators inline. *)
 val trivial : Cdfg.func -> Sched.t -> t
+
+(** The binding with sharing.
+
+    Units: within each block, operations are taken in order of their issue
+    step and put on a unit of the same kind and latency that is free for
+    their whole busy time; among the free units the one whose operations
+    already read the same values at the same inputs wins (fewer
+    multiplexer inputs, after Huang et al. 1990), else a new unit. That is
+    the left-edge algorithm on busy intervals, so the number of units is
+    the largest number in use at once. Adders and comparators are shared
+    only when [#pragma tayra resource] limits them; otherwise they stay
+    inline logic.
+
+    Registers: the left-edge algorithm (Kurdahi and Parker 1987) on
+    lifetimes. A lifetime is the set of points (the start and the end of
+    each state) where the value's register must hold it, from a liveness
+    analysis of the state graph; its interval is the hull of those points
+    in the order of the states. Values whose intervals do not overlap share
+    a register as wide as the widest of them. *)
+val share : Sched.config -> Cdfg.func -> Sched.t -> t
+
+(** The occupied points of every value that needs a register, as sorted
+    point lists (point [2k] is the start of the k-th state, [2k+1] its end;
+    state 0 is IDLE). For the checker and the book. *)
+val lifetimes : Cdfg.func -> Sched.t -> (Cdfg.value * int list) list
