@@ -84,7 +84,7 @@ type func = {
   name : string;
   mutable blocks : block array;
   mutable entry : int;
-  mems : mem list;
+  mutable mems : mem list;             (** unused local memories are dropped *)
   streams : stream list;
   params : param list;
   ret : (int * bool) option;            (** width and signedness of the result *)

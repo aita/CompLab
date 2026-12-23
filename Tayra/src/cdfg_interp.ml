@@ -7,9 +7,11 @@ let array_inputs (f : func) inputs =
 
 let initial_mems f inputs =
   let args = array_inputs f inputs in
-  let mems = Array.of_list (List.map (fun m -> match m.kind with
+  let n = List.fold_left (fun acc m -> max acc (m.mid + 1)) 0 f.mems in
+  let mems = Array.make n [||] in
+  List.iter (fun m -> mems.(m.mid) <- (match m.kind with
       | Mem_rom c -> Array.copy c
-      | Mem_local | Mem_arg -> Array.make m.depth 0) f.mems) in
+      | Mem_local | Mem_arg -> Array.make m.depth 0)) f.mems;
   List.iter (fun m ->
       match (m.kind, List.assoc_opt m.origin.array args) with
       | Mem_arg, Some data ->

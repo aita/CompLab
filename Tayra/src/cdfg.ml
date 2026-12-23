@@ -48,7 +48,7 @@ type func = {
   name : string;
   mutable blocks : block array;
   mutable entry : int;
-  mems : mem list;
+  mutable mems : mem list;
   streams : stream list;
   params : param list;
   ret : (int * bool) option;
