@@ -88,3 +88,40 @@ let line r =
     r.example (if r.directives = "" then "—" else r.directives) r.states (cycles_text r.cycles) r.ii
     r.adders r.muls r.divs r.cmps r.regs r.reg_bits r.muxes r.mux_inputs r.rams r.ram_bits
     (match r.cells with Some c -> string_of_int c | None -> "-") (if r.ok then "○" else "×")
+
+let op_bits (hw : Compile.hw) =
+  let m = hw.fsmd in
+  let units = Array.fold_left (fun a (u : Bind.fu) -> match u.kind with
+      | Cost.R_add | Cost.R_cmp | Cost.R_mul -> a + u.width | _ -> a) 0 m.fus in
+  List.fold_left (fun acc n -> match n with
+      | N_bin ((Cdfg.Add | Cdfg.Sub | Cdfg.Mul), _, w, _, _) when w > 1 -> acc + w
+      | N_bin ((Cdfg.Eq | Cdfg.Ne | Cdfg.Lt | Cdfg.Le), _, _, a, _) when Fsmd.width m a > 1 ->
+          acc + Fsmd.width m a
+      | _ -> acc) units (all_nodes m)
+
+let row ~dir ~cells ~example ~label ~sets path =
+  let d = List.fold_left Directives.add Directives.none sets in
+  let prog = Directives.apply d (Frontend.load path) in
+  let hw = Compile.hardware prog in
+  let f = Tast.find_func prog prog.top in
+  let tests = List.mapi (fun k s -> Vectors.inputs f ~seed:k s) (Vectors.parse (Frontend.read_file path)) in
+  let r = measure ~example ~directives:label hw in
+  let want = String.concat "" (List.mapi (fun k inputs ->
+      Printf.sprintf "== test %d\n%s" k (Interp.show_output (Interp.run prog inputs))) tests) in
+  let r = match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
+    | Ok s -> { r with cycles = s.cycles; ok = s.text = want }
+    | Error _ -> r in
+  if cells then { r with cells = Tools.cells ~dir ~top:(Verilog.ident hw.fsmd.name) (Verilog.design hw.fsmd) }
+  else r
+
+let variants path =
+  In_channel.with_open_bin path In_channel.input_all
+  |> String.split_on_char '\n'
+  |> List.filter_map (fun l ->
+         let l = String.trim l in
+         if l = "" || l.[0] = '#' then None
+         else match List.map String.trim (String.split_on_char '|' l) with
+           | [ e; sets; label ] ->
+               let sets = List.filter (( <> ) "") (List.map String.trim (String.split_on_char ';' sets)) in
+               Some (e, sets, label)
+           | _ -> None)

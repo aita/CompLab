@@ -1,0 +1,21 @@
+# The designs of the results tables: example | --set arguments (";"-separated) | label
+gcd |  | %、除算器 1 個
+gcd_sub |  | 引き算
+dot | loop=none | 逐次
+dot | loop=unroll factor=4 | unroll 4
+dot | loop=pipeline II=1 | II=1
+dot | loop=pipeline II=2 | II=2
+fir | loop=pipeline II=1 | II=1
+fir | loop=pipeline II=2 | II=2
+fir | loop=none | 逐次
+matmul | loop=pipeline II=1 | II=1、cyclic 8
+matmul | loop=pipeline II=2 | II=2、cyclic 8
+matmul | loop=pipeline II=1; nopartition | II=1、partition なし
+popcount |  | unroll
+crc32 |  | unroll（ビット）
+sort8 |  | 完全展開
+prefix_sum | loop=pipeline II=1 | II=1 を要求
+prefix_sum | loop=none | 逐次
+isqrt |  | 逐次
+diffeq |  | mul=2
+diffeq | func=resource mul=1 | mul=1

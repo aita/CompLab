@@ -30,6 +30,19 @@ type row = {
 (** The static part of a row (no cycles, no agreement, no cells). *)
 val measure : example:string -> directives:string -> Compile.hw -> row
 
+(** The bits of all adders, comparators and multipliers (units and inline
+    operators), for the bit-width table. *)
+val op_bits : Compile.hw -> int
+
+(** A full row: compiles the example (with the [--set] arguments), runs its
+    tests in iverilog against the reference interpreter, and counts cells
+    with yosys when [cells] is set. [dir] is a scratch directory. *)
+val row :
+  dir:string -> cells:bool -> example:string -> label:string -> sets:string list -> string -> row
+
+(** The variants file: (example, [--set] arguments, label) per line. *)
+val variants : string -> (string * string list * string) list
+
 (** The table header, in Japanese as in the book. *)
 val header : string
 
