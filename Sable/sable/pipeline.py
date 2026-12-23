@@ -24,6 +24,7 @@ from .loop.opts import checkelim, ivpointers, licm, strength_reduce
 from .opt.arith import divchecks, divconst
 from .opt.inline import inline_module, tailrec_module
 from .opt.inplace import inplace_module
+from .opt.pre import pre
 from .opt.loads import deadslots, loadvn
 from .opt.sccp import sccp
 from .opt.simple import addrfold, copyprop, dce, dvnt
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
     from .opt.promote import Promotion
     from .target import Target
 
-__all__ = ["sccp", "copyprop", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "dce", "addrfold",
+__all__ = ["sccp", "copyprop", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "pre", "dce", "addrfold",
            "loops", "optimize", "PIPELINE", "NAMES"]
 
 
@@ -208,6 +209,7 @@ DIVCONST = Pass("divconst", S, "multiplication and division by constants as shif
                 "(ch. 21 §11)", divconst)
 DIVCHECKS = Pass("divchecks", S, "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)",
                  divchecks)
+PRE = Pass("pre", S, "partial redundancy elimination by lazy code motion (ch. 24)", pre)
 DCE = Pass("dce", S, "dead code elimination (ch. 5 §4)", dce)
 DEADSLOTS = Pass("deadslots", S, "stores to slots never read again removed (ch. 23 §6)", deadslots)
 ADDRFOLD = Pass("addrfold", S, "address arithmetic folded into loads and stores (ch. 5 §5)", addrfold)
@@ -232,7 +234,7 @@ PEEPHOLE = Pass("peephole", C, "peephole optimisation of the allocated code (ch.
 SCHED = Pass("sched", C, "instruction scheduling (ch. 21 §18)", _schedule, ("scheduled",))
 
 # The scalar passes, repeated while any of them changes something.
-SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, DEADSLOTS))
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, LOADVN, DIVCONST, DIVCHECKS, PRE, COPYPROP, DCE, DEADSLOTS))
 
 # The loop passes, once, over the loop forest.
 LOOPS = Nest("loops", S, "the loop forest with preheaders, for the loop passes (ch. 6 §1-§3)", _forest,
