@@ -1,0 +1,7 @@
+(test
+ (name test_main)
+ (libraries tayra qcheck-core qcheck-core.runner unix)
+ (deps
+  (source_tree ../examples)
+  (source_tree ../include)
+  (source_tree diag)))

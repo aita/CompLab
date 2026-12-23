@@ -116,3 +116,14 @@
   libraries that call one another. It has the same AArch64 and x86-64
   targets, byte-identical to Python's assembly. The book is in
   [`SableOCaml/doc/`](SableOCaml/doc/index.md), in Japanese.
+- [`Tayra/`](Tayra) — a high-level synthesis compiler, in OCaml, from a subset
+  of C23 with bit-precise integers (`_BitInt(N)`) to synthesizable Verilog-2001:
+  a state machine with a datapath. The textbook flow end to end — SSA built
+  without a dominator tree, if-conversion, list scheduling with chaining,
+  iterative modulo scheduling for pipelined loops (valid flags per stage,
+  register chains, delay lines), left-edge register allocation, bit-width
+  analysis — and every accepted program is valid C, so the same source runs
+  through a reference interpreter, clang, a CDFG interpreter, a cycle-accurate
+  FSMD interpreter and iverilog, and all five must agree, on every example and
+  on random programs. The book is in [`Tayra/doc/`](Tayra/doc/index.md), a
+  chapter per stage, in Japanese.
