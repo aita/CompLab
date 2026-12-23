@@ -114,6 +114,12 @@ let () =
         | "fsmd" -> print_string (Fsmd.to_string (Compile.hardware prog).fsmd)
         | "build" -> print_string (Verilog.design (Compile.hardware prog).fsmd)
         | "sim" -> simulate prog file
+        | "run-fsmd" ->
+            let hw = Compile.hardware prog in
+            let _, tests = tests prog file in
+            List.iteri (fun k inputs ->
+                let o, c = Fsmd_interp.run hw.fsmd inputs in
+                Printf.printf "== test %d\n%s#cycles %d\n%!" k (Interp.show_output o) c) tests
         | "run-cdfg" ->
             let g = Compile.cdfg prog in
             let _, tests = tests prog file in
