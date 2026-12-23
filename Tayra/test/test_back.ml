@@ -7,12 +7,20 @@ let simulate path =
   let hw = Compile.hardware prog in
   let dir = Harness.scratch ("sim_" ^ Filename.remove_extension (Filename.basename path)) in
   let want = Harness.interp_text prog tests in
+  let fsmd = List.map (Fsmd_interp.run hw.fsmd) tests in
+  let ftext = String.concat "" (List.mapi (fun k (o, _) ->
+      Printf.sprintf "== test %d\n%s" k (Interp.show_output o)) fsmd) in
+  Harness.check_detail ("fsmd = interp: " ^ Filename.basename path) (ftext = want)
+    (Printf.sprintf "interp:\n%sfsmd:\n%s" want ftext);
   match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
   | Ok r ->
       Harness.check_detail
         (Printf.sprintf "iverilog = interp: %s (cycles %s)" (Filename.basename path)
            (String.concat " " (List.map string_of_int r.cycles)))
-        (r.text = want) (Printf.sprintf "interp:\n%siverilog:\n%s" want r.text)
+        (r.text = want) (Printf.sprintf "interp:\n%siverilog:\n%s" want r.text);
+      if hw.g.streams = [] then
+        Harness.check ("fsmd cycles = iverilog cycles: " ^ Filename.basename path)
+          (List.map snd fsmd = r.cycles)
   | Error e -> Harness.check_detail ("iverilog " ^ Filename.basename path) false e
 
 (* The checker passes the real schedules, and catches a broken one: an
@@ -76,8 +84,21 @@ let random_sim src =
   if Array.exists (fun (b : Sched.block) -> b.pipe <> None) hw.sched.blocks then incr pipelined;
   let dir = Harness.scratch "sim_random" in
   let want = Harness.interp_text prog tests in
+  let cdfg = String.concat "" (List.mapi (fun k i ->
+      Printf.sprintf "== test %d\n%s" k (Interp.show_output (Cdfg_interp.run hw.g i))) tests) in
+  let fsmd = List.map (Fsmd_interp.run hw.fsmd) tests in
+  let ftext = String.concat "" (List.mapi (fun k (o, _) ->
+      Printf.sprintf "== test %d\n%s" k (Interp.show_output o)) fsmd) in
+  if cdfg <> want || ftext <> want then
+    QCheck.Test.fail_reportf "saved as %s\ninterp:\n%scdfg:\n%sfsmd:\n%s"
+      (Test_mid.save (Printf.sprintf "fsmd_%d.c" (Hashtbl.hash src)) src) want cdfg ftext;
   match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
-  | Ok r when r.text = want -> true
+  | Ok r when r.text = want && r.cycles = List.map snd fsmd -> true
+  | Ok r when r.text = want ->
+      QCheck.Test.fail_reportf "saved as %s\ncycles: fsmd %s, iverilog %s"
+        (Test_mid.save (Printf.sprintf "cycles_%d.c" (Hashtbl.hash src)) src)
+        (String.concat " " (List.map (fun (_, c) -> string_of_int c) fsmd))
+        (String.concat " " (List.map string_of_int r.cycles))
   | Ok r ->
       QCheck.Test.fail_reportf "saved as %s\ninterp:\n%siverilog:\n%s"
         (Test_mid.save (Printf.sprintf "sim_%d.c" (Hashtbl.hash src)) src) want r.text
@@ -112,6 +133,6 @@ let run () =
   List.iter without_narrowing (Harness.examples ());
   List.iter variant variants;
   let all = { Progen.arrays = true; loops = true; directives = true } in
-  Test_mid.qcheck "random programs: interp = iverilog" 200 all random_sim;
+  Test_mid.qcheck "random programs: interp = cdfg = fsmd = iverilog (and cycles)" 200 all random_sim;
   Harness.check (Printf.sprintf "random programs with a pipelined loop: %d of 200" !pipelined)
     (!pipelined >= 20)
