@@ -40,7 +40,8 @@ type t = {
 let fu_out_width (u : Bind.fu) _ = match u.kind with Cost.R_cmp -> 1 | _ -> u.width
 
 let width m = function
-  | N_const (w, _) | N_bin (_, _, w, _, _) | N_not (w, _) | N_ext (_, _, w, _) | N_mux (w, _, _, _) -> w
+  | N_const (w, _) | N_bin (_, _, w, _, _) | N_not (w, _) | N_ext (_, _, w, _) | N_mux (w, _, _,
+      _) -> w
   | N_reg r -> m.regs.(r).rwidth
   | N_fu (u, o) -> fu_out_width m.fus.(u) o
   | N_mem (k, _) -> (List.find (fun (x : mem) -> x.mid = k) m.func.mems).mwidth
@@ -82,7 +83,8 @@ let rec src c blk step (v : value) =
       else
         match Hashtbl.find_opt c.bd.reg_of v.id with
         | Some r -> read_reg c v r
-        | None -> failwith (Printf.sprintf "Fsmd: %%%d has no register (used in B%d.%d)" v.id blk step)
+        | None -> failwith
+            (Printf.sprintf "Fsmd: %%%d has no register (used in B%d.%d)" v.id blk step)
 
 (* A register read as the value it holds (registers may be wider). *)
 and read_reg c (v : value) r = ext false c.bd.regs.(r).rwidth v.width (N_reg r)
@@ -149,7 +151,8 @@ let mem_reqs c (b : block) step =
   at_step c b step (fun j i ->
       let port = Hashtbl.find_opt c.port_of (b.bid, j) in
       match i.op with
-      | Load (m, a) -> [ { mem = m; port = Option.get port; addr = src c b.bid step a; write = None } ]
+      | Load (m, a) -> [ { mem = m; port = Option.get port; addr = src c b.bid step a; write =
+          None } ]
       | Store (m, a, d, p) ->
           [ { mem = m; port = Option.get port; addr = src c b.bid step a;
               write = Some (src c b.bid step d, pred c b.bid step p) } ]
@@ -170,7 +173,8 @@ let value_sets c (b : block) step =
       | Some v, _ -> (
           let d = Hashtbl.find c.defs v.id in
           match Hashtbl.find_opt c.bd.reg_of v.id with
-          | Some r when d.dblock = b.bid && d.avail = step -> Some (r, to_reg c r v (comb c d v i), None)
+          | Some r when d.dblock = b.bid && d.avail = step -> Some (r, to_reg c r v (comb c d v i),
+              None)
           | _ -> None)
       | None, _ -> None) b.instrs
 
@@ -182,7 +186,8 @@ let not_ a = N_bin (Eq, false, 1, a, zero)
 (* Entering a pipelined loop: stage 0 valid, the others not, and the
    initial values in the queues and chains of the values phis read. *)
 let enter_pipe c (b : block) step (p : Pipe.plan) guard =
-  let flags = Array.to_list (Array.mapi (fun s r -> (r, (if s = 0 then one else zero), guard)) p.valid) in
+  let flags = Array.to_list (Array.mapi (fun s r -> (r, (if s = 0 then one else zero),
+      guard)) p.valid) in
   let queues = List.concat_map (fun (_, (ch : Pipe.chain)) ->
       Array.to_list (Array.map (fun (_, f) -> (f, one, guard)) ch.iq)) p.chains in
   let inits = List.filter_map (fun (_, (r : Modulo.root)) ->
@@ -226,7 +231,8 @@ let ending c (b : block) step =
 let state c (b : block) step sid =
   let n = c.s.blocks.(b.bid).n_steps in
   let copies, next =
-    if step = n - 1 then ending c b step else ([], Goto (Hashtbl.find c.sid_of (b.bid, step + 1))) in
+    if step = n - 1 then ending c b step else ([], Goto (Hashtbl.find c.sid_of (b.bid,
+        step + 1))) in
   { sid; label = Printf.sprintf "B%d.%d" b.bid step; sets = value_sets c b step @ copies;
     fu_in = fu_inputs c b step; mem_reqs = mem_reqs c b step; recvs = recv c b step;
     sends = send c b step; next }
@@ -244,7 +250,8 @@ let gated p t q = Some (match q with Some q -> and_ q (valid_at p t) | None -> v
 (* What the kernel does in one slot, for the operations of every stage. *)
 let kernel_ops c (b : block) (p : Pipe.plan) slot =
   let at t = src c b.bid t in
-  let fu_in = in_slot c b p slot (fun j i t -> match (Hashtbl.find_opt c.bd.fu_of (b.bid, j), i.op) with
+  let fu_in = in_slot c b p slot (fun j i t -> match (Hashtbl.find_opt c.bd.fu_of (b.bid, j),
+      i.op) with
       | Some u, Bin (op, x, y) ->
           let w = c.bd.fus.(u).width in
           let inp (v : value) = ext v.signed v.width w (at t v) in
@@ -298,11 +305,13 @@ let pipe_states c (b : block) (p : Pipe.plan) =
         let cond = match b.term with Branch (k, _, _) -> test c b.bid (p.ii - 1) k | _ -> zero in
         let go = and_ (N_reg p.valid.(0)) cond in
         let flags = (p.valid.(0), go, None)
-                    :: List.init (p.stages - 1) (fun s -> (p.valid.(s + 1), N_reg p.valid.(s), None)) in
+                    :: List.init (p.stages - 1) (fun s -> (p.valid.(s + 1), N_reg p.valid.(s),
+                        None)) in
         let any = List.fold_left (fun acc s -> N_bin (Or, false, 1, acc, N_reg p.valid.(s))) go
             (List.init (p.stages - 1) Fun.id) in
         (sets @ flags, If (any, sid 0, sid p.ii)) in
-    { sid = sid slot; label = Printf.sprintf "B%d.k%d" b.bid slot; sets; fu_in; mem_reqs; recvs; sends; next } in
+    { sid = sid slot; label = Printf.sprintf "B%d.k%d" b.bid slot; sets; fu_in; mem_reqs; recvs;
+        sends; next } in
   let exit = List.find (fun t -> t <> b.bid) (succs b) in
   let drain =
     { sid = sid p.ii; label = Printf.sprintf "B%d.drain" b.bid;
@@ -332,7 +341,8 @@ let build (f : func) (s : Sched.t) (bd : Bind.t) =
   let sid_of = Hashtbl.create 64 in
   let n = ref 0 in
   Array.iter (fun (b : block) ->
-      for st = 0 to s.blocks.(b.bid).n_steps - 1 do Hashtbl.replace sid_of (b.bid, st) !n; incr n done)
+      for st = 0 to s.blocks.(b.bid).n_steps - 1 do Hashtbl.replace sid_of (b.bid, st) !n;
+          incr n done)
     f.blocks;
   let c = { f; s; bd; defs = Bind.defs f s; instr_of; port_of = assign_ports f s; sid_of } in
   let states = Array.make !n None in
@@ -350,7 +360,8 @@ let build (f : func) (s : Sched.t) (bd : Bind.t) =
           | Some r -> Some (r, to_reg c r d (N_param k))
           | None -> None)
       | _ -> None) f.blocks.(f.entry).instrs in
-  { name = f.name; states = Array.map Option.get states; entry = Hashtbl.find sid_of (f.entry, 0); regs = bd.regs; fus = bd.fus;
+  { name = f.name; states = Array.map Option.get states; entry = Hashtbl.find sid_of (f.entry, 0);
+      regs = bd.regs; fus = bd.fus;
     params; func = f }
 
 let ports m =
@@ -364,10 +375,12 @@ let rec node_string = function
   | N_mem (k, p) -> Printf.sprintf "m%d.q%d" k p
   | N_stream s -> Printf.sprintf "s%d" s
   | N_param p -> Printf.sprintf "p%d" p
-  | N_bin (op, _, _, a, b) -> Printf.sprintf "(%s %s %s)" (node_string a) (binop_name op) (node_string b)
+  | N_bin (op, _, _, a, b) -> Printf.sprintf "(%s %s %s)" (node_string a) (binop_name op)
+      (node_string b)
   | N_not (_, a) -> "~" ^ node_string a
   | N_ext (_, _, w, a) -> Printf.sprintf "ext%d(%s)" w (node_string a)
-  | N_mux (_, c, a, b) -> Printf.sprintf "(%s ? %s : %s)" (node_string c) (node_string a) (node_string b)
+  | N_mux (_, c, a, b) -> Printf.sprintf "(%s ? %s : %s)" (node_string c) (node_string a)
+      (node_string b)
 
 let to_string m =
   let b = Buffer.create 1024 in
@@ -382,5 +395,6 @@ let to_string m =
       Printf.bprintf b "  -> %s\n" (match st.next with
           | Goto s -> Printf.sprintf "S%d" s
           | If (c, x, y) -> Printf.sprintf "%s ? S%d : S%d" (node_string c) x y
-          | Finish r -> "done" ^ (match r with Some n -> " " ^ node_string n | None -> ""))) m.states;
+          | Finish r -> "done" ^ (match r with Some n -> " " ^ node_string n | None ->
+              ""))) m.states;
   Buffer.contents b

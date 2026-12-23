@@ -27,7 +27,8 @@ let run ~dir ~design ~tb =
     Error ("vvp failed:\n" ^ read log)
   else
     let out = read log in
-    if String.length out >= 7 && (try ignore (Str.search_forward (Str.regexp_string "timeout") out 0); true
+    if String.length out >= 7 && (try ignore (Str.search_forward
+        (Str.regexp_string "timeout") out 0); true
                                   with Not_found -> false)
     then Error ("simulation timed out:\n" ^ out)
     else Ok (parse out)

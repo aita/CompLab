@@ -6,7 +6,8 @@ let expected src =
   |> List.find_map (fun l ->
          let p = "// expect: " in
          let n = String.length p in
-         if String.length l > n && String.sub l 0 n = p then Some (String.sub l n (String.length l - n))
+         if String.length l > n && String.sub l 0 n = p then Some (String.sub l n
+             (String.length l - n))
          else None)
 
 let diag_case path =

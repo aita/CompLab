@@ -38,7 +38,8 @@ let collect f mems ret outs =
   let arrays = List.filter_map (function
       | Tast.P_array a when a.storage = Tast.Arg false ->
           let data = Array.init (Tast.size a) (fun flat ->
-              let bank, addr = Lower.locate a.dims (List.assoc_opt a.aname f.pragma.partitions) flat in
+              let bank, addr = Lower.locate a.dims
+                  (List.assoc_opt a.aname f.pragma.partitions) flat in
               let m = List.find (fun m -> m.kind = Mem_arg && m.origin.array = a.aname
                                           && m.origin.bank = bank) f.mems in
               mems.(m.mid).(addr)) in
@@ -85,13 +86,15 @@ let exec st (i : instr) =
       else set 0
   | Send (s, v, p) ->
       if on st p then
-        Hashtbl.replace st.outs s (get st v :: Option.value (Hashtbl.find_opt st.outs s) ~default:[])
+        Hashtbl.replace st.outs s (get st v :: Option.value
+            (Hashtbl.find_opt st.outs s) ~default:[])
   | Phi _ -> ()
 
 (* Phis read their operands all at once, on the edge from [prev]. *)
 let enter st (b : block) prev =
   let vals = List.filter_map (fun (i : instr) -> match (i.op, i.dst) with
-      | Phi l, Some d -> Some (d.id, match List.assoc_opt prev l with Some v -> get st v | None -> 0)
+      | Phi l, Some d -> Some (d.id, match List.assoc_opt prev l with Some v -> get st v | None ->
+          0)
       | _ -> None) b.instrs in
   List.iter (fun (id, x) -> Hashtbl.replace st.vals id x) vals
 

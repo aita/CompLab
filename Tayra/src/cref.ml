@@ -12,7 +12,8 @@ let arg_decls (f : func) inputs =
       | P_scalar v, Interp.Scalar n -> ("", lit v.vty n)
       | P_array a, Interp.Array m ->
           let vals = String.concat ", " (Array.to_list (Array.map (lit a.elt) m)) in
-          (Printf.sprintf "  static %s %s%s; { %s init[] = { %s }; memcpy(%s, init, sizeof init); }\n"
+          (Printf.sprintf "  static %s %s%s; { %s init[] = { %s }; memcpy(%s, init, sizeof init); \
+            }\n"
              (cty a.elt) a.aname (dims_decl a.dims) (cty a.elt) vals a.aname, a.aname)
       | P_stream s, Interp.Stream l ->
           let pushes = String.concat "" (List.map (fun v ->
@@ -44,13 +45,15 @@ let test_case f k inputs =
   let call = Printf.sprintf "%s(%s)" f.fname (String.concat ", " args) in
   let call = match f.ret with
     | Some t -> Printf.sprintf "  %s r = %s;\n" (cty t) call | None -> "  " ^ call ^ ";\n" in
-  Printf.sprintf "static void test_%d(void) {\n  printf(\"== test %d\\n\");\n%s%s%s  fflush(stdout);\n}\n"
+  Printf.sprintf "static void test_%d(void) {\n  printf(\"== test %d\\n\");\n\
+    %s%s%s  fflush(stdout);\n}\n"
     k k (String.concat "" decls) call (prints f)
 
 let driver ~source f tests =
   let cases = List.mapi (test_case f) tests in
   let calls = List.mapi (fun k _ -> Printf.sprintf "  test_%d();\n" k) tests in
-  Printf.sprintf "#include <stdio.h>\n#include <string.h>\n#include \"%s\"\n\n%s\nint main(void) {\n%s  return 0;\n}\n"
+  Printf.sprintf "#include <stdio.h>\n#include <string.h>\n#include \"%s\"\n\n%s\n\
+    int main(void) {\n%s  return 0;\n}\n"
     source (String.concat "\n" cases) (String.concat "" calls)
 
 let read_file path = In_channel.with_open_bin path In_channel.input_all

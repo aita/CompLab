@@ -40,17 +40,20 @@ let decls (m : Fsmd.t) tests =
       if s.dir = Tast.In then (
         add "  reg %stb_%s [0:%d];\n  integer tb_%s_n;\n  integer tb_%s_i;\n" (range w) n
           (longest s.sname - 1) n n;
-        add "  wire %s%s_data = tb_%s[tb_%s_i];\n  wire %s_valid = tb_%s_i < tb_%s_n && %s;\n  wire %s_ready;\n"
+        add "  wire %s%s_data = tb_%s[tb_%s_i];\n  wire %s_valid = tb_%s_i < tb_%s_n && %s;\n\
+          \  wire %s_ready;\n"
           (range w) n n n n n n bit n;
         add "  always @(posedge clk) if (%s_valid && %s_ready) tb_%s_i <= tb_%s_i + 1;\n" n n n n)
       else (
         add "  reg %stb_%s [0:4095];\n  integer tb_%s_n;\n  wire %s%s_data;\n  wire %s_valid;\n"
           (range w) n n (range w) n n;
         add "  wire %s_ready = %s;\n" n bit;
-        add "  always @(posedge clk) if (%s_valid && %s_ready) begin\n    tb_%s[tb_%s_n] <= %s_data;\n    tb_%s_n <= tb_%s_n + 1;\n  end\n"
+        add "  always @(posedge clk) if (%s_valid && %s_ready) begin\n\
+          \    tb_%s[tb_%s_n] <= %s_data;\n    tb_%s_n <= tb_%s_n + 1;\n  end\n"
           n n n n n n n)) f.streams;
   add "  always #5 clk = ~clk;\n";
-  add "  always @(posedge clk) tb_lfsr <= {tb_lfsr[14:0], tb_lfsr[15] ^ tb_lfsr[13] ^ tb_lfsr[12] ^ tb_lfsr[10]};\n";
+  add "  always @(posedge clk) tb_lfsr <= {tb_lfsr[14:0], tb_lfsr[15] ^ tb_lfsr[13] ^ tb_lfsr[12] \
+    ^ tb_lfsr[10]};\n";
   Buffer.contents b
 
 let instance (m : Fsmd.t) =
@@ -74,7 +77,8 @@ let setup (m : Fsmd.t) inputs =
   let b = Buffer.create 1024 in
   let mems = Cdfg_interp.initial_mems f inputs in
   List.iter (fun (mem : C.mem) ->
-      Array.iteri (fun i v -> Printf.bprintf b "    %s[%d] = %s;\n" (tbmem mem) i (lit mem.mwidth v))
+      Array.iteri (fun i v -> Printf.bprintf b "    %s[%d] = %s;\n" (tbmem mem) i
+          (lit mem.mwidth v))
         mems.(mem.mid)) (ext_mems f);
   List.iter2 (fun p i -> match (p, i) with
       | Tast.P_scalar v, Interp.Scalar n ->
@@ -82,7 +86,8 @@ let setup (m : Fsmd.t) inputs =
       | Tast.P_stream s, Interp.Stream l ->
           let n = vname s.sname in
           if s.dir = Tast.In then (
-            List.iteri (fun k v -> Printf.bprintf b "    tb_%s[%d] = %s;\n" n k (lit s.selt.width v)) l;
+            List.iteri (fun k v -> Printf.bprintf b "    tb_%s[%d] = %s;\n" n k
+                (lit s.selt.width v)) l;
             Printf.bprintf b "    tb_%s_n = %d;\n    tb_%s_i = 0;\n" n (List.length l) n)
           else Printf.bprintf b "    tb_%s_n = 0;\n" n
       | _ -> ()) f.source.params inputs;
@@ -111,12 +116,16 @@ let report (m : Fsmd.t) =
       | _ -> ()) f.source.params;
   List.iter (fun (s : C.stream) -> if s.dir = Tast.Out then (
       let n = vname s.sname in
-      Printf.bprintf b "    $write(\"%s:\");\n    for (k = 0; k < tb_%s_n; k = k + 1) $write(\" %%0d\", %s);\n    $display(\"\");\n"
+      Printf.bprintf b "    $write(\"%s:\");\n\
+        \    for (k = 0; k < tb_%s_n; k = k + 1) $write(\" %%0d\", %s);\n    $display(\"\");\n"
         s.sname n (show s.ssigned (Printf.sprintf "tb_%s[k]" n)))) f.streams;
   Buffer.contents b
 
 let run_test m k inputs =
-  Printf.sprintf "    // test %d\n%s    @(negedge clk);\n    start = 1'b1;\n    @(negedge clk);\n    start = 1'b0;\n    cycles = 1;\n    while (!done) begin\n      @(negedge clk);\n      cycles = cycles + 1;\n    end\n    $display(\"== test %d\");\n%s    $display(\"#cycles %%0d\", cycles);\n    @(negedge clk);\n"
+  Printf.sprintf "    // test %d\n%s    @(negedge clk);\n    start = 1'b1;\n    @(negedge clk);\n\
+    \    start = 1'b0;\n    cycles = 1;\n    while (!done) begin\n      @(negedge clk);\n\
+      \      cycles = cycles + 1;\n    end\n    $display(\"== test %d\");\n\
+        %s    $display(\"#cycles %%0d\", cycles);\n    @(negedge clk);\n"
     k (setup m inputs) k (report m)
 
 let text (m : Fsmd.t) tests =
@@ -125,4 +134,5 @@ let text (m : Fsmd.t) tests =
     "  initial begin\n    repeat (2) @(negedge clk);\n    rst = 1'b0;\n";
     String.concat "" (List.mapi (run_test m) tests);
     "    $finish;\n  end\n";
-    "  initial begin\n    #200000000;\n    $display(\"timeout\");\n    $finish;\n  end\nendmodule\n" ]
+    "  initial begin\n    #200000000;\n    $display(\"timeout\");\n    $finish;\n  end\n\
+      endmodule\n" ]

@@ -68,13 +68,15 @@ let rec stmt env d : string t =
   else
     frequency [
       (4, assign env 3);
-      (2, map3 (fun c a b -> Printf.sprintf "if (%s) {\n%s\n} else {\n%s\n}" c (indent a) (indent b))
+      (2, map3 (fun c a b -> Printf.sprintf "if (%s) {\n%s\n} else {\n%s\n}" c (indent a)
+          (indent b))
            (expr env 2) (stmts env (d - 1)) (stmts env (d - 1)));
       ((if env.feats.loops then 2 else 0), for_loop env d);
       ((if env.feats.loops then 1 else 0), while_loop env d);
       (1, map2 (fun (t, _) e ->
            let n = fresh env "t" in
-           Printf.sprintf "%s %s = (%s)(%s);\n%s = (%s)(%s + 1);" t n t e n t n) gen_type (expr env 2));
+           Printf.sprintf "%s %s = (%s)(%s);\n%s = (%s)(%s + 1);" t n t e n t n) gen_type
+               (expr env 2));
     ]
 
 and stmts env d = map block (list_size (int_range 1 3) (stmt env d))
@@ -94,7 +96,8 @@ and while_loop env d =
   return () >>= fun () ->
   let w = fresh env "w" in
   map2 (fun n body ->
-      Printf.sprintf "int %s = 0;\nwhile (%s < %d) {\n%s\n  %s = %s + 1;\n}" w w n (indent body) w w)
+      Printf.sprintf "int %s = 0;\nwhile (%s < %d) {\n%s\n  %s = %s + 1;\n}" w w n
+          (indent body) w w)
     (int_range 0 4) (stmts env (d - 1))
 
 let gen feats =
@@ -119,9 +122,11 @@ let gen feats =
   let decls = List.mapi (fun k v ->
       Printf.sprintf "%s %s = (%s)(%s);" v.ty v.name v.ty
         (List.nth inits (k mod List.length inits))) locals in
-  let arr_param = match arr with Some (a, t, n) -> [ Printf.sprintf "%s %s[%d]" t a n ] | None -> [] in
+  let arr_param = match arr with Some (a, t, n) -> [ Printf.sprintf "%s %s[%d]" t a n ] | None ->
+      [] in
   let sig_ = String.concat ", " (List.map (fun v -> v.ty ^ " " ^ v.name) params @ arr_param) in
   let tests = String.concat " " (List.map (fun v -> v.name ^ "=rand") params
                                  @ (match arr with Some _ -> [ "arr=rand" ] | None -> [])) in
-  return (Printf.sprintf "#include \"tayra.h\"\n//! test %s\n//! test %s\n%s f(%s) {\n%s%s\n%s\n  return (%s)(%s);\n}\n"
+  return (Printf.sprintf "#include \"tayra.h\"\n//! test %s\n//! test %s\n%s f(%s) {\n%s%s\n%s\n\
+    \  return (%s)(%s);\n}\n"
             tests tests rty sig_ fpragma (indent (block decls)) (indent body) rty result)

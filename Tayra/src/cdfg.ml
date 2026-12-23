@@ -110,7 +110,8 @@ let op_string f op =
   | Store (m, a, d, p) -> Printf.sprintf "store %s[%s] = %s%s" (mem m) (v a) (v d) (pred p)
   | Recv (s, p) -> Printf.sprintf "recv %s%s" (str s) (pred p)
   | Send (s, d, p) -> Printf.sprintf "send %s, %s%s" (str s) (v d) (pred p)
-  | Phi l -> "phi " ^ String.concat ", " (List.map (fun (b, x) -> Printf.sprintf "[B%d: %s]" b (v x)) l)
+  | Phi l -> "phi " ^ String.concat ", " (List.map (fun (b, x) -> Printf.sprintf "[B%d: %s]" b
+      (v x)) l)
 
 let term_string = function
   | Jump t -> Printf.sprintf "jump B%d" t

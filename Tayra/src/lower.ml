@@ -249,7 +249,8 @@ let rec expr st (e : expr) : C.value =
   | Const c -> const st c (vt e.ty)
   | Var v -> B.read st.b (B.Kvar v.id) (vt v.vty)
   | Conv x -> conv st (expr st x) e.ty
-  | Unop (Ast.Neg, x) -> let x = expr st x in emit st (C.Bin (C.Sub, const st 0 (vt e.ty), x)) (vt e.ty)
+  | Unop (Ast.Neg, x) -> let x = expr st x in emit st (C.Bin (C.Sub, const st 0 (vt e.ty), x))
+      (vt e.ty)
   | Unop (Ast.Bnot, x) -> emit st (C.Not (expr st x)) (vt e.ty)
   | Unop (Ast.Lnot, x) ->
       let x = expr st x in
@@ -320,7 +321,8 @@ and call st f args =
   List.iter2 (fun p a -> match (p, a) with
       | P_scalar v, A_scalar e -> B.write st.b (B.Kvar v.id) (expr st e)
       | P_array pa, A_array aa -> Hashtbl.replace st.arrays pa.aid (bind_array st aa)
-      | P_stream ps, A_stream sa -> Hashtbl.replace st.streams ps.sid (Hashtbl.find st.streams sa.sid)
+      | P_stream ps, A_stream sa -> Hashtbl.replace st.streams ps.sid
+          (Hashtbl.find st.streams sa.sid)
       | _ -> assert false) fn.params args;
   stmts st fn.body
 
@@ -355,7 +357,8 @@ and init_array st bd =
         let bank, a = locate bd.arr.dims bd.part flat in
         let value = const st v (vt bd.arr.elt) in
         match bd.banks.(bank) with
-        | `Mem m -> B.emit_effect st.b (C.Store (m, const st a (addr_width (depth bd), false), value, None))
+        | `Mem m -> B.emit_effect st.b (C.Store (m, const st a (addr_width (depth bd), false),
+            value, None))
         | `Regs -> B.write st.b (elem_key bd bank 0) value) bd.arr.init
 
 and for_loop st f =

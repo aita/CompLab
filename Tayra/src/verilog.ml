@@ -26,7 +26,8 @@ let range w = if w = 1 then "" else Printf.sprintf "[%d:0] " (w - 1)
 
 let reads (m : Fsmd.t) (mem : C.mem) =
   mem.kind <> C.Mem_arg
-  || Array.exists (fun st -> List.exists (fun (r : Fsmd.mem_req) -> r.mem = mem.mid && r.write = None)
+  || Array.exists (fun st -> List.exists (fun (r : Fsmd.mem_req) -> r.mem = mem.mid && r.write =
+      None)
                      st.Fsmd.mem_reqs) m.states
 let lit w v = Printf.sprintf "%d'd%d" w (Hwops.norm w false v)
 
@@ -85,7 +86,8 @@ and expr w n =
   | N_not (_, a) -> "~" ^ nm a
   | N_ext (signed, from, to_, a) ->
       let a = nm a in
-      if to_ < from then if to_ = 1 then Printf.sprintf "%s[0]" a else Printf.sprintf "%s[%d:0]" a (to_ - 1)
+      if to_ < from then if to_ = 1 then Printf.sprintf "%s[0]" a else Printf.sprintf "%s[%d:0]" a
+          (to_ - 1)
       else if signed then Printf.sprintf "{{%d{%s[%d]}}, %s}" (to_ - from) a (from - 1) a
       else Printf.sprintf "{%d'd0, %s}" (to_ - from) a
   | N_mux (_, c, a, b) -> Printf.sprintf "%s ? %s : %s" (nm c) (nm a) (nm b)
@@ -93,15 +95,18 @@ and expr w n =
 
 (* ---------- pieces of the module ---------- *)
 
-let state_name m sid = Printf.sprintf "S_%s" (String.map (function '.' -> '_' | c -> c) m.states.(sid).label)
+let state_name m sid = Printf.sprintf "S_%s" (String.map (function '.' -> '_' | c ->
+    c) m.states.(sid).label)
 
 let ports m =
   let f = m.func in
   let b = Buffer.create 512 in
   let add fmt = Printf.bprintf b fmt in
-  add "  input wire clk,\n  input wire rst,\n  input wire start,\n  output wire done,\n  output wire idle";
+  add "  input wire clk,\n  input wire rst,\n  input wire start,\n  output wire done,\n\
+    \  output wire idle";
   (match f.ret with Some (w, _) -> add ",\n  output reg %sresult" (range w) | None -> ());
-  List.iter (fun (p : C.param) -> add ",\n  input wire %s%s" (range p.pwidth) (ident p.pname)) f.params;
+  List.iter (fun (p : C.param) -> add ",\n  input wire %s%s" (range p.pwidth)
+      (ident p.pname)) f.params;
   List.iter (fun (mem : C.mem) -> if mem.kind = C.Mem_arg then
       for p = 0 to mem.ports - 1 do
         let a, ce, we, d, q = port_names mem p in
@@ -112,8 +117,10 @@ let ports m =
   List.iter (fun (s : C.stream) ->
       let n = ident s.sname in
       if s.dir = Tast.In then
-        add ",\n  input wire %s%s_data,\n  input wire %s_valid,\n  output reg %s_ready" (range s.swidth) n n n
-      else add ",\n  output reg %s%s_data,\n  output reg %s_valid,\n  input wire %s_ready" (range s.swidth) n n n)
+        add ",\n  input wire %s%s_data,\n  input wire %s_valid,\n  output reg %s_ready"
+            (range s.swidth) n n n
+      else add ",\n  output reg %s%s_data,\n  output reg %s_valid,\n  input wire %s_ready"
+          (range s.swidth) n n n)
     f.streams;
   Buffer.contents b
 
@@ -133,7 +140,8 @@ let local_mems m =
           match k with
           | C.Mem_rom data ->
               Printf.bprintf b "  initial begin\n";
-              Array.iteri (fun i v -> Printf.bprintf b "    %s[%d] = %s;\n" n i (lit mem.mwidth v)) data;
+              Array.iteri (fun i v -> Printf.bprintf b "    %s[%d] = %s;\n" n i
+                  (lit mem.mwidth v)) data;
               Printf.bprintf b "  end\n"
           | _ -> ()) m.func.mems;
   Buffer.contents b
@@ -150,19 +158,24 @@ let fu_decls m =
       if has_sel fu then Printf.bprintf b "  reg [1:0] t_fu%d_sel;\n" u;
       match fu.kind with
       | Cost.R_mul ->
-          Printf.bprintf b "  wire %s%s;\n  tayra_mul #(.W(%d), .L(%d)) t_fu%d (.clk(clk), .en(t_en), \
+          Printf.bprintf b "  wire %s%s;\n\
+            \  tayra_mul #(.W(%d), .L(%d)) t_fu%d (.clk(clk), .en(t_en), \
                             .a(t_fu%d_a), .b(t_fu%d_b), .p(%s));\n" (range w) (fu_out u 0) w
             fu.latency u u u (fu_out u 0)
       | Cost.R_div ->
-          Printf.bprintf b "  reg t_fu%d_go;\n  wire %s%s;\n  wire %s%s;\n  tayra_div #(.W(%d)) t_fu%d \
-                            (.clk(clk), .en(t_en), .go(t_fu%d_go), .a(t_fu%d_a), .b(t_fu%d_b), .q(%s), \
+          Printf.bprintf b "  reg t_fu%d_go;\n  wire %s%s;\n  wire %s%s;\n\
+            \  tayra_div #(.W(%d)) t_fu%d \
+                            (.clk(clk), .en(t_en), .go(t_fu%d_go), .a(t_fu%d_a), .b(t_fu%d_b),
+                                .q(%s), \
                             .r(%s));\n" u (range w) (fu_out u 0) (range w) (fu_out u 1) w u u u u
             (fu_out u 0) (fu_out u 1)
       | Cost.R_add ->
-          Printf.bprintf b "  wire %s%s = t_fu%d_sel[0] ? t_fu%d_a - t_fu%d_b : t_fu%d_a + t_fu%d_b;\n"
+          Printf.bprintf b "  wire %s%s = t_fu%d_sel[0] ? t_fu%d_a - t_fu%d_b : t_fu%d_a + \
+            t_fu%d_b;\n"
             (range w) (fu_out u 0) u u u u u
       | Cost.R_cmp ->
-          Printf.bprintf b "  wire %s = t_fu%d_sel == 2'd0 ? t_fu%d_a == t_fu%d_b : t_fu%d_sel == 2'd1 ? \
+          Printf.bprintf b "  wire %s = t_fu%d_sel == 2'd0 ? t_fu%d_a == t_fu%d_b : t_fu%d_sel == \
+            2'd1 ? \
                             t_fu%d_a != t_fu%d_b : t_fu%d_sel == 2'd2 ? $signed(t_fu%d_a) < \
                             $signed(t_fu%d_b) : $signed(t_fu%d_a) <= $signed(t_fu%d_b);\n"
             (fu_out u 0) u u u u u u u u u u u
@@ -183,15 +196,19 @@ let case_block w ~defaults ~per_state =
 
 let fu_control w =
   let defaults = String.concat "" (Array.to_list (Array.mapi (fun u (fu : Bind.fu) ->
-      Printf.sprintf "    t_fu%d_a = %s;\n    t_fu%d_b = %s;\n%s%s" u (lit fu.width 0) u (lit fu.width 0)
+      Printf.sprintf "    t_fu%d_a = %s;\n    t_fu%d_b = %s;\n%s%s" u (lit fu.width 0) u
+          (lit fu.width 0)
         (if has_sel fu then Printf.sprintf "    t_fu%d_sel = 2'd0;\n" u else "")
-        (if fu.kind = Cost.R_div then Printf.sprintf "    t_fu%d_go = 1'b0;\n" u else "")) w.m.fus)) in
+        (if fu.kind =
+            Cost.R_div then Printf.sprintf "    t_fu%d_go = 1'b0;\n" u else "")) w.m.fus)) in
   case_block w ~defaults ~per_state:(fun st ->
       String.concat "" (List.map (fun (i : fu_input) ->
           Printf.sprintf "        t_fu%d_a = %s;\n        t_fu%d_b = %s;\n%s%s"
             i.fu (name w i.a) i.fu (name w i.b)
-            (if has_sel w.m.fus.(i.fu) then Printf.sprintf "        t_fu%d_sel = 2'd%d;\n" i.fu i.sel else "")
-            (if w.m.fus.(i.fu).kind = Cost.R_div then Printf.sprintf "        t_fu%d_go = 1'b1;\n" i.fu
+            (if has_sel w.m.fus.(i.fu) then Printf.sprintf "        t_fu%d_sel = 2'd%d;\n\
+              " i.fu i.sel else "")
+            (if w.m.fus.(i.fu).kind =
+                Cost.R_div then Printf.sprintf "        t_fu%d_go = 1'b1;\n" i.fu
              else "")) st.fu_in))
 
 let guard w = function Some g -> name w g | None -> "1'b1"
@@ -201,7 +218,8 @@ let mem_control w =
       let mem = mem_of w.m k in
       let a, ce, we, d, _ = port_sigs mem p in
       Printf.sprintf "    %s = %s;\n    %s = 1'b0;\n%s" a (lit (addr_width mem) 0) ce
-        (if mem.written then Printf.sprintf "    %s = 1'b0;\n    %s = %s;\n" we d (lit mem.mwidth 0) else ""))
+        (if mem.written then Printf.sprintf "    %s = 1'b0;\n    %s = %s;\n" we d
+            (lit mem.mwidth 0) else ""))
       (Fsmd.ports w.m)) in
   case_block w ~defaults ~per_state:(fun st ->
       String.concat "" (List.map (fun (r : mem_req) ->
@@ -209,7 +227,8 @@ let mem_control w =
           let a, ce, we, d, _ = port_sigs mem r.port in
           Printf.sprintf "        %s = %s;\n        %s = t_en;\n%s" a (name w r.addr) ce
             (match r.write with
-             | Some (data, p) -> Printf.sprintf "        %s = %s;\n        %s = %s;\n" we (guard w p) d
+             | Some (data, p) -> Printf.sprintf "        %s = %s;\n        %s = %s;\n" we
+                 (guard w p) d
                                    (name w data)
              | None -> "")) st.mem_reqs))
 
@@ -217,7 +236,8 @@ let mem_control w =
    requested); a handshake fires only when all the others of its state are
    ok, so a stalled state transfers nothing. *)
 let handshakes w st =
-  List.map (fun (s, p) -> (s, `Recv, p)) st.recvs @ List.map (fun (s, _, p) -> (s, `Send, p)) st.sends
+  List.map (fun (s, p) -> (s, `Recv, p)) st.recvs @ List.map (fun (s, _, p) -> (s, `Send,
+      p)) st.sends
   |> List.map (fun (s, k, p) ->
          let n = ident (stream_of w.m s).sname in
          let other = match k with `Recv -> n ^ "_valid" | `Send -> n ^ "_ready" in
@@ -234,7 +254,8 @@ let stream_control w =
   case_block w ~defaults ~per_state:(fun st ->
       let hs = handshakes w st in
       String.concat "" (List.map (fun (s, k, g, _) ->
-          let others = List.filter_map (fun (s', _, _, ok) -> if s' = s then None else Some ok) hs in
+          let others = List.filter_map (fun (s', _, _, ok) -> if s' =
+              s then None else Some ok) hs in
           let n = ident (stream_of w.m s).sname in
           let fire = all_ok (g :: others) in
           match k with
@@ -249,7 +270,8 @@ let stall w =
       match handshakes w st with
       | [] -> None
       | hs -> Some (Printf.sprintf "(t_state == %s && !(%s))" (state_name w.m st.sid)
-                      (all_ok (List.map (fun (_, _, _, ok) -> ok) hs)))) (Array.to_list w.m.states) in
+                      (all_ok (List.map (fun (_, _, _, ok) -> ok) hs))))
+                          (Array.to_list w.m.states) in
   Printf.sprintf "  assign t_stall = %s;\n  assign t_en = !t_stall;\n"
     (if terms = [] then "1'b0" else String.concat "\n    || " terms)
 
@@ -259,7 +281,8 @@ let next_text w st =
   match st.next with
   | Goto s -> Printf.sprintf "          t_state <= %s;\n" (state_name w.m s)
   | If (c, a, b) ->
-      Printf.sprintf "          t_state <= %s ? %s : %s;\n" (name w c) (state_name w.m a) (state_name w.m b)
+      Printf.sprintf "          t_state <= %s ? %s : %s;\n" (name w c) (state_name w.m a)
+          (state_name w.m b)
   | Finish r ->
       (match r with Some n -> Printf.sprintf "          result <= %s;\n" (name w n) | None -> "")
       ^ "          t_state <= S_DONE;\n"
@@ -276,11 +299,13 @@ let sequential w =
   let b = Buffer.create 1024 in
   let params = String.concat "" (List.map (fun (r, n) ->
       Printf.sprintf "            %s <= %s;\n" (reg_name r) (name w n)) w.m.params) in
-  Printf.bprintf b "  always @(posedge clk) begin\n    if (rst) begin\n      t_state <= S_IDLE;\n    end else if (t_en) begin\n      case (t_state)\n";
+  Printf.bprintf b "  always @(posedge clk) begin\n    if (rst) begin\n      t_state <= S_IDLE;\n\
+    \    end else if (t_en) begin\n      case (t_state)\n";
   Printf.bprintf b "        S_IDLE: if (start) begin\n%s            t_state <= %s;\n          end\n"
     params (state_name w.m w.m.entry);
   Printf.bprintf b "        S_DONE: t_state <= S_IDLE;\n";
-  Array.iter (fun st -> Printf.bprintf b "        %s: begin\n%s        end\n" (state_name w.m st.sid)
+  Array.iter (fun st -> Printf.bprintf b "        %s: begin\n%s        end\n"
+      (state_name w.m st.sid)
                  (state_body w st)) w.m.states;
   Printf.bprintf b "        default: t_state <= S_IDLE;\n      endcase\n    end\n  end\n";
   Buffer.contents b
@@ -348,7 +373,8 @@ let design m =
   let n = Array.length m.states + 2 in
   let sw = max 1 (let rec lg k = if 1 lsl k >= n then k else lg (k + 1) in lg 0) in
   let consts = Buffer.create 512 in
-  Printf.bprintf consts "  localparam S_IDLE = %s;\n  localparam S_DONE = %s;\n" (lit sw 0) (lit sw 1);
+  Printf.bprintf consts "  localparam S_IDLE = %s;\n  localparam S_DONE = %s;\n" (lit sw 0)
+      (lit sw 1);
   Array.iter (fun st -> Printf.bprintf consts "  localparam %s = %s;\n" (state_name m st.sid)
                  (lit sw (st.sid + 2))) m.states;
   let regs = String.concat "" (Array.to_list (Array.mapi (fun r (x : Bind.reg) ->
@@ -357,14 +383,16 @@ let design m =
   let fu_c = fu_control w and mem_c = mem_control w and str_c = stream_control w in
   let seq = sequential w and st = stall w in
   String.concat "" [
-    Printf.sprintf "// Generated by Tayra from %s.\n// verilator lint_off DECLFILENAME\n\nmodule %s (\n%s\n);\n" m.name (ident m.name) (ports m);
+    Printf.sprintf "// Generated by Tayra from %s.\n// verilator lint_off DECLFILENAME\n\n\
+      module %s (\n%s\n);\n" m.name (ident m.name) (ports m);
     Buffer.contents consts;
     Printf.sprintf "  reg [%d:0] t_state;\n  wire t_stall;\n  wire t_en;\n" (sw - 1);
     regs; local_mems m;
     "  // Units: a narrower operation may use only the low bits of an output.\n";
     "  // verilator lint_off UNUSEDSIGNAL\n"; fu_decls m; "  // verilator lint_on UNUSEDSIGNAL\n";
     "  // Nodes: a cut or a bit test uses only some bits of its operand.\n";
-    "  // verilator lint_off UNUSEDSIGNAL\n"; Buffer.contents w.buf; "  // verilator lint_on UNUSEDSIGNAL\n";
+    "  // verilator lint_off UNUSEDSIGNAL\n"; Buffer.contents w.buf;
+        "  // verilator lint_on UNUSEDSIGNAL\n";
     fu_c; mem_c; str_c; st; seq; mem_processes m;
     "  assign done = t_state == S_DONE;\n  assign idle = t_state == S_IDLE;\nendmodule\n";
     library ]

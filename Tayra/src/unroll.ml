@@ -158,7 +158,8 @@ and partial st f k values =
     let copy c =
       incr counter;
       let v = { f.ivar with name = Printf.sprintf "%s_%d" f.ivar.name c; id = !counter } in
-      let off = mk (Binop (Ast.Add, ivar_p, mk (Conv (mk (Const (c * f.stride)) Ty.int)) pty)) pty in
+      let off = mk (Binop (Ast.Add, ivar_p, mk (Conv (mk (Const
+          (c * f.stride)) Ty.int)) pty)) pty in
       Decl_var (v, mk (Conv off) ty) :: List.map (rename_stmt f.ivar v) f.body in
     Hashtbl.remove st.consts f.ivar.id;
     let body = block st (List.concat (List.init k copy)) in

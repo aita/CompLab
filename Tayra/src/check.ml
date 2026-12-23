@@ -144,7 +144,8 @@ and var_ref env l name =
   | E_var (v, _) -> mk (Var v) v.vty l
   | E_const (v, ty) -> mk (Const v) ty l
   | E_arr _ -> Diag.error l "array '%s' used as a value" name
-  | E_stream _ -> Diag.error_hint l "use tayra_read or tayra_write" "stream '%s' used as a value" name
+  | E_stream _ ->
+      Diag.error_hint l "use tayra_read or tayra_write" "stream '%s' used as a value" name
 
 and unop l op x =
   match op with
@@ -220,7 +221,8 @@ and lvalue env (e : A.expr) =
   | A.Index _ ->
       let a, idx = index env e in
       (match a.storage with
-       | Rom | Arg true -> Diag.error e.eloc "cannot assign to an element of const array '%s'" a.aname
+       | Rom | Arg true ->
+           Diag.error e.eloc "cannot assign to an element of const array '%s'" a.aname
        | _ -> ());
       (Lelem (a, idx), a.elt)
   | _ -> Diag.error e.eloc "expression is not assignable"
@@ -289,7 +291,8 @@ and arg env f (p : A.param) (a : A.expr) =
 
 let key_value l w =
   match String.index_opt w '=' with
-  | Some i -> (String.lowercase_ascii (String.sub w 0 i), String.sub w (i + 1) (String.length w - i - 1))
+  | Some i -> (String.lowercase_ascii (String.sub w 0 i), String.sub w (i + 1)
+      (String.length w - i - 1))
   | None -> Diag.error l "expected key=value in #pragma tayra, found '%s'" w
 
 let positive l k v =
@@ -314,7 +317,8 @@ let loop_pragma_of_words l p words =
   | [] -> Diag.error l "empty #pragma tayra"
 
 let partition_of l words =
-  let dim, words = List.partition (fun w -> String.length w > 4 && String.sub w 0 4 = "dim=") words in
+  let dim, words = List.partition (fun w -> String.length w > 4 && String.sub w 0 4 =
+      "dim=") words in
   let dim = match dim with
     | [ d ] -> positive l "dim" (String.sub d 4 (String.length d - 4))
     | _ -> 1 in
@@ -536,7 +540,8 @@ let rec calls_in_stmt (s : A.stmt) acc =
   | A.Expr x | A.Return (Some x) -> e x acc
   | A.If (c, t, f) ->
       e c (calls_in_stmt t (match f with Some f -> calls_in_stmt f acc | None -> acc))
-  | A.For (d, c, st, b) -> calls_in_stmt { s with sdesc = A.Decl d } (e c (e st (calls_in_stmt b acc)))
+  | A.For (d, c, st, b) -> calls_in_stmt { s with sdesc = A.Decl d } (e c (e st
+      (calls_in_stmt b acc)))
   | A.While (c, b) -> e c (calls_in_stmt b acc)
   | A.Block ss -> List.fold_right calls_in_stmt ss acc
   | A.Return None | A.Pragma _ | A.Empty -> acc

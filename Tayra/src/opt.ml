@@ -25,7 +25,8 @@ let identity st (d : value) op =
   | Bin ((And | Or), x, y) when x.id = y.id && same x -> Some x
   | Ext x when same x -> Some x
   | Mux (_, a, b) when a.id = b.id -> Some a
-  | Mux (c, a, b) when d.width = 1 && (not d.signed) && is_c st a 1 && is_c st b 0 && same c -> Some c
+  | Mux (c, a, b) when d.width = 1 && (not d.signed) && is_c st a 1 && is_c st b 0 && same c ->
+      Some c
   | Phi l -> (
       let others = List.filter (fun (_, v) -> v.id <> d.id) l in
       match others with
@@ -110,7 +111,8 @@ let fold_branch st f (b : block) =
           let keep, drop = if k <> 0 then (t, e) else (e, t) in
           if drop <> keep then remove_pred f.blocks.(drop) b.bid;
           b.term <- Jump keep; st.changed <- true
-      | None -> if t = e then (b.term <- Jump t; st.changed <- true) else b.term <- Branch (c, t, e))
+      | None -> if t = e then (b.term <- Jump t; st.changed <- true) else b.term <- Branch (c, t,
+          e))
   | Return (Some v) -> b.term <- Return (Some (find st v))
   | _ -> ()
 
@@ -140,7 +142,8 @@ let rename_pred (b : block) ~from ~to_ =
       | Phi l -> { i with op = Phi (List.map (fun (q, v) -> ((if q = from then to_ else q), v)) l) }
       | _ -> i) b.instrs
 
-let has_phi (b : block) = List.exists (fun (i : instr) -> match i.op with Phi _ -> true | _ -> false) b.instrs
+let has_phi (b : block) = List.exists (fun (i : instr) -> match i.op with Phi _ -> true | _ ->
+    false) b.instrs
 
 (* A jumps to B, and A is B's only predecessor: B joins A. *)
 let merge st f (a : block) =

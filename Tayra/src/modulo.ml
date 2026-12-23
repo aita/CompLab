@@ -18,8 +18,10 @@ let affine (defs : (int, instr) Hashtbl.t) phis =
             let sg = if op = Add then 1 else -1 in
             Some { base = (if x.coef <> 0 then x.base else y.base); coef = x.coef + (sg * y.coef);
                    off = x.off + (sg * y.off) }
-        | Some x, Some { coef = 0; off = k; _ }, Mul -> Some { x with coef = x.coef * k; off = x.off * k }
-        | Some { coef = 0; off = k; _ }, Some y, Mul -> Some { y with coef = y.coef * k; off = y.off * k }
+        | Some x, Some { coef = 0; off = k; _ }, Mul -> Some { x with coef = x.coef * k; off =
+            x.off * k }
+        | Some { coef = 0; off = k; _ }, Some y, Mul -> Some { y with coef = y.coef * k; off =
+            y.off * k }
         | Some x, Some { coef = 0; off = k; _ }, Shl when k >= 0 && k < 30 ->
             Some { x with coef = x.coef lsl k; off = x.off lsl k }
         | _ -> None)
@@ -73,7 +75,8 @@ let roots (f : func) (b : block) =
       match List.find_opt (fun ((d : value), _, _) -> d.id = p.id) entries with
       | Some (_, Some (e : value), Some init) -> (
           match Hashtbl.find_opt pos e.id with
-          | Some (`Op j) when Sched.unscheduled instrs.(j) -> Error "a loop-carried value is a constant"
+          | Some (`Op j) when Sched.unscheduled instrs.(j) ->
+              Error "a loop-carried value is a constant"
           | Some (`Op j) -> Ok { y = e; yi = j; depth = 1; init }
           | Some (`Phi _) -> Result.map (fun r -> { r with depth = r.depth + 1; init })
                                (resolve (p.id :: seen) e)
@@ -103,7 +106,8 @@ let edges (f : func) (b : block) =
   let defs = Hashtbl.create 64 and pos = Hashtbl.create 64 in
   Array.iter (fun (bb : block) -> List.iter (fun (i : instr) ->
       Option.iter (fun (d : value) -> Hashtbl.replace defs d.id i) i.dst) bb.instrs) f.blocks;
-  Array.iteri (fun j (i : instr) -> Option.iter (fun (d : value) -> Hashtbl.replace pos d.id j) i.dst) instrs;
+  Array.iteri (fun j (i : instr) -> Option.iter (fun (d : value) ->
+      Hashtbl.replace pos d.id j) i.dst) instrs;
   let intra = List.concat (Array.to_list (Array.mapi (fun j l ->
       List.map (fun (i, d, ch) -> { src = i; dst = j; delay = d; dist = 0; chained = ch }) l)
       (Sched.deps f b))) in
@@ -115,8 +119,10 @@ let edges (f : func) (b : block) =
     let carried = List.concat_map (fun (pid, (r : root)) ->
         let lat = Cost.latency instrs.(r.yi) in
         List.concat (Array.to_list (Array.mapi (fun u (i : instr) ->
-            if (not (Sched.unscheduled i)) && List.exists (fun (v : value) -> v.id = pid) (operands i.op)
-            then [ { src = r.yi; dst = u; delay = lat + 1; dist = r.depth; chained = false } ] else [])
+            if (not (Sched.unscheduled i)) && List.exists (fun (v : value) -> v.id = pid)
+                (operands i.op)
+            then [ { src = r.yi; dst = u; delay = lat + 1; dist = r.depth; chained =
+                false } ] else [])
             instrs))) rts in
     let phi_ids = List.map (fun ((p : value), _) -> p.id) phis in
     let aff = affine defs phi_ids in
@@ -131,7 +137,8 @@ let edges (f : func) (b : block) =
         match (instrs.(a).op, instrs.(c).op) with
         | Store (m, x, _, _), Load (m', y) when m = m' ->
             Option.iter (add 1) (distance aff stride x y)
-        | Load (m, x), Store (m', y, _, _) when m = m' -> Option.iter (add 0) (distance aff stride x y)
+        | Load (m, x), Store (m', y, _, _) when m = m' -> Option.iter (add 0)
+            (distance aff stride x y)
         | Store (m, x, _, _), Store (m', y, _, _) when m = m' ->
             Option.iter (add 1) (distance aff stride x y)
         | (Recv (s, _) | Send (s, _, _)), (Recv (s', _) | Send (s', _, _)) when s = s' -> add 1 1
@@ -145,7 +152,8 @@ let edges (f : func) (b : block) =
 let res_mii cfg f (b : block) =
   let use = Hashtbl.create 16 in
   List.iter (fun (i : instr) -> match Cost.resource i.op with
-      | Some r -> Hashtbl.replace use r (Cost.busy i + Option.value (Hashtbl.find_opt use r) ~default:0)
+      | Some r -> Hashtbl.replace use r (Cost.busy i + Option.value
+          (Hashtbl.find_opt use r) ~default:0)
       | None -> ()) b.instrs;
   Hashtbl.fold (fun r u acc -> match Sched.limit cfg f r with
       | Some k -> max acc ((u + k - 1) / k) | None -> acc) use 1
@@ -160,14 +168,16 @@ let longest n edges ii =
     for i = 0 to n - 1 do
       if d.(i).(k) > neg then
         for j = 0 to n - 1 do
-          if d.(k).(j) > neg && d.(i).(k) + d.(k).(j) > d.(i).(j) then d.(i).(j) <- d.(i).(k) + d.(k).(j)
+          if d.(k).(j) > neg
+              && d.(i).(k) + d.(k).(j) > d.(i).(j) then d.(i).(j) <- d.(i).(k) + d.(k).(j)
         done
     done
   done;
   if List.exists (fun i -> d.(i).(i) > 0) (List.init n Fun.id) then None else Some d
 
 let rec_mii n edges =
-  let rec go ii = if ii > 1000 then ii else match longest n edges ii with Some _ -> ii | None -> go (ii + 1) in
+  let rec go ii = if ii > 1000 then ii else match longest n edges ii with Some _ -> ii | None ->
+      go (ii + 1) in
   go 1
 
 (* ---------- iterative modulo scheduling ---------- *)
@@ -221,14 +231,16 @@ let place cfg f is_const st j t =
   (match Cost.resource st.instrs.(j).op with
    | Some r -> (match Sched.limit cfg f r with
        | Some k -> List.iter (fun s ->
-           while List.length (occupants st r s) >= k do unplace st (List.hd (occupants st r s)) done)
+           while List.length (occupants st r s) >= k do unplace st (List.hd
+               (occupants st r s)) done)
            (slots_of st j t)
        | None -> ())
    | None -> ());
   st.time.(j) <- Some t;
   st.prev.(j) <- t;
   (match Cost.resource st.instrs.(j).op with
-   | Some r -> List.iter (fun s -> Hashtbl.replace st.mrt (r, s) (j :: occupants st r s)) (slots_of st j t)
+   | Some r -> List.iter (fun s -> Hashtbl.replace st.mrt (r, s) (j :: occupants st r s))
+       (slots_of st j t)
    | None -> ());
   (* Evict the neighbours whose dependence or chain timing now fails. *)
   List.iter (fun e -> match st.time.(e.dst) with
@@ -243,7 +255,8 @@ let place cfg f is_const st j t =
   (* A forced placement may not fit after its chained predecessors: evict them. *)
   let s = start_at is_const st j t in
   if s > 0. && s +. delay_of is_const st j > cfg.Sched.clock then
-    List.iter (fun e -> if e.chained && st.time.(e.src) = Some t then unplace st e.src) st.preds.(j);
+    List.iter (fun e -> if e.chained && st.time.(e.src) =
+        Some t then unplace st e.src) st.preds.(j);
   (* Chains lengthen transitively: evict whatever in this cycle no longer fits. *)
   let again = ref true in
   while !again do
@@ -251,7 +264,8 @@ let place cfg f is_const st j t =
     Array.iteri (fun k tk -> match tk with
         | Some tk when tk = t && k <> j ->
             let s = start_at is_const st k tk in
-            if s > 0. && s +. delay_of is_const st k > cfg.Sched.clock then (unplace st k; again := true)
+            if s > 0. && s +. delay_of is_const st k > cfg.Sched.clock then (unplace st k;
+                again := true)
         | _ -> ()) st.time
   done
 
@@ -265,7 +279,8 @@ let heights n edges ii =
 let ims cfg f is_const instrs edges ii =
   let n = Array.length instrs in
   let preds = Array.make n [] and succs = Array.make n [] in
-  List.iter (fun e -> preds.(e.dst) <- e :: preds.(e.dst); succs.(e.src) <- e :: succs.(e.src)) edges;
+  List.iter (fun e -> preds.(e.dst) <- e :: preds.(e.dst);
+      succs.(e.src) <- e :: succs.(e.src)) edges;
   let st = { instrs; ii; time = Array.make n None; prev = Array.make n (-1);
              mrt = Hashtbl.create 32; preds; succs } in
   let todo j = (not (Sched.unscheduled instrs.(j))) && st.time.(j) = None in
@@ -304,7 +319,8 @@ let finish_block cfg is_const (b : block) instrs times st (req, res, recm) =
   ignore cfg; ignore b;
   { Sched.slots; n_steps = ii + 1; asap = Array.make (Array.length instrs) 0;
     alap = Array.make (Array.length instrs) 0;
-    pipe = Some { ii; stages = (len + ii - 1) / ii; res_mii = res; rec_mii = recm; requested = req } }
+    pipe = Some { ii; stages = (len + ii - 1) / ii; res_mii = res; rec_mii = recm; requested =
+        req } }
 
 (* The loop test is ready within the first II cycles. *)
 let deadline_ok (b : block) instrs times ii =

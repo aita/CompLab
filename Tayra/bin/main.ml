@@ -3,7 +3,8 @@ open Tayra
 
 let usage () =
   prerr_endline
-    "usage: tayra COMMAND FILE.c [--top NAME] [--set loop=WORDS|func=WORDS|nopartition]... [--no-narrow]\n\
+    "usage: tayra COMMAND FILE.c [--top NAME] [--set loop=WORDS|func=WORDS|nopartition]... \
+      [--no-narrow]\n\
      commands:\n\
     \  check   parse and check only\n\
     \  run     run the tests (//! test lines) on the reference interpreter\n\
@@ -58,14 +59,16 @@ let print_schedule prog =
   Array.iteri (fun k (bs : Sched.block) ->
       let b = g.blocks.(k) in
       (match bs.pipe with
-       | Some p -> Printf.printf "B%d: pipelined, II=%d (requested %d, ResMII %d, RecMII %d), %d stage(s)\n"
+       | Some p -> Printf.printf "B%d: pipelined, II=%d (requested %d, ResMII %d, RecMII %d), %d \
+         stage(s)\n"
                      k p.ii p.requested p.res_mii p.rec_mii p.stages
        | None -> Printf.printf "B%d: %d step(s)\n" k bs.n_steps);
       List.iteri (fun j (i : Cdfg.instr) ->
           if not (Sched.unscheduled i) then
             let sl = bs.slots.(j) in
             Printf.printf "  %3d  %5.2f-%5.2f ns  %s\n" sl.step sl.start sl.finish
-              (match i.dst with Some d -> Printf.sprintf "%%%d" d.id | None -> "(effect)")) b.instrs)
+              (match i.dst with Some d -> Printf.sprintf "%%%d" d.id | None ->
+                  "(effect)")) b.instrs)
     s.blocks
 
 let simulate prog file =
@@ -105,7 +108,8 @@ let main_table dir =
   print_endline Report.header;
   List.iter (fun (e, sets, label) ->
       let path = Filename.concat dir (e ^ ".c") in
-      print_endline (Report.line (Report.row ~dir:(scratch e) ~cells:true ~example:e ~label ~sets path)))
+      print_endline (Report.line
+          (Report.row ~dir:(scratch e) ~cells:true ~example:e ~label ~sets path)))
     (Report.variants (Filename.concat dir "variants.txt"))
 
 let first = function c :: _ -> c | [] -> 0
@@ -123,7 +127,8 @@ let clock_table dir =
 
 let narrow_table dir =
   print_endline "\n### 幅の縮小\n";
-  print_endline "| 例 | レジスタ（ビット）なし → あり | 演算器（ビット）なし → あり | セル なし → あり | 一致 |\n|---|---|---|---|---|";
+  print_endline "| 例 | レジスタ（ビット）なし → あり | 演算器（ビット）なし → あり | セル なし → あり | 一致 |\n\
+    |---|---|---|---|---|";
   List.iter (fun e ->
       let path = Filename.concat dir (e ^ ".c") in
       let measure on =
@@ -133,16 +138,19 @@ let narrow_table dir =
         (r, Report.op_bits (Compile.hardware prog)) in
       let (off, ob0), (on, ob1) = (measure false, measure true) in
       let c = function Some n -> string_of_int n | None -> "-" in
-      Printf.printf "| %s | %d → %d | %d → %d | %s → %s | %s |\n%!" e off.reg_bits on.reg_bits ob0 ob1
+      Printf.printf "| %s | %d → %d | %d → %d | %s → %s | %s |\n\
+        %!" e off.reg_bits on.reg_bits ob0 ob1
         (c off.cells) (c on.cells) (if off.ok && on.ok then "○" else "×"))
-    [ "gcd"; "gcd_sub"; "dot"; "fir"; "matmul"; "popcount"; "crc32"; "sort8"; "prefix_sum"; "isqrt"; "diffeq" ]
+    [ "gcd"; "gcd_sub"; "dot"; "fir"; "matmul"; "popcount"; "crc32"; "sort8"; "prefix_sum";
+        "isqrt"; "diffeq" ]
 
 let fds_table dir =
   print_endline "\n### リストスケジューリングと force-directed\n";
   print_endline "| 例 | ステップ | リスト（加算・比較・乗算） | force-directed（加算・比較・乗算） |\n|---|---|---|---|";
   List.iter (fun e ->
       let r = Fds.compare (Compile.cdfg (Frontend.load (Filename.concat dir (e ^ ".c")))) in
-      let show l = String.concat " / " (List.map (fun k -> string_of_int (List.assoc k l)) [ "add"; "cmp"; "mul" ]) in
+      let show l = String.concat " / " (List.map (fun k -> string_of_int (List.assoc k l)) [ "add";
+          "cmp"; "mul" ]) in
       Printf.printf "| %s | %d | %s | %s |\n%!" e r.steps (show r.list_units) (show r.fds_units))
     [ "popcount"; "crc32"; "sort8"; "isqrt"; "gcd_sub"; "diffeq" ]
 
@@ -168,8 +176,10 @@ let () =
         | "sched" -> print_schedule prog
         | "fds" ->
             let r = Fds.compare (Compile.cdfg prog) in
-            let show l = String.concat " " (List.map (fun (k, n) -> Printf.sprintf "%s=%d" k n) l) in
-            Printf.printf "steps %d\nlist: %s\nfds:  %s\n" r.steps (show r.list_units) (show r.fds_units)
+            let show l = String.concat " " (List.map (fun (k, n) ->
+                Printf.sprintf "%s=%d" k n) l) in
+            Printf.printf "steps %d\nlist: %s\nfds:  %s\n" r.steps (show r.list_units)
+                (show r.fds_units)
         | "fsmd" -> print_string (Fsmd.to_string (Compile.hardware prog).fsmd)
         | "build" -> print_string (Verilog.design (Compile.hardware prog).fsmd)
         | "sim" -> simulate prog file
