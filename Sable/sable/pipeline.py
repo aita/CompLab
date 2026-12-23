@@ -21,7 +21,9 @@ from . import quad as Q
 from .cfg import Snapshot, layout, restore, shrink_wrap, snapshot, tidy
 from .loop.forest import Loop, loops_with_preheaders
 from .loop.opts import checkelim, ivpointers, licm, strength_reduce
+from .opt.adce import adce
 from .opt.arith import divchecks, divconst
+from .opt.dse import dse
 from .opt.inline import inline_module, tailrec_module
 from .opt.inplace import inplace_module
 from .opt.loads import deadslots, loadvn
@@ -39,8 +41,8 @@ if TYPE_CHECKING:
     from .opt.promote import Promotion
     from .target import Target
 
-__all__ = ["sccp", "copyprop", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "dce", "addrfold",
-           "loops", "optimize", "PIPELINE", "NAMES"]
+__all__ = ["sccp", "copyprop", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "dce", "adce", "dse",
+           "addrfold", "loops", "optimize", "PIPELINE", "NAMES"]
 
 
 @dataclass(slots=True)
@@ -209,6 +211,9 @@ DIVCONST = Pass("divconst", S, "multiplication and division by constants as shif
 DIVCHECKS = Pass("divchecks", S, "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)",
                  divchecks)
 DCE = Pass("dce", S, "dead code elimination (ch. 5 §4)", dce)
+ADCE = Pass("adce", S, "aggressive dead code elimination: branches no live code depends on removed (ch. 5 §8)",
+            adce)
+DSE = Pass("dse", S, "stores overwritten or never read again removed (ch. 5 §9)", dse)
 DEADSLOTS = Pass("deadslots", S, "stores to slots never read again removed (ch. 23 §6)", deadslots)
 ADDRFOLD = Pass("addrfold", S, "address arithmetic folded into loads and stores (ch. 5 §5)", addrfold)
 
@@ -232,7 +237,8 @@ PEEPHOLE = Pass("peephole", C, "peephole optimisation of the allocated code (ch.
 SCHED = Pass("sched", C, "instruction scheduling (ch. 21 §18)", _schedule, ("scheduled",))
 
 # The scalar passes, repeated while any of them changes something.
-SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, DEADSLOTS))
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, ADCE, DSE,
+                       DEADSLOTS))
 
 # The loop passes, once, over the loop forest.
 LOOPS = Nest("loops", S, "the loop forest with preheaders, for the loop passes (ch. 6 §1-§3)", _forest,

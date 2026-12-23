@@ -34,7 +34,7 @@ def REGION_MAX : Nat := 256
 /-- 錨からのオフセットの上限。 -/
 def OFFSET_MAX : Int := 2 ^ 31
 
-private def inRange (x : Int) : Bool := -OFFSET_MAX < x && x < OFFSET_MAX
+def inRange (x : Int) : Bool := -OFFSET_MAX < x && x < OFFSET_MAX
 
 /-- 二つの場所が重なりうるか。 -/
 def mayAlias (a b : MemLoc) : Bool :=

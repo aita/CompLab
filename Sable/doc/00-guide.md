@@ -253,7 +253,7 @@ certificate accepted
 **発展**
 
 - SSA：`ssa/dom.py`、`ssa/build.py`、`ssa/destruct.py`（4 章）
-- 最適化の順序：`pipeline.py`（段ごとのパスの並び。パスとは何か、`--skip` と `--list-passes` は `passes.py`。5 章 §6.1）。教科書どおりのスカラー最適化は `opt/sccp.py` と `opt/simple.py`（5 章）。ループは `loop/`（6 章）
+- 最適化の順序：`pipeline.py`（段ごとのパスの並び。パスとは何か、`--skip` と `--list-passes` は `passes.py`。5 章 §6.1）。教科書どおりのスカラー最適化は `opt/sccp.py` と `opt/simple.py`、`opt/adce.py`（積極的な不要コード除去）と `opt/dse.py`（死んだ store の除去）（5 章）。ループは `loop/`（6 章）
 - 教科書の外の最適化（`-O` だけ）：`opt/promote.py`（19 章）、`opt/inline.py`、`opt/inplace.py`、`opt/loads.py`、`opt/arith.py`（21 章）、`opt/sincos.py`（23 章）、`cfg.py` の後半（shrink-wrapping とループの回転、21 章）
 - 割り付けの `-O` の部分：`regalloc/remat.py`、`regalloc/irc.py` の最後の節（8 章 §12）、`regalloc/callsplit.py`（8 章 §13）
 - 割り付けの後：`peephole.py`、`sched.py`（21 章 §17、§18）

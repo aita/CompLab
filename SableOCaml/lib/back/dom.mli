@@ -20,6 +20,12 @@ type t = {
 (** Dominators, dominator tree and frontiers of a function's reachable blocks. *)
 val dominators : Quad.function_ -> t
 
+(** The immediate dominator of each node of any graph, given its nodes in
+    reverse postorder from [entry] and each node's predecessors; the entry
+    maps to itself (Cooper, Harvey and Kennedy). *)
+val immediate_dominators :
+  'a list -> ('a, 'a list) Hashtbl.t -> 'a -> ('a, 'a) Hashtbl.t
+
 (** [dominates d a b]: every path from the entry to [b] passes through [a]
     (in constant time, by preorder numbers). *)
 val dominates : t -> Quad.block_id -> Quad.block_id -> bool
