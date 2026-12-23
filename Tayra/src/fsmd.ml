@@ -22,8 +22,8 @@ type state = {
   sets : (int * node * node option) list;
   fu_in : fu_input list;
   mem_reqs : mem_req list;
-  recv : (int * node option) option;
-  send : (int * node * node option) option;
+  recvs : (int * node option) list;      (** stream, predicate *)
+  sends : (int * node * node option) list;  (** stream, data, predicate *)
   next : next;
 }
 
@@ -135,14 +135,12 @@ let mem_reqs c (b : block) step =
       | _ -> [])
 
 let recv c b step =
-  match at_step c b step (fun _ i -> match i.op with Recv (s, p) -> [ (s, p) ] | _ -> []) with
-  | [ (s, p) ] -> Some (s, pred c b.bid step p)
-  | _ -> None
+  at_step c b step (fun _ i -> match i.op with
+      | Recv (s, p) -> [ (s, pred c b.bid step p) ] | _ -> [])
 
 let send c b step =
-  match at_step c b step (fun _ i -> match i.op with Send (s, d, p) -> [ (s, d, p) ] | _ -> []) with
-  | [ (s, d, p) ] -> Some (s, src c b.bid step d, pred c b.bid step p)
-  | _ -> None
+  at_step c b step (fun _ i -> match i.op with
+      | Send (s, d, p) -> [ (s, src c b.bid step d, pred c b.bid step p) ] | _ -> [])
 
 (* Register writes of the values that become available in this step. *)
 let value_sets c (b : block) step =
@@ -182,8 +180,8 @@ let state c (b : block) step sid =
   let copies, next =
     if step = n - 1 then ending c b step else ([], Goto (Hashtbl.find c.sid_of (b.bid, step + 1))) in
   { sid; label = Printf.sprintf "B%d.%d" b.bid step; sets = value_sets c b step @ copies;
-    fu_in = fu_inputs c b step; mem_reqs = mem_reqs c b step; recv = recv c b step;
-    send = send c b step; next }
+    fu_in = fu_inputs c b step; mem_reqs = mem_reqs c b step; recvs = recv c b step;
+    sends = send c b step; next }
 
 (* Memory ports: the k-th access to a memory in a step uses port k. *)
 let assign_ports (f : func) (s : Sched.t) =

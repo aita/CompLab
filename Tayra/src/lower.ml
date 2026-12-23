@@ -154,15 +154,20 @@ let compare st op (a : C.value) (b : C.value) =
 (* An index value (any integer type) as a 32-bit int. *)
 let index_value st (x : C.value) = if x.width = 32 && x.signed then x else emit st (C.Ext x) int_t
 
-let mul_const st x k = if k = 1 then x else emit st (C.Bin (C.Mul, x, const st k int_t)) int_t
 let add st x y = emit st (C.Bin (C.Add, x, y)) int_t
+
+let log2 k = let rec go n = if 1 lsl n >= k then n else go (n + 1) in go 0
+
+(* Address arithmetic: a row size that is a power of two is a shift. *)
+let mul_const st x k =
+  if k = 1 then x
+  else if k land (k - 1) = 0 then emit st (C.Bin (C.Shl, x, const st (log2 k) int_t)) int_t
+  else emit st (C.Bin (C.Mul, x, const st k int_t)) int_t
 
 let flat_address st dims idx =
   List.fold_left2 (fun acc i d -> match acc with
       | None -> Some i
       | Some a -> Some (add st (mul_const st a d) i)) None idx dims |> Option.get
-
-let log2 k = let rec go n = if 1 lsl n >= k then n else go (n + 1) in go 0
 
 let div_const st x k =
   if k land (k - 1) = 0 then emit st (C.Bin (C.Shr, x, const st (log2 k) int_t)) int_t
@@ -198,7 +203,16 @@ let banks_of st bd bank =
 
 let elem_key bd bank addr = B.Kelem (bd.arr.aid, (bank * 1_000_000) + addr)
 
-let load st bd idx =
+let rec load st bd idx =
+  let consts = List.map (B.const_of st.b) idx in
+  if bd.arr.storage = Rom && List.for_all Option.is_some consts then
+    let idx = List.map Option.get consts in
+    if List.for_all2 (fun i d -> i >= 0 && i < d) idx bd.arr.dims then
+      const st bd.arr.init.(flatten bd.arr.dims idx) (vt bd.arr.elt)
+    else const st 0 (vt bd.arr.elt)
+  else load_mem st bd idx
+
+and load_mem st bd idx =
   let bank, a = place st bd idx in
   let ty = vt bd.arr.elt in
   let one k =

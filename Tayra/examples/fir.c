@@ -7,6 +7,7 @@
 //! test n=0
 
 void fir(tayra_stream_i16 *xs, tayra_stream_i32 *ys, u16 n) {
+#pragma tayra resource mul=8
 #pragma tayra partition variable=win complete
   static const i16 taps[8] = {3, -1, 4, 1, -5, 9, 2, -6};
   i16 win[8] = {0};

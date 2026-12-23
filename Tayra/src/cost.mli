@@ -9,7 +9,7 @@ type res =
   | R_mul                    (** pipelined multiplier *)
   | R_div                    (** sequential divider (also [%]) *)
   | R_port of int            (** a port of this memory *)
-  | R_stream                 (** the stream handshake (one per cycle in all) *)
+  | R_stream of int          (** a stream's handshake (one per cycle) *)
 
 (** The resource an operation needs, if any. Bit operations, extensions,
     shifts and multiplexers are wiring and logic: none. *)

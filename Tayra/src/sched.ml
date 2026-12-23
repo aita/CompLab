@@ -2,7 +2,8 @@ open Cdfg
 
 type config = { clock : float; chaining : bool; limits : (string * int) list }
 type slot = { step : int; start : float; finish : float }
-type block = { slots : slot array; n_steps : int; asap : int array; alap : int array }
+type pipe = { ii : int; stages : int; res_mii : int; rec_mii : int; requested : int }
+type block = { slots : slot array; n_steps : int; asap : int array; alap : int array; pipe : pipe option }
 type t = { blocks : block array; clock : float }
 
 let unscheduled (i : instr) = match i.op with Phi _ | Const _ | Param _ -> true | _ -> false
@@ -39,7 +40,7 @@ let order_deps instrs =
         | Store (m, _, _, _), Load (m', _) when m = m' -> Some 1
         | Load (m, _), Store (m', _, _, _) when m = m' -> Some 0
         | Store (m, _, _, _), Store (m', _, _, _) when m = m' -> Some 1
-        | (Recv _ | Send _), (Recv _ | Send _) -> Some 1
+        | (Recv (s, _) | Send (s, _, _)), (Recv (s', _) | Send (s', _, _)) when s = s' -> Some 1
         | _ -> None in
       Option.iter (fun d -> out.(j) <- (i, d, false) :: out.(j)) d
     done
@@ -71,7 +72,7 @@ let asap_alap instrs deps =
 let limit cfg (f : func) r =
   match r with
   | Cost.R_port m -> Some (List.find (fun x -> x.mid = m) f.mems).ports
-  | Cost.R_stream -> Some 1
+  | Cost.R_stream _ -> Some 1
   | r -> List.assoc_opt (Cost.res_name r) cfg.limits
 
 (* The state of one block's scheduling. *)
@@ -154,7 +155,7 @@ let block cfg f (b : Cdfg.block) =
       else match instrs.(j).dst with
         | Some _ -> s.step + Cost.latency instrs.(j)
         | None -> s.step) slots) in
-  { slots; n_steps = last + 1; asap; alap }
+  { slots; n_steps = last + 1; asap; alap; pipe = None }
 
 let schedule cfg f = { blocks = Array.map (block cfg f) f.blocks; clock = cfg.clock }
 
