@@ -9,7 +9,7 @@ let mem_order a b =
   | Store (m, _, _, _), Load (m', _) when m = m' -> Some 1
   | Store (m, _, _, _), Store (m', _, _, _) when m = m' -> Some 1
   | Load (m, _), Store (m', _, _, _) when m = m' -> Some 0
-  | (Recv _ | Send _), (Recv _ | Send _) -> Some 1
+  | (Recv (s, _) | Send (s, _, _)), (Recv (s', _) | Send (s', _, _)) when s = s' -> Some 1
   | _ -> None
 
 let check_deps (cfg : Sched.config) out bid instrs (slots : Sched.slot array) is_const =

@@ -23,8 +23,8 @@ let all_nodes (m : Fsmd.t) =
       List.iter (fun i -> visit i.a; visit i.b) st.fu_in;
       List.iter (fun (r : mem_req) -> visit r.addr;
                   Option.iter (fun (d, p) -> visit d; opt p) r.write) st.mem_reqs;
-      Option.iter (fun (_, p) -> opt p) st.recv;
-      Option.iter (fun (_, d, p) -> visit d; opt p) st.send;
+      List.iter (fun (_, p) -> opt p) st.recvs;
+      List.iter (fun (_, d, p) -> visit d; opt p) st.sends;
       match st.next with If (c, _, _) -> visit c | Finish r -> opt r | Goto _ -> ()) m.states;
   List.iter (fun (_, n) -> visit n) m.params;
   Hashtbl.fold (fun n () acc -> n :: acc) seen []
@@ -47,7 +47,7 @@ let muxes (m : Fsmd.t) =
       List.iter (fun i -> add (`Fu (i.fu, 0)) i.a; add (`Fu (i.fu, 1)) i.b) st.fu_in;
       List.iter (fun (r : mem_req) -> add (`Addr (r.mem, r.port)) r.addr;
                   Option.iter (fun (d, _) -> add (`Data (r.mem, r.port)) d) r.write) st.mem_reqs;
-      Option.iter (fun (s, d, _) -> add (`Send s) d) st.send;
+      List.iter (fun (s, d, _) -> add (`Send s) d) st.sends;
       match st.next with Finish (Some n) -> add `Result n | _ -> ()) m.states;
   List.iter (fun (r, n) -> add (`Reg r) n) m.params;
   Hashtbl.fold (fun _ l (k, total) ->

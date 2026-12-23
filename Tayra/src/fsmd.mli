@@ -5,9 +5,9 @@
     unit outputs, memory read data and stream inputs; the Verilog writer
     turns each node into one named wire. In each state the machine
     presents inputs to the units it uses, requests memory ports, may
-    handshake on one stream (and then waits until the other side is ready:
-    the whole machine stalls), writes registers at the end of the state,
-    and picks the next state. *)
+    handshake on streams (at most once per stream; while any of them is
+    not ready the whole machine stalls, and no handshake completes), writes
+    registers at the end of the state, and picks the next state. *)
 
 (** A combinational node. Widths are explicit; signedness is a property of
     the operation ([signed] for comparisons, [>>], extensions), not of the
@@ -42,8 +42,8 @@ type state = {
   sets : (int * node * node option) list;
   fu_in : fu_input list;
   mem_reqs : mem_req list;
-  recv : (int * node option) option;
-  send : (int * node * node option) option;
+  recvs : (int * node option) list;      (** stream, predicate *)
+  sends : (int * node * node option) list;  (** stream, data, predicate *)
   next : next;
 }
 

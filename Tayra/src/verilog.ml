@@ -205,6 +205,18 @@ let mem_control w =
                                    (name w data)
              | None -> "")) st.mem_reqs))
 
+(* A state's handshakes: each is "ok" when it can complete (or is not
+   requested); a handshake fires only when all the others of its state are
+   ok, so a stalled state transfers nothing. *)
+let handshakes w st =
+  List.map (fun (s, p) -> (s, `Recv, p)) st.recvs @ List.map (fun (s, _, p) -> (s, `Send, p)) st.sends
+  |> List.map (fun (s, k, p) ->
+         let n = ident (stream_of w.m s).sname in
+         let other = match k with `Recv -> n ^ "_valid" | `Send -> n ^ "_ready" in
+         (s, k, guard w p, Printf.sprintf "(!%s || %s)" (guard w p) other))
+
+let all_ok = function [] -> "1'b1" | l -> String.concat " && " l
+
 let stream_control w =
   let defaults = String.concat "" (List.map (fun (s : C.stream) ->
       let n = ident s.sname in
@@ -212,21 +224,24 @@ let stream_control w =
       else Printf.sprintf "    %s_valid = 1'b0;\n    %s_data = %s;\n" n n (lit s.swidth 0))
       w.m.func.streams) in
   case_block w ~defaults ~per_state:(fun st ->
-      (match st.recv with
-       | Some (s, p) -> Printf.sprintf "        %s_ready = %s;\n" (ident (stream_of w.m s).sname) (guard w p)
-       | None -> "")
-      ^ match st.send with
-      | Some (s, d, p) -> let n = ident (stream_of w.m s).sname in
-          Printf.sprintf "        %s_valid = %s;\n        %s_data = %s;\n" n (guard w p) n (name w d)
-      | None -> "")
+      let hs = handshakes w st in
+      String.concat "" (List.map (fun (s, k, g, _) ->
+          let others = List.filter_map (fun (s', _, _, ok) -> if s' = s then None else Some ok) hs in
+          let n = ident (stream_of w.m s).sname in
+          let fire = all_ok (g :: others) in
+          match k with
+          | `Recv -> Printf.sprintf "        %s_ready = %s;\n" n fire
+          | `Send ->
+              let d = List.find_map (fun (s', d, _) -> if s' = s then Some d else None) st.sends in
+              Printf.sprintf "        %s_valid = %s;\n        %s_data = %s;\n" n fire n
+                (name w (Option.get d))) hs))
 
 let stall w =
-  let terms = List.concat_map (fun st ->
-      let one s p sig_ = Printf.sprintf "(t_state == %s && %s && !%s_%s)" (state_name w.m st.sid)
-          (guard w p) (ident (stream_of w.m s).sname) sig_ in
-      (match st.recv with Some (s, p) -> [ one s p "valid" ] | None -> [])
-      @ match st.send with Some (s, _, p) -> [ one s p "ready" ] | None -> [])
-      (Array.to_list w.m.states) in
+  let terms = List.filter_map (fun st ->
+      match handshakes w st with
+      | [] -> None
+      | hs -> Some (Printf.sprintf "(t_state == %s && !(%s))" (state_name w.m st.sid)
+                      (all_ok (List.map (fun (_, _, _, ok) -> ok) hs)))) (Array.to_list w.m.states) in
   Printf.sprintf "  assign t_stall = %s;\n  assign t_en = !t_stall;\n"
     (if terms = [] then "1'b0" else String.concat "\n    || " terms)
 

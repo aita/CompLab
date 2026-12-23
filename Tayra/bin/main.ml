@@ -50,6 +50,23 @@ let run_clang prog file =
   | Ok out -> print_string out
   | Error e -> prerr_string e; exit 1
 
+let print_schedule prog =
+  let g = Compile.cdfg prog in
+  let cfg = Sched.default_config g in
+  let s = Modulo.apply cfg g (Sched.schedule cfg g) in
+  Array.iteri (fun k (bs : Sched.block) ->
+      let b = g.blocks.(k) in
+      (match bs.pipe with
+       | Some p -> Printf.printf "B%d: pipelined, II=%d (requested %d, ResMII %d, RecMII %d), %d stage(s)\n"
+                     k p.ii p.requested p.res_mii p.rec_mii p.stages
+       | None -> Printf.printf "B%d: %d step(s)\n" k bs.n_steps);
+      List.iteri (fun j (i : Cdfg.instr) ->
+          if not (Sched.unscheduled i) then
+            let sl = bs.slots.(j) in
+            Printf.printf "  %3d  %5.2f-%5.2f ns  %s\n" sl.step sl.start sl.finish
+              (match i.dst with Some d -> Printf.sprintf "%%%d" d.id | None -> "(effect)")) b.instrs)
+    s.blocks
+
 let simulate prog file =
   let hw = Compile.hardware prog in
   let _, tests = tests prog file in
@@ -92,6 +109,7 @@ let () =
         | "run" -> run_interp prog file
         | "clang" -> run_clang prog file
         | "cdfg" -> print_string (Cdfg.to_string (Compile.cdfg prog))
+        | "sched" -> print_schedule prog
         | "fsmd" -> print_string (Fsmd.to_string (Compile.hardware prog).fsmd)
         | "build" -> print_string (Verilog.design (Compile.hardware prog).fsmd)
         | "sim" -> simulate prog file
