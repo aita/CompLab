@@ -1,6 +1,7 @@
 let cdfg prog =
   let g = Lower.program (Unroll.program prog) in
   Opt.run g;
+  if Ifconv.run g then Opt.run g;
   g
 
 type hw = { g : Cdfg.func; sched : Sched.t; bind : Bind.t; fsmd : Fsmd.t }

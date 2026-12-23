@@ -17,3 +17,6 @@ val const_value : Tast.expr -> int option
 (** Parses the words of a loop directive into the record (for the command
     line's overrides). *)
 val loop_pragma_of_words : Diag.loc -> Tast.loop_pragma -> string list -> Tast.loop_pragma
+
+(** Parses the words of a function directive into the record. *)
+val func_pragma_of_words : Diag.loc -> Tast.func_pragma -> string list -> Tast.func_pragma

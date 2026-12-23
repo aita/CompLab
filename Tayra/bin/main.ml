@@ -3,7 +3,7 @@ open Tayra
 
 let usage () =
   prerr_endline
-    "usage: tayra COMMAND FILE.c [--top NAME]\n\
+    "usage: tayra COMMAND FILE.c [--top NAME] [--set loop=WORDS|func=WORDS|nopartition]...\n\
      commands:\n\
     \  check   parse and check only\n\
     \  run     run the tests (//! test lines) on the reference interpreter\n\
@@ -15,9 +15,12 @@ let usage () =
     \  sim     run the tests on the Verilog with iverilog";
   exit 2
 
+let sets = ref Directives.none
+
 let rec options args top =
   match args with
   | "--top" :: t :: rest -> options rest (Some t)
+  | "--set" :: s :: rest -> sets := Directives.add !sets s; options rest top
   | [] -> top
   | a :: _ -> Printf.eprintf "tayra: unknown option '%s'\n" a; usage ()
 
@@ -83,7 +86,7 @@ let () =
   | _ :: cmd :: file :: rest -> (
       let top = options rest None in
       try
-        let prog = Frontend.load ?top file in
+        let prog = Directives.apply !sets (Frontend.load ?top file) in
         match cmd with
         | "check" -> ()
         | "run" -> run_interp prog file
