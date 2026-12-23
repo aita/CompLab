@@ -303,7 +303,8 @@ def copyprop (f0 : Fn) : Fn × Bool := Id.run do
 
 /-! 値番号 -/
 
-private def opIdx : Op → Nat
+/-- 演算の番号（値番号の鍵に）。 -/
+def opIdx : Op → Nat
   | .add => 0 | .sub => 1 | .mul => 2 | .div => 3 | .rem => 4 | .and => 5 | .or => 6 | .xor => 7
   | .shl => 8 | .shr => 9 | .sar => 10 | .eq => 11 | .ne => 12 | .lt => 13 | .le => 14 | .gt => 15
   | .ge => 16 | .ltu => 17 | .leu => 18 | .gtu => 19 | .geu => 20
@@ -322,7 +323,8 @@ private def kOf : Operand → Bool × Int
   | .imm v => (true, v)
   | .temp t => (false, t)
 
-private def commutative : Op → Bool
+/-- 可換な演算。 -/
+def commutative : Op → Bool
   | .add | .mul | .and | .or | .xor | .eq | .ne => true
   | _ => false
 

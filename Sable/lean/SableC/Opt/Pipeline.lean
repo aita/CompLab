@@ -30,6 +30,8 @@ import SableC.Opt.Backend
 import SableC.Opt.Report
 import SableC.Opt.Post
 import SableC.Opt.Passes
+import SableC.Opt.Reassoc
+import SableC.Opt.Gvn
 
 namespace SableC.Opt
 
@@ -176,7 +178,8 @@ def beforeSsa : List (Step Routine) :=
 
 private def dcePass : Pass Fn := onSsa "dce" "dead code elimination (ch. 5 §4)" dce
 
-/-- スカラーのパスを、どれも何も変えなくなるまで（10 回まで）繰り返す。どのパスも何かを変えるたびに
+/-- スカラーのパスを、どれも何も変えなくなるまで（10 回まで）繰り返す。`gvn` は `dvnt`（§3）の
+    見つけるものを全て見つけるので、その代わりに走る（26 章 §2）。どのパスも何かを変えるたびに
     関数を小さくするか定数に近づけるので、実際には数回で不動点に着く。上限は保険で、届いても誤りでは
     ない（そこまでの結果を使う）。 -/
 def scalarPasses : Step Fn :=
@@ -184,7 +187,8 @@ def scalarPasses : Step Fn :=
   .fixpoint 10 [
     onSsa "sccp" "sparse conditional constant propagation (ch. 5 §1)" sccp,
     copypropPass,
-    onSsa "dvnt" "value numbering along the dominator tree (ch. 5 §3)" dvnt,
+    onSsa "reassoc" "sums and products of integers reassociated by rank (ch. 26 §1)" reassoc,
+    onSsa "gvn" "optimistic global value numbering, through φ (ch. 26 §2)" gvn,
     onSsa "loadvn" "value numbering of loads (ch. 21 §10)" loadvn,
     onSsa "divconst" "multiplication and division by constants as shifts and multiplications (ch. 21 §11)"
       divconst,

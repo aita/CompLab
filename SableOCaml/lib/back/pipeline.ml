@@ -94,7 +94,11 @@ let on_ssa name doc run = make name Ssa doc (fun f -> Changed (run f))
 
 let sccp = on_ssa "sccp" "sparse conditional constant propagation (ch. 5 §1)" Sccp.sccp
 let copyprop = on_ssa "copyprop" "copy propagation (ch. 5 §2)" Simple.copyprop
-let dvnt = on_ssa "dvnt" "value numbering along the dominator tree (ch. 5 §3)" Simple.dvnt
+let reassoc =
+  on_ssa "reassoc" "sums and products of integers reassociated by rank (ch. 26 §1)"
+    Reassoc.reassoc
+
+let gvn = on_ssa "gvn" "optimistic global value numbering, through φ (ch. 26 §2)" Gvn.gvn
 let loadvn = on_ssa "loadvn" "value numbering of loads (ch. 21 §10)" Loads.loadvn
 
 let divconst =
@@ -113,9 +117,11 @@ let deadslots =
 let addrfold =
   on_ssa "addrfold" "address arithmetic folded into loads and stores (ch. 5 §5)" Simple.addrfold
 
-(* The scalar passes, repeated while any of them changes something. *)
+(* The scalar passes, repeated while any of them changes something. GVN finds
+   all that dvnt (ch. 5 §3) finds, and runs in its place (ch. 26 §2). *)
 let scalar_passes : Quad.function_ step =
-  Fixpoint (10, [ sccp; copyprop; dvnt; loadvn; divconst; divchecks; copyprop; dce; deadslots ])
+  Fixpoint
+    (10, [ sccp; copyprop; reassoc; gvn; loadvn; divconst; divchecks; copyprop; dce; deadslots ])
 
 (* The loop passes, once, over the loop forest. *)
 let loop_passes : Quad.function_ step =
