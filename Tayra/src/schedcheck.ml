@@ -21,7 +21,8 @@ let check_deps (cfg : Sched.config) out bid instrs (slots : Sched.slot array) is
             | Some k ->
                 let sk = slots.(k) and lat = Cost.latency instrs.(k) in
                 if sj.step < sk.step + lat then
-                  err out "B%d: instr %d in step %d uses %%%d before step %d" bid j sj.step v.id (sk.step + lat);
+                  err out "B%d: instr %d in step %d uses %%%d before step %d" bid j sj.step v.id
+                      (sk.step + lat);
                 if lat = 0 && sj.step = sk.step && sj.start < sk.finish -. 1e-9 then
                   err out "B%d: instr %d starts at %.2f ns before its operand finishes (%.2f)" bid j
                     sj.start sk.finish
@@ -29,13 +30,15 @@ let check_deps (cfg : Sched.config) out bid instrs (slots : Sched.slot array) is
         for k = 0 to j - 1 do
           match mem_order instrs.(k).op i.op with
           | Some d when sj.step < slots.(k).step + d ->
-              err out "B%d: instr %d (step %d) breaks the order after instr %d (step %d)" bid j sj.step
+              err out "B%d: instr %d (step %d) breaks the order after instr %d (step \
+                %d)" bid j sj.step
                 k slots.(k).step
           | _ -> ()
         done;
         let dl = Cost.delay ~is_const i in
         if sj.start > 0. && sj.start +. dl > cfg.clock +. 1e-9 then
-          err out "B%d: instr %d ends at %.2f ns, past the %.1f ns clock" bid j (sj.start +. dl) cfg.clock);
+          err out "B%d: instr %d ends at %.2f ns, past the %.1f ns clock" bid j
+              (sj.start +. dl) cfg.clock);
       Option.iter (fun (d : value) -> Hashtbl.replace def d.id j) i.dst) instrs
 
 let check_resources cfg f out bid instrs (slots : Sched.slot array) n_steps pipe =
@@ -64,8 +67,9 @@ let check_pipe out (f : func) (b : block) (slots : Sched.slot array) (p : Sched.
    | Ok es ->
        List.iter (fun (e : Modulo.edge) ->
            if e.dist > 0 && slots.(e.dst).step + (p.ii * e.dist) < slots.(e.src).step + e.delay then
-             err out "B%d: instr %d (cycle %d) reads instr %d (cycle %d) of %d iteration(s) before too \
-                      early at II=%d" b.bid e.dst slots.(e.dst).step e.src slots.(e.src).step e.dist p.ii)
+             err out "B%d: instr %d (cycle %d) reads instr %d (cycle %d) of %d iteration(s) \
+                      before too early at II=%d" b.bid e.dst slots.(e.dst).step e.src
+               slots.(e.src).step e.dist p.ii)
          es);
   match b.term with
   | Branch (c, _, _) ->
@@ -89,7 +93,8 @@ let check_units out (f : func) (s : Sched.t) (bd : Bind.t) =
             let t = s.blocks.(b.bid).slots.(j).step + x in
             let t = match s.blocks.(b.bid).pipe with Some p -> t mod p.ii | None -> t in
             let k = (u, b.bid, t) in
-            if Hashtbl.mem busy k then err out "B%d: unit %d runs two operations in one step" b.bid u;
+            if Hashtbl.mem busy k then err out "B%d: unit %d runs two operations in one \
+              step" b.bid u;
             Hashtbl.replace busy k ()
           done
       | None -> ()) b.instrs) f.blocks
@@ -106,7 +111,8 @@ let check_regs out f s (bd : Bind.t) =
               if List.exists (fun p -> List.mem p qs) pts then
                 err out "%%%d and %%%d share register %d while both live" v.id w.id r)
             (Option.value (Hashtbl.find_opt by_reg r) ~default:[]);
-          Hashtbl.replace by_reg r ((v, pts) :: Option.value (Hashtbl.find_opt by_reg r) ~default:[]))
+          Hashtbl.replace by_reg r ((v, pts) :: Option.value
+              (Hashtbl.find_opt by_reg r) ~default:[]))
     lts
 
 let check (cfg : Sched.config) (f : func) (s : Sched.t) bd =

@@ -52,7 +52,8 @@ let run () =
   List.iter simulate (Harness.examples ())
 
 (* The pipelined examples under each requested II, with the II expected. *)
-let variants = [ ("dot", "pipeline II=1", 1); ("dot", "pipeline II=2", 2); ("fir", "pipeline II=1", 1);
+let variants = [ ("dot", "pipeline II=1", 1); ("dot", "pipeline II=2", 2); ("fir", "pipeline II=1",
+    1);
                  ("fir", "pipeline II=2", 2); ("matmul", "pipeline II=1", 1);
                  ("matmul", "pipeline II=2", 2); ("prefix_sum", "pipeline II=1", 2) ]
 
@@ -133,6 +134,7 @@ let run () =
   List.iter without_narrowing (Harness.examples ());
   List.iter variant variants;
   let all = { Progen.arrays = true; loops = true; directives = true } in
-  Test_mid.qcheck "random programs: interp = cdfg = fsmd = iverilog (and cycles)" 200 all random_sim;
+  Test_mid.qcheck "random programs: interp = cdfg = fsmd = iverilog (and \
+    cycles)" 200 all random_sim;
   Harness.check (Printf.sprintf "random programs with a pipelined loop: %d of 200" !pipelined)
     (!pipelined >= 20)

@@ -93,10 +93,13 @@ let fds_block f (b : block) =
 
 let compare (f : func) =
   List.fold_left (fun acc (b : block) ->
-      if b.loop <> None && (match b.loop with Some { pipeline = Some _; _ } -> true | _ -> false) then acc
+      if b.loop <> None && (match b.loop with Some { pipeline = Some _; _ } -> true | _ ->
+          false) then acc
       else
         let len, l, d = fds_block f b in
         let mx a b = List.map (fun k -> (k, max (List.assoc k a) (List.assoc k b))) kinds in
-        { steps = acc.steps + len; list_units = mx acc.list_units l; fds_units = mx acc.fds_units d })
-    { steps = 0; list_units = List.map (fun k -> (k, 0)) kinds; fds_units = List.map (fun k -> (k, 0)) kinds }
+        { steps = acc.steps + len; list_units = mx acc.list_units l; fds_units =
+            mx acc.fds_units d })
+    { steps = 0; list_units = List.map (fun k -> (k, 0)) kinds; fds_units = List.map (fun k -> (k,
+        0)) kinds }
     (Array.to_list f.blocks)

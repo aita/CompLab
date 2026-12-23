@@ -3,7 +3,8 @@ open Cdfg
 type config = { clock : float; chaining : bool; limits : (string * int) list }
 type slot = { step : int; start : float; finish : float }
 type pipe = { ii : int; stages : int; res_mii : int; rec_mii : int; requested : int }
-type block = { slots : slot array; n_steps : int; asap : int array; alap : int array; pipe : pipe option }
+type block = { slots : slot array; n_steps : int; asap : int array; alap : int array;
+    pipe : pipe option }
 type t = { blocks : block array; clock : float }
 
 let unscheduled (i : instr) = match i.op with Phi _ | Const _ | Param _ -> true | _ -> false
@@ -96,7 +97,8 @@ let take st j step =
   match Cost.resource st.instrs.(j).op with
   | None -> ()
   | Some r -> List.iter (fun s ->
-      Hashtbl.replace st.used (r, s) (1 + Option.value (Hashtbl.find_opt st.used (r, s)) ~default:0))
+      Hashtbl.replace st.used (r, s) (1 + Option.value (Hashtbl.find_opt st.used (r,
+          s)) ~default:0))
       (List.init (Cost.busy st.instrs.(j)) (fun x -> step + x))
 
 (* The earliest step for [j], and its start time if placed in that step. *)
@@ -163,5 +165,6 @@ let default_config (f : func) =
   let p = f.pragma in
   let lim k d = match List.assoc_opt k p.resources with Some n -> Some (k, n) | None -> d in
   let limits = List.filter_map Fun.id
-      [ lim "mul" (Some ("mul", 1)); lim "div" (Some ("div", 1)); lim "add" None; lim "cmp" None ] in
+      [ lim "mul" (Some ("mul", 1)); lim "div" (Some ("div", 1)); lim "add" None;
+          lim "cmp" None ] in
   { clock = Option.value p.clock ~default:Cost.default_clock; chaining = true; limits }

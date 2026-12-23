@@ -42,6 +42,7 @@ let apply t prog =
 
 let label t =
   String.concat "; " (
-    (match t.loop with Some [] -> [ "ループの指示子なし" ] | Some ws -> [ String.concat " " ws ] | None -> [])
+    (match t.loop with Some [] -> [ "ループの指示子なし" ] | Some ws -> [ String.concat " " ws ] | None ->
+        [])
     @ List.map (String.concat " ") t.func
     @ if t.no_partition then [ "partition なし" ] else [])

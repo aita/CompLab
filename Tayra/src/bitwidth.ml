@@ -2,7 +2,8 @@ open Cdfg
 
 type itv = { lo : int; hi : int }
 
-let full (v : value) = let lo, hi = Ty.range { Ty.width = v.width; signed = v.signed; kind = Ty.Bitint } in
+let full (v : value) = let lo, hi = Ty.range { Ty.width = v.width; signed = v.signed; kind =
+    Ty.Bitint } in
   if v.width = 1 && v.signed then { lo = -1; hi = 0 } else { lo; hi }
 
 let join a b = { lo = min a.lo b.lo; hi = max a.hi b.hi }
@@ -26,7 +27,8 @@ let transfer (d : value) get op =
   | Bin (And, a, b) ->
       let x = get a and y = get b in
       if x.lo >= 0 && y.lo >= 0 then { lo = 0; hi = min x.hi y.hi }
-      else if x.lo >= 0 then { lo = 0; hi = x.hi } else if y.lo >= 0 then { lo = 0; hi = y.hi } else full d
+      else if x.lo >= 0 then { lo = 0; hi = x.hi } else if y.lo >= 0 then { lo = 0; hi =
+          y.hi } else full d
   | Bin ((Or | Xor), a, b) ->
       let x = get a and y = get b in
       if x.lo >= 0 && y.lo >= 0 then
@@ -129,7 +131,8 @@ let demanded (f : func) =
     changed := false;
     let ( |= ) v k = if need v k then changed := true in
     Array.iter (fun (b : block) ->
-        (match b.term with Branch (c, _, _) -> c |= c.width | Return (Some v) -> v |= v.width | _ -> ());
+        (match b.term with Branch (c, _, _) -> c |= c.width | Return (Some v) -> v |= v.width | _ ->
+            ());
         List.iter (fun (i : instr) ->
             let k = match i.dst with Some d -> get d | None -> 0 in
             match i.op with

@@ -115,7 +115,8 @@ let trivial (f : func) (s : Sched.t) =
   let vals = needs_reg f s in
   let reg_of = Hashtbl.create 64 in
   List.iteri (fun k (v : value) -> Hashtbl.replace reg_of v.id k) vals;
-  let regs = List.map (fun (v : value) -> { rwidth = v.width; name = Printf.sprintf "v%d" v.id }) vals in
+  let regs = List.map (fun (v : value) -> { rwidth = v.width; name =
+      Printf.sprintf "v%d" v.id }) vals in
   { fus = Array.of_list (List.rev !fus); fu_of; regs = Array.of_list regs; reg_of; plans = [] }
 
 (* ---------- sharing units ---------- *)
@@ -151,7 +152,8 @@ let share_units cfg (f : func) (s : Sched.t) =
               !units in
           let u = match List.sort (fun x y -> compare (score y i) (score x i)) free with
             | u :: _ -> u
-            | [] -> let u = { ukind = r; ulat = Cost.latency i; uwidth = 0; busy = []; inputs = [] } in
+            | [] -> let u = { ukind = r; ulat = Cost.latency i; uwidth = 0; busy = []; inputs =
+                [] } in
                 units := !units @ [ u ]; u in
           u.uwidth <- max u.uwidth (unit_width i);
           u.busy <- need @ u.busy;
@@ -159,7 +161,8 @@ let share_units cfg (f : func) (s : Sched.t) =
           let rec index k = function x :: rest -> if x == u then k else index (k + 1) rest
                                    | [] -> assert false in
           Hashtbl.replace fu_of (b.bid, j) (index 0 !units)) ops) f.blocks;
-  (Array.of_list (List.map (fun u -> { kind = u.ukind; width = u.uwidth; latency = u.ulat }) !units),
+  (Array.of_list (List.map (fun u -> { kind = u.ukind; width = u.uwidth; latency =
+      u.ulat }) !units),
    fu_of)
 
 (* ---------- lifetimes ---------- *)
@@ -234,7 +237,8 @@ let lifetimes f s =
   List.map (fun ((v : value), _) ->
       let pts = List.concat (List.init n (fun k ->
           (if IS.mem v.id live_in.(k) then [ 2 * k ] else [])
-          @ (if IS.mem v.id live_out.(k) || IS.mem v.id writes.(k) then [ (2 * k) + 1 ] else []))) in
+          @ (if IS.mem v.id live_out.(k) || IS.mem v.id writes.(k) then [
+              (2 * k) + 1 ] else []))) in
       (v, pts)) vals
 
 let left_edge lts =

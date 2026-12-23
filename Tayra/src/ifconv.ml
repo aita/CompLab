@@ -13,7 +13,8 @@ let const st k w =
   st.entry_consts <- st.entry_consts @ [ { dst = Some v; op = Const k } ];
   v
 
-let has_phi (b : block) = List.exists (fun (i : instr) -> match i.op with Phi _ -> true | _ -> false) b.instrs
+let has_phi (b : block) = List.exists (fun (i : instr) -> match i.op with Phi _ -> true | _ ->
+    false) b.instrs
 
 (* An arm's instructions under predicate [p]. *)
 let predicate st p (instrs : instr list) =
@@ -42,7 +43,8 @@ let merge_phis st (j : block) h c t e =
   j.preds <- List.filter (fun p -> p <> t && p <> e) j.preds @ [ h ];
   !muxes
 
-let simple (f : func) (b : block) h = b.preds = [ h ] && b.loop = None && not (has_phi b) && b.bid <> f.entry
+let simple (f : func) (b : block) h = b.preds = [ h ] && b.loop = None && not (has_phi b)
+    && b.bid <> f.entry
 
 let size (b : block) = List.length b.instrs
 
@@ -62,7 +64,8 @@ let convert st limit (h : block) =
           let mux = merge_phis st f.blocks.(jt) h.bid c t e in
           h.instrs <- h.instrs @ body @ mux;
           h.term <- Jump jt;
-          List.iter (fun (b : block) -> b.instrs <- []; b.preds <- []; b.term <- Return None) [ bt; be ];
+          List.iter (fun (b : block) -> b.instrs <- []; b.preds <- []; b.term <- Return None) [ bt;
+              be ];
           true
       (* triangles: one arm goes straight to the join *)
       | Some jt, _ when jt = e && simple f bt h.bid && size bt <= limit ->
