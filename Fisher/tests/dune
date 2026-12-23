@@ -1,0 +1,22 @@
+(executable
+ (name props)
+ (modules props)
+ (libraries lambda))
+
+(rule
+ (alias runtest)
+ (action
+  (run ./props.exe)))
+
+(rule
+ (deps
+  (glob_files ../examples/*.lam))
+ (action
+  (with-outputs-to
+   cli.out
+   (run sh %{dep:cli.sh} %{exe:../src/fisher.exe} ../examples))))
+
+(rule
+ (alias runtest)
+ (action
+  (diff cli.expected cli.out)))

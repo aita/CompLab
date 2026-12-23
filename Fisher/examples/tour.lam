@@ -1,0 +1,11 @@
+-- 定義は後ろの項へ展開される
+I = \x. x;
+K = \x y. x;
+S = \f g x. f x (g x);
+true = \t f. t;
+false = \t f. f;
+and = \p q. p q p;
+
+S K K;
+and true false;
+(\x. \y. x) y;

@@ -1,0 +1,8 @@
+(library
+ (name lambda)
+ (modules named debruijn reduce parse))
+
+(executable
+ (name fisher)
+ (modules fisher)
+ (libraries lambda))

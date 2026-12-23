@@ -116,3 +116,11 @@
   libraries that call one another. It has the same AArch64 and x86-64
   targets, byte-identical to Python's assembly. The book is in
   [`SableOCaml/doc/`](SableOCaml/doc/index.md), in Japanese.
+- [`Fisher/`](Fisher) — lambda calculus, the semantics of programming languages
+  and *Types and Programming Languages*, a chapter at a time: a small OCaml
+  implementation that shows each step, a Lean proof of the chapter's theorem,
+  and an explanation. So far there are two chapters, substitution (TAPL's
+  shift-and-substitute is proved equal to simultaneous substitution) and the
+  Church–Rosser theorem, by parallel reduction and complete developments. The
+  book, with the plan for the rest, is in
+  [`Fisher/doc/`](Fisher/doc/index.md), in Japanese.

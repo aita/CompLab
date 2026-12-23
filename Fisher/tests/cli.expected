@@ -1,0 +1,162 @@
+$ fisher capture examples/capture.lam
+(λx y. x) y
+    naive:   λy. y
+    correct: λy1. y
+(λx y. x y) (λz. y z)
+    naive:   λy. (λz. y z) y
+    correct: λy1. (λz. y z) y1
+[0]
+$ fisher run examples/capture.lam
+(λx y. x) y
+    (λx y. x) y
+  → λy1. y
+  1 step, normal form
+(λx y. x y) (λz. y z)
+    (λx y. x y) (λz. y z)
+  → λy1. (λz. y z) y1
+  → λy1. y y1
+  2 steps, normal form
+[0]
+$ fisher index examples/capture.lam
+(λx y. x) y
+    (λ. λ. 1) 0   with 0 = y
+(λx y. x y) (λz. y z)
+    (λ. λ. 1 0) (λ. 1 0)   with 0 = y
+[0]
+$ fisher index -e \f. (\x. f (x x)) (\x. f (x x))
+λf. (λx. f (x x)) (λx. f (x x))
+    λ. (λ. 1 (0 0)) (λ. 1 (0 0))
+[0]
+$ fisher run examples/tour.lam
+S K K
+    (λf g x. f x (g x)) (λx y. x) (λx y. x)
+  → (λg x. (λx y. x) x (g x)) (λx y. x)
+  → λx. (λx y. x) x ((λx y. x) x)
+  → λx. (λy. x) ((λx y. x) x)
+  → λx. x
+  4 steps, normal form
+and true false
+    (λp q. p q p) (λt f. t) (λt f. f)
+  → (λq. (λt f. t) q (λt f. t)) (λt f. f)
+  → (λt f. t) (λt f. f) (λt f. t)
+  → (λf t f. f) (λt f. t)
+  → λt f. f
+  4 steps, normal form
+(λx y. x) y
+    (λx y. x) y
+  → λy1. y
+  1 step, normal form
+[0]
+$ fisher run examples/omega.lam
+K I omega
+    (λx y. x) (λx. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  → λx. x
+  2 steps, normal form
+[0]
+$ fisher run -s applicative -n 3 examples/omega.lam
+K I omega
+    (λx y. x) (λx. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  gave up after 3 steps
+[0]
+$ fisher run -s value -n 3 examples/omega.lam
+K I omega
+    (λx y. x) (λx. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  → (λy x. x) ((λx. x x) (λx. x x))
+  gave up after 3 steps
+[0]
+$ fisher run -s name -e \x. (\y. y) x
+λx. (λy. y) x
+    λx. (λy. y) x
+  0 steps, stopped, but not a normal form
+[0]
+$ fisher graph examples/diamond.lam
+(λx. x x) (I a)
+  0: (λx. x x) ((λx. x) a)   → 1, 2
+  1: (λx. x) a ((λx. x) a)   → 3, 4
+  2: (λx. x x) a   → 5
+  3: a ((λx. x) a)   → 5
+  4: (λx. x) a a   → 5
+  5: a a   (normal form)
+(λx y. x) (I a) (I b)
+  0: (λx y. x) ((λx. x) a) ((λx. x) b)   → 1, 2, 3
+  1: (λy. (λx. x) a) ((λx. x) b)   → 4, 5, 6
+  2: (λx y. x) a ((λx. x) b)   → 5, 7
+  3: (λx y. x) ((λx. x) a) b   → 6, 7
+  4: (λx. x) a   → 8
+  5: (λy. a) ((λx. x) b)   → 8, 9
+  6: (λy. (λx. x) a) b   → 4, 9
+  7: (λx y. x) a b   → 9
+  8: a   (normal form)
+  9: (λy. a) b   → 8
+[0]
+$ fisher graph examples/omega.lam
+K I omega
+  0: (λx y. x) (λx. x) ((λx. x x) (λx. x x))   → 0, 1
+  1: (λy x. x) ((λx. x x) (λx. x x))   → 1, 2
+  2: λx. x   (normal form)
+[0]
+$ fisher graph -n 3 -e (\x. x x x) (\x. x x x)
+(λx. x x x) (λx. x x x)
+  0: (λx. x x x) (λx. x x x)   → 1
+  1: (λx. x x x) (λx. x x x) (λx. x x x)   → 2
+  2: (λx. x x x) (λx. x x x) (λx. x x x) (λx. x x x)   → ...
+  gave up after 3 terms
+[0]
+$ fisher develop examples/diamond.lam
+(λx. x x) (I a)
+    (λx. x x) ((λx. x) a)
+  ⇒ a a
+  1 development, normal form
+(λx y. x) (I a) (I b)
+    (λx y. x) ((λx. x) a) ((λx. x) b)
+  ⇒ (λy. a) b
+  ⇒ a
+  2 developments, normal form
+[0]
+$ fisher develop -e (\f. f a) (\x. x)
+(λf. f a) (λx. x)
+    (λf. f a) (λx. x)
+  ⇒ (λx. x) a
+  ⇒ a
+  2 developments, normal form
+[0]
+$ fisher run -q -n 5 -e (\x. x x x) (\x. x x x)
+(λx. x x x) (λx. x x x)
+    (λx. x x x) (λx. x x x) (λx. x x x) (λx. x x x) (λx. x x x) (λx. x x x) (λx. x x x)
+  gave up after 5 steps
+[0]
+$ fisher run -e \x x
+fisher: -e:1: expected a variable or '.'
+[2]
+$ fisher run -e (x
+fisher: -e:1: expected ')'
+[2]
+$ fisher run -e x = y; x
+fisher: -e:1: y is not defined, in the definition of x
+[2]
+$ fisher run -e x # y
+fisher: -e:1: unexpected character '#'
+[2]
+$ fisher run -s lazy -e x
+fisher: bad argument -s
+usage: fisher <command> [options] (FILE | -e TERM)
+commands:
+  run       reduce each term, printing every step
+  index     print each term with de Bruijn indices
+  graph     print every term reachable by beta reduction
+  develop   contract every visible redex at once, repeatedly
+  capture   compare naive and capture-avoiding substitution on a redex
+options:
+  -s STRATEGY   normal (default), applicative, name, value
+  -n LIMIT      steps (default 100), or nodes for graph
+  -q            print only the last term
+[2]
+$ fisher run missing.lam
+fisher: missing.lam: No such file or directory
+[2]
