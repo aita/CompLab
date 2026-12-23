@@ -35,6 +35,14 @@ let clang_case path =
         (Printf.sprintf "interp:\n%sclang:\n%s" mine theirs)
   | Error e -> Harness.check_detail ("clang " ^ Filename.basename path) false e
 
+let unroll_case path =
+  let prog, _, tests = Harness.load_example path in
+  let before = Harness.interp_text prog tests in
+  let after = Harness.interp_text (Unroll.program prog) tests in
+  Harness.check_detail ("unroll keeps the meaning: " ^ Filename.basename path) (before = after)
+    (Printf.sprintf "before:\n%safter:\n%s" before after)
+
 let run () =
   diagnostics ();
-  List.iter clang_case (Harness.examples ())
+  List.iter clang_case (Harness.examples ());
+  List.iter unroll_case (Harness.examples ())

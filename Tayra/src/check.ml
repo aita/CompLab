@@ -313,16 +313,22 @@ let loop_pragma_of_words l p words =
   | w :: _ -> Diag.error l "'%s' is not a loop directive (or is malformed)" w
   | [] -> Diag.error l "empty #pragma tayra"
 
-let partition_of l = function
-  | [ "complete" ] -> Complete
-  | [ kind; f ] -> (
-      let n = match key_value l f with "factor", v -> positive l "factor" v
-        | k, _ -> Diag.error l "unknown partition option '%s'" k in
-      match kind with
-      | "cyclic" -> Cyclic n
-      | "block" -> Block n
-      | _ -> Diag.error l "partition is complete, cyclic or block, not '%s'" kind)
-  | _ -> Diag.error l "malformed partition directive"
+let partition_of l words =
+  let dim, words = List.partition (fun w -> String.length w > 4 && String.sub w 0 4 = "dim=") words in
+  let dim = match dim with
+    | [ d ] -> positive l "dim" (String.sub d 4 (String.length d - 4))
+    | _ -> 1 in
+  let scheme = match words with
+    | [ "complete" ] -> Complete
+    | [ kind; f ] -> (
+        let n = match key_value l f with "factor", v -> positive l "factor" v
+          | k, _ -> Diag.error l "unknown partition option '%s'" k in
+        match kind with
+        | "cyclic" -> Cyclic n
+        | "block" -> Block n
+        | _ -> Diag.error l "partition is complete, cyclic or block, not '%s'" kind)
+    | _ -> Diag.error l "malformed partition directive" in
+  { scheme; dim }
 
 let variable l w = match key_value l w with "variable", v -> v
   | _ -> Diag.error l "expected variable=NAME"

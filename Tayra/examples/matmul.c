@@ -8,8 +8,8 @@
 
 void matmul(const i16 a[8][8], const i16 b[8][8], i40 c[8][8]) {
 #pragma tayra resource mul=8
-#pragma tayra partition variable=a cyclic factor=8
-#pragma tayra partition variable=b block factor=8
+#pragma tayra partition variable=a cyclic factor=8 dim=2
+#pragma tayra partition variable=b cyclic factor=8 dim=1
   for (int i = 0; i < 8; i++) {
     for (int j = 0; j < 8; j++) {
 #pragma tayra pipeline II=1
