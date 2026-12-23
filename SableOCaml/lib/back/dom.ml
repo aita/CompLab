@@ -77,23 +77,14 @@ let number_tree entry children =
   walk 0 [ `Enter entry ];
   (pre, size)
 
-(** The dominator information of [f]'s reachable blocks. *)
-let dominators (f : function_) : t =
-  let rpo = Cfg.reachable f in
+(* Cooper, Harvey and Kennedy: iterate over the nodes in reverse postorder,
+   each node's idom the intersection of its processed predecessors'.  Any
+   graph will do: the post-dominators are this on the reversed CFG (Adce). *)
+let immediate_dominators rpo preds entry =
   let num = Hashtbl.create 16 in
   List.iteri (fun i b -> Hashtbl.replace num b i) rpo;
-  let all_preds = predecessors f in
-  let preds = Hashtbl.create 16 in
-  List.iter
-    (fun b ->
-      if Hashtbl.mem num b then
-        Hashtbl.replace preds b (List.filter (Hashtbl.mem num) (Hashtbl.find all_preds b)))
-    (Ordered_table.keys f.blocks);
-
-  (* Cooper, Harvey and Kennedy: iterate over the blocks in reverse postorder,
-     each block's idom the intersection of its processed predecessors' *)
   let idom = Hashtbl.create 16 in
-  Hashtbl.replace idom f.entry f.entry;
+  Hashtbl.replace idom entry entry;
   let n x = Hashtbl.find num x in
   (* walk the finger with the later number up the tree until they meet *)
   let rec intersect a b =
@@ -117,7 +108,23 @@ let dominators (f : function_) : t =
     if changed then fixpoint ()
   in
   fixpoint ();
+  idom
 
+(** The dominator information of [f]'s reachable blocks. *)
+let dominators (f : function_) : t =
+  let rpo = Cfg.reachable f in
+  let num = Hashtbl.create 16 in
+  List.iteri (fun i b -> Hashtbl.replace num b i) rpo;
+  let all_preds = predecessors f in
+  let preds = Hashtbl.create 16 in
+  List.iter
+    (fun b ->
+      if Hashtbl.mem num b then
+        Hashtbl.replace preds b (List.filter (Hashtbl.mem num) (Hashtbl.find all_preds b)))
+    (Ordered_table.keys f.blocks);
+
+  let idom = immediate_dominators rpo preds f.entry in
+  let rest = match rpo with [] -> [] | _ :: r -> r in
   let children = Hashtbl.create 16 in
   List.iter (fun b -> Hashtbl.replace children b []) rpo;
   List.iter (fun b -> Tbl.push children (Hashtbl.find idom b) b) (List.rev rest);

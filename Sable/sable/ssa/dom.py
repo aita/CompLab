@@ -62,9 +62,26 @@ class DomInfo:
 def dominators(f: Q.Function) -> DomInfo:
     """The dominator tree and dominance frontiers of f's reachable blocks."""
     rpo = reachable(f)
-    num = {b: i for i, b in enumerate(rpo)}
+    num = set(rpo)
     preds = {b: [p for p in ps if p in num] for b, ps in Q.predecessors(f).items() if b in num}
-    idom: dict[int, int] = {f.entry: f.entry}
+    idom = immediate_dominators(rpo, preds, f.entry)
+
+    children: dict[int, list[int]] = {b: [] for b in rpo}
+    for b in rpo[1:]:
+        children[idom[b]].append(b)
+
+    frontier = dominance_frontiers(rpo, preds, idom, f.entry)
+    pre, size = number_tree(f.entry, children)
+    return DomInfo(rpo, idom, children, frontier, preds, f.entry, pre, size)
+
+
+def immediate_dominators(rpo: list[int], preds: dict[int, list[int]], entry: int) -> dict[int, int]:
+    """The immediate dominator of each node of a graph, given in reverse
+    postorder from ``entry`` with each node's predecessors; the entry maps to
+    itself. Any graph will do: the post-dominators are this on the reversed
+    CFG (opt/adce.py)."""
+    num = {b: i for i, b in enumerate(rpo)}
+    idom: dict[int, int] = {entry: entry}
 
     def intersect(a: int, b: int) -> int:
         """The nearest common dominator of a and b in the tree built so far."""
@@ -86,14 +103,7 @@ def dominators(f: Q.Function) -> DomInfo:
             if idom.get(b) != new:
                 idom[b] = new
                 changed = True
-
-    children: dict[int, list[int]] = {b: [] for b in rpo}
-    for b in rpo[1:]:
-        children[idom[b]].append(b)
-
-    frontier = dominance_frontiers(rpo, preds, idom, f.entry)
-    pre, size = number_tree(f.entry, children)
-    return DomInfo(rpo, idom, children, frontier, preds, f.entry, pre, size)
+    return idom
 
 
 def dominance_frontiers(rpo: list[int], preds: dict[int, list[int]], idom: dict[int, int],

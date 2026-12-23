@@ -73,7 +73,7 @@ type Loc = tuple[Obj, int, int]       # (object or anchor, offset, width)
 def loadvn(f: Q.Function) -> bool:
     """Replace loads of values already known by copies; returns whether any changed."""
     d = dominators(f)
-    loc = _locator(f)
+    loc = locator(f)
     effects = _store_effects(f, d.rpo, loc)
     exit_tables: dict[int, _Table] = {}
     changed = False
@@ -84,10 +84,10 @@ def loadvn(f: Q.Function) -> bool:
     return changed
 
 
-type _Locator = Callable[[int, int, int], Loc]
+type Locator = Callable[[int, int, int], Loc]
 
 
-def _locator(f: Q.Function) -> _Locator:
+def locator(f: Q.Function) -> Locator:
     """The function that gives the location [base + off] of a width,
     relative to base's anchor (see "Locations" above)."""
     defs: dict[int, Q.Quad] = {}
@@ -122,7 +122,7 @@ def _locator(f: Q.Function) -> _Locator:
     return loc
 
 
-def _store_effects(f: Q.Function, blocks: list[int], loc: _Locator) -> dict[int, list[Loc] | None]:
+def _store_effects(f: Q.Function, blocks: list[int], loc: Locator) -> dict[int, list[Loc] | None]:
     """The locations each block's stores write; None if the block calls."""
     effects: dict[int, list[Loc] | None] = {}
     for b in blocks:
@@ -157,7 +157,7 @@ def _entry_table(preds: dict[int, list[int]], x: int, y: int, exit_tables: dict[
     return table
 
 
-def _number_block(blk: Q.Block, table: _Table, loc: _Locator) -> bool:
+def _number_block(blk: Q.Block, table: _Table, loc: Locator) -> bool:
     """Value-number the loads of one block from ``table``, which it updates;
     returns whether a load became a copy."""
     changed = False
@@ -242,7 +242,7 @@ def _region(preds: dict[int, list[int]], x: int, y: int) -> set[int] | None:
     return seen
 
 
-def _inside(x: int) -> bool:
+def inside(x: int) -> bool:
     """Is the offset small enough for the table's index?"""
     return -OFFSET_MAX < x < OFFSET_MAX
 
@@ -292,7 +292,7 @@ class _Table:
         """Location k holds v."""
         if k not in self.vals:
             o, x, _ = k
-            if not _inside(x):
+            if not inside(x):
                 self.wild.add(k)
             else:
                 self.objs.setdefault(o, {}).setdefault(x, set()).add(k)
@@ -311,7 +311,7 @@ class _Table:
         for k in self.wild:
             del self.vals[k]
         self.wild.clear()
-        if not _inside(xw):
+        if not inside(xw):
             self.vals.clear()
             self.objs.clear()
             self.groups.clear()

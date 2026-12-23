@@ -25,6 +25,8 @@ import SableC.Opt.Inline
 import SableC.Opt.Inplace
 import SableC.Opt.SinCos
 import SableC.Opt.Loads
+import SableC.Opt.Adce
+import SableC.Opt.Dse
 import SableC.Opt.Arith
 import SableC.Opt.Backend
 import SableC.Opt.Report
@@ -191,6 +193,8 @@ def scalarPasses : Step Fn :=
     onSsa "divchecks" "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)" divchecks,
     copypropPass,
     dcePass,
+    onSsa "adce" "aggressive dead code elimination: branches no live code depends on removed (ch. 5 §8)" adce,
+    onSsa "dse" "stores overwritten or never read again removed (ch. 5 §9)" dse,
     onSsa "deadslots" "stores to slots never read again removed (ch. 23 §6)" deadslots]
 
 /-- ループの森の上の、数を 1 つ返すパス。 -/

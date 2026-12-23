@@ -85,8 +85,9 @@ private def intersect (num : HashMap BlockId Nat) (idom : HashMap BlockId BlockI
   return a
 
 /-- 直接支配者（Cooper・Harvey・Kennedy, "A Simple, Fast Dominance Algorithm", 2001）：逆後順に
-    回り、処理済みの前任の `intersect` を新しい idom とする。変わらなくなるまで繰り返す。 -/
-private def immediateDominators (entry : BlockId) (rpo : Array BlockId) (num : HashMap BlockId Nat)
+    回り、処理済みの前任の `intersect` を新しい idom とする。変わらなくなるまで繰り返す。
+    どんなグラフでもよい：`Adce` は逆にした CFG にかけて後支配木を得る。 -/
+def immediateDominators (entry : BlockId) (rpo : Array BlockId) (num : HashMap BlockId Nat)
     (preds : HashMap BlockId (Array BlockId)) : HashMap BlockId BlockId := Id.run do
   let mut idom : HashMap BlockId BlockId := HashMap.empty.insert entry entry
   let mut changed := true
@@ -114,7 +115,7 @@ private def treeChildren (rpo : Array BlockId) (idom : HashMap BlockId BlockId) 
 /-- 支配辺境（Cooper・Harvey・Kennedy の図 5）：合流点 `b`（前任が 2 つ以上）の各前任から `idom b`
     まで木を上り、通ったブロックの辺境に `b` を入れる。入口は、前任があれば（ループの頭）
     入口自身まで上る（Python の `dominators` と同じ）。 -/
-private def dominanceFrontiers (entry : BlockId) (rpo : Array BlockId) (idom : HashMap BlockId BlockId)
+def dominanceFrontiers (entry : BlockId) (rpo : Array BlockId) (idom : HashMap BlockId BlockId)
     (preds : HashMap BlockId (Array BlockId)) : HashMap BlockId OrderedSet := Id.run do
   let mut frontier : HashMap BlockId OrderedSet := rpo.foldl (fun m b => m.insert b {}) {}
   let add (fr : HashMap BlockId OrderedSet) (r b : BlockId) := fr.insert r ((fr.getD r {}).insert b)
