@@ -4,7 +4,7 @@
 **「結果は変わらない。止まるかどうかは変わる」**です。前半が Church–Rosser の定理で、この章で
 証明します。
 
-実装は [`reduce.ml`](../../src/reduce.ml)、証明は
+実装は [`reduce.ml`](../../src/lambda/reduce.ml)、証明は
 [`Confluence.lean`](../../lean/Fisher/Lambda/Confluence.lean) と
 [`Strategy.lean`](../../lean/Fisher/Lambda/Strategy.lean) です。
 
@@ -25,7 +25,7 @@
 `graph` は、簡約で行ける項をすべて並べます。右端の番号が1歩で行ける先です。
 
 ```
-$ fisher graph examples/diamond.lam
+$ fisher graph examples/lambda/diamond.lam
 (λx. x x) (I a)
   0: (λx. x x) ((λx. x) a)   → 1, 2
   1: (λx. x) a ((λx. x) a)   → 3, 4
@@ -134,7 +134,7 @@ theorem conv_consistent : ¬ Conv (var 0) (var 1)
 簡約されず、正規形がありません（`omega_no_normal`）。では、捨てられる引数に Ω を置くとどうなるか。
 
 ```
-$ fisher graph examples/omega.lam
+$ fisher graph examples/lambda/omega.lam
 K I omega
   0: (λx y. x) (λx. x) ((λx. x x) (λx. x x))   → 0, 1
   1: (λy x. x) ((λx. x x) (λx. x x))   → 1, 2
@@ -151,7 +151,7 @@ K I omega
 | `value` | 引数を値にしてから | 入らない | 止まらない |
 
 ```
-$ fisher run -s value -n 3 examples/omega.lam
+$ fisher run -s value -n 3 examples/lambda/omega.lam
 K I omega
     (λx y. x) (λx. x) ((λx. x x) (λx. x x))
   → (λy x. x) ((λx. x x) (λx. x x))

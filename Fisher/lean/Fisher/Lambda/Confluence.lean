@@ -3,6 +3,7 @@
 
   Tait と Martin-Löf の並行簡約に、高橋の完全展開 `develop` を合わせた証明。
 -/
+import Fisher.Star
 import Fisher.Lambda.Subst
 
 namespace Fisher.Lambda
@@ -18,25 +19,7 @@ inductive Step : Term → Term → Prop where
   | appL {t t' : Term} (u : Term) : Step t t' → Step (app t u) (app t' u)
   | appR (t : Term) {u u' : Term} : Step u u' → Step (app t u) (app t u')
 
-/-- 反射推移閉包。 -/
-inductive Star (R : Term → Term → Prop) : Term → Term → Prop where
-  | refl (t : Term) : Star R t t
-  | head {t u v : Term} : R t u → Star R u v → Star R t v
-
 abbrev Steps := Star Step
-
-theorem Star.one {R} {t u : Term} (h : R t u) : Star R t u := .head h (.refl u)
-
-theorem Star.trans {R} {t u v : Term} (h : Star R t u) (k : Star R u v) : Star R t v := by
-  induction h with
-  | refl => exact k
-  | head r _ ih => exact .head r (ih k)
-
-theorem Star.map {R S} {f : Term → Term} (hf : ∀ a b, R a b → S (f a) (f b))
-    {t u : Term} (h : Star R t u) : Star S (f t) (f u) := by
-  induction h with
-  | refl => exact .refl _
-  | head r _ ih => exact .head (hf _ _ r) ih
 
 theorem Steps.lam {t t' : Term} (h : Steps t t') : Steps (lam t) (lam t') :=
   Star.map (S := Step) (f := Term.lam) (fun _ _ => Step.lam) h

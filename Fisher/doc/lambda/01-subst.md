@@ -9,7 +9,7 @@
 難しいのは右辺、**代入**です。この章では、名前つきの素朴な代入がなぜ間違うのかを見て、
 名前を番号に置き換え、その番号の計算が正しいことを証明します。
 
-実装は [`named.ml`](../../src/named.ml) と [`debruijn.ml`](../../src/debruijn.ml)、
+実装は [`named.ml`](../../src/lambda/named.ml) と [`debruijn.ml`](../../src/lambda/debruijn.ml)、
 証明は [`Subst.lean`](../../lean/Fisher/Lambda/Subst.lean) です。
 
 ## 用語
@@ -37,7 +37,7 @@ let rec subst_naive x s = function
 これは間違いです。
 
 ```
-$ fisher capture examples/capture.lam
+$ fisher capture examples/lambda/capture.lam
 (λx y. x) y
     naive:   λy. y
     correct: λy1. y
@@ -78,7 +78,7 @@ $ fisher index -e '\f. (\x. f (x x)) (\x. f (x x))'
 自由変数は、外側にもう1段 `λ` が並んでいると思って番号をつけます。
 
 ```
-$ fisher index examples/capture.lam
+$ fisher index examples/lambda/capture.lam
 (λx y. x) y
     (λ. λ. 1) 0   with 0 = y
 ```

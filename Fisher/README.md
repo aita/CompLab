@@ -22,7 +22,7 @@ $ fisher run -e '(\x y. x) y'
 ```sh
 dune build
 dune test                                       # random properties, and the output shown in the book
-dune exec src/fisher.exe -- run examples/tour.lam
+dune exec src/fisher.exe -- run examples/lambda/tour.lam
 
 cd lean && lake build                           # checks the proofs; Lean 4.15.0, no mathlib
 ```

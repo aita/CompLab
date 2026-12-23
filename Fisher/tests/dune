@@ -10,11 +10,11 @@
 
 (rule
  (deps
-  (glob_files ../examples/*.lam))
+  (glob_files ../examples/lambda/*.lam))
  (action
   (with-outputs-to
    cli.out
-   (run sh %{dep:cli.sh} %{exe:../src/fisher.exe} ../examples))))
+   (run sh %{dep:cli.sh} %{exe:../src/fisher.exe} ../examples/lambda))))
 
 (rule
  (alias runtest)

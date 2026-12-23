@@ -1,4 +1,4 @@
-$ fisher capture examples/capture.lam
+$ fisher capture examples/lambda/capture.lam
 (λx y. x) y
     naive:   λy. y
     correct: λy1. y
@@ -6,7 +6,7 @@ $ fisher capture examples/capture.lam
     naive:   λy. (λz. y z) y
     correct: λy1. (λz. y z) y1
 [0]
-$ fisher run examples/capture.lam
+$ fisher run examples/lambda/capture.lam
 (λx y. x) y
     (λx y. x) y
   → λy1. y
@@ -17,7 +17,7 @@ $ fisher run examples/capture.lam
   → λy1. y y1
   2 steps, normal form
 [0]
-$ fisher index examples/capture.lam
+$ fisher index examples/lambda/capture.lam
 (λx y. x) y
     (λ. λ. 1) 0   with 0 = y
 (λx y. x y) (λz. y z)
@@ -27,7 +27,7 @@ $ fisher index -e \f. (\x. f (x x)) (\x. f (x x))
 λf. (λx. f (x x)) (λx. f (x x))
     λ. (λ. 1 (0 0)) (λ. 1 (0 0))
 [0]
-$ fisher run examples/tour.lam
+$ fisher run examples/lambda/tour.lam
 S K K
     (λf g x. f x (g x)) (λx y. x) (λx y. x)
   → (λg x. (λx y. x) x (g x)) (λx y. x)
@@ -47,14 +47,14 @@ and true false
   → λy1. y
   1 step, normal form
 [0]
-$ fisher run examples/omega.lam
+$ fisher run examples/lambda/omega.lam
 K I omega
     (λx y. x) (λx. x) ((λx. x x) (λx. x x))
   → (λy x. x) ((λx. x x) (λx. x x))
   → λx. x
   2 steps, normal form
 [0]
-$ fisher run -s applicative -n 3 examples/omega.lam
+$ fisher run -s applicative -n 3 examples/lambda/omega.lam
 K I omega
     (λx y. x) (λx. x) ((λx. x x) (λx. x x))
   → (λy x. x) ((λx. x x) (λx. x x))
@@ -62,7 +62,7 @@ K I omega
   → (λy x. x) ((λx. x x) (λx. x x))
   gave up after 3 steps
 [0]
-$ fisher run -s value -n 3 examples/omega.lam
+$ fisher run -s value -n 3 examples/lambda/omega.lam
 K I omega
     (λx y. x) (λx. x) ((λx. x x) (λx. x x))
   → (λy x. x) ((λx. x x) (λx. x x))
@@ -75,7 +75,7 @@ $ fisher run -s name -e \x. (\y. y) x
     λx. (λy. y) x
   0 steps, stopped, but not a normal form
 [0]
-$ fisher graph examples/diamond.lam
+$ fisher graph examples/lambda/diamond.lam
 (λx. x x) (I a)
   0: (λx. x x) ((λx. x) a)   → 1, 2
   1: (λx. x) a ((λx. x) a)   → 3, 4
@@ -95,7 +95,7 @@ $ fisher graph examples/diamond.lam
   8: a   (normal form)
   9: (λy. a) b   → 8
 [0]
-$ fisher graph examples/omega.lam
+$ fisher graph examples/lambda/omega.lam
 K I omega
   0: (λx y. x) (λx. x) ((λx. x x) (λx. x x))   → 0, 1
   1: (λy x. x) ((λx. x x) (λx. x x))   → 1, 2
@@ -108,7 +108,7 @@ $ fisher graph -n 3 -e (\x. x x x) (\x. x x x)
   2: (λx. x x x) (λx. x x x) (λx. x x x) (λx. x x x)   → ...
   gave up after 3 terms
 [0]
-$ fisher develop examples/diamond.lam
+$ fisher develop examples/lambda/diamond.lam
 (λx. x x) (I a)
     (λx. x x) ((λx. x) a)
   ⇒ a a

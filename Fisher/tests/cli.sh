@@ -1,7 +1,7 @@
 #!/bin/sh
 # 本に載せた出力。cli.expected と比べる。更新は dune promote。
 f=$1; ex=$2
-t() { printf '$ fisher %s\n' "$*" | sed "s|$ex/|examples/|"; "$f" "$@" 2>&1; echo "[$?]"; }
+t() { printf '$ fisher %s\n' "$*" | sed "s|$ex/|examples/lambda/|"; "$f" "$@" 2>&1; echo "[$?]"; }
 t capture "$ex/capture.lam"
 t run "$ex/capture.lam"
 t index "$ex/capture.lam"
