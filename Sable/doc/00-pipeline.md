@@ -12,7 +12,7 @@
 | 3 | 意味解析 | `semant.py`・`types.py` | [2 章](02-semant.md) |
 | 4 | 下降（Quad IR へ） | `lower.py`・`quad.py` | [3 章](03-quad.md) |
 | 5 | SSA 構築 | `ssa/dom.py`・`ssa/build.py` | [4 章](04-ssa.md) |
-| 6 | スカラー最適化 | `opt/sccp.py`・`opt/simple.py` | [5 章](05-scalar.md) |
+| 6 | スカラー最適化 | `opt/sccp.py`・`opt/simple.py`・`opt/adce.py`・`opt/dse.py` | [5 章](05-scalar.md) |
 | 7 | ループ最適化 | `loop/forest.py`・`loop/opts.py` | [6 章](06-loops.md) |
 | 8 | SSA から出る | `ssa/destruct.py` | [4 章](04-ssa.md) |
 | 9 | 命令選択 | `select.py` | [7 章](07-select.md) |
@@ -265,8 +265,9 @@ B9:
 ## 6. スカラー最適化
 
 `pipeline.py` の `SCALAR` は、SCCP・コピー伝播・値番号付け・読み出しの値番号付け・定数の乗除算・0 除算検査の
-除去・不要コード除去を、何も変わらなくなるまで繰り返します（読み出しの値番号付けからの 3 つは
-[21 章 §10〜§12](21-backopt.md)。この例では何も変えません）。それだけを走らせた直後の形がこれです（`--dump` には途中の形を出す段がないので、
+除去・不要コード除去・積極的な不要コード除去・死んだ store の除去を、何も変わらなくなるまで繰り返します（読み出しの
+値番号付けからの 3 つは [21 章 §10〜§12](21-backopt.md)、最後の 2 つは [5 章 §8・§9](05-scalar.md)。この例では
+どれも何も変えません）。それだけを走らせた直後の形がこれです（`--dump` には途中の形を出す段がないので、
 テストと同じく関数を直接呼んで出力しました）。
 
 ```
