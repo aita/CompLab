@@ -16,10 +16,18 @@ SSA: list[Step[Q.Function]] = [SCALAR, LOOPS, SCALAR, ADDRFOLD, DCE]
 
 `SCALAR` は 5 つのパスを、どれかが何かを変える間、10 回まで繰り返します。`SSA` はそれを 2 度、間に
 ループのパスを挟んで走らせ、最後に番地の畳み込みと不要コード除去を 1 度ずつかけます。実物の `SCALAR` には、
-後の章で足したパスが 4 つ（`LOADVN`・`DIVCONST`・`DIVCHECKS`・`DEADSLOTS`。[21 章 §10〜§12](21-backopt.md)、
-[23 章 §6](23-real.md)）と、この章の §8・§9 の `ADCE`・`DSE`（`DCE` の後）が入っていて、`DVNT` の場所には
-[26 章](26-gvn.md)の和と積の組み替え（`REASSOC`）と楽観的な大域値番号付け（`GVN`）が入っています。`GVN` は
-`DVNT` の見つけるものを全て見つけるので、`-O` では `DVNT` の代わりに走ります。`LOOPS` は [6 章](06-loops.md)の話です。この章の最後（§7）で、これら全体の効果を実際に測った数字を
+後の章で足したパスが 5 つ（`LOADVN`・`DIVCONST`・`DIVCHECKS`・`PRE`・`DEADSLOTS`。[21 章 §10〜§12](21-backopt.md)、
+[24 章](24-pre.md)、[23 章 §6](23-real.md)）と、この章の §8・§9 の `ADCE`・`DSE`（`DCE` の後）が入っていて、
+`DVNT` の場所には [26 章](26-gvn.md)の和と積の組み替え（`REASSOC`）と楽観的な大域値番号付け（`GVN`）が
+入っています。`GVN` は `DVNT` の見つけるものを全て見つけるので、`-O` では `DVNT` の代わりに走ります。全部を
+並べると次のとおりです。
+
+```python
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, DIVCONST, DIVCHECKS, PRE, COPYPROP, DCE, ADCE, DSE,
+                       DEADSLOTS))
+```
+
+`LOOPS` は [6 章](06-loops.md)の話です。この章の最後（§7）で、これら全体の効果を実際に測った数字を
 載せます。
 
 ---
@@ -574,8 +582,8 @@ examples/errors.pas sable_main store8 [%58 + 0] = 0 => store8 [%47 + 40] = 0
 
 ### 6.1 パスとパイプライン — `passes.py`
 
-`-O` のパスは、全部で 30 あります（この章の 6 つ（`dvnt` は並びから外れ、26 章の `gvn` が代わりに走ります）、
-ループの 4 つ、19 章・21 章・23 章・26 章のものなど）。
+`-O` のパスは、全部で 31 あります（この章の 6 つ（`dvnt` は並びから外れ、26 章の `gvn` が代わりに走ります）、
+ループの 4 つ、19 章・21 章・23 章・24 章・26 章のものなど）。
 それぞれを手で呼ぶ代わりに、パスを 1 つの形で書き、並びをデータにしてあります（`passes.py`）。
 
 ```python

@@ -426,4 +426,4 @@ Sable 自身のアセンブラとリンカ（`--toolchain sable`、既定。[13 
 
 ---
 
-[← 22. 前半のファジング](22-fuzz.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)
+[← 22. 前半のファジング](22-fuzz.md) ／ [目次](index.md) ／ [24. 部分冗長性の除去 →](24-pre.md)

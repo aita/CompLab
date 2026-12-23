@@ -19,7 +19,7 @@
 REASSOC = Pass("reassoc", S, "sums and products of integers reassociated by rank (ch. 26 §1)", reassoc)
 GVN = Pass("gvn", S, "optimistic global value numbering, through φ (ch. 26 §2)", gvn)
 
-SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, ADCE, DSE,
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, DIVCONST, DIVCHECKS, PRE, COPYPROP, DCE, ADCE, DSE,
                        DEADSLOTS))
 ```
 
@@ -183,28 +183,33 @@ B6:
 --skip reassoc                         -O
 B6:                                    B6:
     %70 = φ(B8: %72, B11: 1)               %71 = φ(B8: %77, B11: 0)
-    %71 = φ(B8: %77, B11: 0)               %89 = φ(B11: %88, B8: %90)
-    %72 = %70 + 1                          %76 = %89 * 3
+    %71 = φ(B8: %77, B11: 0)               %91 = φ(B11: %90, B8: %92)
+    %72 = %70 + 1                          %76 = %91 * 3
     %73 = %72 + %63                        %77 = %71 + %76
     %74 = %73 + 2                          jump B7
     %75 = %74 + %66                    B7:
-    %76 = %75 * 3                          if %89 == %92 goto B9 else B8
+    %76 = %75 * 3                          if %91 == %94 goto B9 else B8
     %77 = %71 + %76                    B8:
-    jump B7                                %90 = %89 + 1
+    jump B7                                %92 = %91 + 1
 B7:                                        jump B6
     if %70 == 10 goto B9 else B8       ...
-B8:                                    B11:
-    jump B6                                %93 = %63 + %66
-                                           %88 = %93 + 4
-                                           %92 = %88 + 9
+B8:                                    B5:
+    jump B6                                ...
+                                           %84 = %63 + %66
+                                           %85 = %84 + 3
+                                           jump B11
+                                       B11:
+                                           %90 = %85 + 1
+                                           %94 = %90 + 9
                                            jump B6
 ```
 
-組み替えた後は、ループ不変式の移動（`licm`）が `(n + m) + 3` を前ヘッダ `B11` に出し、残った `t + i` は
+組み替えた後は、`(n + m) + 3` がループ不変な値になります。この `for` は本体を必ず回ると分かっているので、
+部分冗長性の除去（[24 章 §5](24-pre.md)）がそれをループの前の `B5` に出します。残った `t + i` は
 `i` と同じ歩みで 1 ずつ増える値なので、[21 章 §4](21-backopt.md) の番地の帰納変数の変換がそれを帰納変数
-`%89` にし、終わりの判定も `%89` で書き直しました（LFTR。`i` は消えました）。ループの中の算術は、
-帰納変数の加算を含めて 6 つから 3 つになり、`--stats` は `licm=1 … lftr=0` から `licm=3 … lftr=1` に変わりました。前ヘッダの `+ 4` は、
-`+ 3` と帰納変数の初期値 `i = 1` を畳んだものです。
+`%91` にし、終わりの判定も `%91` で書き直しました（LFTR。`i` は消えました）。ループの中の算術は、
+帰納変数の加算を含めて 6 つから 3 つになり、`--stats` は `lftr=0` から `lftr=1` に変わりました。`B11` の
+`+ 1` は帰納変数の初期値 `i = 1` の分です。
 
 ### 1.6 ベンチマークで効いた所 — `queens`
 
@@ -477,7 +482,8 @@ Lean 版の繰り返しは、[17 章 §9.5](17-sablec.md) の約束どおりに�
 ## 4. 測る
 
 [20 章](20-bench.md) と同じ方法（`qemu -one-insn-per-tb` で実行した命令を数える。小さい入力）で、
-この章のパスを入れる前のコンパイラ（コミット `6c89322`）と後を比べました。どちらも `-O` です。
+この章のパスを入れる前のコンパイラ（コミット `6c89322`）と後を比べました。どちらも `-O` で、24 章の `pre` が
+入る前に測った数字です。
 
 | プログラム | RISC-V 前 | RISC-V 後 | 差 | AArch64 前 | AArch64 後 | 差 |
 |---|---|---|---|---|---|---|
@@ -527,4 +533,4 @@ Lean 版の繰り返しは、[17 章 §9.5](17-sablec.md) の約束どおりに�
 
 ---
 
-[← 5. スカラー最適化](05-scalar.md) ／ [目次](index.md)
+[← 24. 部分冗長性の除去](24-pre.md) ／ [目次](index.md) ／ [付録 A. 言語リファレンス →](A-language.md)

@@ -24,7 +24,7 @@ from sable.opt.inplace import inplace_module
 from sable.opt.promote import promote
 from sable.opt.sincos import sincos_module
 from sable.pipeline import (adce, addrfold, copyprop, dce, deadslots, divchecks, divconst, dse, dvnt, gvn, loadvn,
-                            loops, reassoc, sccp)
+                            loops, pre, reassoc, sccp)
 from sable.quadinterp import run
 from sable.ssa.build import build, check_ssa
 from sable.ssa.destruct import destruct, merge_latch_copies
@@ -64,8 +64,9 @@ def test_each_pass_keeps_meaning(name: str) -> None:
         build(f)
         check_ssa(f)
     same("ssa")
-    for p in [sccp, copyprop, dvnt, reassoc, gvn, loadvn, divconst, divchecks, copyprop, dce, adce, dse, deadslots, loops,
-              sccp, copyprop, reassoc, gvn, loadvn, divconst, divchecks, copyprop, dce, adce, dse, addrfold, dce]:
+    for p in [sccp, copyprop, dvnt, reassoc, gvn, loadvn, divconst, divchecks, pre, copyprop, dce, adce, dse, deadslots,
+              loops, sccp, copyprop, reassoc, gvn, loadvn, divconst, divchecks, pre, copyprop, dce, adce, dse, addrfold,
+              dce]:
         for f in m.functions:
             p(f)
             check_ssa(f)

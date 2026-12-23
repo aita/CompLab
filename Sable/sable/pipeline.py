@@ -27,6 +27,7 @@ from .opt.dse import dse
 from .opt.gvn import gvn
 from .opt.inline import inline_module, tailrec_module
 from .opt.inplace import inplace_module
+from .opt.pre import pre
 from .opt.loads import deadslots, loadvn
 from .opt.reassoc import reassoc
 from .opt.sccp import sccp
@@ -43,8 +44,8 @@ if TYPE_CHECKING:
     from .opt.promote import Promotion
     from .target import Target
 
-__all__ = ["sccp", "copyprop", "reassoc", "gvn", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "dce", "adce",
-           "dse", "addrfold", "loops", "optimize", "PIPELINE", "NAMES"]
+__all__ = ["sccp", "copyprop", "reassoc", "gvn", "dvnt", "loadvn", "deadslots", "divconst", "divchecks", "pre", "dce",
+           "adce", "dse", "addrfold", "loops", "optimize", "PIPELINE", "NAMES"]
 
 
 @dataclass(slots=True)
@@ -213,6 +214,7 @@ DIVCONST = Pass("divconst", S, "multiplication and division by constants as shif
                 "(ch. 21 §11)", divconst)
 DIVCHECKS = Pass("divchecks", S, "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)",
                  divchecks)
+PRE = Pass("pre", S, "partial redundancy elimination by lazy code motion (ch. 24)", pre)
 DCE = Pass("dce", S, "dead code elimination (ch. 5 §4)", dce)
 ADCE = Pass("adce", S, "aggressive dead code elimination: branches no live code depends on removed (ch. 5 §8)",
             adce)
@@ -241,7 +243,7 @@ SCHED = Pass("sched", C, "instruction scheduling (ch. 21 §18)", _schedule, ("sc
 
 # The scalar passes, repeated while any of them changes something. GVN finds
 # all that dvnt (ch. 5 §3) finds, and runs in its place (ch. 26 §2).
-SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, DIVCONST, DIVCHECKS, COPYPROP, DCE, ADCE, DSE,
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, DIVCONST, DIVCHECKS, PRE, COPYPROP, DCE, ADCE, DSE,
                        DEADSLOTS))
 
 # The loop passes, once, over the loop forest.

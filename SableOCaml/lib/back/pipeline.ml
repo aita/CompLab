@@ -110,6 +110,9 @@ let divchecks =
   on_ssa "divchecks" "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)"
     Arith.divchecks
 
+let pre =
+  on_ssa "pre" "partial redundancy elimination by lazy code motion (ch. 24)" Pre.pre
+
 let dce = on_ssa "dce" "dead code elimination (ch. 5 §4)" Simple.dce
 
 let adce =
@@ -130,7 +133,7 @@ let addrfold =
 let scalar_passes : Quad.function_ step =
   Fixpoint
     (10,
-      [ sccp; copyprop; reassoc; gvn; loadvn; divconst; divchecks; copyprop; dce; adce; dse;
+      [ sccp; copyprop; reassoc; gvn; loadvn; divconst; divchecks; pre; copyprop; dce; adce; dse;
         deadslots ])
 
 (* The loop passes, once, over the loop forest. *)
