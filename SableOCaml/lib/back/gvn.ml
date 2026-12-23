@@ -52,11 +52,14 @@ let phi_value vn table reached b (p : phi) =
     | Temp t -> (k, Hashtbl.find_opt vn t)
     | Imm _ -> (k, Some a)
   in
-  let args = List.sort compare (List.map arg (List.filter (fun (k, _) -> Hashtbl.mem reached k) p.args)) in
+  let live = List.filter (fun (k, _) -> Hashtbl.mem reached k) p.args in
+  let args = List.sort compare (List.map arg live) in
   match List.sort_uniq compare (List.filter_map snd args) with
   | [] -> None
   | [ v ] -> Some v
-  | _ -> Some (find_or_add table (KPhi (b, List.map (fun (k, v) -> (k, Option.map kv v)) args)) p.dst)
+  | _ ->
+    let key = KPhi (b, List.map (fun (k, v) -> (k, Option.map kv v)) args) in
+    Some (find_or_add table key p.dst)
 
 (* The number of what q defines. *)
 let value vn table q t =
@@ -91,9 +94,8 @@ let pass (f : function_) vn reached rpo =
         List.fold_left (fun c p -> set vn p.dst (phi_value vn table reached b p) || c) changed
           blk.phis
       in
-      List.fold_left
-        (fun c q -> List.fold_left (fun c t -> set vn t (Some (value vn table q t)) || c) c (defs q))
-        changed blk.body)
+      let define q c t = set vn t (Some (value vn table q t)) || c in
+      List.fold_left (fun c q -> List.fold_left (define q) c (defs q)) changed blk.body)
     false rpo
 
 (** The value number of every temp defined in a reachable block. *)
