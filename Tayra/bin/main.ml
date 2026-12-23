@@ -9,7 +9,10 @@ let usage () =
     \  run     run the tests (//! test lines) on the reference interpreter\n\
     \  clang   run the tests on the program compiled by clang\n\
     \  cdfg    print the CDFG\n\
-    \  run-cdfg  run the tests on the CDFG interpreter";
+    \  run-cdfg  run the tests on the CDFG interpreter\n\
+    \  fsmd    print the state machine\n\
+    \  build   print the Verilog\n\
+    \  sim     run the tests on the Verilog with iverilog";
   exit 2
 
 let rec options args top =
@@ -44,6 +47,17 @@ let run_clang prog file =
   | Ok out -> print_string out
   | Error e -> prerr_string e; exit 1
 
+let simulate prog file =
+  let hw = Compile.hardware prog in
+  let _, tests = tests prog file in
+  let dir = Filename.concat (Filename.get_temp_dir_name ()) ("tayra_" ^ prog.Tast.top) in
+  ignore (Sys.command ("mkdir -p " ^ Filename.quote dir));
+  match Sim.run ~dir ~design:(Verilog.design hw.fsmd) ~tb:(Testbench.text hw.fsmd tests) with
+  | Ok r ->
+      print_string r.text;
+      Printf.printf "cycles: %s\n" (String.concat " " (List.map string_of_int r.cycles))
+  | Error e -> prerr_string e; exit 1
+
 let () =
   match Array.to_list Sys.argv with
   | [ _; "--version" ] -> print_endline ("tayra " ^ Version.string)
@@ -56,6 +70,9 @@ let () =
         | "run" -> run_interp prog file
         | "clang" -> run_clang prog file
         | "cdfg" -> print_string (Cdfg.to_string (Compile.cdfg prog))
+        | "fsmd" -> print_string (Fsmd.to_string (Compile.hardware prog).fsmd)
+        | "build" -> print_string (Verilog.design (Compile.hardware prog).fsmd)
+        | "sim" -> simulate prog file
         | "run-cdfg" ->
             let g = Compile.cdfg prog in
             let _, tests = tests prog file in
