@@ -543,7 +543,7 @@ IRC は前と同じく `ST σ` の参照に状態を持ちます（§3.1）。
 `while` は、生存解析の不動点の反復、整列した配列の併合、IRC の作業リスト、深さ優先探索のスタック、
 命令の書式の `` `d0 `` を探す走査、区切り記号が続く間だけ読む構文解析（`sepBy1` の中など）の
 ように、`while` で書くのがいちばん素直なものです。その後、コマンド行の `ArgParse.lean` に 2 つ増えて 13 個です。
-§9 の `Opt/` には、Python の `while` を写した `while` が別に 33 個あります（止まり方は §9.5。積極的な不要コード除去と死んだ store の除去で 5 つ増えました）。
+§9 の `Opt/` には、Python の `while` を写した `while` が別に 34 個あります（止まり方は §9.5。積極的な不要コード除去と死んだ store の除去で 5 つ、GVN で 1 つ増えました）。
 
 ほかに、モジュールの中だけで使う補助の定義は `private` にし、公開する定義には `/-- -/` の説明を
 付けました。
@@ -708,8 +708,8 @@ modulePasses（その場の更新 ─ tidy ─ 末尾再帰 ─ Sin と Cos の�
 挙げたパスを飛ばし、数を `Sink` に集め、パスごとに `after` を呼びます（`OptM` の中で走らせれば、`after` が
 ダンプを書けます）。`Opt/Pipeline.lean` の並び（`modulePasses`・`beforeSsa`・`ssaPasses`・`outOfSsa`・
 `selection`・`afterAllocationPasses`）は Python の `pipeline.py` の並びと同じ順で、パスの名前も説明も
-同じです（`sablec --list-passes` の表は Python と同じ）。スカラーは `sccp, copyprop, dvnt, loadvn, divconst,
-divchecks, copyprop, dce, deadslots` を、何も変わらなくなるまで（10 回まで）繰り返します。ループは LICM、
+同じです（`sablec --list-passes` の表は Python と同じ）。スカラーは `sccp, copyprop, reassoc, gvn, loadvn,
+divconst, divchecks, copyprop, dce, adce, dse, deadslots` を、何も変わらなくなるまで（10 回まで）繰り返します。ループは LICM、
 帰納変数による範囲検査の除去、強さの低減、帰納変数のポインタと LFTR です。環境変数 `SABLE_CHECK_PASSES`
 があれば、SSA の上のパスの後ごとに、関数がまだ厳格な SSA かを検査器で確かめます。
 
@@ -721,6 +721,7 @@ divchecks, copyprop, dce, deadslots` を、何も変わらなくなるまで（1
 | `Opt/Ssa.lean` | SSA の構築（Cytron）と、そこから出ること（並列コピーの逐次化と証明書） | `ssa/build.py` `ssa/destruct.py` |
 | `Opt/Scalar.lean` | SCCP、copyprop、DVNT、DCE、addrfold | `opt/sccp.py` `opt/simple.py` |
 | `Opt/Adce.lean` `Opt/Dse.lean` | 積極的な不要コード除去（後支配木は `Dom` の `immediateDominators` と `dominanceFrontiers` を逆にした CFG に。仮の出口は使っていないブロックの番号）、死んだ store の除去（バイトの集合は自然数のビット） | `opt/adce.py` `opt/dse.py` |
+| `Opt/Reassoc.lean` `Opt/Gvn.lean` | 和と積の組み替え、楽観的な大域値番号付け（26 章。`-O` では DVNT の代わり） | `opt/reassoc.py` `opt/gvn.py` |
 | `Opt/Loads.lean` `Opt/Arith.lean` | 読み出しの値番号付け（H）、定数の乗除算（I）、0 除算検査の除去（J） | `opt/loads.py` `opt/arith.py` |
 | `Opt/Loops.lean` | ループの森、LICM、範囲検査の除去、強さの低減、ポインタと LFTR | `loop/` |
 | `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |

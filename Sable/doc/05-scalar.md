@@ -17,7 +17,9 @@ SSA: list[Step[Q.Function]] = [SCALAR, LOOPS, SCALAR, ADDRFOLD, DCE]
 `SCALAR` は 5 つのパスを、どれかが何かを変える間、10 回まで繰り返します。`SSA` はそれを 2 度、間に
 ループのパスを挟んで走らせ、最後に番地の畳み込みと不要コード除去を 1 度ずつかけます。実物の `SCALAR` には、
 後の章で足したパスが 4 つ（`LOADVN`・`DIVCONST`・`DIVCHECKS`・`DEADSLOTS`。[21 章 §10〜§12](21-backopt.md)、
-[23 章 §6](23-real.md)）と、この章の §8・§9 の `ADCE`・`DSE`（`DCE` の後）が入っています。`LOOPS` は [6 章](06-loops.md)の話です。この章の最後（§7）で、これら全体の効果を実際に測った数字を
+[23 章 §6](23-real.md)）と、この章の §8・§9 の `ADCE`・`DSE`（`DCE` の後）が入っていて、`DVNT` の場所には
+[26 章](26-gvn.md)の和と積の組み替え（`REASSOC`）と楽観的な大域値番号付け（`GVN`）が入っています。`GVN` は
+`DVNT` の見つけるものを全て見つけるので、`-O` では `DVNT` の代わりに走ります。`LOOPS` は [6 章](06-loops.md)の話です。この章の最後（§7）で、これら全体の効果を実際に測った数字を
 載せます。
 
 ---
@@ -380,10 +382,12 @@ end;
 ```
 
 DVNT だけの働きを見るため、`-O` のスカラー最適化に後から足した 3 つのパス（読み出しの値番号付け、
-定数の乗除算、0 除算検査の除去。[21 章 §10〜§12](21-backopt.md)）を `--skip` で外して出しました（§6）。
+定数の乗除算、0 除算検査の除去。[21 章 §10〜§12](21-backopt.md)）と組み替え（[26 章 §1](26-gvn.md)）を
+`--skip` で外して出しました（§6）。今の `-O` では DVNT の代わりに 26 章の GVN が走りますが、この例の出力は
+DVNT のものとバイト単位で同じです。
 
 ```
-$ python3 -m sable vn.pas --skip loadvn,divconst,divchecks --dump ssa,opt
+$ python3 -m sable vn.pas --skip reassoc,loadvn,divconst,divchecks --dump ssa,opt
 ==== ssa ====                                ==== opt ====
 function P.H(%32, %33)                       function P.H(%32, %33)
 B0:                                          B0:
@@ -570,7 +574,8 @@ examples/errors.pas sable_main store8 [%58 + 0] = 0 => store8 [%47 + 40] = 0
 
 ### 6.1 パスとパイプライン — `passes.py`
 
-`-O` のパスは、全部で 29 あります（この章の 7 つ、ループの 4 つ、19 章・21 章・23 章のものなど）。
+`-O` のパスは、全部で 30 あります（この章の 6 つ（`dvnt` は並びから外れ、26 章の `gvn` が代わりに走ります）、
+ループの 4 つ、19 章・21 章・23 章・26 章のものなど）。
 それぞれを手で呼ぶ代わりに、パスを 1 つの形で書き、並びをデータにしてあります（`passes.py`）。
 
 ```python
@@ -631,11 +636,12 @@ sched       code    instruction scheduling (ch. 21 §18)
 ```
 
 **パスを足すには**、モジュールにパスの関数を書き、`pipeline.py` に 1 行で名前・段・説明・関数を与え、
-並びのどこかに置きます。たとえば SSA の上の、何かを変えたかを返す `gvn(f: Q.Function) -> bool` なら
+並びのどこかに置きます。たとえば [26 章](26-gvn.md)の、SSA の上の、何かを変えたかを返す
+`gvn(f: Q.Function) -> bool` は、こう足しました（DVNT の場所に）。
 
 ```python
-GVN = Pass("gvn", S, "global value numbering", gvn)
-SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, GVN, LOADVN, ...))
+GVN = Pass("gvn", S, "optimistic global value numbering, through φ (ch. 26 §2)", gvn)
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, REASSOC, GVN, LOADVN, ...))
 ```
 
 で、`--skip gvn`、`--list-passes`、`SABLE_CHECK_PASSES` がそのまま効きます。数を `--stats` に出すなら
@@ -1042,7 +1048,8 @@ B2:                                           store8 [%50 + 0] = %61
   必ず成り立つ検査は消し、必ず失敗する検査は残します。
 - コピー伝播は SSA のコピーと自明な φ を消します。ただし `Load`/`Store` の番地は temp のまま残します。
 - 値番号付けは支配木に沿った有効範囲付きの表で、可換性と重複した検査も扱います。メモリの読み出しと
-  分岐の条件は使いません。
+  分岐の条件は使いません。φ を通る等しさは見えず、`-O` ではそれも見つける [26 章](26-gvn.md)の GVN が
+  代わりに走ります。
 - 不要コード除去は効果のある命令と終端から印を付けます。制御の流れは消しません。
 - 積極的な不要コード除去は効果のある命令だけから印を付け、後支配木の逆支配辺境（制御依存）で分岐を生かします。
   止まらないかもしれないループは、閉路を閉じる辺の終端を生かして残し、回数の決まったループだけを消します。

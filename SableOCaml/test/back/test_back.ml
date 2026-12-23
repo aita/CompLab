@@ -156,6 +156,8 @@ let passes : (string * (function_ -> unit) * bool) list =
     ("sccp", (fun f -> ignore (Ssa_build.build f); ignore (Sccp.sccp f)), true);
     ("copyprop", (fun f -> ignore (Ssa_build.build f); ignore (Simple.copyprop f)), true);
     ("dvnt", (fun f -> ignore (Ssa_build.build f); ignore (Simple.dvnt f)), true);
+    ("reassoc", (fun f -> ignore (Ssa_build.build f); ignore (Reassoc.reassoc f)), true);
+    ("gvn", (fun f -> ignore (Ssa_build.build f); ignore (Gvn.gvn f)), true);
     ("dce", (fun f -> ignore (Ssa_build.build f); ignore (Simple.dce f)), true);
     ("adce", (fun f -> ignore (Ssa_build.build f); ignore (Adce.adce f)), true);
     ("dse", (fun f -> ignore (Ssa_build.build f); ignore (Simple.dvnt f); ignore (Dse.dse f)), true);

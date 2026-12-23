@@ -1,6 +1,6 @@
 # 学習の手引き
 
-この本は 23 章と付録 2 つあります。全部を頭から読む必要はありません。この手引きは、コンパイラを
+この本は 26 章と付録 2 つあります。全部を頭から読む必要はありません。この手引きは、コンパイラを
 学ぶために Sable を読む人のための地図です。
 
 - どの章を、どの順で読むか（§1）
@@ -45,6 +45,7 @@
 | 脱出した変数の昇格 | [19. レジスタ昇格](19-promote.md) | 2 §8、4、5 |
 | 後半の最適化 | [8 章](08-regalloc.md) §12〜§13 → [20. ベンチマーク](20-bench.md) → [21. 順位表の後で](21-backopt.md) | 4〜6、8 |
 | 実数（Real） | [23. 実数](23-real.md) | 7、8 |
+| 組み替えと大域値番号付け | [26. 組み替えと大域値番号付け](26-gvn.md) | 4〜6 |
 | 3 つの機械 | [18. 3 つの機械](18-targets.md) | 7〜9、13 |
 | ユニットと動的リンク | [14. ユニット](14-units.md) → [15. 動的リンク](15-dynlink.md) → [付録 B](B-units-dynlink.md) | 2、13 |
 | Lean の証明 | [11. Lean による検査器](11-lean.md) → [17. Lean だけのコンパイラ](17-sablec.md) | 8 §10 |
@@ -253,7 +254,7 @@ certificate accepted
 **発展**
 
 - SSA：`ssa/dom.py`、`ssa/build.py`、`ssa/destruct.py`（4 章）
-- 最適化の順序：`pipeline.py`（段ごとのパスの並び。パスとは何か、`--skip` と `--list-passes` は `passes.py`。5 章 §6.1）。教科書どおりのスカラー最適化は `opt/sccp.py` と `opt/simple.py`、`opt/adce.py`（積極的な不要コード除去）と `opt/dse.py`（死んだ store の除去）（5 章）。ループは `loop/`（6 章）
+- 最適化の順序：`pipeline.py`（段ごとのパスの並び。パスとは何か、`--skip` と `--list-passes` は `passes.py`。5 章 §6.1）。教科書どおりのスカラー最適化は `opt/sccp.py` と `opt/simple.py`、`opt/adce.py`（積極的な不要コード除去）と `opt/dse.py`（死んだ store の除去）（5 章）、`opt/reassoc.py` と `opt/gvn.py`（26 章）。ループは `loop/`（6 章）
 - 教科書の外の最適化（`-O` だけ）：`opt/promote.py`（19 章）、`opt/inline.py`、`opt/inplace.py`、`opt/loads.py`、`opt/arith.py`（21 章）、`opt/sincos.py`（23 章）、`cfg.py` の後半（shrink-wrapping とループの回転、21 章）
 - 割り付けの `-O` の部分：`regalloc/remat.py`、`regalloc/irc.py` の最後の節（8 章 §12）、`regalloc/callsplit.py`（8 章 §13）
 - 割り付けの後：`peephole.py`、`sched.py`（21 章 §17、§18）
