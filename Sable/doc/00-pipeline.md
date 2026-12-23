@@ -23,7 +23,18 @@
 
 段の順序そのものは `compiler.py` の `compile_module`（中身は `ModuleCompiler` で、手続きごとの `routine` が
 `optimise`（`-O` だけ）→ `select_and_allocate` → `peephole_and_schedule`（`-O` だけ）の順に呼びます）に、
-SSA の上で走るパスの順序は `pipeline.py` の `optimize` に書いてあります。
+`-O` のパスの順序は `pipeline.py` に、段ごとの並び（データ）として書いてあります。
+
+```
+MODULE ─（手続きごとに）BEFORE_SSA ─ SSA を作る ─ SSA ─ SSA から出る ─ OUT_OF_SSA
+       ─ 命令選択（SELECTION の選んだこと）─ 割り付け ─ AFTER_ALLOCATION ─ 出力
+```
+
+`MODULE` はその場の更新・tidy・末尾再帰・Sin と Cos の対・展開、`BEFORE_SSA` は昇格、`SSA` はスカラー最適化
+（不動点まで）・ループ最適化・スカラー最適化・番地の畳み込み・不要コード除去、`OUT_OF_SSA` はラッチの写しの融合と
+shrink-wrapping、`SELECTION` は jal・ループの回転・定数の前出し・軽いフレーム、`AFTER_ALLOCATION` は覗き穴の最適化と
+命令のスケジューリングです。パスとは何か、並びの書き方、パスの足し方は [5 章 §6.1](05-scalar.md) にあります。
+`python3 -m sable --list-passes` が全てのパスを走る順に並べ、`--skip licm,sched` のように名前を挙げたパスを外せます。
 
 ---
 
@@ -253,7 +264,7 @@ B9:
 
 ## 6. スカラー最適化
 
-`pipeline.py` の `scalar` は、SCCP・コピー伝播・値番号付け・読み出しの値番号付け・定数の乗除算・0 除算検査の
+`pipeline.py` の `SCALAR` は、SCCP・コピー伝播・値番号付け・読み出しの値番号付け・定数の乗除算・0 除算検査の
 除去・不要コード除去を、何も変わらなくなるまで繰り返します（読み出しの値番号付けからの 3 つは
 [21 章 §10〜§12](21-backopt.md)。この例では何も変えません）。それだけを走らせた直後の形がこれです（`--dump` には途中の形を出す段がないので、
 テストと同じく関数を直接呼んで出力しました）。

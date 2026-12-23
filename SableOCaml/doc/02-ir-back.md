@@ -8,6 +8,7 @@
 | Quad IR | [03-quad](../../Sable/doc/03-quad.md) | `lib/ir/quad.ml`, `quadjson.ml`, `quadinterp.ml` |
 | SSA（支配木・φ 配置・脱出） | [04-ssa](../../Sable/doc/04-ssa.md) | `lib/back/cfg.ml`, `dom.ml`, `ssa_build.ml`, `ssa_destruct.ml` |
 | ラッチの写しの融合 | [21-backopt §7](../../Sable/doc/21-backopt.md) | `ssa_destruct.ml` `merge_latch_copies` |
+| パスとパイプライン（`--skip`、`--list-passes`） | [05-scalar §6.1](../../Sable/doc/05-scalar.md) | `passes.ml`, `pipeline.ml` |
 | スカラー最適化 | [05-scalar](../../Sable/doc/05-scalar.md) | `sccp.ml`, `simple.ml`, `pipeline.ml` |
 | 読み出しの値番号付け | [21-backopt §10](../../Sable/doc/21-backopt.md) | `loads.ml` |
 | 定数の乗除算・0 除算検査の除去・区間 | [21-backopt §11, §12](../../Sable/doc/21-backopt.md) | `arith.ml`（x86-64 の逆数は `x86_64.ml`） |
@@ -234,14 +235,24 @@ Quadjson.of_string : string -> module_
 Quadinterp.run : ?stdin:string -> ?fuel:int -> module_ -> Quadinterp.result
 
 (* sable_back *)
-Back.compile : ?target:Target.t -> optimize:bool -> regalloc:Back.regalloc (Irc | Naive) -> k:int
-               -> Quad.module_ -> Back.output
+Back.compile : ?target:Target.t -> ?skip:string list -> optimize:bool
+               -> regalloc:Back.regalloc (Irc | Naive) -> k:int -> Quad.module_ -> Back.output
 Back.show_dumps : Back.output list -> string list -> string   (* --dump：プログラムとユニットの分を合わせて *)
 Back.show_stats : Back.output -> string                  (* --stats *)
 ```
 
 アセンブリにはランタイムを含めません（Python の `Output.program` に当たります）。
-ランタイム（crt0.s と rt.s）は別のオブジェクトとしてリンクします。
+ランタイム（crt0.s と rt.s）は別のオブジェクトとしてリンクします。`skip` は外す `-O` のパスの名前です。
+
+`-O` のパスは Python の `passes.py`・`pipeline.py` と同じ形です（[05-scalar §6.1](../../Sable/doc/05-scalar.md)）。
+パスは記録 `'c Passes.pass = { info; run : 'c -> report }`（`info` は名前・段・説明・`--stats` の数の名前）で、
+`run` は文脈 `'c` を書き換え、何かを変えたか（`Changed`）、数（`Counts`）、手続きごとの数（`By_routine`）を
+報告します。並びは `'c Passes.step`（`Pass`、`Fixpoint (rounds, passes)`、ループの森のための
+`Nest { info; enter; passes }`）のリストで、`Pipeline` が段ごとの並び（`module_passes`・`before_ssa`・`ssa`・
+`out_of_ssa`・`selection`・`after_allocation`）を持ち、`Back` がその段に着いたところで `Passes.run` に
+走らせます。パスを足すには、`Pipeline` に値を 1 つ書き、並びのどこかに置きます（Python・Lean の並びと
+同じ場所に）。環境変数 `SABLE_CHECK_PASSES` があれば、SSA の上のパスの後ごとに `Ssa_build.check_ssa` で
+確かめます。
 
 ## 2.4 Python と同じであることの確かめ方
 

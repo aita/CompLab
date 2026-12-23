@@ -9,6 +9,7 @@ cd lean
 lake build sablec
 .lake/build/bin/sablec prog.pas [-o prog.s] [-c] [-I DIR] [--k N] [--emit-quad out.json]
                          [-O | -O0] [--dump quad,ssa,opt,dessa,asm,alloc,peep,sched] [--skip PASS,...]
+                         [--list-passes]
                          [--stats] [--cert cert.json] [--verify] [--viz page.html]
 ```
 
@@ -142,7 +143,7 @@ $ echo $?
 1
 $ sablec gcd.pas --k 8
 usage: sablec [-h] [-o OUTPUT] [-c] [-I DIR] [-O | -O0] [--k K] [--dump DUMP]
-              [--emit-quad JSON] [--skip PASSES] [source]
+              [--emit-quad JSON] [--skip PASSES] [--list-passes] [source]
 sablec: error: --k must be between 9 and 25: a0..a7 are needed for every call
 $ sablec gcd.pas -O -O0
 usage: sablec [-h] ...
@@ -692,16 +693,25 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 命令のスケジューリング、最後の色の確かめ）。
 
 ```
-その場の更新 ─ tidy ─ 末尾再帰と展開（入れ子の手続きも）─ 昇格の事実（モジュール全体）
-  ─（関数ごとに）tidy ─ 昇格 ─ SSA ─ スカラー ─ ループ ─ スカラー ─ addrfold ─ dce
+modulePasses（その場の更新 ─ tidy ─ 末尾再帰 ─ Sin と Cos の対 ─ 展開）─ selection（jal、回転、
+  定数の前出し、軽いフレーム）─ 昇格の事実（モジュール全体）
+  ─（関数ごとに）tidy ─ beforeSsa（昇格）─ SSA ─ ssaPasses（スカラー ─ ループ ─ スカラー ─ addrfold ─ dce）
   ─（検査器：支配木、厳格な SSA）─ SSA から出る（検査器：並列コピーごと）─ tidy
-  ─ ラッチの写しの融合 ─ shrink-wrapping（peel_entry）─ 命令選択（回転した配置、定数の前出し、jal）
-  ─ IRC（callee-saved の費用、再実体化と偏りのある彩色、検査器）─ emit（軽いフレーム）
+  ─ outOfSsa（ラッチの写しの融合 ─ shrink-wrapping（peel_entry））─ 命令選択（selection の選んだこと）
+  ─ IRC（callee-saved の費用、再実体化と偏りのある彩色、検査器）─ afterAllocationPasses（覗き穴
+  ─ スケジューリング）─ emit
 ```
 
-スカラーは `sccp, copyprop, dvnt, loadvn, divconst, divchecks, copyprop, dce` を、何も変わらなく
-なるまで（10 回まで）繰り返します。ループは LICM、帰納変数による範囲検査の除去、強さの低減、
-帰納変数のポインタと LFTR です。
+パスは Python と同じ形で書いてあります（[5 章 §6.1](05-scalar.md)）。`Opt/Passes.lean` の `Pass α` は
+名前・段・説明・数の名前（`Info`）と、文脈を受け取って新しい文脈と報告を返す `run : α → α × Report` です。
+並びは `Step α`（`pass`、`fixpoint rounds ps`、`nest info enter leave ps`）のリストで、`run` が `skip` に
+挙げたパスを飛ばし、数を `Sink` に集め、パスごとに `after` を呼びます（`OptM` の中で走らせれば、`after` が
+ダンプを書けます）。`Opt/Pipeline.lean` の並び（`modulePasses`・`beforeSsa`・`ssaPasses`・`outOfSsa`・
+`selection`・`afterAllocationPasses`）は Python の `pipeline.py` の並びと同じ順で、パスの名前も説明も
+同じです（`sablec --list-passes` の表は Python と同じ）。スカラーは `sccp, copyprop, dvnt, loadvn, divconst,
+divchecks, copyprop, dce, deadslots` を、何も変わらなくなるまで（10 回まで）繰り返します。ループは LICM、
+帰納変数による範囲検査の除去、強さの低減、帰納変数のポインタと LFTR です。環境変数 `SABLE_CHECK_PASSES`
+があれば、SSA の上のパスの後ごとに、関数がまだ厳格な SSA かを検査器で確かめます。
 
 | ファイル | 中身 | 対応する Python |
 |---|---|---|
@@ -715,7 +725,8 @@ implementation の誤りも、文・順序・ファイル名が Python と同じ
 | `Opt/Promote.lean` `Opt/Inplace.lean` `Opt/Inline.lean` | 昇格（19 章）、その場の更新（F）、末尾再帰と展開 | `opt/promote.py` `opt/inplace.py` `opt/inline.py` |
 | `Opt/Backend.lean` | ラッチの写しの融合、peel_entry と shrink_wrap、定数の前出し、回転した配置、jal で届く手続き | `ssa/destruct.py` `cfg.py` `compiler.py` |
 | `Opt/Post.lean` | 割り付けの後の覗き穴の最適化と命令のスケジューリング（21 章 §17、§18。RISC-V の規則だけ） | `peephole.py` `sched.py` |
-| `Opt/Pipeline.lean` | 道筋（`compile`・`compileFunction`）、`--dump`・`--skip`、検査器の関門、選び直し | `compiler.py` `pipeline.py` |
+| `Opt/Passes.lean` | パスとは何か（`Pass`・`Step`）、並びの走らせ方（`run`、`--skip`、`--stats` の数） | `passes.py` |
+| `Opt/Pipeline.lean` | パスの並び、道筋（`compile`・`compileFunction`）、`--dump`、検査器の関門、選び直し | `compiler.py` `pipeline.py` |
 
 後半の -O の分は、既存のファイルに引数を足しました。`Select.select` は `Tuning`（ブロックの順、
 then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ手続き、フレームを作るブロック）を、
@@ -790,10 +801,9 @@ then へ飛ぶ分岐、定数を作る前ヘッダとその数、jal で呼ぶ�
 
 ### 9.3 段ごとの確かめ方
 
-作るときは、段ごとに写して確かめました。`--skip` に挙げたパスは `sablec` で飛ばし、Python 側は
-`lean/tests/pyopt.py` が同じパスを何もしない関数に差し替えて飛ばします（`Sable/sable` は変えず、
-実行中に属性を置き換えるだけ）。こうすると、写し終えたパスまでの段のダンプ（`--dump`）を
-`cmp` で比べられます。
+作るときは、段ごとに写して確かめました。`--skip` に挙げたパスは、`sablec` でも Python
+（`python3 -m sable --skip`）でも飛ばします。こうすると、写し終えたパスまでの段のダンプ（`--dump`）を
+`cmp` で比べられます（`lean/tests/sablec_opt.sh` は、パスを 1 つずつ外したダンプと `--stats` の違いを数えます）。
 
 今の試験は、振る舞いを確かめます。
 
@@ -824,7 +834,7 @@ hypothesis で作ったランダムなプログラム 150 本（K = 25 と 9）�
 `Opt/` の繰り返しは次の 4 通りで、黙って途中で止まるものはありません（`Opt/Fuel.lean`）。
 
 1. 集まり（ブロック、命令、関数）を 1 度ずつ回る `for x in xs`。
-2. Python も同じ回数で打ち切る `for _ in [0:N]`：スカラーの 10 周（`Pipeline.scalarRounds`）、ラッチの
+2. Python も同じ回数で打ち切る `for _ in [0:N]`：スカラーの 10 周（`Pipeline.scalarPasses` の `fixpoint 10`）、ラッチの
    コピーの融合の 64 回（`Backend.mergeRounds`）、展開の `ROUNDS`、割り付けの回の `Regalloc.maxRounds`
    （これだけは届けば誤り）。打ち切りも Python と同じ出力の一部です。
 3. Python の `while` を写した `while`・`repeat`：作業リスト、不動点、書き換えるたびに数が減る繰り返し

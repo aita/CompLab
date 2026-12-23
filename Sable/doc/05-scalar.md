@@ -5,30 +5,18 @@ SSA の上で走る、ループを特別扱いしない最適化を 5 つ見ま�
 [SSA](04-ssa.md) の 2 つの性質、**定義は 1 つ**と**定義は使用を支配する**に寄りかかっていて、
 そのおかげで 1 回の走査か、ワークリスト 1 つで書けています。
 
-パスの順序は `pipeline.py` にあります。
+パスの順序は `pipeline.py` に、データとして書いてあります（書き方は §6）。この章のパスだけにすると
+こうなります。
 
 ```python
-def scalar(f: Q.Function) -> None:
-    """The scalar passes, repeated while any of them changes something."""
-    for _ in range(10):
-        changed = sccp(f)
-        changed |= copyprop(f)
-        changed |= dvnt(f)
-        changed |= copyprop(f)
-        changed |= dce(f)
-        if not changed:
-            break
-
-def optimize(f: Q.Function) -> dict[str, int]:
-    scalar(f)
-    stats = loops(f)
-    scalar(f)
-    addrfold(f)
-    dce(f)
-    return stats
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, COPYPROP, DCE))
+SSA: list[Step[Q.Function]] = [SCALAR, LOOPS, SCALAR, ADDRFOLD, DCE]
 ```
 
-`loops` は [6 章](06-loops.md)の話です。この章の最後（§7）で、これら全体の効果を実際に測った数字を
+`SCALAR` は 5 つのパスを、どれかが何かを変える間、10 回まで繰り返します。`SSA` はそれを 2 度、間に
+ループのパスを挟んで走らせ、最後に番地の畳み込みと不要コード除去を 1 度ずつかけます。実物の `SCALAR` には、
+後の章で足したパスが 4 つ（`LOADVN`・`DIVCONST`・`DIVCHECKS`・`DEADSLOTS`。[21 章 §10〜§12](21-backopt.md)、
+[23 章 §6](23-real.md)）入っています。`LOOPS` は [6 章](06-loops.md)の話です。この章の最後（§7）で、これら全体の効果を実際に測った数字を
 載せます。
 
 ---
@@ -391,11 +379,10 @@ end;
 ```
 
 DVNT だけの働きを見るため、`-O` のスカラー最適化に後から足した 3 つのパス（読み出しの値番号付け、
-定数の乗除算、0 除算検査の除去。[21 章 §10〜§12](21-backopt.md)）を外して出しました（`lean/tests/pyopt.py` は、
-挙げたパスを何もしないものに差し替えて `python3 -m sable` と同じダンプを出します）。
+定数の乗除算、0 除算検査の除去。[21 章 §10〜§12](21-backopt.md)）を `--skip` で外して出しました（§6）。
 
 ```
-$ python3 lean/tests/pyopt.py vn.pas --skip loadvn,divconst,divchecks --dump ssa,opt
+$ python3 -m sable vn.pas --skip loadvn,divconst,divchecks --dump ssa,opt
 ==== ssa ====                                ==== opt ====
 function P.H(%32, %33)                       function P.H(%32, %33)
 B0:                                          B0:
@@ -561,15 +548,15 @@ examples/errors.pas sable_main store8 [%58 + 0] = 0 => store8 [%47 + 40] = 0
 
 ## 6. 不動点まで繰り返す
 
-`scalar` は 5 つのパスを、どれも何も変えなくなるまで（最大 10 回）繰り返します。パスが互いに機会を
+`SCALAR` は 5 つのパスを、どれも何も変えなくなるまで（最大 10 回）繰り返します。パスが互いに機会を
 作り合うからです。SCCP が畳んだ定数がコピーになり、コピー伝播が別名を消して値番号付けが同じ式を
 見つけ、それがまたコピーになり、不要コード除去が使われなくなった定義を消し、すると φ の引数が
 揃ってコピーになり……という具合です。
 
-全ての例の全ての関数（30 個）で、`scalar` が何回回ったかを数えました（何も変わらなかったことを
+全ての例の全ての関数（30 個）で、`SCALAR` が何回回ったかを数えました（何も変わらなかったことを
 確かめる最後の 1 回を含みます）。
 
-| 回数 | 1 回目の `scalar` | ループ最適化の後の `scalar` |
+| 回数 | 1 回目の `SCALAR` | ループ最適化の後の `SCALAR` |
 |---|---|---|
 | 1 | 2 | 25 |
 | 2 | 25 | 4 |
@@ -579,13 +566,93 @@ examples/errors.pas sable_main store8 [%58 + 0] = 0 => store8 [%47 + 40] = 0
 ほとんどは 1 回で落ち着き、確認の 1 回で止まります。4 回かかったのは `matrix` の主プログラムと
 `quicksort` の `Sort` でした。
 
+### 6.1 パスとパイプライン — `passes.py`
+
+`-O` のパスは、全部で 27 あります（この章の 5 つ、ループの 4 つ、19 章・21 章・23 章のものなど）。
+それぞれを手で呼ぶ代わりに、パスを 1 つの形で書き、並びをデータにしてあります（`passes.py`）。
+
+```python
+@dataclass(frozen=True, slots=True)
+class Pass[C]:
+    name: str                       # --skip と --list-passes の名前
+    level: Level                    # 何の上で働くか
+    doc: str                        # 1 行の説明
+    run: Callable[[C], Report]      # 走らせる関数
+    stats: tuple[str, ...] = ()     # --stats に報告する数の名前（飛ばしたときは 0）
+```
+
+`level` はパスの働く IR の段で、コンパイラがそこに着く順に `module`（モジュール全体、SSA の前）、
+`quad`（SSA でない 1 つの手続き：SSA の前か、SSA から出た後）、`ssa`、`loops`（ループの森）、
+`select`（命令選択と emit の選ぶこと）、`code`（割り付けた命令）の 6 つです。`run` は段ごとの
+文脈（`ssa` なら `Q.Function`、`loops` ならループの森を持つ `Loops`、`code` なら命令と色を持つ `Code`）
+を受け取り、報告を返します。報告は、何かを変えたか（`bool`）か、`--stats` の数（`{"licm": 3}`）か、
+モジュールのパスなら手続きごとの数（`ByRoutine`）です。
+
+並びの 1 段（`Step`）は、パス 1 つか、`Fixpoint(rounds, passes)`（どれかが何かを変える間、`rounds` 回まで
+繰り返す。この §6 の繰り返しそのもの）か、`Nest`（ループの森のように、パスのために作る構造と、その上の
+パスの並び。[6 章](06-loops.md)）です。`pipeline.py` は段ごとの並びを持ち、`compiler.py` はコンパイラが
+その段に着いたところで、`Runner` に並びを走らせます。
+
+```python
+MODULE: list[Step[Q.Module]] = [INPLACE, TIDY, TAILREC, SINCOS, INLINE]
+BEFORE_SSA: list[Step[Routine]] = [PROMOTE]
+SSA: list[Step[Q.Function]] = [SCALAR, LOOPS, SCALAR, ADDRFOLD, DCE]
+OUT_OF_SSA: list[Step[Routine]] = [MERGE, WRAP]
+SELECTION: list[Step[Choices]] = [NEAR, ROTATE, HOIST, LIGHT]
+AFTER_ALLOCATION: list[Step[Code]] = [PEEPHOLE, SCHED]
+```
+
+`Runner` は 3 つのことを引き受けます。
+
+- **`--skip`**：名前を挙げたパスを走らせません（`python3 -m sable prog.pas --skip licm,sched`）。数は 0 と
+  報告するので、`--stats` の行の形は変わりません。`Nest` の名前（`loops`）を挙げれば、中のパスごと飛ばします。
+- **`--stats`**：パスの報告した数を、走った順に集めます。手続きの行の数の並びは、パスの並びの順です。
+- **パスの後の呼び出し**（`after`）：パスごとに、飛ばしても呼びます。`compiler.py` はこれで、覗き穴と
+  スケジューリングの後のダンプ（`peep`・`sched`）を書きます。環境変数 `SABLE_CHECK_PASSES` があれば、
+  SSA の上のパスの後ごとに、手続きがまだ厳格な SSA か（`ssa/build.py` の `check_ssa`）を確かめ、崩れていれば
+  どのパスの後かを言って止まります。新しいパスを書くときに使います。
+
+`python3 -m sable --list-passes` は、全てのパスを走る順に、名前・段・説明で並べます。
+
+```
+$ python3 -m sable --list-passes
+inplace     module  strings and sets updated in place (ch. 21 §6)
+tidy        module  jumps to empty blocks bypassed, unreachable blocks removed (ch. 3 §12)
+tailrec     module  tail recursion made a loop (ch. 21 §5)
+...
+sccp        ssa     sparse conditional constant propagation (ch. 5 §1)
+...
+loops       ssa     the loop forest with preheaders, for the loop passes (ch. 6 §1-§3)
+licm        loops   loop-invariant code motion (ch. 6 §4)
+...
+sched       code    instruction scheduling (ch. 21 §18)
+```
+
+**パスを足すには**、モジュールにパスの関数を書き、`pipeline.py` に 1 行で名前・段・説明・関数を与え、
+並びのどこかに置きます。たとえば SSA の上の、何かを変えたかを返す `gvn(f: Q.Function) -> bool` なら
+
+```python
+GVN = Pass("gvn", S, "global value numbering", gvn)
+SCALAR = Fixpoint(10, (SCCP, COPYPROP, DVNT, GVN, LOADVN, ...))
+```
+
+で、`--skip gvn`、`--list-passes`、`SABLE_CHECK_PASSES` がそのまま効きます。数を `--stats` に出すなら
+`run` が `{"gvn": n}` を返し、`stats=("gvn",)` と宣言します（`--stats` の行に新しい数が増えるので、
+比べる試験の期待も変わります）。
+
+OCaml 版（`SableOCaml/lib/back/passes.ml`・`pipeline.ml`）と Lean 版（`lean/SableC/Opt/Passes.lean`、
+`Opt/Pipeline.lean`）も同じ形です。パスは名前・段・説明・数の名前の記録と関数で、並びは
+`Pass`・`Fixpoint`・`Nest` の 3 通りの段のリストです。OCaml の `run` は文脈を書き換え、Lean の `run` は
+新しい文脈を返します。パスの名前は 3 つの言語で同じで、`--list-passes` の表も同じです（`lean/tests/sablec_opt.sh`
+と `SableOCaml/test/identity/driver.sh` が比べます）。パスを足すときは、3 つの並びの同じ場所に足します。
+
 ---
 
 ## 7. 効果を測る
 
 最適化がどれだけ仕事を減らすかを、2 つの方法で測りました。
 
-**解釈実行の命令数**（[3 章](03-quad.md)の `steps`）。下降の直後（`tidy` だけ）、`scalar` だけ、
+**解釈実行の命令数**（[3 章](03-quad.md)の `steps`）。下降の直後（`tidy` だけ）、`SCALAR` だけ、
 `optimize` の全部、の 3 通りで、いずれも SSA から出た後の Quad を `quadinterp.run` で実行しました。
 ただし、SSA から出るとコピーと臨界辺のブロックの `jump` が増えます。どちらも機械語では
 [レジスタ割り付けの融合](08-regalloc.md)と[ブロックの並べ方](07-select.md)で大半が消えるので、
@@ -656,7 +723,8 @@ Quad の命令数で、上の表の「下降直後」より少し多くなりま
 | `opt/simple.py` `dvnt` | 支配木に沿った値番号付け |
 | `opt/simple.py` `dce`・`removable` | 不要コード除去 |
 | `opt/simple.py` `addrfold` | 番地の畳み込み |
-| `pipeline.py` `scalar`・`optimize` | パスの順序と不動点 |
+| `passes.py` `Pass`・`Fixpoint`・`Nest`・`Runner` | パスとは何か、並びの走らせ方、`--skip` |
+| `pipeline.py` `SCALAR`・`SSA`・`optimize` | パスの順序と不動点 |
 
 ---
 

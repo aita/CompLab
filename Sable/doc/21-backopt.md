@@ -1148,7 +1148,7 @@ x86-64 では並べ替えません（`schedule` が何もしません。`--dump 
 - OCaml 版は `lib/back/peephole.ml`・`lib/back/sched.ml`、Lean の `sablec` は `lean/SableC/Opt/Post.lean`
   （RISC-V の規則だけ）に同じものを持ちます。`test/back/compare.sh`・`test/identity/compare.sh`、
   `lean/tests/sablec_opt.sh`・`sablec_report.sh` が、プログラムの振る舞いと、`sablec` の証明書が検査器に
-  通ることを確かめます（ダンプ、`--stats`、証明書、`--viz`、`.s` の Python 版とのバイト列の違いは参考として数えます）。`lean/tests/pyopt.py` と `sablec --skip` には `peephole` と `sched` を足しました。
+  通ることを確かめます（ダンプ、`--stats`、証明書、`--viz`、`.s` の Python 版とのバイト列の違いは参考として数えます）。`--skip`（Python と `sablec`）は `peephole` と `sched` も外せます。
 
 ---
 

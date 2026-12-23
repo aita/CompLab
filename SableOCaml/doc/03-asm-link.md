@@ -215,6 +215,7 @@ OCaml の引用文字列 `{sable_runtime|...|sable_runtime}` に包んで `runti
 | `-c`, `-I DIR` | 1 ファイルだけをコンパイル、ユニットを探すディレクトリ |
 | `--dynamic`, `--dynamic-linker PATH`, `-rpath DIR` | 動的リンク、`PT_INTERP`、`DT_RUNPATH` の追加 |
 | `--toolchain gnu`, `--emit-quad JSON` | GNU as/ld でリンク、Quad を JSON で書く |
+| `--skip PASSES`, `--list-passes` | 名前を挙げた `-O` のパスを外す、`-O` のパスを走る順に並べる（[02 章 §2.3](02-ir-back.md)） |
 
 ユニットを使うプログラムは、使う全てのユニットと一緒にコンパイルし、ユニットごとの `.s` を
 プログラムの `.s` の隣に書きます。`--exe` は静的リンク、`--dynamic` はユニットごとの共有ライブラリに

@@ -62,7 +62,8 @@ dune test
 
 `sablec` takes Python's options: `-o`, `-O`/`-O0`, `--regalloc irc|naive`,
 `--target riscv64|aarch64|x86_64`, `--k N`, `--dump`, `--stats`, `--interp`, `--exe`, `--run`, `-c`, `-I`,
-`--dynamic`, `--dynamic-linker`, `-rpath`, `--toolchain gnu`, `--emit-quad`. The command
+`--dynamic`, `--dynamic-linker`, `-rpath`, `--toolchain gnu`, `--emit-quad`, `--skip`,
+`--list-passes`. The command
 lines of `sablec` and `sableas` are parsed as Python's argparse parses them
 (`lib/asm/pyargparse.ml`): option prefixes, `-ofoo`, `--opt=value`, `--`, and
 the same error messages and exit codes. `--viz`, `--cert`, `--verify` and

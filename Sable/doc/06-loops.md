@@ -5,19 +5,22 @@
 置き換えます。どれも [SSA](04-ssa.md) の上で動き、[支配木](04-ssa.md#2-支配木--cooper-harvey-kennedy)を
 道具にします。
 
-`pipeline.py` の `loops` がこの章の全部です。[スカラー最適化](05-scalar.md)の後に 1 度だけ走り、
+`pipeline.py` の `LOOPS` がこの章の全部です。[スカラー最適化](05-scalar.md)の後に 1 度だけ走り、
 その後もう一度スカラー最適化をかけます。
 
 ```python
-def loops(f: Q.Function) -> dict[str, int]:
-    from .loop.forest import loops_with_preheaders
-    from .loop.opts import checkelim, ivpointers, licm, strength_reduce
-    ls, d = loops_with_preheaders(f)
-    stats = {"loops": len(ls), "licm": licm(f, ls)}
-    stats["checks"] = checkelim(f, ls, d)
-    stats["strength"] = strength_reduce(f, ls, d)
-    stats["pointers"], stats["lftr"] = ivpointers(f, ls, d)
-    return stats
+LOOPS = Nest("loops", S, "the loop forest with preheaders, for the loop passes (ch. 6 §1-§3)", _forest,
+             (LICM, CHECKELIM, STRENGTH, IVPOINTERS), ("loops",))
+```
+
+`Nest`（[5 章 §6.1](05-scalar.md)）は、パスのために作る構造とその上のパスの並びです。`_forest` が
+ループの森と前ヘッダを作り（`loops_with_preheaders`、§1〜§3）、ループの数を報告します。4 つのパスは
+その森（`Loops`：関数、ループ、支配木）を受け取り、それぞれ数を報告します。
+
+```python
+def _licm(x: Loops) -> Counts:
+    """Invariant code motion; how many quads moved."""
+    return {"licm": licm(x.f, x.loops)}
 ```
 
 `--stats` でこの 4 つの数（ループの数、外へ出した命令の数、消した検査の数、低減した掛け算の数）が
@@ -513,7 +516,7 @@ B16:                                    B16:
 | `loop/opts.py` `checkelim` | 範囲検査の除去 |
 | `loop/opts.py` `strength_reduce` | 強さの低減 |
 | `loop/opts.py` `ivpointers` | 番地の帰納変数と LFTR（[21 章](21-backopt.md)） |
-| `pipeline.py` `loops` | パスの順序 |
+| `pipeline.py` `LOOPS` | パスの順序 |
 
 ---
 
