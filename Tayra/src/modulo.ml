@@ -238,7 +238,21 @@ let place cfg f is_const st j t =
       | _ -> ()) st.succs.(j);
   List.iter (fun e -> match st.time.(e.src) with
       | Some tp when e.src <> j && t < tp + e.delay - (st.ii * e.dist) -> unplace st e.src
-      | _ -> ()) st.preds.(j)
+      | _ -> ()) st.preds.(j);
+  (* A forced placement may not fit after its chained predecessors: evict them. *)
+  let s = start_at is_const st j t in
+  if s > 0. && s +. delay_of is_const st j > cfg.Sched.clock then
+    List.iter (fun e -> if e.chained && st.time.(e.src) = Some t then unplace st e.src) st.preds.(j);
+  (* Chains lengthen transitively: evict whatever in this cycle no longer fits. *)
+  let again = ref true in
+  while !again do
+    again := false;
+    Array.iteri (fun k tk -> match tk with
+        | Some tk when tk = t && k <> j ->
+            let s = start_at is_const st k tk in
+            if s > 0. && s +. delay_of is_const st k > cfg.Sched.clock then (unplace st k; again := true)
+        | _ -> ()) st.time
+  done
 
 let heights n edges ii =
   let h = Array.make n 0 in

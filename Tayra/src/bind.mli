@@ -23,6 +23,7 @@ type t = {
   fu_of : (int * int, int) Hashtbl.t;
   regs : reg array;
   reg_of : (int, int) Hashtbl.t;           (** value id to register *)
+  plans : Pipe.plan list;                  (** the registers of pipelined loops *)
 }
 
 (** Every value's definition site. *)

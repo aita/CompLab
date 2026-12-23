@@ -62,14 +62,20 @@ type ctx = {
 
 let ext signed from to_ n = if from = to_ then n else N_ext (signed, from, to_, n)
 
-(* The node for value [v] in step [step] of block [blk]. *)
+let plan_of c b = Pipe.find c.bd.plans b
+let chain (p : Pipe.plan) id = List.assoc id p.chains
+
+(* The node for value [v] in step [step] of block [blk] (in a pipelined
+   block, [step] is the cycle within the iteration, and -1 the drain). *)
 let rec src c blk step (v : value) =
   let i = Hashtbl.find c.instr_of v.id in
-  match i.op with
-  | Const k -> N_const (v.width, Hwops.norm v.width false k)
-  | Phi _ | Param _ -> read_reg c v (Hashtbl.find c.bd.reg_of v.id)
+  let d = Hashtbl.find c.defs v.id in
+  match (i.op, plan_of c d.dblock) with
+  | Const k, _ -> N_const (v.width, Hwops.norm v.width false k)
+  | Phi _, Some p -> pipe_phi c p blk step v
+  | _, Some p when not (Sched.unscheduled i) -> pipe_value c p blk step v d i
+  | (Phi _ | Param _), _ -> read_reg c v (Hashtbl.find c.bd.reg_of v.id)
   | _ ->
-      let d = Hashtbl.find c.defs v.id in
       if d.dblock = blk && d.avail = step then comb c d v i
       else
         match Hashtbl.find_opt c.bd.reg_of v.id with
@@ -78,6 +84,19 @@ let rec src c blk step (v : value) =
 
 (* A register read as the value it holds (registers may be wider). *)
 and read_reg c (v : value) r = ext false c.bd.regs.(r).rwidth v.width (N_reg r)
+
+(* A value of a pipelined loop: a wire in the cycle it is ready, else the
+   chain register for the delay; after the loop, the last iteration's. *)
+and pipe_value c (p : Pipe.plan) blk t v d i =
+  if blk = p.block && t >= 0 && t = d.avail then comb c d v i
+  else
+    let ch = chain p v.id in
+    if blk = p.block && t >= 0 then N_reg ch.regs.((t - ch.ta - 1) / p.ii) else N_reg ch.regs.(0)
+
+and pipe_phi c (p : Pipe.plan) blk t (v : value) =
+  let r = List.assoc v.id p.roots in
+  if blk = p.block && t >= 0 then src c blk (t + (r.depth * p.ii)) r.y
+  else N_reg (chain p r.y.id).regs.(0)
 
 and test c blk step v =
   let n = src c blk step v in
@@ -153,8 +172,35 @@ let value_sets c (b : block) step =
           | _ -> None)
       | None, _ -> None) b.instrs
 
+let one = N_const (1, 1)
+let zero = N_const (1, 0)
+let and_ a b = N_bin (And, false, 1, a, b)
+let not_ a = N_bin (Eq, false, 1, a, zero)
+
+(* Entering a pipelined loop: stage 0 valid, the others not, and the
+   initial values in the queues and chains of the values phis read. *)
+let enter_pipe c (b : block) step (p : Pipe.plan) guard =
+  let flags = Array.to_list (Array.mapi (fun s r -> (r, (if s = 0 then one else zero), guard)) p.valid) in
+  let queues = List.concat_map (fun (_, (ch : Pipe.chain)) ->
+      Array.to_list (Array.map (fun (_, f) -> (f, one, guard)) ch.iq)) p.chains in
+  let inits = List.filter_map (fun (_, (r : Modulo.root)) ->
+      let ch = chain p r.y.id in
+      let s = Array.length ch.iq in
+      let x = src c b.bid step r.init in
+      if r.depth <= s then Some (fst ch.iq.(s - r.depth), x, guard)
+      else
+        let j = r.depth - s - 1 in
+        if j < Array.length ch.regs then Some (ch.regs.(j), x, guard) else None) p.roots in
+  flags @ queues @ inits
+
 (* Phi copies on the edge to [t], guarded when the block branches. *)
-let phi_copies c (b : block) step t guard =
+let rec phi_copies c (b : block) step t guard =
+  match plan_of c t with
+  | Some p when t <> b.bid -> enter_pipe c b step p guard
+  | Some _ -> []
+  | None -> phi_copies_plain c b step t guard
+
+and phi_copies_plain c (b : block) step t guard =
   List.filter_map (fun (i : instr) -> match (i.op, i.dst) with
       | Phi l, Some p -> (
           match List.assoc_opt b.bid l with
@@ -183,6 +229,85 @@ let state c (b : block) step sid =
     fu_in = fu_inputs c b step; mem_reqs = mem_reqs c b step; recvs = recv c b step;
     sends = send c b step; next }
 
+(* ---------- pipelined loops ---------- *)
+
+let in_slot c (b : block) (p : Pipe.plan) slot f =
+  List.concat (List.mapi (fun j (i : instr) ->
+      let t = c.s.blocks.(b.bid).slots.(j).step in
+      if (not (Sched.unscheduled i)) && t mod p.ii = slot then f j i t else []) b.instrs)
+
+let valid_at (p : Pipe.plan) t = N_reg p.valid.(t / p.ii)
+let gated p t q = Some (match q with Some q -> and_ q (valid_at p t) | None -> valid_at p t)
+
+(* What the kernel does in one slot, for the operations of every stage. *)
+let kernel_ops c (b : block) (p : Pipe.plan) slot =
+  let at t = src c b.bid t in
+  let fu_in = in_slot c b p slot (fun j i t -> match (Hashtbl.find_opt c.bd.fu_of (b.bid, j), i.op) with
+      | Some u, Bin (op, x, y) ->
+          let w = c.bd.fus.(u).width in
+          let inp (v : value) = ext v.signed v.width w (at t v) in
+          [ { fu = u; a = inp x; b = inp y; sel = sel_of op } ]
+      | _ -> []) in
+  let mem_reqs = in_slot c b p slot (fun j i t ->
+      let port = Hashtbl.find_opt c.port_of (b.bid, j) in
+      match i.op with
+      | Load (m, a) -> [ { mem = m; port = Option.get port; addr = at t a; write = None } ]
+      | Store (m, a, d, q) ->
+          [ { mem = m; port = Option.get port; addr = at t a;
+              write = Some (at t d, gated p t (Option.map (test c b.bid t) q)) } ]
+      | _ -> []) in
+  let recvs = in_slot c b p slot (fun _ i t -> match i.op with
+      | Recv (s, q) -> [ (s, gated p t (Option.map (test c b.bid t) q)) ] | _ -> []) in
+  let sends = in_slot c b p slot (fun _ i t -> match i.op with
+      | Send (s, d, q) -> [ (s, at t d, gated p t (Option.map (test c b.bid t) q)) ] | _ -> []) in
+  (fu_in, mem_reqs, recvs, sends)
+
+(* The chain and queue moves of the values ready in this slot. *)
+let chain_moves c (p : Pipe.plan) slot =
+  List.concat_map (fun (_, (ch : Pipe.chain)) ->
+      if ch.ta mod p.ii <> slot then []
+      else
+        let d = Hashtbl.find c.defs ch.v.id in
+        let i = Hashtbl.find c.instr_of ch.v.id in
+        let valid = valid_at p ch.ta in
+        let r0 = (ch.regs.(0), comb c d ch.v i, Some valid) in
+        let shifts = List.init (Array.length ch.regs - 1) (fun k ->
+            (ch.regs.(k + 1), N_reg ch.regs.(k), None)) in
+        let n = Array.length ch.iq in
+        let queue =
+          if n = 0 then []
+          else
+            (ch.regs.(0), N_reg (fst ch.iq.(0)), Some (and_ (not_ valid) (N_reg (snd ch.iq.(0)))))
+            :: List.concat (List.init n (fun j ->
+                if j + 1 < n then [ (fst ch.iq.(j), N_reg (fst ch.iq.(j + 1)), None);
+                                    (snd ch.iq.(j), N_reg (snd ch.iq.(j + 1)), None) ]
+                else [ (snd ch.iq.(j), zero, None) ])) in
+        (* Shifts read the old values: nonblocking writes, so order is free. *)
+        shifts @ (r0 :: queue)) p.chains
+
+let pipe_states c (b : block) (p : Pipe.plan) =
+  let sid slot = Hashtbl.find c.sid_of (b.bid, slot) in
+  let kernel slot =
+    let fu_in, mem_reqs, recvs, sends = kernel_ops c b p slot in
+    let sets = chain_moves c p slot in
+    let sets, next =
+      if slot < p.ii - 1 then (sets, Goto (sid (slot + 1)))
+      else
+        let cond = match b.term with Branch (k, _, _) -> test c b.bid (p.ii - 1) k | _ -> zero in
+        let go = and_ (N_reg p.valid.(0)) cond in
+        let flags = (p.valid.(0), go, None)
+                    :: List.init (p.stages - 1) (fun s -> (p.valid.(s + 1), N_reg p.valid.(s), None)) in
+        let any = List.fold_left (fun acc s -> N_bin (Or, false, 1, acc, N_reg p.valid.(s))) go
+            (List.init (p.stages - 1) Fun.id) in
+        (sets @ flags, If (any, sid 0, sid p.ii)) in
+    { sid = sid slot; label = Printf.sprintf "B%d.k%d" b.bid slot; sets; fu_in; mem_reqs; recvs; sends; next } in
+  let exit = List.find (fun t -> t <> b.bid) (succs b) in
+  let drain =
+    { sid = sid p.ii; label = Printf.sprintf "B%d.drain" b.bid;
+      sets = phi_copies c b (-1) exit None; fu_in = []; mem_reqs = []; recvs = []; sends = [];
+      next = Goto (Hashtbl.find c.sid_of (exit, 0)) } in
+  List.init p.ii kernel @ [ drain ]
+
 (* Memory ports: the k-th access to a memory in a step uses port k. *)
 let assign_ports (f : func) (s : Sched.t) =
   let t = Hashtbl.create 32 in
@@ -191,6 +316,7 @@ let assign_ports (f : func) (s : Sched.t) =
       List.iteri (fun j (i : instr) -> match i.op with
           | Load (m, _) | Store (m, _, _, _) ->
               let step = s.blocks.(b.bid).slots.(j).step in
+              let step = match s.blocks.(b.bid).pipe with Some p -> step mod p.ii | None -> step in
               let k = Option.value (Hashtbl.find_opt count (m, step)) ~default:0 in
               Hashtbl.replace count (m, step) (k + 1);
               Hashtbl.replace t (b.bid, j) k
@@ -209,10 +335,13 @@ let build (f : func) (s : Sched.t) (bd : Bind.t) =
   let c = { f; s; bd; defs = Bind.defs f s; instr_of; port_of = assign_ports f s; sid_of } in
   let states = Array.make !n None in
   Array.iter (fun (b : block) ->
-      for st = 0 to s.blocks.(b.bid).n_steps - 1 do
-        let sid = Hashtbl.find sid_of (b.bid, st) in
-        states.(sid) <- Some (state c b st sid)
-      done) f.blocks;
+      match Pipe.find bd.plans b.bid with
+      | Some p -> List.iter (fun st -> states.(st.sid) <- Some st) (pipe_states c b p)
+      | None ->
+          for st = 0 to s.blocks.(b.bid).n_steps - 1 do
+            let sid = Hashtbl.find sid_of (b.bid, st) in
+            states.(sid) <- Some (state c b st sid)
+          done) f.blocks;
   let params = List.filter_map (fun (i : instr) -> match (i.op, i.dst) with
       | Param k, Some d -> (
           match Hashtbl.find_opt bd.reg_of d.id with

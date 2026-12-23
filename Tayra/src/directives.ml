@@ -28,7 +28,7 @@ and stmt t s =
   | While (c, b, p, l) -> While (c, stmts t b, p, l)
   | For f ->
       let fp = match t.loop with
-        | Some ws when f.fp <> no_loop_pragma -> loop_pragma f.floc ws
+        | Some ws when f.fp.pipeline <> None -> loop_pragma f.floc ws
         | _ -> f.fp in
       For { f with fp; body = stmts t f.body }
   | s -> s

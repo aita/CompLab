@@ -61,7 +61,10 @@ let measure ~example ~directives (hw : Compile.hw) =
   let add, cmp = inline_ops m in
   let nmux, inputs = muxes m in
   let locals = List.filter (fun (x : Cdfg.mem) -> x.kind <> Cdfg.Mem_arg) m.func.mems in
-  { example; directives; states = Array.length m.states + 2; cycles = []; ii = "-";
+  let iis = Array.to_list hw.sched.blocks |> List.filter_map (fun (b : Sched.block) ->
+      Option.map (fun (p : Sched.pipe) -> string_of_int p.ii) b.pipe) in
+  { example; directives; states = Array.length m.states + 2; cycles = [];
+    ii = (if iis = [] then "-" else String.concat "," iis);
     adders = add + count Cost.R_add m; muls = count Cost.R_mul m; divs = count Cost.R_div m;
     cmps = cmp + count Cost.R_cmp m; regs = Array.length m.regs;
     reg_bits = Array.fold_left (fun a (r : Bind.reg) -> a + r.rwidth) 0 m.regs;
