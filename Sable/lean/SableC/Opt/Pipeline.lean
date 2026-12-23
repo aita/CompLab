@@ -26,6 +26,7 @@ import SableC.Opt.Inplace
 import SableC.Opt.SinCos
 import SableC.Opt.Loads
 import SableC.Opt.Arith
+import SableC.Opt.Pre
 import SableC.Opt.Backend
 import SableC.Opt.Report
 import SableC.Opt.Post
@@ -189,6 +190,7 @@ def scalarPasses : Step Fn :=
     onSsa "divconst" "multiplication and division by constants as shifts and multiplications (ch. 21 §11)"
       divconst,
     onSsa "divchecks" "division-by-zero checks of divisors known not to be 0 removed (ch. 21 §12)" divchecks,
+    onSsa "pre" "partial redundancy elimination by lazy code motion (ch. 24)" pre,
     copypropPass,
     dcePass,
     onSsa "deadslots" "stores to slots never read again removed (ch. 23 §6)" deadslots]
