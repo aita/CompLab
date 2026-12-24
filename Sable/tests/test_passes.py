@@ -74,6 +74,14 @@ def test_skip_on_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[
     assert "unknown pass(es) nosuchpass" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("name", ["gcd", "tour", "divcheck"])
+def test_skip_copyprop_leaves_one_argument_phis(name: str) -> None:
+    """Without copyprop and gvn a φ with one argument reaches the way out of
+    SSA, in a block entered from a branch: its copy goes at that block's start."""
+    opts = Options(skip=frozenset({"copyprop", "gvn"}))
+    assert compile_source((EX / f"{name}.pas").read_text(), opts).asm
+
+
 def test_check_after_each_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SABLE_CHECK_PASSES", "1")
     assert compile_source((EX / "tour.pas").read_text(), Options()).asm

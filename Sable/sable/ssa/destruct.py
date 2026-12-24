@@ -7,9 +7,10 @@ Briggs, Cooper, Harvey and Simpson, "Practical Improvements to the
 Construction and Destruction of Static Single Assignment Form" (1998);
 Appel, Modern Compiler Implementation, ch. 19.6.
 
-After the critical edges are split, every predecessor of a block with φs
-has that block as its only successor, so the copies of an edge can go at
-the end of the predecessor. All the φs of a block read their arguments at
+After the critical edges are split, every edge into a block with φs
+either leaves a block with one successor, and its copies go at the end of
+that block, or enters a block with one predecessor, and they go at its
+start. All the φs of a block read their arguments at
 the same moment, so the copies of one edge form a *parallel* copy
 ``(d₁, …, dₙ) := (s₁, …, sₙ)``, and putting them in sequence is a small
 problem of its own: a copy may go first only if no other pending copy
@@ -56,22 +57,29 @@ def destruct(f: Q.Function) -> list[dict[str, Any]]:
     copy: the copy, the spare temp, and the moves that implement it."""
     split_critical_edges(f)
 
-    # The parallel copy at the end of each predecessor of a block with φs.
-    copies: dict[int, list[tuple[int, Q.Operand]]] = {}
+    # The parallel copy of each edge into a block with φs, in the order met.
+    copies: dict[tuple[int, int], list[tuple[int, Q.Operand]]] = {}
     for b in f.blocks.values():
         for p in b.phis:
             for pred, a in p.args.items():
-                copies.setdefault(pred, []).append((p.dst, a))
+                copies.setdefault((pred, b.id), []).append((p.dst, a))
         b.phis = []
 
+    preds = Q.predecessors(f)
     certs: list[dict[str, Any]] = []
-    for pred, par in copies.items():
-        blk = f.blocks[pred]
-        if not isinstance(blk.term, Q.Jump):
-            raise AssertionError(f"B{pred} ends in a branch but feeds φs")
+    for (pred, to), par in copies.items():
         fresh = f.new_temp()
         seq = sequentialize(par, fresh)
-        blk.body += [Q.Copy(d, s) for d, s in seq]
+        moves: list[Q.Quad] = [Q.Copy(d, s) for d, s in seq]
+        if isinstance(f.blocks[pred].term, Q.Jump):
+            f.blocks[pred].body += moves
+        elif preds[to] == [pred]:
+            # The edge is not critical, so ``to`` has no other way in: a φ
+            # with one argument, which copy propagation would have removed
+            # (it is still there under --skip copyprop).
+            f.blocks[to].body[:0] = moves
+        else:
+            raise AssertionError(f"B{pred} ends in a branch but feeds φs")
         certs.append(copy_cert(par, fresh, seq))
     return certs
 

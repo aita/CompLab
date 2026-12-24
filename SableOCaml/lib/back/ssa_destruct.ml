@@ -27,30 +27,41 @@ let sequentialize (par : (temp * operand) list) (fresh : temp) : (temp * operand
   in
   go [] (List.filter (fun (d, s) -> s <> Temp d) par)
 
+(* Where the copies of the edge [pred -> into] go: at the end of [pred] if it
+   jumps, else at the start of [into], which then has no other way in (a φ with
+   one argument, which copy propagation would have removed: --skip copyprop). *)
+let place f preds pred into moves =
+  let blk = block f pred in
+  match blk.term with
+  | Jump _ -> blk.body <- blk.body @ moves
+  | _ when Hashtbl.find preds into = [ pred ] ->
+      let b = block f into in
+      b.body <- moves @ b.body
+  | _ -> failwith (Printf.sprintf "B%d ends in a branch but feeds φs" pred)
+
 let destruct (f : function_) =
   ignore (Cfg.split_critical_edges f);
-  let copies : (block_id, (temp * operand) list) Ordered_table.t = Ordered_table.create () in
+  let copies : (block_id * block_id, (temp * operand) list) Ordered_table.t =
+    Ordered_table.create ()
+  in
   List.iter
     (fun b ->
       List.iter
         (fun p ->
           List.iter
             (fun (pred, a) ->
-              let l = Option.value ~default:[] (Ordered_table.find_opt copies pred) in
-              Ordered_table.replace copies pred (l @ [ (p.dst, a) ]))
+              let l = Option.value ~default:[] (Ordered_table.find_opt copies (pred, b.id)) in
+              Ordered_table.replace copies (pred, b.id) (l @ [ (p.dst, a) ]))
             p.args)
         b.phis;
       b.phis <- [])
     (blocks f);
+  let preds = predecessors f in
   Ordered_table.iter
-    (fun pred par ->
-      let blk = block f pred in
-      (match blk.term with
-       | Jump _ -> ()
-       | _ -> failwith (Printf.sprintf "B%d ends in a branch but feeds φs" pred));
+    (fun (pred, into) par ->
       let fresh = new_temp f in
       let seq = sequentialize par fresh in
-      blk.body <- blk.body @ List.map (fun (d, s) -> Copy { dst = d; src = s }) seq)
+      place f preds pred into (List.map (fun (d, s) -> Copy { dst = d; src = s }) seq))
     copies
 
 module IS = Layout.IS

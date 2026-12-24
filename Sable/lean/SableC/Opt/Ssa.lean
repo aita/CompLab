@@ -367,24 +367,33 @@ def copyCert (par seq : Array (Temp × Operand)) (fresh : Temp) : Sable.PCopyCer
     返すのは関数と、並列コピーごとの証明書。 -/
 def destruct (f0 : Fn) : Except String (Fn × Array Sable.PCopyCert) := do
   let mut f := f0.splitCriticalEdges
-  let mut copies : HashMap BlockId (Array (Temp × Operand)) := {}
-  let mut corder : Array BlockId := #[]
+  -- 辺（pred → 行き先）ごとの並列コピー。出会った順に並べる
+  let mut copies : HashMap (BlockId × BlockId) (Array (Temp × Operand)) := {}
+  let mut corder : Array (BlockId × BlockId) := #[]
   for b in f.order do
     let x := f.blk b
     for p in x.phis do
       for (pred, a) in p.args do
-        if !copies.contains pred then corder := corder.push pred
-        copies := copies.insert pred ((copies.getD pred #[]).push (p.dst, a))
+        if !copies.contains (pred, b) then corder := corder.push (pred, b)
+        copies := copies.insert (pred, b) ((copies.getD (pred, b) #[]).push (p.dst, a))
     f := f.set { x with phis := #[] }
+  let preds := f.preds
   let mut certs := #[]
-  for pred in corder do
-    let par := copies.getD pred #[]
-    let blk := f.blk pred
-    let .jump _ := blk.term | throw s!"B{pred} ends in a branch but feeds φs"
+  for (pred, into) in corder do
+    let par := copies.getD (pred, into) #[]
     let (fresh, f') := f.newTemp
     f := f'
     let seq := sequentialize par fresh
-    f := f.set { blk with body := blk.body ++ seq.map fun (d, s) => Quad.copy d s }
+    let moves := seq.map fun (d, s) => Quad.copy d s
+    let blk := f.blk pred
+    match blk.term with
+    | .jump _ => f := f.set { blk with body := blk.body ++ moves }
+    | _ =>
+      -- 分岐から入る辺は臨界辺でないので、行き先の入口は pred だけ。引数 1 つの φ
+      -- （コピー伝播が消すもの。--skip copyprop のとき残る）で、写しは行き先の先頭に置く
+      if preds.getD into #[] != #[pred] then throw s!"B{pred} ends in a branch but feeds φs"
+      let t := f.blk into
+      f := f.set { t with body := moves ++ t.body }
     certs := certs.push (copyCert par seq fresh)
   return (f, certs)
 
